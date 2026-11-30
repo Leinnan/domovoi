@@ -51,6 +51,11 @@ pub struct Run {
     pub workspace_preparation: Option<WorkspaceStrategy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fresh_context: Option<bool>,
+    /// A person is behind the run: they sent its message, or an agent did
+    /// while working on what they sent. Absent for what the server starts by
+    /// itself (a scheduled task, a wake-up, a retry), which no one attends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attended: Option<bool>,
 }
 
 string_enum! {

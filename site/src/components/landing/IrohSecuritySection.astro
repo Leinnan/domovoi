@@ -1,0 +1,560 @@
+---
+import AnimatedLantern from './AnimatedLantern.astro';
+import cottageRaw from '../../assets/brand/cottage.svg?raw';
+import { GITHUB_BLOB_BASE, withBase } from '../../lib/url';
+
+// Namespace cottage.svg <defs> IDs so they never collide with other inline SVGs on the page.
+const cottageSvg = cottageRaw
+  .replace(/id="([^"]+)"/g, 'id="iroh-cottage-$1"')
+  .replace(/url\(#([^)]+)\)/g, 'url(#iroh-cottage-$1)');
+
+const modes = [
+  {
+    id: 'p2p',
+    label: 'Direct P2P QUIC',
+    badge: 'Default · Hole-punched UDP',
+    midTitle: 'Direct UDP Hole-Punch',
+    midSub: 'Mutually authenticated QUIC TLS 1.3 · ALPN domovoi/rpc/1',
+    midTag: 'End-to-End Encrypted',
+    midTone: 'success',
+    command: 'domovoi-server --remote && domovoi-server pair --remote',
+    detail:
+      'Your phone or laptop dials your workstation directly by its cryptographic Ed25519 EndpointId. Iroh punches through NATs automatically—no VPN, no router port forwarding, and zero open inbound ports.',
+  },
+  {
+    id: 'relay',
+    label: 'Encrypted Relay',
+    badge: 'Strict NAT / Corporate Firewall',
+    midTitle: 'Encrypted Iroh Relay',
+    midSub: 'n0 public relays or self-hosted iroh-relay — opaque ciphertext only',
+    midTag: 'Zero Plaintext Exposure',
+    midTone: 'accent',
+    command: 'domovoi-server --remote --relay https://relay.example.com',
+    detail:
+      'When strict firewalls block direct UDP, packets automatically route through a relay. TLS 1.3 terminates strictly inside your devices—the relay never sees prompts, source code, diffs, terminal output, or tokens.',
+  },
+  {
+    id: 'lan',
+    label: 'LAN-Only',
+    badge: 'Air-Gapped Local Network',
+    midTitle: 'Local Network Direct QUIC',
+    midSub: 'Zero external lookup · Zero relays · Pinned LAN UDP port',
+    midTag: '100% On-Premises',
+    midTone: 'info',
+    command: 'domovoi-server --remote --relay disabled',
+    detail:
+      'Disable external relays and public address lookup completely. Devices dial over your local Wi-Fi or corporate LAN using pinned UDP sockets and full Ed25519 mutual authentication.',
+  },
+  {
+    id: 'local',
+    label: 'Same-Machine',
+    badge: 'Loopback Mutual Proof',
+    midTitle: '127.0.0.1 + File-Proof Handshake',
+    midSub: 'One-time random secret in ~/.domovoi/local/requests/<id>',
+    midTag: 'No Pairing Code Needed',
+    midTone: 'brass',
+    command: 'domovoi-server --tray  # desktop apps auto-discover & prove OS user',
+    detail:
+      'Desktop apps on the same machine sign in automatically by writing a one-time secret inside your private home folder. Proves both same OS user and authentic server while rejecting any browser Origin.',
+  },
+];
+
+const guarantees = [
+  {
+    title: 'Device-bound sessions',
+    body: "Pairing uses a one-time 60-bit random code (QR or domovoi:// link, 10-min TTL) that mints a session cryptographically bound to that device's iroh EndpointId. Copied to another device or sent over plain TCP, it is refused.",
+  },
+  {
+    title: 'External links always ask first',
+    body: "Clicking a domovoi://connect link from a browser, email, or chat never connects automatically. The app displays the unfakeable start of the server's key and waits for explicit confirmation.",
+  },
+  {
+    title: 'Zero inbound firewall holes',
+    body: 'domovoi-server keeps listening on 127.0.0.1 only. Remote phones and laptops reach it over outbound QUIC via iroh—no exposed HTTP listener, no reverse proxy, and no Windows Firewall prompt.',
+  },
+];
+---
+
+<section class="section iroh-section" id="iroh-security">
+  <div class="container">
+    <div class="section-header" data-reveal>
+      <h2 class="section-title">End-to-end encrypted via the iroh protocol.</h2>
+      <p class="section-lead">
+        Reach your workstation from anywhere without VPNs, port forwarding, or trusting an
+        intermediary server. Built directly on <code>iroh</code> (<a href={`${GITHUB_BLOB_BASE}/crates/domovoi-remote/src/lib.rs`} target="_blank" rel="noopener noreferrer">crates/domovoi-remote</a>)
+        with dial-by-key QUIC and mutual Ed25519 authentication.
+      </p>
+    </div>
+
+    <div class="bento-card iroh-panel" data-iroh-widget data-spotlight data-reveal>
+      <div class="iroh-bar">
+        <div class="segmented" role="tablist" aria-label="Connection transport modes">
+          {modes.map((mode, idx) => (
+            <button
+              type="button"
+              role="tab"
+              id={`iroh-tab-${mode.id}`}
+              aria-controls="iroh-content"
+              class:list={['segmented-btn', idx === 0 && 'is-active']}
+              aria-selected={idx === 0 ? 'true' : 'false'}
+              data-iroh-tab={mode.id}
+              data-badge={mode.badge}
+              data-mid-title={mode.midTitle}
+              data-mid-sub={mode.midSub}
+              data-mid-tag={mode.midTag}
+              data-mid-tone={mode.midTone}
+              data-command={mode.command}
+              data-detail={mode.detail}
+            >
+              {mode.label}
+            </button>
+          ))}
+        </div>
+        <span class="iroh-mode-note" id="iroh-badge">{modes[0].badge}</span>
+      </div>
+
+      <div class="iroh-content" id="iroh-content" role="tabpanel" aria-labelledby={`iroh-tab-${modes[0].id}`} tabindex="0">
+        <div class="iroh-stage" data-tone="success" id="iroh-stage">
+          <div class="iroh-node">
+            <div class="node-icon" aria-hidden="true">
+              <AnimatedLantern idPrefix="iroh-client-lantern" size={44} />
+            </div>
+            <div class="node-meta">
+              <strong>Domovoi Client</strong>
+              <code>Ed25519 Key · Device-Bound Token</code>
+              <span class="node-sub">iPhone · iPad · Android · Mac · Win · Linux</span>
+            </div>
+          </div>
+
+          <div class="iroh-link-column">
+            <div class="iroh-wire" aria-hidden="true">
+              <span class="wire-line wire-left"></span>
+              <span class="wire-lock">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+                  <rect width="18" height="11" x="3" y="11" rx="2" ry="2"></rect>
+                  <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
+                </svg>
+                <span>TLS 1.3 / QUIC</span>
+              </span>
+              <span class="wire-line wire-right"></span>
+            </div>
+            <div class="iroh-mid-card" id="iroh-mid-card">
+              <span class="mid-tag" id="iroh-mid-tag">{modes[0].midTag}</span>
+              <strong id="iroh-mid-title">{modes[0].midTitle}</strong>
+              <span class="mid-sub" id="iroh-mid-sub">{modes[0].midSub}</span>
+            </div>
+          </div>
+
+          <div class="iroh-node">
+            <div class="node-icon" aria-hidden="true" set:html={cottageSvg} />
+            <div class="node-meta">
+              <strong>Domovoi Server</strong>
+              <code>127.0.0.1:13773 · secret.key (0600)</code>
+              <span class="node-sub">Your repos, agents, PTY shells &amp; SQLite</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="iroh-readout" id="iroh-readout">
+          <p class="iroh-detail" id="iroh-detail">{modes[0].detail}</p>
+          <div class="iroh-cmd-box">
+            <span class="iroh-cmd-label">CLI configuration</span>
+            <pre tabindex="0"><code id="iroh-command">{modes[0].command}</code></pre>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="guarantees-row" data-reveal-group>
+      {guarantees.map((g) => (
+        <article class="guarantee-note" data-reveal>
+          <h3 class="editorial-subhead">{g.title}</h3>
+          <p>{g.body}</p>
+        </article>
+      ))}
+    </div>
+
+    <div class="iroh-foot-link" data-reveal>
+      <a href={withBase('/docs/remote-access/')} class="link-chevron">
+        <span>Read the full Remote Access &amp; Relay Setup Guide</span>
+        <span aria-hidden="true">›</span>
+      </a>
+    </div>
+  </div>
+</section>
+
+<style>
+  .iroh-section {
+    --section-gap: clamp(var(--space-12), 5.5vw, var(--space-16));
+  }
+
+  .iroh-panel,
+  .iroh-content {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-6);
+  }
+
+  .iroh-panel {
+    margin-bottom: var(--space-8);
+  }
+
+  .iroh-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-4);
+  }
+
+  .iroh-mode-note {
+    font-family: var(--font-mono);
+    font-size: var(--text-xs);
+    color: var(--text-muted);
+  }
+
+  .iroh-stage {
+    --wire-color: var(--success);
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.32fr) minmax(0, 1fr);
+    gap: var(--space-5);
+    align-items: center;
+    padding: var(--space-6);
+    border-radius: var(--radius-md);
+    background: var(--bg-sunken);
+    border: 1px solid var(--border);
+  }
+
+  .iroh-stage[data-tone='accent'] {
+    --wire-color: var(--accent);
+  }
+
+  .iroh-stage[data-tone='info'] {
+    --wire-color: var(--info);
+  }
+
+  .iroh-stage[data-tone='brass'] {
+    --wire-color: var(--brass);
+  }
+
+  .iroh-node {
+    display: flex;
+    align-items: center;
+    gap: var(--space-4);
+    padding: var(--space-4);
+    border-radius: var(--radius-sm);
+    background: var(--bg-surface);
+    border: 1px solid var(--border);
+    box-shadow: var(--specular-top);
+  }
+
+  .node-icon {
+    width: 44px;
+    height: 44px;
+    flex-shrink: 0;
+    border-radius: var(--radius-sm);
+    overflow: hidden;
+  }
+
+  .node-icon :global(svg) {
+    width: 100%;
+    height: 100%;
+  }
+
+  .node-meta {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
+    min-width: 0;
+  }
+
+  .node-meta strong {
+    font-size: var(--text-sm);
+    font-weight: 600;
+    color: var(--text);
+  }
+
+  .node-meta code {
+    font-size: var(--text-micro);
+    color: var(--brass-light);
+    overflow-wrap: anywhere;
+  }
+
+  .node-sub {
+    font-size: var(--text-xs);
+    color: var(--text-muted);
+  }
+
+  .iroh-link-column {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-3);
+    align-items: center;
+  }
+
+  /* Bidirectional encrypted conduit */
+  .iroh-wire {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+  }
+
+  .wire-line {
+    position: relative;
+    flex: 1;
+    height: 2px;
+    border-radius: var(--radius-pill);
+    background: color-mix(in srgb, var(--wire-color) 24%, var(--border));
+    overflow: hidden;
+  }
+
+  .wire-line::before,
+  .wire-line::after {
+    content: '';
+    position: absolute;
+    top: -1px;
+    width: 38%;
+    height: 4px;
+    border-radius: var(--radius-pill);
+    background: linear-gradient(90deg, transparent, var(--wire-color), transparent);
+  }
+
+  .wire-left::before {
+    animation: packet-right 2.8s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  }
+
+  .wire-left::after {
+    animation: packet-left 2.8s cubic-bezier(0.4, 0, 0.2, 1) 1.4s infinite;
+  }
+
+  .wire-right::before {
+    animation: packet-right 2.8s cubic-bezier(0.4, 0, 0.2, 1) 0.55s infinite;
+  }
+
+  .wire-right::after {
+    animation: packet-left 2.8s cubic-bezier(0.4, 0, 0.2, 1) 1.95s infinite;
+  }
+
+  @keyframes packet-right {
+    0% {
+      transform: translateX(-110%);
+      opacity: 0;
+    }
+    25%,
+    75% {
+      opacity: 1;
+    }
+    100% {
+      transform: translateX(300%);
+      opacity: 0;
+    }
+  }
+
+  @keyframes packet-left {
+    0% {
+      transform: translateX(300%);
+      opacity: 0;
+    }
+    25%,
+    75% {
+      opacity: 0.9;
+    }
+    100% {
+      transform: translateX(-110%);
+      opacity: 0;
+    }
+  }
+
+  .wire-lock {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-1);
+    font-family: var(--font-mono);
+    font-size: var(--text-micro);
+    padding: var(--space-1) var(--space-3);
+    border-radius: var(--radius-pill);
+    background: var(--bg-raised);
+    border: 1px solid color-mix(in srgb, var(--wire-color) 42%, var(--border-strong));
+    color: var(--text);
+    text-align: center;
+    box-shadow: 0 0 18px -6px color-mix(in srgb, var(--wire-color) 55%, transparent);
+    transition: border-color var(--dur-base) var(--ease-apple), box-shadow var(--dur-base) var(--ease-apple);
+  }
+
+  .iroh-mid-card {
+    width: 100%;
+    text-align: center;
+    padding: var(--space-4);
+    border-radius: var(--radius-sm);
+    background: var(--bg-raised);
+    border: 1px solid var(--brass-border);
+    box-shadow: var(--specular-top);
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
+    align-items: center;
+  }
+
+  .iroh-mid-card.is-swapping,
+  .iroh-readout.is-swapping {
+    animation: iroh-swap 240ms var(--ease-apple);
+  }
+
+  @keyframes iroh-swap {
+    from {
+      opacity: 0.45;
+      transform: translateY(4px);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+
+  .mid-tag {
+    font-family: var(--font-mono);
+    font-size: var(--text-micro);
+    font-weight: 600;
+    color: var(--wire-color);
+  }
+
+  .iroh-mid-card strong {
+    font-size: var(--text-body);
+    color: var(--text);
+  }
+
+  .mid-sub {
+    font-size: var(--text-xs);
+    color: var(--text-muted);
+  }
+
+  .iroh-readout {
+    display: grid;
+    grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr);
+    gap: var(--space-6);
+    align-items: center;
+  }
+
+  .iroh-detail {
+    margin: 0;
+    font-size: var(--text-body);
+    color: var(--text-muted);
+    line-height: var(--lh-body);
+  }
+
+  .iroh-cmd-box {
+    background: var(--bg-sunken);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    padding: var(--space-4);
+  }
+
+  .iroh-cmd-label {
+    display: block;
+    font-family: var(--font-mono);
+    font-size: var(--text-micro);
+    color: var(--text-faint);
+    margin-bottom: var(--space-2);
+  }
+
+  .iroh-cmd-box pre {
+    margin: 0;
+    overflow-x: auto;
+    font-size: var(--text-xs);
+    color: var(--brass-light);
+  }
+
+  .guarantees-row {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: var(--space-8);
+    margin-bottom: var(--space-8);
+  }
+
+  .guarantee-note {
+    padding-top: var(--space-5);
+    border-top: 1px solid var(--border);
+  }
+
+  .guarantee-note h3 {
+    margin: 0 0 var(--space-2);
+  }
+
+  .guarantee-note p {
+    margin: 0;
+    font-size: var(--text-body);
+    color: var(--text-muted);
+    line-height: var(--lh-body);
+  }
+
+  .iroh-foot-link {
+    display: flex;
+    justify-content: flex-start;
+  }
+
+  @media (max-width: 1080px) {
+    .iroh-stage,
+    .iroh-readout {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+
+  @media (max-width: 860px) {
+    .iroh-stage {
+      padding: min(var(--space-4), 5vw);
+    }
+
+    .guarantees-row {
+      grid-template-columns: minmax(0, 1fr);
+      gap: var(--space-6);
+    }
+  }
+</style>
+
+<script is:inline>
+  (() => {
+    const widget = document.querySelector('[data-iroh-widget]');
+    if (!widget) return;
+    const tabs = widget.querySelectorAll('[data-iroh-tab]');
+    const content = document.getElementById('iroh-content');
+    const stage = document.getElementById('iroh-stage');
+    const midCard = document.getElementById('iroh-mid-card');
+    const readout = document.getElementById('iroh-readout');
+    const midTag = document.getElementById('iroh-mid-tag');
+    const midTitle = document.getElementById('iroh-mid-title');
+    const midSub = document.getElementById('iroh-mid-sub');
+    const badge = document.getElementById('iroh-badge');
+    const detail = document.getElementById('iroh-detail');
+    const command = document.getElementById('iroh-command');
+
+    const replaySwap = (el) => {
+      if (!el) return;
+      el.classList.remove('is-swapping');
+      void el.offsetWidth;
+      el.classList.add('is-swapping');
+    };
+
+    tabs.forEach((tab) => {
+      tab.addEventListener('click', () => {
+        tabs.forEach((t) => {
+          t.classList.remove('is-active');
+          t.setAttribute('aria-selected', 'false');
+        });
+        tab.classList.add('is-active');
+        tab.setAttribute('aria-selected', 'true');
+        if (content) content.setAttribute('aria-labelledby', tab.id);
+        if (stage) stage.setAttribute('data-tone', tab.dataset.midTone || 'success');
+        if (midTag) midTag.textContent = tab.dataset.midTag || '';
+        if (midTitle) midTitle.textContent = tab.dataset.midTitle || '';
+        if (midSub) midSub.textContent = tab.dataset.midSub || '';
+        if (badge) badge.textContent = tab.dataset.badge || '';
+        if (detail) detail.textContent = tab.dataset.detail || '';
+        if (command) command.textContent = tab.dataset.command || '';
+        replaySwap(midCard);
+        replaySwap(readout);
+      });
+    });
+  })();
+</script>

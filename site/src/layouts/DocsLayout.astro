@@ -1,0 +1,212 @@
+---
+import '../styles/docs.css';
+import BaseLayout from './BaseLayout.astro';
+import {
+  CONTRIBUTOR_DOCS,
+  DOC_SECTIONS,
+  USER_DOCS,
+  getAdjacentDocs,
+  type DocEntryMeta,
+} from '../docs.manifest';
+import { GITHUB_BLOB_BASE, withBase } from '../lib/url';
+
+interface Heading {
+  depth: number;
+  slug: string;
+  text: string;
+}
+
+interface Props {
+  doc: DocEntryMeta;
+  headings: Heading[];
+}
+
+const { doc, headings } = Astro.props;
+const tocHeadings = headings.filter((h) => h.depth === 2 || h.depth === 3);
+const { prev, next } = getAdjacentDocs(doc.slug);
+const editUrl = `${GITHUB_BLOB_BASE}/docs/${doc.sourceFile}`;
+---
+
+<BaseLayout title={`${doc.title} — Domovoi Docs`} description={doc.description}>
+  <div class="container docs-shell">
+    <aside class="docs-sidebar" aria-label="Documentation navigation" data-pagefind-ignore>
+      {DOC_SECTIONS.map((section) => (
+        <div class="docs-nav-group">
+          <h2 class="docs-nav-heading">{section}</h2>
+          <ul class="docs-nav-list">
+            {USER_DOCS.filter((d) => d.section === section).map((item) => (
+              <li>
+                <a
+                  href={withBase(`/docs/${item.slug}/`)}
+                  class="docs-nav-link"
+                  aria-current={item.slug === doc.slug ? 'page' : undefined}
+                >
+                  <span>{item.navTitle}</span>
+                </a>
+              </li>
+            ))}
+          </ul>
+        </div>
+      ))}
+
+      <div class="docs-nav-group">
+        <h2 class="docs-nav-heading">Contributors (GitHub)</h2>
+        <ul class="docs-nav-list">
+          {CONTRIBUTOR_DOCS.map((item) => (
+            <li>
+              <a
+                href={`${GITHUB_BLOB_BASE}/docs/${item.sourceFile}`}
+                class="docs-nav-link"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                <span>{item.title}</span>
+                <span class="docs-ext-icon" aria-hidden="true">↗</span>
+              </a>
+            </li>
+          ))}
+        </ul>
+      </div>
+    </aside>
+
+    <div class="docs-main">
+      <details class="docs-mobile-nav" data-pagefind-ignore>
+        <summary>
+          <span>Documentation Menu</span>
+          <span>▾</span>
+        </summary>
+        <div class="docs-mobile-nav-body">
+          {DOC_SECTIONS.map((section) => (
+            <div class="docs-nav-group">
+              <h2 class="docs-nav-heading">{section}</h2>
+              <ul class="docs-nav-list">
+                {USER_DOCS.filter((d) => d.section === section).map((item) => (
+                  <li>
+                    <a
+                      href={withBase(`/docs/${item.slug}/`)}
+                      class="docs-nav-link"
+                      aria-current={item.slug === doc.slug ? 'page' : undefined}
+                    >
+                      <span>{item.navTitle}</span>
+                    </a>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ))}
+        </div>
+      </details>
+
+      <article data-pagefind-body>
+        <header class="docs-header">
+          <div class="docs-header-meta">
+            <span class="docs-section-pill">{doc.section}</span>
+            <a href={editUrl} class="docs-edit-link" target="_blank" rel="noopener noreferrer">
+              View source on GitHub (docs/{doc.sourceFile}) ↗
+            </a>
+          </div>
+          <h1 class="docs-title">{doc.title}</h1>
+          <p class="docs-description">{doc.description}</p>
+        </header>
+
+        <div class="prose" data-prose-root>
+          <slot />
+        </div>
+      </article>
+
+      <nav class="docs-pagination" aria-label="Adjacent documentation pages" data-pagefind-ignore>
+        {prev && (
+          <a href={withBase(`/docs/${prev.slug}/`)} class="docs-page-card prev">
+            <span class="docs-page-dir">← Previous</span>
+            <span class="docs-page-name">{prev.navTitle}</span>
+          </a>
+        )}
+        {next && (
+          <a href={withBase(`/docs/${next.slug}/`)} class="docs-page-card next">
+            <span class="docs-page-dir">Next →</span>
+            <span class="docs-page-name">{next.navTitle}</span>
+          </a>
+        )}
+      </nav>
+    </div>
+
+    {tocHeadings.length > 0 && (
+      <aside class="docs-toc" aria-label="On this page" data-pagefind-ignore>
+        <h2 class="docs-toc-title">On this page</h2>
+        <ul class="docs-toc-list">
+          {tocHeadings.map((h) => (
+            <li>
+              <a href={`#${h.slug}`} class:list={['docs-toc-link', `depth-${h.depth}`]} data-toc-link={h.slug}>
+                {h.text}
+              </a>
+            </li>
+          ))}
+        </ul>
+      </aside>
+    )}
+  </div>
+</BaseLayout>
+
+<script is:inline>
+  (() => {
+    const prose = document.querySelector('[data-prose-root]');
+    if (!prose) return;
+
+    // Copy buttons for fenced code blocks
+    prose.querySelectorAll('pre').forEach((pre) => {
+      const code = pre.querySelector('code');
+      if (!code) return;
+      pre.tabIndex = 0;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'code-copy-btn';
+      btn.textContent = 'Copy';
+      btn.addEventListener('click', async () => {
+        try {
+          await navigator.clipboard.writeText(code.textContent || '');
+          btn.textContent = 'Copied ✓';
+          setTimeout(() => {
+            btn.textContent = 'Copy';
+          }, 1500);
+        } catch {
+          // Clipboard blocked.
+        }
+      });
+      const block = document.createElement('div');
+      block.className = 'code-block';
+      pre.before(block);
+      block.append(btn, pre);
+    });
+
+    prose.querySelectorAll('table').forEach((table) => {
+      table.tabIndex = 0;
+    });
+
+    // Active heading highlight in the sticky TOC
+    const tocLinks = Array.from(document.querySelectorAll('[data-toc-link]'));
+    if (tocLinks.length > 0 && 'IntersectionObserver' in window) {
+      const linkById = new Map(tocLinks.map((a) => [a.getAttribute('data-toc-link'), a]));
+      const headings = Array.from(prose.querySelectorAll('h2[id], h3[id]')).filter((el) =>
+        linkById.has(el.id),
+      );
+      if (headings.length > 0) {
+        const setActive = (id) => {
+          tocLinks.forEach((a) => a.classList.toggle('is-active', a.getAttribute('data-toc-link') === id));
+        };
+        setActive(headings[0].id);
+        const observer = new IntersectionObserver(
+          (entries) => {
+            for (const entry of entries) {
+              if (entry.isIntersecting) {
+                setActive(entry.target.id);
+                break;
+              }
+            }
+          },
+          { rootMargin: '-80px 0px -70% 0px', threshold: 0 },
+        );
+        headings.forEach((h) => observer.observe(h));
+      }
+    }
+  })();
+</script>

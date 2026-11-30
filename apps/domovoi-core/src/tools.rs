@@ -4,7 +4,7 @@
 //! `sed -n`, Antigravity's "File …", Codex's `view_image`); the look is
 //! decided here, once, for every shell.
 
-#![expect(clippy::disallowed_types, reason = "a tool call's input and output are whatever shape each tool defines (t3code `Schema.Unknown`)")]
+#![expect(clippy::disallowed_types, reason = "a tool call's input and output are whatever shape each tool defines")]
 
 use crate::view::{DiffFileView, FieldView, ItemView, LinkView, MarkdownBlock};
 use domovoi_model::typed::{CommandExecutionItem, DynamicToolItem, FileSearchItem, TurnItem, TurnItemStatus, WebSearchItem};
@@ -781,6 +781,10 @@ pub(crate) fn command(v: &mut ItemView, c: &CommandExecutionItem, ctx: Ctx) {
     }
     if v.kind != "command" {
         v.kind = "command".into();
+    }
+    if c.output_omitted == Some(true) {
+        v.truncated = true;
+        v.expandable = true;
     }
     v.exit_code = exit;
     match exit {

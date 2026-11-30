@@ -1,0 +1,487 @@
+{
+ "fixture": true,
+ "env": {
+  "GIT_ALLOW_PROTOCOL": "file",
+  "GIT_TERMINAL_PROMPT": "0"
+ },
+ "normalize": [],
+ "cases": [
+  {
+   "tag": "projects.mutate",
+   "payload": {
+    "type": "project.create",
+    "commandId": "create-plain",
+    "projectId": "plain",
+    "title": "No remote",
+    "workspaceRoot": "$DIR/repos/plain",
+    "createWorkspaceRootIfMissing": false,
+    "defaultModelSelection": null
+   }
+  },
+  {
+   "tag": "issues.resolve",
+   "payload": {
+    "projectId": "$PROJECT",
+    "reference": "#7"
+   },
+   "note": "as a person writes it in the project",
+   "want": {
+    "/issue/key": "7",
+    "/issue/scope": "acme/calc",
+    "/summary/displayKey": "#7",
+    "/writable": true
+   }
+  },
+  {
+   "tag": "issues.resolve",
+   "payload": {
+    "projectId": "$PROJECT",
+    "reference": " 8 "
+   }
+  },
+  {
+   "tag": "issues.resolve",
+   "payload": {
+    "projectId": "$PROJECT",
+    "reference": "https://github.com/acme/calc/issues/8"
+   },
+   "note": "a pasted URL"
+  },
+  {
+   "tag": "issues.resolve",
+   "payload": {
+    "projectId": "$PROJECT",
+    "reference": "https://github.com/other/lib/issues/3"
+   },
+   "note": "another repository on the host: read-only",
+   "want": {
+    "/issue/scope": "other/lib",
+    "/writable": false
+   }
+  },
+  {
+   "tag": "issues.resolve",
+   "payload": {
+    "projectId": "$PROJECT",
+    "reference": "999"
+   },
+   "expect": "failure",
+   "error": "IssueOperationError",
+   "note": "not-found"
+  },
+  {
+   "tag": "issues.resolve",
+   "payload": {
+    "projectId": "$PROJECT",
+    "reference": "fix the login"
+   },
+   "expect": "failure",
+   "error": "IssueOperationError",
+   "note": "not a reference at all"
+  },
+  {
+   "tag": "issues.resolve",
+   "payload": {
+    "projectId": "$PROJECT",
+    "reference": "https://example.com/acme/calc/issues/8"
+   },
+   "expect": "failure",
+   "error": "IssueOperationError"
+  },
+  {
+   "tag": "issues.resolve",
+   "payload": {
+    "projectId": "plain",
+    "reference": "#7"
+   },
+   "expect": "failure",
+   "error": "IssueUnavailableError",
+   "note": "a project with no tracker"
+  },
+  {
+   "tag": "orchestration.launchThread",
+   "payload": {
+    "commandId": "launch-7",
+    "creationSource": "web",
+    "threadId": "it7",
+    "projectId": "$PROJECT",
+    "title": "",
+    "generateTitle": true,
+    "modelSelection": {
+     "instanceId": "claudeAgent",
+     "model": "claude-haiku-5-5"
+    },
+    "runtimeMode": "approval-required",
+    "interactionMode": "default",
+    "workspaceStrategy": {
+     "type": "root"
+    },
+    "initialMessage": {
+     "messageId": "m-it7",
+     "text": "",
+     "attachments": []
+    },
+    "issue": {
+     "issue": {
+      "projectId": "$PROJECT",
+      "tracker": "github",
+      "host": "github.com",
+      "scope": "acme/calc",
+      "key": "7"
+     }
+    }
+   },
+   "note": "a thread on issue 7 with no words: named for the issue, linked as its focus, the issue with the first message",
+   "want": {
+    "/projection/thread/title": "#7 Adding negative numbers fails",
+    "/projection/thread/issues/0/role": "focus",
+    "/projection/thread/issues/0/key": "7",
+    "/projection/messages/0/text": "Work on this issue.",
+    "/projection/messages/0/issue/card/displayKey": "#7",
+    "/projection/turnItems/0/issue/title": "Adding negative numbers fails",
+    "/thread/baseBranch": null
+   }
+  },
+  {
+   "sh": "gh-rule err 'graphql' 'HTTP 502: Bad Gateway'",
+   "tag": "orchestration.launchThread",
+   "payload": {
+    "commandId": "launch-7",
+    "creationSource": "web",
+    "threadId": "it7",
+    "projectId": "$PROJECT",
+    "title": "",
+    "generateTitle": true,
+    "modelSelection": {
+     "instanceId": "claudeAgent",
+     "model": "claude-haiku-5-5"
+    },
+    "runtimeMode": "approval-required",
+    "interactionMode": "default",
+    "workspaceStrategy": {
+     "type": "root"
+    },
+    "initialMessage": {
+     "messageId": "m-it7",
+     "text": "",
+     "attachments": []
+    },
+    "issue": {
+     "issue": {
+      "projectId": "$PROJECT",
+      "tracker": "github",
+      "host": "github.com",
+      "scope": "acme/calc",
+      "key": "7"
+     }
+    }
+   },
+   "note": "sent again while the tracker is down: answered as it was, nothing read",
+   "want": {
+    "/projection/thread/title": "#7 Adding negative numbers fails",
+    "/projection/thread/issues/0/role": "focus",
+    "/projection/thread/issues/0/key": "7",
+    "/projection/messages/0/text": "Work on this issue.",
+    "/projection/messages/0/issue/card/displayKey": "#7",
+    "/projection/turnItems/0/issue/title": "Adding negative numbers fails",
+    "/thread/baseBranch": null
+   }
+  },
+  {
+   "tag": "orchestration.launchThread",
+   "payload": {
+    "commandId": "launch-8",
+    "creationSource": "web",
+    "threadId": "it8",
+    "projectId": "$PROJECT",
+    "title": "",
+    "generateTitle": true,
+    "modelSelection": {
+     "instanceId": "claudeAgent",
+     "model": "claude-haiku-5-5"
+    },
+    "runtimeMode": "approval-required",
+    "interactionMode": "default",
+    "workspaceStrategy": {
+     "type": "root"
+    },
+    "initialMessage": {
+     "messageId": "m-it8",
+     "text": "Only the parser.",
+     "attachments": []
+    },
+    "issue": {
+     "issue": {
+      "projectId": "$PROJECT",
+      "tracker": "github",
+      "host": "github.com",
+      "scope": "acme/calc",
+      "key": "8"
+     }
+    }
+   },
+   "expect": "failure",
+   "error": "OrchestrationV2ThreadLaunchError",
+   "note": "the tracker is down: no thread"
+  },
+  {
+   "sh": "gh-rule clear",
+   "tag": "orchestration.launchThread",
+   "payload": {
+    "commandId": "launch-8",
+    "creationSource": "web",
+    "threadId": "it8",
+    "projectId": "$PROJECT",
+    "title": "",
+    "generateTitle": true,
+    "modelSelection": {
+     "instanceId": "claudeAgent",
+     "model": "claude-haiku-5-5"
+    },
+    "runtimeMode": "approval-required",
+    "interactionMode": "default",
+    "workspaceStrategy": {
+     "type": "root"
+    },
+    "initialMessage": {
+     "messageId": "m-it8",
+     "text": "Only the parser.",
+     "attachments": []
+    },
+    "issue": {
+     "issue": {
+      "projectId": "$PROJECT",
+      "tracker": "github",
+      "host": "github.com",
+      "scope": "acme/calc",
+      "key": "8"
+     },
+     "assignToMe": true
+    }
+   },
+   "note": "the same launch once the tracker answers; the issue is assigned afterwards",
+   "want": {
+    "/projection/thread/title": "#8 Subtraction is slow",
+    "/projection/messages/0/text": "Only the parser."
+   }
+  },
+  {
+   "tag": "orchestration.launchThread",
+   "payload": {
+    "commandId": "launch-999",
+    "creationSource": "web",
+    "threadId": "it999",
+    "projectId": "$PROJECT",
+    "title": "",
+    "generateTitle": true,
+    "modelSelection": {
+     "instanceId": "claudeAgent",
+     "model": "claude-haiku-5-5"
+    },
+    "runtimeMode": "approval-required",
+    "interactionMode": "default",
+    "workspaceStrategy": {
+     "type": "root"
+    },
+    "initialMessage": {
+     "messageId": "m-it999",
+     "text": "x",
+     "attachments": []
+    },
+    "issue": {
+     "issue": {
+      "projectId": "$PROJECT",
+      "tracker": "github",
+      "host": "github.com",
+      "scope": "acme/calc",
+      "key": "999"
+     }
+    }
+   },
+   "expect": "failure",
+   "error": "OrchestrationV2ThreadLaunchError",
+   "note": "no such issue"
+  },
+  {
+   "tag": "orchestration.launchThread",
+   "payload": {
+    "commandId": "launch-7w",
+    "creationSource": "web",
+    "threadId": "it7w",
+    "projectId": "$PROJECT",
+    "title": "",
+    "generateTitle": true,
+    "modelSelection": {
+     "instanceId": "claudeAgent",
+     "model": "claude-haiku-5-5"
+    },
+    "runtimeMode": "approval-required",
+    "interactionMode": "default",
+    "workspaceStrategy": {
+     "type": "worktree",
+     "baseRef": "HEAD"
+    },
+    "initialMessage": {
+     "messageId": "m-it7w",
+     "text": "",
+     "attachments": []
+    },
+    "issue": {
+     "issue": {
+      "projectId": "$PROJECT",
+      "tracker": "github",
+      "host": "github.com",
+      "scope": "acme/calc",
+      "key": "7"
+     }
+    }
+   },
+   "note": "in a worktree: the branch is named for the issue, and the remote that does not answer is only a warning",
+   "want": {
+    "/projection/thread/baseBranch": "main",
+    "/projection/thread/issues/0/role": "focus"
+   }
+  },
+  {
+   "sh": "git -C \"$DIR/workspace\" for-each-ref --format='%(refname:short)' refs/heads | grep -Eq '(^|/)7-adding-negative-numbers-fails$' || { git -C \"$DIR/workspace\" branch -a; exit 1; }",
+   "tag": "orchestration.launchThread",
+   "payload": {
+    "commandId": "launch-7w2",
+    "creationSource": "web",
+    "threadId": "it7w2",
+    "projectId": "$PROJECT",
+    "title": "",
+    "generateTitle": true,
+    "modelSelection": {
+     "instanceId": "claudeAgent",
+     "model": "claude-haiku-5-5"
+    },
+    "runtimeMode": "approval-required",
+    "interactionMode": "default",
+    "workspaceStrategy": {
+     "type": "worktree",
+     "baseRef": "HEAD"
+    },
+    "initialMessage": {
+     "messageId": "m-it7w2",
+     "text": "Again.",
+     "attachments": []
+    },
+    "issue": {
+     "issue": {
+      "projectId": "$PROJECT",
+      "tracker": "github",
+      "host": "github.com",
+      "scope": "acme/calc",
+      "key": "7"
+     }
+    }
+   },
+   "note": "a second thread on the issue: the name is taken, so it gets a number"
+  },
+  {
+   "sh": "git -C \"$DIR/workspace\" for-each-ref --format='%(refname:short)' refs/heads | grep -Eq '(^|/)7-adding-negative-numbers-fails-2$' || { git -C \"$DIR/workspace\" branch -a; exit 1; }",
+   "tag": "orchestration.launchThread",
+   "payload": {
+    "commandId": "launch-7n",
+    "creationSource": "web",
+    "threadId": "it7n",
+    "projectId": "$PROJECT",
+    "title": "",
+    "generateTitle": true,
+    "modelSelection": {
+     "instanceId": "claudeAgent",
+     "model": "claude-haiku-5-5"
+    },
+    "runtimeMode": "approval-required",
+    "interactionMode": "default",
+    "workspaceStrategy": {
+     "type": "worktree",
+     "baseRef": "HEAD",
+     "branch": "mine/seven",
+     "startFromOrigin": false
+    },
+    "initialMessage": {
+     "messageId": "m-it7n",
+     "text": "Named.",
+     "attachments": []
+    },
+    "issue": {
+     "issue": {
+      "projectId": "$PROJECT",
+      "tracker": "github",
+      "host": "github.com",
+      "scope": "acme/calc",
+      "key": "7"
+     }
+    }
+   },
+   "note": "a branch the launch names is used as given",
+   "want": {
+    "/projection/thread/branch": "mine/seven"
+   }
+  },
+  {
+   "sh": "git -C \"$DIR/workspace\" for-each-ref --format='%(refname:short)' refs/heads | grep -Eq '(^|/)mine/seven$' || { git -C \"$DIR/workspace\" branch -a; exit 1; }",
+   "tag": "orchestration.launchThread",
+   "payload": {
+    "commandId": "launch-7n2",
+    "creationSource": "web",
+    "threadId": "it7n2",
+    "projectId": "$PROJECT",
+    "title": "",
+    "generateTitle": true,
+    "modelSelection": {
+     "instanceId": "claudeAgent",
+     "model": "claude-haiku-5-5"
+    },
+    "runtimeMode": "approval-required",
+    "interactionMode": "default",
+    "workspaceStrategy": {
+     "type": "worktree",
+     "baseRef": "HEAD",
+     "branch": "mine/seven"
+    },
+    "initialMessage": {
+     "messageId": "m-it7n2",
+     "text": "Named.",
+     "attachments": []
+    },
+    "issue": {
+     "issue": {
+      "projectId": "$PROJECT",
+      "tracker": "github",
+      "host": "github.com",
+      "scope": "acme/calc",
+      "key": "7"
+     }
+    }
+   },
+   "expect": "failure",
+   "error": "OrchestrationV2ThreadLaunchError",
+   "note": "and one that is taken fails the launch"
+  },
+  {
+   "sleep_ms": 500,
+   "tag": "issues.linkedThreads",
+   "payload": {
+    "tracker": "github",
+    "host": "github.com",
+    "scope": "acme/calc",
+    "key": "7"
+   },
+   "note": "the thread started on it"
+  },
+  {
+   "sh": "grep -q 'api -X PATCH repos/acme/calc/issues/8 .*\"assignees\"' \"$DIR/gh-data/log\" || { cat \"$DIR/gh-data/log\"; exit 1; }",
+   "tag": "issues.detail",
+   "payload": {
+    "projectId": "$PROJECT",
+    "tracker": "github",
+    "scope": "acme/calc",
+    "key": "8"
+   },
+   "note": "the launch that asked for it assigned the issue to the signed-in account (the stand-in keeps no writes; its log shows the call)"
+  }
+ ]
+}

@@ -130,6 +130,18 @@ fn auth_method(instance_id: &str) -> Option<String> {
 }
 
 const PROTOCOL_VERSION: u64 = 1;
+/// The config option an agent's model is chosen with.
+const MODEL_OPTION: &str = "model";
+
+/// The commands an `available_commands_update` lists: (name, description).
+fn listed_commands(u: &Value) -> Vec<(String, Option<String>)> {
+    u["availableCommands"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| Some((c["name"].as_str()?.trim_start_matches('/').to_owned(), c["description"].as_str().map(str::to_owned))))
+        .collect()
+}
 
 /// The client side of `initialize`: no file system or terminal of the
 /// client's (a flavor adds what it serves, [`registry_initialize_params`]).
@@ -137,7 +149,7 @@ pub fn initialize_params() -> Value {
     json!({
         "protocolVersion": PROTOCOL_VERSION,
         "clientCapabilities": { "fs": { "readTextFile": false, "writeTextFile": false }, "terminal": false },
-        "clientInfo": { "name": "t3-code", "title": "T3 Code (Domovoi)", "version": domovoi_contracts::environment::SERVER_VERSION },
+        "clientInfo": { "name": "domovoi", "title": "Domovoi", "version": crate::wire::environment::SERVER_VERSION },
     })
 }
 
@@ -223,7 +235,42 @@ pub struct AcpSession {
     kiro: std::sync::Mutex<KiroState>,
     /// The CLI's settings it was started with: other settings need another process.
     cli_config: Option<crate::acp_cli::Config>,
+    /// Claude's part, for Claude Code run through `claude-agent-acp`.
+    claude: Option<Claude>,
 }
+
+/// What a Claude session keeps beyond a generic one ([`crate::claude_acp`]).
+struct Claude {
+    /// What the adapter was started with. A turn that needs another launch
+    /// (other settings, or work no one attends, which runs guarded) gets
+    /// another process, which resumes the session.
+    launch: crate::claude_acp::Launch,
+    /// Full access was allowed when the session opened: only then can it be
+    /// switched to later.
+    bypass: bool,
+    /// Keeps Domovoi's install of the adapter while it runs.
+    _lease: Option<crate::claude_acp::install::Lease>,
+    /// What the thread's "Allow for Thread" answers allowed (earlier
+    /// sessions' and this one's): requests these cover are allowed without asking.
+    granted: std::sync::Mutex<Vec<String>>,
+    /// Where Claude Code writes its plans.
+    plans_directory: std::path::PathBuf,
+    /// Claude Code no longer had the thread's session and a new one was
+    /// opened: said once, in the next turn.
+    lost: AtomicBool,
+    /// The model last written to the session.
+    model: std::sync::Mutex<Option<String>>,
+    /// Reads the adapter between turns ([`AcpSession::start_idle_drain`]): its stop signal.
+    idle: std::sync::Mutex<Option<(tokio::sync::oneshot::Sender<()>, tokio::task::JoinHandle<()>)>>,
+}
+
+/// How long Claude's run stays open, once its reply ended, for commands it
+/// left running in the background to report (a build, a test run). One may
+/// run for good (a server), and the thread is not left working for it.
+const CLAUDE_COMMAND_WAIT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+/// How long a stopped Claude turn may take to end before its agent is closed
+/// (the adapter itself forces a wedged turn after 30 s).
+const CLAUDE_CANCEL_GRACE: std::time::Duration = std::time::Duration::from_secs(45);
 
 /// Commands approved: an approved `execute` request lets the agent open
 /// terminals for the turn, or for the session when allowed for it (ACP
@@ -295,10 +342,15 @@ struct Antigravity {
 }
 
 impl AcpSession {
-    pub async fn start(input: &TurnInput, native_session: Option<String>, log_dir: std::path::PathBuf, attachments: &std::path::Path) -> Result<Arc<Self>, String> {
+    /// `head`: where the thread's conversation was cut back to since its
+    /// last turn (a rollback), for an agent that can open its session there.
+    pub async fn start(input: &TurnInput, native_session: Option<String>, head: Option<String>, log_dir: std::path::PathBuf, attachments: &std::path::Path) -> Result<Arc<Self>, String> {
         let instance = input.model_selection.instance_id.as_str().to_owned();
         if crate::antigravity::is_instance(&instance) {
             return Self::start_antigravity(input, native_session, log_dir, attachments).await;
+        }
+        if crate::claude_acp::runs(&instance) {
+            return Self::start_claude(input, native_session, head, log_dir).await;
         }
         let cli = crate::acp_cli::kind_of(&instance);
         let devin = cli.is_none() && is_devin(&instance);
@@ -306,7 +358,7 @@ impl AcpSession {
             Some(kind) => {
                 let config = crate::acp_cli::config(&instance);
                 let exe = crate::acp_cli::resolve(kind, &config)?;
-                (kind.spawn(&exe, &config, Some(&input.runtime_mode)), kind.initialize_params("t3-code"), kind.auth_method(&config), config.env)
+                (kind.spawn(&exe, &config, Some(&input.runtime_mode)), kind.initialize_params("domovoi"), kind.auth_method(&config), config.env)
             }
             None => {
                 let spawn = spawn_for(&instance)?;
@@ -314,7 +366,7 @@ impl AcpSession {
                 (spawn, registry_initialize_params(devin), auth_method(&instance), env)
             }
         };
-        spawn.env.push(("T3CODE_THREAD_ID".into(), input.thread_id.clone()));
+        spawn.env.extend(crate::terminal::thread_env(&input.thread_id));
         let log = crate::logging::protocol_log(log_dir.join(format!("acp-{}-{}.ndjson", crate::orchestration::events::enc(&instance), crate::util::new_uuid())));
         let args: Vec<&str> = spawn.args.iter().map(String::as_str).collect();
         let (rpc, mut events) = RpcClient::spawn_with(&spawn.program, &args, Some(&input.cwd), &spawn.env, true, log).map_err(|e| format!("could not start the ACP agent: {e}"))?;
@@ -357,7 +409,7 @@ impl AcpSession {
             let answer = match open("session/new", params.clone()).await {
                 Ok(a) => a,
                 Err(e) if auth_required(&e) => {
-                    // A CLI's own method goes even when the agent doesn't list it (t3code `authenticateAfterRequired`).
+                    // A CLI's own method goes even when the agent doesn't list it.
                     let method = pick_auth(&init["authMethods"], configured.as_deref())
                         .or_else(|| configured.clone().filter(|_| cli.is_some()))
                         .ok_or("The ACP agent needs signing in, and offers no way Domovoi can do it here.")?;
@@ -395,6 +447,178 @@ impl AcpSession {
             mode_unwritten: AtomicBool::new(true),
             kiro: Default::default(),
             cli_config,
+            claude: None,
+        }))
+    }
+
+    /// Claude Code through its adapter: started with the launch the turn's
+    /// work is allowed ([`crate::claude_acp::launch`]), then the thread's
+    /// session resumed (never loaded: that replays it), a copy of it up to
+    /// where the conversation was cut back to (`head`), a copy of another
+    /// conversation (a fork), or a new one. Claude Code's own system prompt
+    /// stays, with Domovoi's instructions added to it.
+    async fn start_claude(input: &TurnInput, native_session: Option<String>, head: Option<String>, log_dir: std::path::PathBuf) -> Result<Arc<Self>, String> {
+        use crate::claude_acp as ca;
+        let instance = input.model_selection.instance_id.as_str().to_owned();
+        if ca::install::executable().is_err() {
+            return Err(ca::install::start_for_turn());
+        }
+        let launch = ca::launch(&instance, ca::guarded(input.attended), input.claude_artifacts)?;
+        let lease = ca::install::acquire(std::path::Path::new(&launch.program));
+        let log = crate::logging::protocol_log(log_dir.join(format!("acp-{}-{}.ndjson", crate::orchestration::events::enc(&instance), crate::util::new_uuid())));
+        let mut options = launch.options();
+        options.env.extend(crate::terminal::thread_env(&input.thread_id));
+        let args: Vec<&str> = launch.args.iter().map(String::as_str).collect();
+        let (rpc, mut events) = RpcClient::spawn_opts(&launch.program, &args, Some(&input.cwd), options, log).map_err(|e| format!("Claude's runtime did not start: {e}"))?;
+        // A session that did not open leaves no process: closed, as one that ran is.
+        let failed = |rpc: Arc<RpcClient>, message: String| async move {
+            rpc.close(ca::CLOSE_GRACE).await;
+            Err::<Arc<Self>, String>(message)
+        };
+        let refused = |e: &crate::jsonrpc::RpcError| {
+            let (refusal, said) = ca::classify(e);
+            if matches!(refusal, Some(ca::Refusal::Subscription | ca::Refusal::SignedOut)) {
+                // The provider list asks again who is signed in.
+                ca::account::forget();
+            }
+            said
+        };
+        let init = match rpc.request("initialize", ca::initialize_params()).await {
+            Ok(init) => init,
+            Err(e) => return failed(rpc, format!("Claude's runtime did not initialize: {e}")).await,
+        };
+        let caps = init["agentCapabilities"].clone();
+        // What "Allow for Thread" allowed in this thread's earlier sessions:
+        // tools, which Claude is told of, and commands, which Domovoi matches
+        // itself, word for word.
+        let kept = |kind: &str| crate::thread_permissions::store().map(|store| crate::thread_permissions::rules(store, &input.thread_id, kind)).unwrap_or_default();
+        let mut granted = kept(crate::thread_permissions::CLAUDE);
+        let tools = crate::mcp::session_for(&input.thread_id).is_some();
+        let mut allowed: Vec<String> = if tools { crate::mcp::read_only_tools().iter().map(|t| format!("mcp__{}__{t}", crate::mcp::SERVER_NAME)).collect() } else { vec![] };
+        allowed.extend(granted.iter().cloned());
+        granted.extend(kept(crate::thread_permissions::CLAUDE_COMMANDS));
+        let bypass = input.runtime_mode == "full-access";
+        let mut params = json!({
+            "cwd": input.cwd,
+            "mcpServers": mcp_servers(&input.thread_id, &caps),
+            "_meta": { "claudeCode": { "options": { "allowedTools": allowed, "allowDangerouslySkipPermissions": bypass, "forwardSubagentText": true } } },
+        });
+        if tools {
+            params["systemPrompt"] = json!({ "mode": "append", "content": [{ "type": "text", "text": crate::agent_instructions::system_prompt() }] });
+        }
+        let with_session = |id: &str| {
+            let mut params = params.clone();
+            params["sessionId"] = json!(id);
+            params
+        };
+        let existing = native_session.filter(|id| !id.starts_with("pending:"));
+        // A copy of a session: all of it, or what came before the message `cursor` names.
+        let copy_of = |source: &str, cursor: Option<&str>| {
+            let mut params = with_session(source);
+            if let Some(cursor) = cursor {
+                params["cursorId"] = json!(cursor);
+            }
+            rpc.request("session/fork", params)
+        };
+        let mut lost = false;
+        let mut opened: Option<(String, Value)> = None;
+        // The conversation was cut back: the thread goes on in a copy of its
+        // session that ends there (the session itself keeps what was undone).
+        let cut = head.as_deref().filter(|head| ca::is_cursor(head));
+        let copied = match (&existing, cut, &input.fork) {
+            (Some(id), Some(cursor), _) => {
+                let mut copied = copy_of(id, Some(cursor)).await;
+                if matches!(&copied, Err(crate::jsonrpc::RpcError::Remote(e)) if e["code"] == -32602) {
+                    // The adapter cuts only at a point it has named since it
+                    // started. Loading the session names them all (its history
+                    // is replayed, and dropped here); the loaded one is closed
+                    // again once it is copied.
+                    if rpc.request("session/load", with_session(id)).await.is_ok() {
+                        while events.try_recv().is_ok() {}
+                        copied = copy_of(id, Some(cursor)).await;
+                        let _ = rpc.request("session/close", json!({ "sessionId": id })).await;
+                    }
+                }
+                Some(copied)
+            }
+            (Some(_), None, _) => None,
+            // The run's first turn in a fork of another conversation: up to
+            // the message after the point it was forked at, or all of it.
+            (None, _, Some((source, _))) => Some(copy_of(source, input.fork_before.as_deref().filter(|cursor| ca::is_cursor(cursor))).await),
+            (None, _, None) => None,
+        };
+        match (copied, &existing) {
+            (Some(Ok(answer)), _) => match answer["sessionId"].as_str() {
+                Some(id) => opened = Some((id.to_owned(), answer)),
+                None => return failed(rpc, "Claude Code's copy of the conversation has no id.".into()).await,
+            },
+            // No such session, or no such point in it: a new one, and the thread says so.
+            (Some(Err(crate::jsonrpc::RpcError::Remote(e))), _) if e["code"] == -32002 || e["code"] == -32602 => lost = true,
+            (Some(Err(e)), _) => return failed(rpc, refused(&e)).await,
+            (None, Some(id)) => match rpc.request("session/resume", with_session(id)).await {
+                Ok(answer) => opened = Some((id.clone(), answer)),
+                // Claude Code has no such session (its transcript is gone): a new one, and the thread says so.
+                Err(crate::jsonrpc::RpcError::Remote(e)) if e["code"] == -32002 => lost = true,
+                Err(e) => return failed(rpc, refused(&e)).await,
+            },
+            (None, None) => {}
+        }
+        let (session_id, session) = match opened {
+            Some(opened) => opened,
+            None => match rpc.request("session/new", params.clone()).await {
+                Ok(answer) => match answer["sessionId"].as_str() {
+                    Some(id) => {
+                        // A session with no title has the adapter ask a model for
+                        // one, on the user's account, at its first prompt. The
+                        // thread has a title, and its own way to a better one:
+                        // given that, the adapter asks for none.
+                        if let Some(title) = input.title.as_deref().map(str::trim).filter(|title| !title.is_empty()) {
+                            let named = rpc.request("session/set_title", json!({ "sessionId": id, "title": title })).await;
+                            if let Err(e) = named {
+                                tracing::info!(thread = %input.thread_id, "Claude's session took no title: {e}");
+                            }
+                        }
+                        (id.to_owned(), answer)
+                    }
+                    None => return failed(rpc, "Claude Code's session has no id.".into()).await,
+                },
+                Err(e) => return failed(rpc, refused(&e)).await,
+            },
+        };
+        while events.try_recv().is_ok() {}
+        Ok(Arc::new(AcpSession {
+            rpc,
+            events: Mutex::new(events),
+            session_id,
+            cwd: input.cwd.clone(),
+            runtime_mode: input.runtime_mode.clone(),
+            instance,
+            session: std::sync::Mutex::new(session),
+            prompt_caps: caps["promptCapabilities"].clone(),
+            appends_system_prompt: true,
+            broken: AtomicBool::new(false),
+            // Domovoi's instructions are in the system prompt: no prompt carries them.
+            instructed: AtomicBool::new(true),
+            mode_before_plan: std::sync::Mutex::new(None),
+            antigravity: None,
+            cli: None,
+            init,
+            terminals: None,
+            grants: Default::default(),
+            url_auth: false,
+            mode_unwritten: AtomicBool::new(false),
+            kiro: Default::default(),
+            cli_config: None,
+            claude: Some(Claude {
+                launch,
+                bypass,
+                _lease: lease,
+                granted: std::sync::Mutex::new(granted),
+                plans_directory: super::claude::plans_directory(std::path::Path::new(&input.cwd)).await,
+                lost: AtomicBool::new(lost),
+                model: std::sync::Mutex::new(None),
+                idle: Default::default(),
+            }),
         }))
     }
 
@@ -405,7 +629,7 @@ impl AcpSession {
         use crate::antigravity as ag;
         let instance = input.model_selection.instance_id.as_str().to_owned();
         let log = crate::logging::protocol_log(log_dir.join(format!("antigravity-{}-{}.ndjson", crate::orchestration::events::enc(&instance), crate::util::new_uuid())));
-        let launch = ag::launch::start(&instance, &input.cwd, vec![("T3CODE_THREAD_ID".into(), input.thread_id.clone())], log).await?;
+        let launch = ag::launch::start(&instance, &input.cwd, crate::terminal::thread_env(&input.thread_id).to_vec(), log).await?;
         let failed = |launch: ag::launch::Launch, message: String| async move {
             launch.kill().await;
             Err::<Arc<Self>, String>(message)
@@ -498,6 +722,7 @@ impl AcpSession {
             mode_unwritten: AtomicBool::new(false),
             kiro: Default::default(),
             cli_config: None,
+            claude: None,
         }))
     }
 
@@ -521,10 +746,151 @@ impl AcpSession {
         if let Some(t) = &self.terminals {
             t.dispose_all();
         }
+        if let Some(c) = &self.claude {
+            // Its input closed, the adapter ends itself and its Claude Code: a
+            // kill could cut a sign-in it is renewing.
+            if let Some((_, task)) = crate::util::locked(&c.idle).take() {
+                task.abort();
+            }
+            self.rpc.close(crate::claude_acp::CLOSE_GRACE).await;
+            return;
+        }
         self.rpc.kill().await;
         if let Some(a) = &self.antigravity {
             a._temp.remove();
         }
+    }
+
+    /// Whether this is Claude Code (through its adapter).
+    pub fn is_claude(&self) -> bool {
+        self.claude.is_some()
+    }
+
+    /// Whether the session can run `input`'s turn as it is. Claude's cannot
+    /// when the turn needs another launch (the instance's environment or what
+    /// may pay changed, or the turn is attended and the last was not), or full
+    /// access in a session opened without it.
+    pub fn fits(&self, input: &TurnInput) -> bool {
+        let Some(c) = &self.claude else { return true };
+        let wanted = crate::claude_acp::launch(&self.instance, crate::claude_acp::guarded(input.attended), input.claude_artifacts);
+        wanted.is_ok_and(|launch| launch == c.launch) && (c.bypass || input.runtime_mode != "full-access")
+    }
+
+    /// Between turns Claude can still speak (a command it left in the
+    /// background waking it, a title, its commands): read it, and decline
+    /// anything it asks, so it never sits blocked on a question nobody sees
+    /// and its words never land in the next turn. The next `run_turn` stops this.
+    pub fn start_idle_drain(self: &Arc<Self>) {
+        let Some(c) = &self.claude else { return };
+        let (stop, mut stopped) = tokio::sync::oneshot::channel();
+        let me = self.clone();
+        let task = tokio::spawn(async move {
+            let mut events = me.events.lock().await;
+            loop {
+                tokio::select! {
+                    _ = &mut stopped => break,
+                    ev = events.recv() => match ev {
+                        None | Some(Incoming::Closed) => {
+                            me.broken.store(true, Ordering::SeqCst);
+                            break;
+                        }
+                        Some(Incoming::Request { id, method, .. }) => me.decline_idle(id, &method).await,
+                        Some(Incoming::Notification { method, params }) if method == "session/update" => me.idle_update(&params["update"]),
+                        Some(Incoming::Notification { .. }) => {}
+                    },
+                }
+            }
+        });
+        *crate::util::locked(&c.idle) = Some((stop, task));
+    }
+
+    async fn stop_idle_drain(&self) {
+        let Some(c) = &self.claude else { return };
+        let running = crate::util::locked(&c.idle).take();
+        if let Some((stop, task)) = running {
+            let _ = stop.send(());
+            let _ = task.await;
+        }
+    }
+
+    /// A request Claude made while no turn is open (nobody can see it):
+    /// answered as cancelled, in the shape its kind takes.
+    async fn decline_idle(&self, id: Value, method: &str) {
+        tracing::info!(session = %self.session_id, %method, "declined a request Claude made outside a turn");
+        let sent = match method {
+            "session/request_permission" => self.rpc.respond(id, json!({ "outcome": { "outcome": "cancelled" } })).await,
+            "elicitation/create" => self.rpc.respond(id, json!({ "action": "cancel" })).await,
+            other => self.rpc.respond_error(id, -32601, &format!("domovoi-server does not offer {other}")).await,
+        };
+        if sent.is_err() {
+            self.broken.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// What Claude says between turns that is kept: its commands, its mode
+    /// and options. Its words belong to no run of the thread.
+    fn idle_update(&self, u: &Value) {
+        match u["sessionUpdate"].as_str().unwrap_or_default() {
+            "available_commands_update" => crate::providers::remember_claude_commands_listed(listed_commands(u)),
+            "current_mode_update" => {
+                if let Some(mode) = u["currentModeId"].as_str() {
+                    crate::util::locked(&self.session)["modes"]["currentModeId"] = json!(mode);
+                }
+            }
+            "config_option_update" => {
+                if let Some(options) = u["configOptions"].as_array() {
+                    crate::util::locked(&self.session)["configOptions"] = Value::Array(options.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The thread's runtime or interaction mode changed (even mid-run): its
+    /// Claude takes the mode both make now. If it refuses, the next turn
+    /// starts a fresh process in it.
+    pub async fn set_thread_mode(&self, interaction_mode: &str, runtime_mode: &str) {
+        if self.claude.is_some() && self.set_claude_mode(super::claude::thread_mode(interaction_mode, runtime_mode)).await.is_err() {
+            self.broken.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Puts Claude's session in `mode` (one of its permission modes).
+    async fn set_claude_mode(&self, mode: &str) -> Result<(), String> {
+        if crate::util::locked(&self.session)["modes"]["currentModeId"] == mode {
+            return Ok(());
+        }
+        self.rpc
+            .request("session/set_mode", json!({ "sessionId": self.session_id, "modeId": mode }))
+            .await
+            .map_err(|e| format!("Claude Code did not take the mode {mode}: {}", crate::claude_acp::classify(&e).1))?;
+        crate::util::locked(&self.session)["modes"]["currentModeId"] = json!(mode);
+        Ok(())
+    }
+
+    /// A Claude turn's mode, model and options, set on the session before
+    /// its prompt: a session opens in Claude Code's own default mode, not the thread's.
+    async fn apply_claude_selection(&self, c: &Claude, input: &TurnInput) -> Result<(), String> {
+        self.set_claude_mode(super::claude::mode_for(input)).await?;
+        let model = input.model_selection.model.trim();
+        if !model.is_empty() && model != "default" && crate::util::locked(&c.model).as_deref() != Some(model) {
+            // Claude Code takes a model's full id, and names it by its alias when it has one.
+            self.set_option(MODEL_OPTION, model).await.map_err(|e| format!("Claude Code did not take the model \"{model}\": {e}"))?;
+            *crate::util::locked(&c.model) = Some(model.to_owned());
+        }
+        // The model's options, where the session offers them for this model.
+        for selection in input.model_selection.options.iter().flatten() {
+            let (id, value) = match (selection.id.as_str(), &selection.value) {
+                ("effort" | "reasoningEffort", OptionValue::Choice(level)) => ("effort", level.clone()),
+                ("fastMode", OptionValue::Switch(on)) => ("fast", if *on { "on" } else { "off" }.to_owned()),
+                ("ultracode", OptionValue::Switch(on)) => ("ultracode", if *on { "on" } else { "off" }.to_owned()),
+                _ => continue,
+            };
+            if let Err(e) = self.write_option(id, &value, true).await {
+                tracing::warn!(option = %selection.id, "Claude Code did not take a model option: {e}");
+            }
+        }
+        Ok(())
     }
 
     /// The model, its options and the mode an Antigravity turn wants (t3code
@@ -609,6 +975,9 @@ impl AcpSession {
     async fn apply_selection(&self, input: &TurnInput) -> Result<(), String> {
         if self.antigravity.is_some() {
             return self.apply_antigravity_selection(input).await;
+        }
+        if let Some(claude) = &self.claude {
+            return self.apply_claude_selection(claude, input).await;
         }
         if let Some(kind) = self.cli {
             return self.apply_cli_selection(kind, input).await;
@@ -773,7 +1142,7 @@ impl AcpSession {
         Ok(())
     }
 
-    /// fx's session mode for the runtime mode (t3code `withFxSessionMode`):
+    /// fx's session mode for the runtime mode:
     /// the first write after a session opens always goes out.
     async fn apply_fx_mode(&self, runtime_mode: &str) -> Result<(), String> {
         use crate::acp_cli::fx;
@@ -802,7 +1171,7 @@ impl AcpSession {
         Ok(())
     }
 
-    /// fx's backend and model (t3code `applyFxModelSelection`): the backend
+    /// fx's backend and model: the backend
     /// first, as its models change with it; put back if the model fails.
     async fn apply_fx_model(&self, input: &TurnInput) -> Result<(), String> {
         use crate::acp_cli::fx;
@@ -863,12 +1232,18 @@ impl AcpSession {
         if self.antigravity.is_some() {
             blocks = crate::antigravity::protocol::attachment_blocks(&input.images, &input.files, &self.prompt_caps);
         } else if self.prompt_caps["image"] == true || self.cli == Some(crate::acp_cli::Kind::Grok) {
-            // Grok takes images though it says it doesn't (t3code `supportsImagePrompts`).
+            // Grok takes images though it says it doesn't.
             for (mime, path) in &input.images {
                 if let Ok(bytes) = std::fs::read(path) {
                     blocks.push(json!({ "type": "image", "mimeType": mime, "data": base64::engine::general_purpose::STANDARD.encode(bytes) }));
                 }
             }
+        }
+        if self.claude.is_some() {
+            // A `$skill` mention: Claude expands `/skill` at the start of the last text block.
+            let texts = crate::skills::claude_dispatch(&input.text, &crate::skills::claude()).unwrap_or_else(|| vec![input.text.clone()]);
+            blocks.extend(texts.into_iter().map(|text| json!({ "type": "text", "text": text })));
+            return blocks;
         }
         let leading_command = input.text.trim_start().starts_with('/');
         let mut instructions = Vec::new();
@@ -882,7 +1257,7 @@ impl AcpSession {
         let text = if instructions.is_empty() {
             input.text.clone()
         } else {
-            format!("<t3_code_instructions>\n{}\n</t3_code_instructions>\n\n<user_request>\n{}\n</user_request>", instructions.join("\n\n"), input.text)
+            format!("<domovoi_instructions>\n{}\n</domovoi_instructions>\n\n<user_request>\n{}\n</user_request>", instructions.join("\n\n"), input.text)
         };
         blocks.push(json!({ "type": "text", "text": text }));
         blocks
@@ -892,14 +1267,18 @@ impl AcpSession {
     pub async fn run_turn(&self, mut turn: Turn, input: TurnInput, mut controls: mpsc::UnboundedReceiver<Control>) -> (Turn, bool) {
         turn.session(ProviderSessionStatus::Ready, &input.cwd, &input.model_selection.model, None);
         turn.thread_status(ProviderThreadStatus::Active, Some(&self.session_id));
+        self.stop_idle_drain().await;
         let mut events = self.events.lock().await;
         while let Ok(ev) = events.try_recv() {
             match ev {
                 Incoming::Closed => {
                     self.broken.store(true, Ordering::SeqCst);
-                    turn.complete(TurnEnd::Failed, Some("The ACP agent exited."));
+                    turn.complete(TurnEnd::Failed, Some(if self.claude.is_some() { "Claude Code exited." } else { "The ACP agent exited." }));
                     return (turn, false);
                 }
+                // What Claude asked since the last turn was never shown: declined, not left waiting.
+                Incoming::Request { id, method, .. } if self.claude.is_some() => self.decline_idle(id, &method).await,
+                Incoming::Notification { method, params } if self.claude.is_some() && method == "session/update" => self.idle_update(&params["update"]),
                 // A terminal asked about between turns is answered still.
                 Incoming::Request { id, method, params } if method.starts_with("terminal/") && self.terminals.is_some() => {
                     self.terminal_request(id, &method, params, turn.run.id.as_str(), &input.runtime_mode).await;
@@ -928,6 +1307,10 @@ impl AcpSession {
             return (turn, self.usable());
         }
         turn.turn_started(&format!("pending:{}", crate::util::new_uuid()));
+        if self.claude.as_ref().is_some_and(|c| c.lost.swap(false, Ordering::SeqCst)) {
+            let message = "Claude Code no longer has this conversation's session, so it started a new one: it does not remember the earlier turns.".to_owned();
+            turn.item("claude-session-lost", Work::Notice { message }, TurnItemStatus::Completed);
+        }
         let prompt = self.prompt(&input);
         // Where the agent's session log stands, to read what this prompt adds to it.
         let log_mark = self.antigravity.as_ref().and_then(|a| crate::antigravity::protocol::log_mark(&a.profile_home, &self.session_id));
@@ -938,10 +1321,11 @@ impl AcpSession {
             let _ = done_tx.send(rpc.request("session/prompt", json!({ "sessionId": session_id, "prompt": prompt })).await);
         });
         let antigravity = self.antigravity.is_some();
+        let claude = self.claude.is_some();
         let mut state = TurnState {
             antigravity,
             interaction_mode: input.interaction_mode.clone(),
-            plan_key: format!("antigravity-plan:{}", turn.run.id),
+            plan_key: if claude { format!("claude-plan:{}", turn.run.id) } else { format!("antigravity-plan:{}", turn.run.id) },
             ..TurnState::default()
         };
         let steers: Arc<std::sync::Mutex<SteerWaits>> = Arc::default();
@@ -1003,7 +1387,26 @@ impl AcpSession {
                         break (TurnEnd::Failed, Some(failure.message));
                     }
                     message_questions_ready = matches!(&answer, Ok(Ok(r)) if r["stopReason"] == "end_turn");
+                    if let (Ok(Ok(r)), true) = (&answer, claude) {
+                        // What the turn's model calls took, against the window last reported.
+                        let n = |key: &str| r["usage"][key].as_u64().unwrap_or(0);
+                        let input_tokens = n("inputTokens") + n("cachedReadTokens") + n("cachedWriteTokens");
+                        if input_tokens > 0 {
+                            let window = state.window.clone();
+                            turn.token_usage(WindowUse {
+                                used_tokens: window.as_ref().map_or(input_tokens + n("outputTokens"), |w| w.0),
+                                max_tokens: window.and_then(|w| w.1),
+                                input_tokens,
+                                cached_input_tokens: n("cachedReadTokens"),
+                                output_tokens: n("outputTokens"),
+                                reasoning_output_tokens: 0,
+                            });
+                        }
+                    }
                     let outcome = match answer {
+                        // Claude's plan was taken and it was told to keep planning,
+                        // which ends its turn as a stop: the plan is the turn's result.
+                        Ok(Ok(r)) if claude && state.claude.plan_captured && !interrupted && r["stopReason"] == "cancelled" => (TurnEnd::Completed, None),
                         Ok(Ok(r)) => match r["stopReason"].as_str() {
                             Some("cancelled") => (TurnEnd::Interrupted, None),
                             Some("refusal") => (TurnEnd::Failed, Some("The agent refused to go on.".to_owned())),
@@ -1016,7 +1419,19 @@ impl AcpSession {
                             (TurnEnd::Failed, Some(crate::antigravity::SIGN_IN_REQUIRED.to_owned()))
                         }
                         Ok(Err(e)) if antigravity => (TurnEnd::Failed, Some(format!("Antigravity failed the turn: {}", crate::antigravity::launch::explain(&e)))),
-                        // Grok's and Kiro's prompt errors carry a message meant for the user (t3code `promptFailure`).
+                        Ok(Err(e)) if claude => {
+                            use crate::claude_acp::Refusal;
+                            let (refusal, said) = crate::claude_acp::classify(&e);
+                            match refusal {
+                                // The latest reset: resuming then finds every limit open again.
+                                Some(Refusal::UsageLimit(reset)) => turn.usage_limited(state.claude.limit_reset().or(reset)),
+                                Some(Refusal::Subscription | Refusal::SignedOut) => crate::claude_acp::account::forget(),
+                                _ if !state.claude.rejected_limits.is_empty() => turn.usage_limited(state.claude.limit_reset()),
+                                _ => {}
+                            }
+                            (TurnEnd::Failed, Some(said))
+                        }
+                        // Grok's and Kiro's prompt errors carry a message meant for the user.
                         Ok(Err(crate::jsonrpc::RpcError::Remote(e))) if self.cli.is_some() && e["message"].as_str().is_some_and(|m| !m.trim().is_empty()) => {
                             if self.cli == Some(crate::acp_cli::Kind::Grok) && e["code"] == crate::acp_cli::grok::RATE_LIMITED {
                                 turn.usage_limited(None);
@@ -1026,6 +1441,16 @@ impl AcpSession {
                         Ok(Err(e)) => (TurnEnd::Failed, Some(format!("The ACP agent failed the turn: {e}"))),
                         Err(_) => (TurnEnd::Failed, Some("The ACP agent stopped answering.".to_owned())),
                     };
+                    // Claude replied but commands it left in the background go on:
+                    // the run waits for its report (a turn Claude starts by
+                    // itself, whose result ends it), a while and not forever.
+                    if outcome.0 == TurnEnd::Completed && !interrupted && claude && state.claude.background_commands() > 0 {
+                        prompt_done = true;
+                        awaiting_background = true;
+                        state.claude.result_seen = false;
+                        wake_deadline = Some(tokio::time::Instant::now() + CLAUDE_COMMAND_WAIT);
+                        continue;
+                    }
                     if outcome.0 == TurnEnd::Completed
                         && !interrupted
                         && let Some(ag) = &self.antigravity
@@ -1100,10 +1525,25 @@ impl AcpSession {
                             let given = answers.as_ref().filter(|_| decision != "cancel" && decision != "decline");
                             let _ = self.rpc.respond(rpc_id, crate::acp_cli::grok::question_answer(&params, given)).await;
                             turn.resolve_request(&request_id, &decision, answers.as_ref());
+                        } else if let Some((rpc_id, params)) = state.claude.forms.remove(&request_id) {
+                            let given = answers.as_ref().filter(|a| !a.is_empty()).filter(|_| super::turn::decision_allows(&decision));
+                            let reply = given.map_or_else(|| json!({ "action": "decline" }), |a| crate::claude_acp::forms::answer(&params, a));
+                            let _ = self.rpc.respond(rpc_id, reply).await;
+                            turn.resolve_request(&request_id, &decision, given);
                         } else if let Some((rpc_id, options)) = state.asked.remove(&request_id) {
                             let (kind, session_offered) = state.asked_kinds.remove(&request_id).unwrap_or_default();
                             // A card that never offered "this session" is not answered with it.
                             let decision = if decision == "acceptForSession" && !session_offered { "accept".to_owned() } else { decision };
+                            // Claude's "always" writes rules of its own choosing, some into
+                            // the user's settings files. Allowed for the thread is kept by
+                            // Domovoi instead, and Claude is answered for this once.
+                            let mut answered = decision.as_str();
+                            if let (Some(c), Some((tool, tool_input))) = (&self.claude, state.claude.asked.remove(&request_id))
+                                && matches!(decision.as_str(), "acceptForSession" | "acceptAlways")
+                            {
+                                c.allow_for_thread(&input.thread_id, &tool, &tool_input);
+                                answered = "accept";
+                            }
                             if kind == "execute" && matches!(decision.as_str(), "accept" | "acceptForSession") {
                                 let mut grants = crate::util::locked(&self.grants);
                                 if decision == "acceptForSession" {
@@ -1112,7 +1552,7 @@ impl AcpSession {
                                     grants.turn = Some(turn.run.id.as_str().to_owned());
                                 }
                             }
-                            let _ = self.rpc.respond(rpc_id, permission_outcome(&options, &decision)).await;
+                            let _ = self.rpc.respond(rpc_id, permission_outcome(&options, answered)).await;
                             turn.resolve_request(&request_id, &decision, None);
                         }
                         quiet.as_mut().reset(tokio::time::Instant::now() + INACTIVITY_LIMIT);
@@ -1131,16 +1571,20 @@ impl AcpSession {
                         }
                         if antigravity {
                             grace.as_mut().reset(tokio::time::Instant::now() + cancel_grace());
+                        } else if claude {
+                            grace.as_mut().reset(tokio::time::Instant::now() + CLAUDE_CANCEL_GRACE);
                         }
                     }
                     Control::Steer { text, images, reply } => self.steer(text, images, reply, &steers),
                     Control::StopSubagent { reply, .. } => {
-                        let _ = reply.send(Err("ACP agents' subagents can't be stopped one by one.".into()));
+                        let why = if claude { "Claude's subagents stop with the turn: stop the turn to stop them." } else { "ACP agents' subagents can't be stopped one by one." };
+                        let _ = reply.send(Err(why.into()));
                     }
                 },
                 ev = events.recv() => {
                     quiet.as_mut().reset(tokio::time::Instant::now() + INACTIVITY_LIMIT);
-                    if awaiting_background {
+                    // Claude's wait for its background commands ends at their report or its limit.
+                    if awaiting_background && !claude {
                         wake_activity_seen = true;
                         wake_deadline = None;
                         settle_deadline = None;
@@ -1148,15 +1592,20 @@ impl AcpSession {
                     match ev {
                         None | Some(Incoming::Closed) => {
                             self.broken.store(true, Ordering::SeqCst);
-                            break if interrupted { (TurnEnd::Interrupted, None) } else { (TurnEnd::Failed, Some("The ACP agent exited.".to_owned())) };
+                            let exited = if claude { "Claude Code exited." } else { "The ACP agent exited." };
+                            break if interrupted { (TurnEnd::Interrupted, None) } else { (TurnEnd::Failed, Some(exited.to_owned())) };
                         }
                         Some(Incoming::Notification { method, params }) if method == "session/update" => {
                             self.update(&mut state, &mut turn, &params["update"], &steers);
+                            // The turn Claude started for a background command's report ended.
+                            if claude && awaiting_background && std::mem::take(&mut state.claude.result_seen) {
+                                break (TurnEnd::Completed, None);
+                            }
                         }
                         Some(Incoming::Notification { method, params })
                             if self.cli == Some(crate::acp_cli::Kind::Grok) && crate::acp_cli::grok::is_prompt_complete(&method) && params["sessionId"] == self.session_id.as_str() && !prompt_done =>
                         {
-                            // Grok can say a prompt is done without answering it (t3code `makeXAiPromptCompletionRuntime`).
+                            // Grok can say a prompt is done without answering it.
                             break match params["stopReason"].as_str() {
                                 Some("cancelled") => (TurnEnd::Interrupted, None),
                                 Some("refusal") => (TurnEnd::Failed, Some("The agent refused to go on.".to_owned())),
@@ -1191,6 +1640,18 @@ impl AcpSession {
                         }
                         Some(Incoming::Request { id, method, params }) if method == "elicitation/create" && self.url_auth => {
                             self.url_elicitation(id, &params);
+                        }
+                        // Claude's questions: a form the user answers (anything else asked as a form is declined).
+                        Some(Incoming::Request { id, method, params }) if method == "elicitation/create" && claude => {
+                            let questions = if params["mode"] == "form" { crate::claude_acp::forms::questions(&params) } else { vec![] };
+                            if questions.is_empty() {
+                                let _ = self.rpc.respond(id, json!({ "action": "decline" })).await;
+                            } else {
+                                let item = params["toolCallId"].as_str().map_or_else(crate::util::new_uuid, str::to_owned);
+                                let native = format!("{}:question:{item}", self.session_id);
+                                let rid = turn.open_user_input(&native, &item, questions);
+                                state.claude.forms.insert(rid, (id, params));
+                            }
                         }
                         Some(Incoming::Request { id, method, params }) if self.cli == Some(crate::acp_cli::Kind::Grok) && crate::acp_cli::grok::is_question(&method) => {
                             match crate::acp_cli::grok::questions(&params) {
@@ -1250,6 +1711,10 @@ impl AcpSession {
         if antigravity {
             if let Some(list) = commands {
                 crate::antigravity::commands_listed(&self.instance, &self.cwd, list.into_iter().map(|(name, description)| domovoi_model::typed::ServerProviderSlashCommand { name, description, input: None }).collect());
+            }
+        } else if claude {
+            if let Some(list) = commands {
+                crate::providers::remember_claude_commands_listed(list);
             }
         } else if self.cli.is_none() {
             crate::providers::remember_acp_commands(&self.instance, commands);
@@ -1317,6 +1782,26 @@ impl AcpSession {
             Some(Kind::Kiro) => {
                 let _ = reply.send(Err("Kiro takes a message during a turn as text only.".into()));
             }
+            // Claude takes it into the turn it is working on (the adapter's
+            // `_session/steering`); with no turn running it says so, and the
+            // message waits its turn instead.
+            _ if self.claude.is_some() => {
+                use base64::Engine as _;
+                let mut prompt: Vec<Value> = images
+                    .iter()
+                    .filter_map(|(mime, path)| Some(json!({ "type": "image", "mimeType": mime, "data": base64::engine::general_purpose::STANDARD.encode(std::fs::read(path).ok()?) })))
+                    .collect();
+                prompt.push(json!({ "type": "text", "text": text }));
+                let params = json!({ "sessionId": session_id, "prompt": prompt, "_meta": { "steering": { "idleBehavior": "promptRequired" } } });
+                tokio::spawn(async move {
+                    let taken = match rpc.request("_session/steering", params).await {
+                        Ok(answer) if answer["outcome"] == "injected" => Ok(()),
+                        Ok(_) => Err("Claude Code had no turn running to take the message.".to_owned()),
+                        Err(e) => Err(format!("Claude Code did not take the message: {}", crate::claude_acp::classify(&e).1)),
+                    };
+                    let _ = reply.send(taken);
+                });
+            }
             _ => {
                 let _ = reply.send(Err("ACP agents take more input once the turn ends.".into()));
             }
@@ -1338,7 +1823,7 @@ impl AcpSession {
                     terminals.create(&params)
                 } else {
                     Err(super::acp_terminals::Refused(
-                        "The active T3 runtime policy requires approval for terminal/create. Request permission with session/request_permission before retrying.".into(),
+                        "The active Domovoi runtime policy requires approval for terminal/create. Request permission with session/request_permission before retrying.".into(),
                     ))
                 }
             }
@@ -1402,6 +1887,9 @@ impl AcpSession {
             }
             return;
         }
+        if self.claude.is_some() && self.claude_update(state, turn, u) {
+            return;
+        }
         if self.cli.is_some() || self.terminals.is_some() {
             let mut u = u.clone();
             if self.cli == Some(crate::acp_cli::Kind::Kiro) {
@@ -1431,11 +1919,131 @@ impl AcpSession {
         state.update(turn, u, None, None);
     }
 
+    /// What an update of Claude's means beyond a generic agent's; `true`
+    /// when that is all of it. Its tool calls are shown as Claude Code names
+    /// them (the adapter says which tool, and gives its structured result),
+    /// a subagent's work goes to its own thread, and each rate limit event
+    /// (they come only with a turn) is the account's limits as now known.
+    fn claude_update(&self, state: &mut TurnState, turn: &mut Turn, u: &Value) -> bool {
+        let meta = &u["_meta"]["claudeCode"];
+        match u["sessionUpdate"].as_str().unwrap_or_default() {
+            "usage_update" => {
+                let info = &u["_meta"]["_claude/rateLimit"];
+                if info.is_object() {
+                    crate::usage_limits::merge(&self.instance, crate::usage_limits::claude_windows(info));
+                    let kind = info["rateLimitType"].as_str().unwrap_or("unknown").to_owned();
+                    if crate::usage_limits::claude_blocked(info) {
+                        state.claude.rejected_limits.insert(kind, crate::usage_limits::claude_reset_at(info));
+                    } else {
+                        state.claude.rejected_limits.remove(&kind);
+                    }
+                }
+                // A result closes with what it cost.
+                if !u["cost"].is_null() {
+                    state.claude.result_seen = true;
+                }
+                false
+            }
+            "current_mode_update" => {
+                if let Some(mode) = u["currentModeId"].as_str() {
+                    crate::util::locked(&self.session)["modes"]["currentModeId"] = json!(mode);
+                }
+                true
+            }
+            // Claude Code's own title for the session: the thread has Domovoi's.
+            "session_info_update" => true,
+            // The point before a message of the user's. The turn keeps the one
+            // before its own (a steer's comes later): the conversation can be
+            // cut there.
+            "cursor_update" => {
+                if let Some(cursor) = u["cursorId"].as_str().filter(|cursor| crate::claude_acp::is_cursor(cursor))
+                    && !std::mem::replace(&mut state.claude.cursor_kept, true)
+                {
+                    turn.set_turn_cursor(cursor);
+                }
+                true
+            }
+            kind @ ("agent_message_chunk" | "agent_thought_chunk") if meta["parentToolUseId"].is_string() => {
+                // A subagent's words go to its thread (its thinking is not kept).
+                let owner = meta["parentToolUseId"].as_str().unwrap_or_default().to_owned();
+                if kind == "agent_message_chunk" && state.subagents.knows(&owner) {
+                    let message = u["messageId"].as_str().unwrap_or("message").to_owned();
+                    let text = state.claude.child_text.entry((owner.clone(), message.clone())).or_default();
+                    text.push_str(&text_of(&u["content"]));
+                    let text = text.clone();
+                    state.subagents.text(turn, &owner, &format!("{message}:text"), &text);
+                }
+                true
+            }
+            // Something Claude Code tells the user itself (a warning, a hook's notice).
+            "agent_message_chunk" if meta["kind"] == "informational" => {
+                state.finish(turn);
+                let said = text_of(&u["content"]);
+                let message = said.trim().trim_start_matches('>').trim().to_owned();
+                if !message.is_empty() {
+                    state.messages += 1;
+                    turn.item(&format!("notice-{}", state.messages), Work::Notice { message }, TurnItemStatus::Completed);
+                }
+                true
+            }
+            "tool_call" | "tool_call_update" => {
+                state.claude_tool(turn, u);
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// A permission request: decided by the runtime mode, or asked. An
     /// Antigravity question is a question form (always the user's).
     async fn ask(&self, turn: &mut Turn, state: &mut TurnState, rpc_id: Value, params: &Value, input: &TurnInput) {
         let call = &params["toolCall"];
         let item = call["toolCallId"].as_str().unwrap_or_default().to_owned();
+        if let Some(c) = &self.claude {
+            // Claude's mode decides what it asks about: whatever it asks is the
+            // user's to answer, but for what the thread already allowed.
+            let tool = call["_meta"]["claudeCode"]["toolName"].as_str().or(call["name"].as_str()).unwrap_or("tool").to_owned();
+            let options = params["options"].clone();
+            if tool == "ExitPlanMode" {
+                // Leaving plan mode: the plan becomes a proposal the user can
+                // have implemented. Claude is told to keep planning, which ends
+                // its turn here with the session still in plan mode.
+                let tool_input = &call["rawInput"];
+                let mut markdown = tool_input["plan"].as_str().map(str::trim).filter(|p| !p.is_empty()).map(str::to_owned);
+                if markdown.is_none() {
+                    markdown = Some(text_of(&call["content"]).trim().to_owned()).filter(|p| !p.is_empty());
+                }
+                if markdown.is_none()
+                    && let Some(path) = tool_input["planFilePath"].as_str()
+                {
+                    markdown = super::claude::plan_snapshot(&c.plans_directory, std::path::Path::new(path)).await.map(|(_, markdown)| markdown);
+                }
+                state.finish(turn);
+                match markdown {
+                    Some(markdown) => turn.plan(&state.plan_key, Plan::Proposed { markdown }, true),
+                    None => {
+                        let message = "Claude tried to submit a plan, but its text could not be captured.".to_owned();
+                        turn.item(&format!("plan-handoff:{item}"), Work::Notice { message }, TurnItemStatus::Completed);
+                    }
+                }
+                state.claude.plan_captured = true;
+                let _ = self.rpc.respond(rpc_id, permission_outcome(&options, "decline")).await;
+                return;
+            }
+            let granted = crate::thread_permissions::allows(&crate::util::locked(&c.granted), &json!({ "tool_name": tool, "input": call["rawInput"] }));
+            if granted {
+                tracing::info!(session = %self.session_id, %tool, "allowed by the thread's kept rules");
+                let _ = self.rpc.respond(rpc_id, permission_outcome(&options, "accept")).await;
+                return;
+            }
+            let prompt = call["title"].as_str().filter(|t| !t.trim().is_empty()).map(str::to_owned).or_else(|| call["rawInput"]["command"].as_str().map(str::to_owned)).unwrap_or_else(|| format!("Use {tool}"));
+            let native = format!("permission:{item}:{}", crate::util::new_uuid());
+            let rid = turn.open_request(&native, &item, super::claude::request_kind(&tool), &prompt);
+            state.asked_kinds.insert(rid.clone(), (tool_kind(call["kind"].as_str().unwrap_or("other")).to_owned(), true));
+            state.claude.asked.insert(rid.clone(), (tool, call["rawInput"].clone()));
+            state.asked.insert(rid, (rpc_id, options));
+            return;
+        }
         if self.antigravity.is_some() && crate::antigravity::acp::is_question(params) {
             match crate::antigravity::acp::question(params) {
                 Some(q) => {
@@ -1487,8 +2095,67 @@ impl AcpSession {
     }
 }
 
-/// Grok's `session/load`, which can stay unanswered once its replay ends
-/// (t3code `sessionLoadReplayIdleReadiness`): loaded when it answers, or a
+impl Claude {
+    /// "Allow for Thread": requests like this one are allowed without asking
+    /// from now on. A command is allowed word for word, any other tool by its
+    /// name; an edit tool for this session only, as Claude's own "all edits
+    /// this session" is.
+    fn allow_for_thread(&self, thread_id: &str, tool: &str, input: &Value) {
+        let Some((kind, rule)) = crate::thread_permissions::rule_for(tool, input) else { return };
+        let lasting = !matches!(tool, "Edit" | "Write" | "MultiEdit" | "NotebookEdit");
+        if lasting && let Some(store) = crate::thread_permissions::store() {
+            crate::thread_permissions::remember(store, thread_id, kind, std::slice::from_ref(&rule));
+        }
+        let mut granted = crate::util::locked(&self.granted);
+        if !granted.contains(&rule) {
+            granted.push(rule);
+        }
+    }
+}
+
+/// What a turn of Claude's keeps beyond a generic one.
+#[derive(Default)]
+struct ClaudeTurn {
+    /// Claude's proposed plan was taken (and it was told to keep planning): its turn then ends as a stop.
+    plan_captured: bool,
+    /// The limits that turned this turn away, by type, and when each resets.
+    rejected_limits: HashMap<String, Option<domovoi_model::typed::Timestamp>>,
+    /// A result closed (a `usage_update` with its cost).
+    result_seen: bool,
+    /// The cursor before the turn's own message was kept.
+    cursor_kept: bool,
+    /// Question forms asked, by Domovoi request id: the JSON-RPC id and the form.
+    forms: HashMap<String, (Value, Value)>,
+    /// Permissions asked, by Domovoi request id: the tool and its input.
+    asked: HashMap<String, (String, Value)>,
+    /// What Claude runs in the background (tool call id: its description and kind).
+    background: BTreeMap<String, (String, BackgroundTaskKind)>,
+    /// Subagents' replies as they stream: (subagent, message) and its text so far.
+    child_text: HashMap<(String, String), String>,
+}
+
+impl ClaudeTurn {
+    /// The latest reset among the limits that turned the turn away.
+    fn limit_reset(&self) -> Option<domovoi_model::typed::Timestamp> {
+        self.rejected_limits.values().flatten().max_by(|a, b| a.as_str().cmp(b.as_str())).cloned()
+    }
+
+    fn background_commands(&self) -> usize {
+        self.background.values().filter(|(_, kind)| *kind == BackgroundTaskKind::Command).count()
+    }
+}
+
+/// A tool result as its tool gave it (`rawOutput`): its text, or the text of its blocks.
+fn raw_text(output: &Value) -> Option<String> {
+    match output {
+        Value::String(text) => Some(text.clone()),
+        Value::Array(blocks) => Some(blocks.iter().filter_map(|block| block["text"].as_str()).collect::<Vec<_>>().join("\n")),
+        _ => None,
+    }
+}
+
+/// Grok's `session/load`, which can stay unanswered once its replay ends:
+/// loaded when it answers, or a
 /// second after the replay's last update; given up after a minute.
 async fn replay_settled(load: impl std::future::Future<Output = Result<Value, crate::jsonrpc::RpcError>>, events: &mut mpsc::UnboundedReceiver<Incoming>) -> Result<Value, crate::jsonrpc::RpcError> {
     tokio::pin!(load);
@@ -1518,7 +2185,7 @@ fn bounded(text: &str, max: usize) -> String {
     text.chars().take(max).collect()
 }
 
-/// An `http(s)` URL with a host, as the agent wrote it (t3code `normalizeAcpRegistryWebUrl`).
+/// An `http(s)` URL with a host, as the agent wrote it.
 fn web_url(url: &str) -> Option<String> {
     let parsed = url::Url::parse(url.trim()).ok()?;
     (matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some_and(|h| !h.is_empty()) && url.len() <= 2048).then(|| parsed.to_string())
@@ -1544,14 +2211,14 @@ pub mod url_auth {
     /// Shows the sign-in; the answer is whether the user opened it.
     pub fn request(instance: &str, elicitation_id: String, url: String, message: String) -> tokio::sync::oneshot::Receiver<bool> {
         let (consent, answer) = tokio::sync::oneshot::channel();
-        let now = domovoi_contracts::now_millis();
+        let now = crate::time_fmt::now_millis();
         let ttl = i64::try_from(TTL.as_millis()).unwrap_or(i64::MAX);
         let action = AcpRegistryUrlAuthAction {
             elicitation_id,
             url,
             message,
-            created_at: Some(domovoi_contracts::time_fmt::iso_from_millis(now)),
-            expires_at: Some(domovoi_contracts::time_fmt::iso_from_millis(now.saturating_add(ttl))),
+            created_at: Some(crate::time_fmt::iso_from_millis(now)),
+            expires_at: Some(crate::time_fmt::iso_from_millis(now.saturating_add(ttl))),
         };
         let previous = crate::util::locked(&PENDING).insert(instance.to_owned(), Pending { action, consent, expires: std::time::Instant::now() + TTL });
         if let Some(p) = previous {
@@ -1734,6 +2401,11 @@ struct TurnState {
     plan: Option<(Option<std::path::PathBuf>, String)>,
     /// Completed assistant messages in this turn, scanned for brain plan links on finish.
     assistant_texts: Vec<String>,
+    /// Claude's turn: what it keeps beyond this.
+    claude: ClaudeTurn,
+    /// Message ids already used for an item: a message that goes on after a
+    /// tool call is another item, under an id of its own.
+    message_ids: HashSet<String>,
 }
 
 /// The text of a content block or a list of them.
@@ -1757,6 +2429,11 @@ impl TurnState {
             let _ = rpc.respond(rpc_id, json!({ "outcome": "cancelled" })).await;
             turn.resolve_request(&id, "cancel", None);
         }
+        for (id, (rpc_id, _)) in std::mem::take(&mut self.claude.forms) {
+            let _ = rpc.respond(rpc_id, json!({ "action": "cancel" })).await;
+            turn.resolve_request(&id, "cancel", None);
+        }
+        self.claude.asked.clear();
         self.asked_kinds.clear();
     }
 
@@ -1992,7 +2669,11 @@ impl TurnState {
                 }
                 if self.message.is_none() {
                     self.messages += 1;
-                    let id = named.unwrap_or_else(|| format!("message-{}", self.messages));
+                    let id = match named {
+                        Some(id) if self.message_ids.insert(id.clone()) => id,
+                        Some(id) => format!("{id}:{}", self.messages),
+                        None => format!("message-{}", self.messages),
+                    };
                     self.message = Some((id, String::new()));
                 }
                 if let Some((id, text)) = self.message.as_mut() {
@@ -2176,16 +2857,7 @@ impl TurnState {
                     turn.token_usage(WindowUse { used_tokens: used, max_tokens: u["size"].as_u64(), input_tokens: 0, cached_input_tokens: 0, output_tokens: 0, reasoning_output_tokens: 0 });
                 }
             }
-            "available_commands_update" => {
-                self.commands = Some(
-                    u["availableCommands"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|c| Some((c["name"].as_str()?.trim_start_matches('/').to_owned(), c["description"].as_str().map(str::to_owned))))
-                        .collect(),
-                );
-            }
+            "available_commands_update" => self.commands = Some(listed_commands(u)),
             _ => {}
         }
     }
@@ -2193,6 +2865,140 @@ impl TurnState {
     fn finish(&mut self, turn: &mut Turn) {
         self.close_message(turn);
         self.close_thought(turn);
+    }
+
+    /// What Claude runs in the background, as the run shows it.
+    fn publish_claude_background(&self, turn: &mut Turn) {
+        let tasks = self
+            .claude
+            .background
+            .iter()
+            .map(|(tool, (description, kind))| PendingBackgroundTask {
+                command: None,
+                item_id: None,
+                source_thread_id: None,
+                task_id: tool.clone(),
+                description: Some(description.trim().to_owned()).filter(|d| !d.is_empty()),
+                parent_task_id: None,
+                native_item_id: Some(tool.clone()),
+                awaited: Some(true),
+                kind: Some(kind.clone()),
+                provider_instance_id: None,
+                child_thread_id: self.subagents.child_of(tool).map(ThreadId::from),
+            })
+            .collect();
+        turn.background_tasks(tasks);
+    }
+
+    /// A tool call of Claude's (or more of one): the adapter sends what
+    /// changed, under the tool use's id, with the tool's name and (once it
+    /// ran) its structured result beside ACP's own fields. It is recorded as
+    /// Claude Code's tool call is ([`super::claude::tool_work`]); a
+    /// subagent's work goes to its thread.
+    fn claude_tool(&mut self, turn: &mut Turn, u: &Value) {
+        self.close_message(turn);
+        self.close_thought(turn);
+        let Some(id) = u["toolCallId"].as_str().map(str::to_owned) else { return };
+        let known = self.tools.entry(id.clone()).or_insert_with(|| json!({}));
+        if let (Some(known), Some(fields)) = (known.as_object_mut(), u.as_object()) {
+            for (key, value) in fields {
+                if key == "_meta" {
+                    // Each update names what it knows of the tool: together they say all of it.
+                    let kept = known.entry("_meta").or_insert_with(|| json!({}));
+                    if !kept["claudeCode"].is_object() {
+                        kept["claudeCode"] = json!({});
+                    }
+                    if let (Some(kept), Some(sent)) = (kept["claudeCode"].as_object_mut(), value["claudeCode"].as_object()) {
+                        kept.extend(sent.iter().map(|(k, v)| (k.clone(), v.clone())));
+                    }
+                } else if !value.is_null() {
+                    known.insert(key.clone(), value.clone());
+                }
+            }
+        }
+        let known = known.clone();
+        let meta = &known["_meta"]["claudeCode"];
+        let name = meta["toolName"].as_str().or(known["name"].as_str()).unwrap_or("tool").to_owned();
+        if let Some(kind) = known["kind"].as_str() {
+            self.kinds.insert(id.clone(), kind.to_owned());
+        }
+        let (input, response) = (&known["rawInput"], &meta["toolResponse"]);
+        let done = matches!(known["status"].as_str(), Some("completed" | "failed"));
+        let output = done.then(|| raw_text(&known["rawOutput"]).unwrap_or_else(|| text_of(&known["content"])));
+        // `grep` finding nothing exits 1 and is no failure.
+        let no_matches = name == "Bash" && response["returnCodeInterpretation"].as_str().is_some_and(|s| s.eq_ignore_ascii_case("no matches found"));
+        let failed = known["status"] == "failed" && !no_matches;
+        let stopped = response["interrupted"] == true || matches!(meta["nonExecutionKind"].as_str(), Some("interrupted" | "cancelled"));
+        let status = match (done, stopped, failed) {
+            (false, _, _) => TurnItemStatus::Running,
+            (true, true, _) => TurnItemStatus::Interrupted,
+            (true, false, true) => TurnItemStatus::Failed,
+            (true, false, false) => TurnItemStatus::Completed,
+        };
+        // Compaction is told as a tool call of the adapter's own.
+        if name == "compact" {
+            if done {
+                turn.item(&format!("compact:{id}"), Work::Compaction { before_token_count: known["rawOutput"]["preTokens"].as_u64() }, TurnItemStatus::Completed);
+            }
+            return;
+        }
+        // The plan it leaves plan mode with is taken when Claude asks to leave.
+        if name == "ExitPlanMode" {
+            return;
+        }
+        let parent = meta["parentToolUseId"].as_str().filter(|parent| self.subagents.knows(parent)).map(str::to_owned);
+        if parent.is_none() && matches!(name.as_str(), "Task" | "Agent") {
+            if let Some(prompt) = input["prompt"].as_str() {
+                self.subagents.start(turn, &id, prompt, input["description"].as_str(), input["model"].as_str());
+            }
+            if !self.subagents.knows(&id) {
+                return;
+            }
+            // Started in the background: its result is only a receipt, and
+            // the agent reports later (the prompt stays open until it has).
+            let launched = response["status"] == "async_launched" || response["isAsync"] == true || output.as_deref().is_some_and(super::claude::is_background_launch);
+            if launched {
+                if !self.claude.background.contains_key(&id) {
+                    self.claude.background.insert(id.clone(), (input["description"].as_str().unwrap_or_default().to_owned(), BackgroundTaskKind::Subagent));
+                    self.subagents.progress(turn, &id, "Running in the background");
+                    self.publish_claude_background(turn);
+                }
+            } else if done {
+                // Its report: what the agent said (the tool's own result wraps
+                // that in a note to the model, which is not the user's to read).
+                let said = response["content"].as_array().map(|blocks| blocks.iter().filter_map(|block| block["text"].as_str()).collect::<Vec<_>>().join("\n"));
+                let report = said.filter(|report| !report.trim().is_empty()).or_else(|| Some(text_of(&known["content"])).filter(|report| !report.trim().is_empty())).or(output);
+                self.subagents.finish(turn, &id, if failed { "failed" } else { "completed" }, report.as_deref());
+            }
+            return;
+        }
+        // Nothing of the call is known yet but that it started.
+        if !done && input.as_object().is_none_or(serde_json::Map::is_empty) {
+            return;
+        }
+        let work = super::claude::tool_work(&name, input, output.as_deref().map(|text| (text, failed)), response);
+        if let Some(parent) = parent {
+            self.subagents.record_work(turn, &parent, &id, work, status);
+            return;
+        }
+        if status == TurnItemStatus::Running {
+            self.active_tools.insert(id.clone());
+        } else {
+            self.active_tools.remove(&id);
+        }
+        if done && !failed {
+            if name == "Artifact" {
+                super::claude::capture_claude_artifact(turn.thread_id.as_str(), &id, input, output.as_deref().unwrap_or_default());
+            }
+            // A command Claude left running: the run waits a while for its report.
+            let backgrounded = name == "Bash" && (!response["backgroundTaskId"].is_null() || input["run_in_background"] == true);
+            if backgrounded && !self.claude.background.contains_key(&id) {
+                let description = input["description"].as_str().or(input["command"].as_str()).unwrap_or_default().to_owned();
+                self.claude.background.insert(id.clone(), (description, BackgroundTaskKind::Command));
+                self.publish_claude_background(turn);
+            }
+        }
+        turn.item(&id, work, status);
     }
 }
 

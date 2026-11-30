@@ -59,7 +59,95 @@ pub fn providers(core: &CoreLink, shown: &Shown<'_>, hooks: &Hooks<'_>) -> Vec<V
         out.push(empty("The server's providers are loading."));
     }
     out.extend(settings.providers.iter().map(|provider| self::provider(core, provider, shown, hooks)));
+    out.push(failover_card(core, settings));
     out
+}
+
+fn failover_card(core: &CoreLink, settings: &SettingsView) -> View {
+    let mut lines: Vec<View> = vec![TextBlock::new().text("Failover Pools & Availability").font_weight(FontWeight::SEMI_BOLD).into()];
+    if settings.failover_instances.is_empty() {
+        lines.push(caption("No live availability data yet.").into());
+    } else {
+        for inst in &settings.failover_instances {
+            let name = if inst.display_name.is_empty() { inst.instance_id.as_str() } else { inst.display_name.as_str() };
+            let mut detail = format!("{} · {}", inst.driver, if inst.available { "available" } else { "rate-limited" });
+            if inst.active_jobs > 0 {
+                detail.push_str(&format!(" · {} active", inst.active_jobs));
+            }
+            if let Some(until) = &inst.limited_until {
+                detail.push_str(&format!(" · until {until}"));
+            }
+            if let Some(err) = &inst.last_error {
+                detail.push_str(&format!(" · {err}"));
+            }
+            lines.push(fact(name, &detail));
+        }
+    }
+    if settings.failover_pools.is_empty() && !settings.providers.is_empty() {
+        let ids: Vec<String> = settings.providers.iter().map(|p| p.instance_id.clone()).collect();
+        lines.push(
+            tell(
+                core,
+                "Create Default Pool",
+                Event::SaveFailoverPool {
+                    pool_id: "default".into(),
+                    name: "Default Pool".into(),
+                    instance_ids: ids,
+                    same_driver_first: true,
+                    allow_cross_provider: true,
+                },
+            )
+            .horizontal_alignment(HorizontalAlignment::Left)
+            .into(),
+        );
+    }
+    for pool in &settings.failover_pools {
+        let mut rotated = pool.instance_ids.clone();
+        if rotated.len() > 1 {
+            rotated.rotate_left(1);
+        }
+        lines.push(TextBlock::new().text(format!("{} ({}): {}", pool.name, pool.id, pool.instance_ids.join(" → "))).font_family(theme::MONO).font_size(theme::CAPTION).into());
+        lines.push(buttons(vec![
+            tell(
+                core,
+                if pool.same_driver_first { "Same driver first: On" } else { "Same driver first: Off" },
+                Event::SaveFailoverPool {
+                    pool_id: pool.id.clone(),
+                    name: pool.name.clone(),
+                    instance_ids: pool.instance_ids.clone(),
+                    same_driver_first: !pool.same_driver_first,
+                    allow_cross_provider: pool.allow_cross_provider,
+                },
+            )
+            .into(),
+            tell(
+                core,
+                if pool.allow_cross_provider { "Cross-provider: On" } else { "Cross-provider: Off" },
+                Event::SaveFailoverPool {
+                    pool_id: pool.id.clone(),
+                    name: pool.name.clone(),
+                    instance_ids: pool.instance_ids.clone(),
+                    same_driver_first: pool.same_driver_first,
+                    allow_cross_provider: !pool.allow_cross_provider,
+                },
+            )
+            .into(),
+            tell(
+                core,
+                "Rotate",
+                Event::SaveFailoverPool {
+                    pool_id: pool.id.clone(),
+                    name: pool.name.clone(),
+                    instance_ids: rotated,
+                    same_driver_first: pool.same_driver_first,
+                    allow_cross_provider: pool.allow_cross_provider,
+                },
+            )
+            .is_enabled(pool.instance_ids.len() > 1)
+            .into(),
+        ]));
+    }
+    card(lines)
 }
 
 /// One agent: what it is, whether it is ready, and what can be done about it.
@@ -231,23 +319,46 @@ pub fn scheduled(core: &CoreLink, shown: &Shown<'_>, hooks: &Hooks<'_>) -> Vec<V
                     }
                 })
         };
+        let status_pill = if !task.blocked_by_policy.is_empty() {
+            Some(("Blocked", false))
+        } else if !task.run_state.is_empty() {
+            Some((task.run_state.as_str(), true))
+        } else if !task.enabled {
+            Some(("Paused", false))
+        } else if task.last_run_status == "failed" {
+            Some(("Failed", false))
+        } else {
+            None
+        };
+        let mut title_row: Vec<View> = vec![TextBlock::new().text(&task.name).font_weight(FontWeight::SEMI_BOLD).vertical_alignment(VerticalAlignment::Center).into()];
+        if let Some((lbl, ok)) = status_pill {
+            title_row.push(pill(lbl, ok));
+        }
         let mut lines: Vec<View> = vec![
             Grid::new()
                 .columns([GridLength::STAR, GridLength::Auto])
-                .children((TextBlock::new().text(&task.name).font_weight(FontWeight::SEMI_BOLD).vertical_alignment(VerticalAlignment::Center), enabled))
+                .children((StackPanel::new().orientation(Orientation::Horizontal).spacing(8.0).children(title_row), enabled))
                 .into(),
             TextBlock::new().text(&task.prompt).text_wrapping(TextWrapping::WrapWholeWords).max_lines(3).text_trimming(TextTrimming::CharacterEllipsis).opacity(0.8).into(),
         ];
         let mut about = vec![task.schedule.clone(), task.project_title.clone(), destination(task)];
-        if !task.next_run.is_empty() {
-            about.push(format!("next {}", task.next_run));
+        if !task.model_label.is_empty() {
+            about.push(task.model_label.clone());
+        }
+        if task.enabled && !webhook && !task.next_run.is_empty() && task.next_run != "—" {
+            about.push(format!("Next {}", task.next_run));
         }
         if !task.last_run.is_empty() {
-            about.push(format!("last {}", task.last_run));
+            about.push(task.last_run.clone());
+        }
+        if task.run_count > 0 {
+            about.push(format!("{} run{}", task.run_count, if task.run_count == 1 { "" } else { "s" }));
         }
         about.retain(|part| !part.is_empty());
         lines.push(caption(&about.join(" · ")).into());
-        if !task.run_state.is_empty() {
+        if !task.blocked_by_policy.is_empty() {
+            lines.push(caption(&task.blocked_by_policy).foreground(theme::critical()).opacity(1.0).into());
+        } else if !task.run_state.is_empty() {
             lines.push(caption(&task.run_state).foreground(theme::accent()).opacity(1.0).into());
         } else if !task.last_error.is_empty() {
             lines.push(caption(&task.last_error).foreground(theme::critical()).opacity(1.0).into());
@@ -256,7 +367,7 @@ pub fn scheduled(core: &CoreLink, shown: &Shown<'_>, hooks: &Hooks<'_>) -> Vec<V
         let runs_open = settings.scheduled_runs_task == *id;
         let mut actions: Vec<View> = Vec::new();
         if !webhook {
-            actions.push(tell(core, "Run Now", Event::RunScheduledNow { id: id.clone() }).automation_name(format!("Run {} now", task.name)).into());
+            actions.push(tell(core, "Run Now", Event::RunScheduledNow { id: id.clone() }).is_enabled(task.blocked_by_policy.is_empty()).automation_name(format!("Run {} now", task.name)).into());
         }
         // The task's own thread, else the one its last run started.
         let thread = if task.thread_id.is_empty() { &task.last_thread_id } else { &task.thread_id };
@@ -264,6 +375,7 @@ pub fn scheduled(core: &CoreLink, shown: &Shown<'_>, hooks: &Hooks<'_>) -> Vec<V
             actions.push(ask(hooks, "Open Thread", format!("thread-open:{thread}")).into());
         }
         actions.push(tell(core, if runs_open { "Hide Runs" } else { "Runs" }, Event::LoadScheduledRuns { id: if runs_open { String::new() } else { id.clone() } }).into());
+        actions.push(ask(hooks, "Duplicate…", format!("task-duplicate:{id}")).automation_name(format!("Duplicate {}", task.name)).into());
         actions.push(ask(hooks, "Edit…", format!("task-edit:{id}")).automation_name(format!("Edit {}", task.name)).into());
         actions.push(ask(hooks, "Delete…", format!("task-delete:{id}")).automation_name(format!("Delete {}", task.name)).into());
         lines.push(buttons(actions));

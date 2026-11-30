@@ -80,6 +80,12 @@ fun editedScheduledTask(t: ScheduledTaskView) = ScheduledTaskEdit(
     baseBranch = t.baseBranch, modelInstance = t.modelInstance, model = t.model, runtimeMode = t.runtimeMode, interactionMode = t.interactionMode, enabled = t.enabled,
 )
 
+/** A new draft copied from an existing task. */
+fun duplicateScheduledTask(t: ScheduledTaskView) = editedScheduledTask(t).copy(
+    id = "",
+    name = if (t.name.isEmpty()) "" else "${t.name} Copy",
+)
+
 private val localMinute: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
 
 /** `runAt` (ISO with an offset) as the editor shows it, in this device's zone. */
@@ -106,6 +112,7 @@ fun ScheduledTaskEditorSheet(
     threadsOf: (String) -> List<ScheduledThreadChoiceView>,
     isScratch: (String) -> Boolean,
     models: List<Pair<String, String>>,
+    serverTimeZone: String = "",
     onDismiss: () -> Unit,
     /** The task, and the bound thread's permissions when they were changed here. */
     save: (ScheduledTaskEdit, String?) -> Unit,
@@ -131,10 +138,24 @@ fun ScheduledTaskEditorSheet(
             Text(if (t.id.isEmpty()) "New scheduled task" else "Edit task", style = MaterialTheme.typography.titleLarge)
             OutlinedTextField(t.name, { t = t.copy(name = it) }, label = { Text("Name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
             OutlinedTextField(t.prompt, { t = t.copy(prompt = it) }, label = { Text("Prompt") }, minLines = 3, modifier = Modifier.fillMaxWidth())
-            if (t.scheduleKind == "webhook") Text("The prompt can use {{body.path}}, {{headers.name}} and {{query.name}} from each request.", style = MaterialTheme.typography.bodySmall)
+            if (t.scheduleKind == "webhook") {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(Space.xs)) {
+                    listOf("{{body.path}}", "{{headers.name}}", "{{query.name}}").forEach { token ->
+                        FilterChip(
+                            selected = false,
+                            onClick = {
+                                val sep = if (t.prompt.isNotEmpty() && !t.prompt.endsWith(" ") && !t.prompt.endsWith("\n")) " " else ""
+                                t = t.copy(prompt = t.prompt + sep + token)
+                            },
+                            label = { Text(token, style = MaterialTheme.typography.labelSmall) },
+                        )
+                    }
+                }
+                Text("Tap a token above to insert request fields into the prompt.", style = MaterialTheme.typography.bodySmall)
+            }
 
             Text("When", style = MaterialTheme.typography.titleSmall)
-            val kinds = listOf("fixed_time" to "At a time", "once" to "Once", "interval" to "Every", "webhook" to "Webhook")
+            val kinds = listOf("fixed_time" to "Schedule", "once" to "Once", "interval" to "Repeat", "webhook" to "Webhook")
             SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
                 kinds.forEachIndexed { i, (kind, label) ->
                     SegmentedButton(selected = t.scheduleKind == kind, onClick = { t = t.copy(scheduleKind = kind) }, shape = SegmentedButtonDefaults.itemShape(i, kinds.size)) { Text(label, maxLines = 1) }
@@ -142,14 +163,19 @@ fun ScheduledTaskEditorSheet(
             }
             when (t.scheduleKind) {
                 "fixed_time" -> {
-                    OutlinedTextField(t.timeOfDay, { t = t.copy(timeOfDay = it) }, label = { Text("Time (HH:MM)") }, isError = !timeOk, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(t.timeOfDay, { t = t.copy(timeOfDay = it) }, label = { Text(if (serverTimeZone.isEmpty()) "Time (HH:MM)" else "Time (HH:MM · $serverTimeZone)") }, isError = !timeOk, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    val sortedDays = t.weekdays.sorted()
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(Space.xs)) {
+                        FilterChip(selected = sortedDays.isEmpty() || sortedDays.size == 7, onClick = { t = t.copy(weekdays = emptyList()) }, label = { Text("Every day") })
+                        FilterChip(selected = sortedDays == listOf<UByte>(1u, 2u, 3u, 4u, 5u), onClick = { t = t.copy(weekdays = listOf(1u, 2u, 3u, 4u, 5u)) }, label = { Text("Weekdays") })
+                        FilterChip(selected = sortedDays == listOf<UByte>(0u, 6u), onClick = { t = t.copy(weekdays = listOf(0u, 6u)) }, label = { Text("Weekends") })
+                    }
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(Space.xs)) {
                         days.forEachIndexed { i, d ->
                             val on = t.weekdays.contains(i.toUByte())
                             FilterChip(selected = on, onClick = { t = t.copy(weekdays = if (on) t.weekdays - i.toUByte() else t.weekdays + i.toUByte()) }, label = { Text(d) })
                         }
                     }
-                    if (t.weekdays.isEmpty()) Text("Every day", style = MaterialTheme.typography.bodySmall)
                 }
                 "once" -> OutlinedTextField(runAt, { runAt = it }, label = { Text("At (yyyy-MM-dd HH:mm)") }, isError = isoRunAt(runAt).isEmpty(), singleLine = true, modifier = Modifier.fillMaxWidth())
                 "interval" -> Choice("Every", scheduleIntervals.map { it.first.toString() to it.second }, t.intervalMinutes.toString()) { t = t.copy(intervalMinutes = it.toUInt()) }
@@ -196,6 +222,32 @@ fun ScheduledTaskEditorSheet(
                 Toggle("Plan first", t.interactionMode == "plan") { t = t.copy(interactionMode = if (it) "plan" else "default") }
             }
             Toggle("Enabled", t.enabled) { t = t.copy(enabled = it) }
+
+            val summary = buildString {
+                val whenText = when (t.scheduleKind) {
+                    "fixed_time" -> {
+                        val sorted = t.weekdays.sorted()
+                        val d = when {
+                            sorted.isEmpty() || sorted.size == 7 -> "every day"
+                            sorted == listOf<UByte>(1u, 2u, 3u, 4u, 5u) -> "on weekdays"
+                            sorted == listOf<UByte>(0u, 6u) -> "on weekends"
+                            else -> "on chosen days"
+                        }
+                        val tz = if (serverTimeZone.isEmpty()) "" else " ($serverTimeZone)"
+                        "Runs $d at ${t.timeOfDay.trim()}$tz"
+                    }
+                    "once" -> "Runs once at $runAt"
+                    "interval" -> "Runs every ${scheduleIntervals.firstOrNull { it.first == t.intervalMinutes.toInt() }?.second ?: "${t.intervalMinutes} minutes"}"
+                    else -> "Runs on webhook requests"
+                }
+                val whereText = when {
+                    t.threadMode == "new_thread" -> "in a new thread"
+                    t.threadId.isEmpty() -> "in the thread its first run starts"
+                    else -> "in “${threads.firstOrNull { it.id == t.threadId }?.title ?: "bound thread"}”"
+                }
+                if (t.enabled) append("$whenText $whereText.") else append("Paused — ${whenText.replaceFirstChar { it.lowercase() }} $whereText.")
+            }
+            Text(summary, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
 
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Space.s, Alignment.End)) {
                 TextButton(onClick = onDismiss) { Text("Cancel") }

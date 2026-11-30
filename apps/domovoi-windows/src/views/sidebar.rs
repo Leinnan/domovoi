@@ -195,6 +195,7 @@ fn header(core: &CoreLink, connection: &ConnectionView, grouping: &str, face: (M
             MenuItem::item("go:files", "Go to File…  (Ctrl+P)"),
             MenuItem::item("go:content", "Search in Project…  (Ctrl+Shift+F)"),
             MenuItem::separator("separator-2"),
+            MenuItem::item("route:issues", "Issues"),
             MenuItem::item("route:pull-requests", "Pull Requests"),
             MenuItem::item("route:usage", "Usage"),
         ],
@@ -286,6 +287,7 @@ fn project_section(parts: &mut Vec<View>, project: &SidebarProjectView, icons: I
         let menu = Menu::new(
             [
                 MenuItem::item(format!("new:{id}"), "New Thread"),
+                MenuItem::item(format!("new-issue:{id}"), "Start from Issue…"),
                 MenuItem::item(format!("icon:{id}"), "Change Icon…"),
                 MenuItem::item(format!("rename:{id}"), "Rename…"),
                 MenuItem::separator("separator"),
@@ -506,8 +508,20 @@ fn thread_row(row: &ThreadRowView, icons: Option<Icons<'_>>, rows: Rows<'_>) -> 
     let branch = row.branch.as_ref().map(|branch| format!("⑂ {branch}"));
     about.extend(branch.as_deref());
     let mut pills: Vec<View> = Vec::new();
+    if row.scheduled_task_count > 0 {
+        let tip = if row.scheduled_task_count == 1 {
+            if row.scheduled_active { "Scheduled task active on this thread".to_owned() } else { "Scheduled task paused on this thread".to_owned() }
+        } else {
+            format!("{} scheduled tasks on this thread", row.scheduled_task_count)
+        };
+        let colour = row.scheduled_active.then(|| palette::project_rgb("blue", rows.dark));
+        pills.push(pill("scheduled", colour, rows.dark).tooltip(tip));
+    }
     if row.plan_ready {
         pills.push(pill("Plan", Some(palette::project_rgb("violet", rows.dark)), rows.dark).into());
+    }
+    if let Some(issue) = &row.issue_badge {
+        pills.push(pill(issue, None, rows.dark).into());
     }
     if !row.pull_request.is_empty() {
         let colour = match row.pull_request_state.as_str() {

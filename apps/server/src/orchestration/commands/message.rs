@@ -9,12 +9,12 @@ use crate::orchestration::context;
 use crate::orchestration::events::{Outline, enc};
 use crate::store::Store;
 use std::collections::BTreeSet;
-use domovoi_contracts::time_fmt::{iso_from_millis, now_millis};
+use crate::time_fmt::{iso_from_millis, now_millis};
 use domovoi_model::typed::command::MessageDispatch;
 use domovoi_model::typed::{
     Actor, AppThread, ChatAttachment, CheckpointScope, CheckpointScopeKind, CommandId, ContextHandoff, ContextTransfer, ContextTransferId,
     ContextTransferResolution, ContextTransferStatus, ContextTransferType, ConversationMessage, CreationSource, DispatchMode, EventBody,
-    ExecutionNode, HandoffStatus, HandoffStrategy, InputIntent, InteractionMode, MessageId, MessageRole, NodeKind, NodeStatus, PlanArtifact, PlanStatus,
+    ExecutionNode, HandoffStatus, HandoffStrategy, InputIntent, InteractionMode, MessageId, MessageIssue, MessageRole, NodeKind, NodeStatus, PlanArtifact, PlanStatus,
     ProviderInstanceId, ProviderThread, ProviderThreadFork, ProviderThreadId, ProviderTurn, ProviderTurnStatus, Run, RunAttempt, RunAttemptReason,
     RunAttemptStatus, RunId, RunOrdinalRange, RunStatus, ScheduledTaskId, Thread, ThreadChange, ThreadId, Timestamp, TitleRegeneration, TurnItem, TurnItemStatus,
 };
@@ -32,6 +32,8 @@ pub(super) struct Steered<'a> {
     pub scheduled_task_id: Option<&'a ScheduledTaskId>,
     /// The run starts a new provider session (`freshContext`).
     pub fresh_context: bool,
+    /// The issue the message was sent with (a thread started on one).
+    pub issue: Option<&'a MessageIssue>,
 }
 
 /// The user's message as a record of the conversation, belonging to run `run_id`.
@@ -52,6 +54,7 @@ fn user_message(thread_id: &ThreadId, run_id: &str, node_id: &str, sent: &Steere
         role: MessageRole::User,
         text: sent.text.to_owned(),
         context: None,
+        issue: sent.issue.cloned(),
         attachments: sent.attachments.to_vec(),
         streaming: false,
         created_at: at.clone(),
@@ -101,6 +104,7 @@ pub(super) fn user_turn_item(
         text: sent.text.to_owned(),
         text_omitted: None,
         context: None,
+        issue: sent.issue.map(|issue| issue.card.clone()),
         attachments: sent.attachments.to_vec(),
         model_switch: None,
     })
@@ -159,7 +163,7 @@ pub(super) fn context_boundary(store: &Store, thread_id: &str, outline: &Outline
 }
 
 /// A scheduled task's fresh-session occurrence: a side conversation, which
-/// the thread's own conversation continues past (t3code `isScheduledFreshRun`).
+/// the thread's own conversation continues past.
 fn scheduled_fresh_run(store: &Store, thread_id: &str, run: &Run) -> bool {
     run.fresh_context == Some(true)
         && store.record::<ConversationMessage>(thread_id, run.user_message_id.as_str()).ok().flatten().is_some_and(|m| m.scheduled_task_id.is_some())
@@ -343,6 +347,7 @@ impl Orchestrator {
             intent,
             scheduled_task_id: c.scheduled_task_id.as_ref(),
             fresh_context: fresh,
+            issue: c.issue.as_ref(),
         };
         if let (DispatchMode::SteerActive { target_run_id }, None, false) = (&c.dispatch_mode, &source_plan, fresh)
             && let Some(target) = steerable_run(&outline, target_run_id)
@@ -538,6 +543,7 @@ impl Orchestrator {
             delegated_completion: None,
             workspace_preparation: None,
             fresh_context: fresh.then_some(true),
+            attended: c.attended.filter(|attended| *attended),
         })))?;
         if let Some(transfer) = transfer_update {
             emit(EventBody::ContextTransferUpdated(Box::new(transfer)))?;
@@ -632,9 +638,13 @@ impl Orchestrator {
     pub async fn requeue_steer(&self, thread_id: &str, message_id: &str) {
         let _g = self.threads.lock(thread_id).await;
         let Ok(Some(message)) = self.store.record::<ConversationMessage>(thread_id, message_id) else { return };
+        // A steer someone typed in an app is theirs as a run of its own too.
+        let typed = message.created_by == Actor::User && matches!(message.creation_source, CreationSource::Web | CreationSource::Mobile);
+        let attended = typed && message.scheduled_task_id.is_none();
         let mut queued =
             MessageDispatch::new(format!("steer-requeue:{message_id}"), thread_id, message_id, message.text, message.created_by, message.creation_source);
         queued.attachments = message.attachments;
+        queued.attended = attended.then_some(true);
         if let Err(refusal) = self.message_dispatch(&queued) {
             tracing::warn!(%thread_id, "could not queue a steer the provider refused: {refusal}");
         }

@@ -10,6 +10,8 @@ use crate::orchestration::commands::Answers;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use domovoi_model::typed::{
     FileChangeDetail, ModelSelection, PlanStep, PlanStepStatus, ProviderSessionStatus, ProviderThreadStatus, QuestionOption, TurnItemStatus,
     UserInputQuestion,
@@ -20,14 +22,24 @@ pub struct CodexServer {
     rpc: Arc<RpcClient>,
     routes: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<Incoming>>>>,
     loaded: Mutex<HashSet<String>>,
+    /// The process exited (or its output closed): it takes no more turns.
+    closed: Arc<AtomicBool>,
 }
 
-/// Approval and sandbox policy per t3code runtime mode (as recorded).
+/// How long the app-server gets to answer its handshake and who is signed in.
+const HANDSHAKE: Duration = Duration::from_secs(30);
+/// How long it gets to open a thread or take a turn: it answers these once
+/// the thread is loaded or the turn has begun, not when the work is done.
+const OPENING: Duration = Duration::from_secs(120);
+
+/// Approval and sandbox policy per runtime mode. Only `full-access` runs
+/// without asking and without a sandbox; a mode this build does not know
+/// asks, as `approval-required` does.
 pub fn policies(runtime_mode: &str) -> (Value, Value) {
     match runtime_mode {
-        "approval-required" => (json!("untrusted"), json!({ "type": "readOnly" })),
+        "full-access" => (json!("never"), json!({ "type": "dangerFullAccess" })),
         "auto-accept-edits" | "auto" => (json!("on-request"), json!({ "type": "workspaceWrite" })),
-        _ => (json!("never"), json!({ "type": "dangerFullAccess" })),
+        _ => (json!("untrusted"), json!({ "type": "readOnly" })),
     }
 }
 
@@ -40,18 +52,25 @@ impl CodexServer {
         let log_path = log_dir.join("codex-app-server.ndjson");
         let log = crate::logging::protocol_log(log_path);
         let codex = crate::providers::executable(crate::providers::CODEX_TOOL)?;
-        let (rpc, mut rx) = RpcClient::spawn(&codex.to_string_lossy(), &["app-server"], None, log).map_err(|e| format!("could not start codex app-server: {e}"))?;
+        let (rpc, mut rx) = crate::providers::codex::spawn(&codex, log).map_err(|e| format!("could not start codex app-server: {e}"))?;
         let routes: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<Incoming>>>> = Arc::default();
+        let closed = Arc::new(AtomicBool::new(false));
         let r = routes.clone();
         let router_rpc = rpc.clone();
+        let router_closed = closed.clone();
         tokio::spawn(async move {
             while let Some(msg) = rx.recv().await {
-                // The account's limits: no thread's, so no turn hears them.
-                if let Incoming::Notification { method, params } = &msg
-                    && method == "account/rateLimits/updated"
-                {
-                    crate::usage_limits::merge(crate::providers::CODEX, crate::usage_limits::codex_windows(&params["rateLimits"]));
-                    continue;
+                if let Incoming::Notification { method, params } = &msg {
+                    // The account's limits: no thread's, so no turn hears them.
+                    if method == "account/rateLimits/updated" {
+                        crate::usage_limits::merge(crate::providers::CODEX, crate::usage_limits::codex_windows(&params["rateLimits"]));
+                        continue;
+                    }
+                    // Someone signed in or out: who pays is asked again.
+                    if method == "account/updated" || method == "account/login/completed" {
+                        crate::codex_account::forget();
+                        continue;
+                    }
                 }
                 let thread = match &msg {
                     Incoming::Notification { params, .. } | Incoming::Request { params, .. } => {
@@ -63,6 +82,7 @@ impl CodexServer {
                     let routes = r.lock().await;
                     match (&msg, &thread) {
                         (Incoming::Closed, _) => {
+                            router_closed.store(true, Ordering::Relaxed);
                             for tx in routes.values() {
                                 let _ = tx.send(Incoming::Closed);
                             }
@@ -77,37 +97,65 @@ impl CodexServer {
                     let _ = router_rpc.respond_error(id.clone(), -32601, &format!("domovoi-server has no active turn for {method}")).await;
                 }
             }
+            router_closed.store(true, Ordering::Relaxed);
         });
-        rpc.request("initialize", json!({
-            "capabilities": { "experimentalApi": true },
-            "clientInfo": { "name": "T3 Code", "title": "T3 Code", "version": domovoi_contracts::environment::SERVER_VERSION },
-        })).await.map_err(|e| format!("codex initialize failed: {e}"))?;
-        rpc.notify("initialized", None).await.map_err(|e| e.to_string())?;
-        let server = Arc::new(CodexServer { rpc, routes, loaded: Mutex::new(HashSet::new()) });
+        let server = Arc::new(CodexServer { rpc, routes, loaded: Mutex::new(HashSet::new()), closed });
+        match tokio::time::timeout(HANDSHAKE, crate::providers::codex::initialize(&server.rpc, true)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                server.close().await;
+                return Err(format!("codex initialize failed: {e}"));
+            }
+            Err(_) => {
+                server.close().await;
+                return Err(format!("codex app-server did not answer its handshake in {} s", HANDSHAKE.as_secs()));
+            }
+        }
         // The account's limits now, before a turn reports any.
         let s = server.clone();
         tokio::spawn(async move { s.read_limits().await });
         Ok(server)
     }
 
-    /// Reads the account's limits (`account/rateLimits/read`).
-    pub async fn read_limits(&self) {
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), crate::providers::codex::read_limits(&self.rpc)).await;
+    /// Whether the process still runs (it may take a turn).
+    pub fn alive(&self) -> bool {
+        !self.closed.load(Ordering::Relaxed)
     }
 
-    /// `feedback/upload` for a native thread; returns the feedback id.
-    pub async fn upload_feedback(&self, native_thread_id: &str, reason: Option<&str>) -> Result<String, String> {
-        let mut params = json!({ "classification": "bug", "includeLogs": true, "threadId": native_thread_id });
-        if let Some(r) = reason {
-            params["reason"] = json!(r);
+    /// Ends the process by closing its input, which Codex's app-server
+    /// watches: it finishes what it is in the middle of (a sign-in it is
+    /// renewing) before it would be killed.
+    pub async fn close(&self) {
+        self.rpc.close(crate::providers::codex::CLOSE_GRACE).await;
+    }
+
+    /// A request the app-server answers at once or not at all: `within` is
+    /// how long a turn waits for it before it fails.
+    async fn ask(&self, method: &str, params: Value, within: Duration) -> Result<Value, String> {
+        match tokio::time::timeout(within, self.rpc.request(method, params)).await {
+            Ok(answer) => answer.map_err(|e| e.to_string()),
+            Err(_) => Err(format!("no answer to {method} in {} s", within.as_secs())),
         }
-        let res = self.rpc.request("feedback/upload", params).await.map_err(|e| e.to_string())?;
-        Ok(res["threadId"].as_str().unwrap_or(native_thread_id).to_owned())
+    }
+
+    /// Reads the account's limits (`account/rateLimits/read`).
+    pub async fn read_limits(&self) {
+        let _ = tokio::time::timeout(Duration::from_secs(10), crate::providers::codex::read_limits(&self.rpc)).await;
+    }
+
+    /// Whether the signed-in account may pay for work of this kind
+    /// (`attended`: a person sent it). Codex is asked who is signed in where
+    /// it has not said since the last change; nothing is asked where a
+    /// ChatGPT plan may pay anyway.
+    pub async fn allows(&self, attended: bool) -> Result<(), String> {
+        if !crate::codex_account::subscription_use().allows(attended) && !crate::codex_account::asked() {
+            let _ = tokio::time::timeout(HANDSHAKE, crate::codex_account::read(&self.rpc)).await;
+        }
+        crate::codex_account::allows(attended)
     }
 
     pub async fn revert(&self, native_thread_id: &str, before_native_turn: &str) -> Result<(), String> {
-        self.rpc.request("thread/revert", json!({ "threadId": native_thread_id, "beforeTurnId": before_native_turn }))
-            .await.map(|_| ()).map_err(|e| e.to_string())
+        self.ask("thread/revert", json!({ "threadId": native_thread_id, "beforeTurnId": before_native_turn }), OPENING).await.map(|_| ())
     }
 
     /// Runs one turn to completion, recording it on `turn`.
@@ -117,7 +165,7 @@ impl CodexServer {
         let native = match turn.native_thread_id() {
             Some(id) => {
                 if !self.loaded.lock().await.contains(&id) {
-                    if let Err(e) = self.rpc.request("thread/resume", with_mcp(json!({ "threadId": id, "cwd": input.cwd, "model": model, "excludeTurns": true }), &input.thread_id)).await {
+                    if let Err(e) = self.ask("thread/resume", with_mcp(json!({ "threadId": id, "cwd": input.cwd, "model": model, "excludeTurns": true }), &input.thread_id), OPENING).await {
                         turn.complete(TurnEnd::Failed, Some(&format!("Could not resume the Codex thread: {e}")));
                         return turn;
                     }
@@ -130,7 +178,7 @@ impl CodexServer {
                 if let Some(t) = last_turn {
                     params["lastTurnId"] = json!(t);
                 }
-                match self.rpc.request("thread/fork", with_mcp(params, &input.thread_id)).await {
+                match self.ask("thread/fork", with_mcp(params, &input.thread_id), OPENING).await {
                     Ok(r) => r["thread"]["id"].as_str().unwrap_or_default().to_owned(),
                     Err(e) => {
                         turn.complete(TurnEnd::Failed, Some(&format!("Could not fork the Codex thread: {e}")));
@@ -138,7 +186,7 @@ impl CodexServer {
                     }
                 }
             }
-            None => match self.rpc.request("thread/start", with_mcp(json!({ "cwd": input.cwd, "model": model }), &input.thread_id)).await {
+            None => match self.ask("thread/start", with_mcp(json!({ "cwd": input.cwd, "model": model }), &input.thread_id), OPENING).await {
                 Ok(r) => r["thread"]["id"].as_str().unwrap_or_default().to_owned(),
                 Err(e) => {
                     turn.complete(TurnEnd::Failed, Some(&format!("Could not start a Codex thread: {e}")));
@@ -173,11 +221,11 @@ impl CodexServer {
         if crate::mcp::session_for(&input.thread_id).is_some() {
             let mut context = serde_json::Map::new();
             for (i, section) in crate::agent_instructions::SECTIONS.iter().enumerate() {
-                context.insert(format!("t3_code_orchestration_{:02}", i + 1), json!({ "kind": "application", "value": section }));
+                context.insert(format!("domovoi_orchestration_{:02}", i + 1), json!({ "kind": "application", "value": section }));
             }
             params["additionalContext"] = Value::Object(context);
         }
-        let native_turn = match self.rpc.request("turn/start", params).await {
+        let native_turn = match self.ask("turn/start", params, OPENING).await {
             Ok(r) => r["turn"]["id"].as_str().unwrap_or_default().to_owned(),
             Err(e) => {
                 self.routes.lock().await.remove(&native);
@@ -707,6 +755,17 @@ fn without_inline_data(value: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_full_access_runs_unasked_and_an_unknown_mode_asks() {
+        assert_eq!(policies("full-access"), (json!("never"), json!({ "type": "dangerFullAccess" })));
+        assert_eq!(policies("auto"), (json!("on-request"), json!({ "type": "workspaceWrite" })));
+        assert_eq!(policies("auto-accept-edits"), policies("auto"));
+        assert_eq!(policies("approval-required"), (json!("untrusted"), json!({ "type": "readOnly" })));
+        for unknown in ["", "yolo", "Full-Access"] {
+            assert_eq!(policies(unknown), policies("approval-required"), "{unknown:?}");
+        }
+    }
 
     fn pending(method: &str, params: Value) -> (Open, Pending) {
         let open = classify_request(method, &params).expect("handled");

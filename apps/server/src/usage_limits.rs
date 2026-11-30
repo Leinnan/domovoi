@@ -1,6 +1,6 @@
-//! Provider accounts' usage limits (t3code `claudeUsageLimits`,
-//! `codexUsageLimits`): read when a provider starts and every few minutes
-//! (Claude's `get_usage`, Codex's `account/rateLimits/read`, Antigravity's
+//! Provider accounts' usage limits: read when a provider is checked and,
+//! while a client watches, every few minutes from what already runs (Codex's
+//! `account/rateLimits/read` on the app-server of its turns, Antigravity's
 //! quota service), and as the providers report them while they run (Claude's
 //! `rate_limit_event`, Codex's `account/rateLimits/updated`). Each update
 //! replaces the windows it names; the provider list shows the latest. Kept in
@@ -53,7 +53,28 @@ fn changed() {
 /// Whether the instance's limits were checked more than `age` ago (or never).
 pub fn stale(instance: &str, age: std::time::Duration) -> bool {
     let Some(limits) = get(instance) else { return true };
-    domovoi_contracts::time_fmt::millis_from_iso(limits.checked_at.as_str()).is_none_or(|checked| domovoi_contracts::time_fmt::now_millis() - checked > age.as_millis() as i64)
+    crate::time_fmt::millis_from_iso(limits.checked_at.as_str()).is_none_or(|checked| crate::time_fmt::now_millis() - checked > age.as_millis() as i64)
+}
+
+static ATTEMPTS: std::sync::Mutex<Option<HashMap<String, std::time::Instant>>> = std::sync::Mutex::new(None);
+
+/// Whether the instance's limits may be asked for now by the periodic
+/// refresh: not if they were asked for less than `age` ago, whatever came of
+/// it. Saying yes counts as asking. (Limits a read does not bring, because it
+/// failed or the account has no windows, stay [`stale`]; without this they
+/// would be asked for at every tick.)
+pub fn claim_attempt(instance: &str, age: std::time::Duration) -> bool {
+    claim_attempt_at(instance, age, std::time::Instant::now())
+}
+
+fn claim_attempt_at(instance: &str, age: std::time::Duration, now: std::time::Instant) -> bool {
+    let mut attempts = crate::util::locked(&ATTEMPTS);
+    let attempts = attempts.get_or_insert_with(HashMap::new);
+    if attempts.get(instance).is_some_and(|last| now.saturating_duration_since(*last) < age) {
+        return false;
+    }
+    attempts.insert(instance.to_owned(), now);
+    true
 }
 
 /// The instance's limits as last reported.
@@ -69,7 +90,7 @@ pub fn merge(instance: &str, windows: Vec<ServerProviderUsageWindow>) {
     let changed = {
         let mut all = LIMITS.write().unwrap_or_else(|e| e.into_inner());
         let all = all.get_or_insert_with(HashMap::new);
-        let checked_at = Timestamp::from(domovoi_contracts::iso_now());
+        let checked_at = Timestamp::from(crate::time_fmt::iso_now());
         let entry = all.entry(instance.to_owned()).or_insert_with(|| ServerProviderUsageLimits {
             checked_at: checked_at.clone(),
             windows: ForwardList::default(),
@@ -90,7 +111,8 @@ pub fn merge(instance: &str, windows: Vec<ServerProviderUsageWindow>) {
         // Windows reported: they can be read after all.
         let changed = list != before || entry.unavailable.is_some();
         entry.unavailable = None;
-        entry.windows = list.into();
+        entry.windows = list.clone().into();
+        crate::failover::global().sync_from_usage_limits(instance, &list);
         changed
     };
     if changed {
@@ -100,6 +122,7 @@ pub fn merge(instance: &str, windows: Vec<ServerProviderUsageWindow>) {
 
 /// Forgets the instance's limits (its account signed out: another may sign in).
 pub fn clear(instance: &str) {
+    crate::failover::global().clear(instance);
     let removed = LIMITS.write().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|all| all.remove(instance)).is_some();
     if removed {
         changed();
@@ -109,6 +132,8 @@ pub fn clear(instance: &str) {
 /// Replaces all of the instance's limits with a read of them (a quota
 /// service's answer, not a stream of updates).
 pub fn set(instance: &str, limits: ServerProviderUsageLimits) {
+    let windows: Vec<ServerProviderUsageWindow> = limits.windows.iter().cloned().collect();
+    crate::failover::global().sync_from_usage_limits(instance, &windows);
     let changed = {
         let mut all = LIMITS.write().unwrap_or_else(|e| e.into_inner());
         let all = all.get_or_insert_with(HashMap::new);
@@ -123,7 +148,7 @@ pub fn set(instance: &str, limits: ServerProviderUsageLimits) {
 
 fn iso_from_epoch_seconds(v: &Value) -> Option<Timestamp> {
     let secs = v.as_f64().filter(|s| s.is_finite() && *s > 0.0)?;
-    Some(Timestamp::from(domovoi_contracts::time_fmt::iso_from_millis((secs * 1000.0) as i64)))
+    Some(Timestamp::from(crate::time_fmt::iso_from_millis((secs * 1000.0) as i64)))
 }
 
 fn percent(v: f64) -> serde_json::Number {
@@ -143,7 +168,7 @@ fn claude_period(rate_limit_type: &str) -> Option<(ServerProviderUsageWindowKind
 }
 
 /// The windows a Claude `rate_limit_info` reports (utilization 0-1), for its
-/// five-hour and weekly limits (t3code `claudeRateLimitEventToUpdate`). Claude
+/// five-hour and weekly limits. Claude
 /// Code sends the top-level `utilization` only past a warning threshold; every
 /// event names its windows' use in `unifiedWindows`.
 pub fn claude_windows(info: &Value) -> Vec<ServerProviderUsageWindow> {
@@ -162,8 +187,8 @@ pub fn claude_windows(info: &Value) -> Vec<ServerProviderUsageWindow> {
 }
 
 fn iso_from_text(v: &Value) -> Option<Timestamp> {
-    let millis = domovoi_contracts::time_fmt::millis_from_iso(v.as_str()?)?;
-    Some(Timestamp::from(domovoi_contracts::time_fmt::iso_from_millis(millis)))
+    let millis = crate::time_fmt::millis_from_iso(v.as_str()?)?;
+    Some(Timestamp::from(crate::time_fmt::iso_from_millis(millis)))
 }
 
 fn slug(name: &str) -> String {
@@ -191,7 +216,7 @@ fn share(used: &Value, limit: &Value) -> Option<f64> {
 /// says so.
 pub fn claude_usage_limits(response: &Value) -> ServerProviderUsageLimits {
     use domovoi_model::typed::{ServerProviderUsageUnavailable, ServerProviderUsageUnavailableReason as Reason};
-    let checked_at = Timestamp::from(domovoi_contracts::iso_now());
+    let checked_at = Timestamp::from(crate::time_fmt::iso_now());
     let limits = &response["rate_limits"];
     let unavailable = |reason| ServerProviderUsageLimits {
         checked_at: checked_at.clone(),
@@ -254,7 +279,7 @@ pub fn claude_reset_at(info: &Value) -> Option<Timestamp> {
     iso_from_epoch_seconds(&info["resetsAt"])
 }
 
-/// The windows of a Codex rate limit snapshot (t3code `codexRateLimitsToWindows`):
+/// The windows of a Codex rate limit snapshot:
 /// `primary` and `secondary` positions, and a monthly credit limit.
 pub fn codex_windows(snapshot: &Value) -> Vec<ServerProviderUsageWindow> {
     if snapshot["limitId"].as_str().is_some_and(|id| id != "codex") {
@@ -304,7 +329,7 @@ pub fn exhausted_reset_at(instance: &str) -> Option<Timestamp> {
         .filter(|w| w.used_percent.as_f64().is_some_and(|p| p >= 100.0))
         .filter_map(|w| w.resets_at.clone())
         // A window already past its reset is open again.
-        .filter(|r| domovoi_contracts::time_fmt::millis_from_iso(r.as_str()).is_some_and(|at| at > domovoi_contracts::time_fmt::now_millis()))
+        .filter(|r| crate::time_fmt::millis_from_iso(r.as_str()).is_some_and(|at| at > crate::time_fmt::now_millis()))
         .max_by(|a, b| a.as_str().cmp(b.as_str()))
 }
 
@@ -312,6 +337,21 @@ pub fn exhausted_reset_at(instance: &str) -> Option<Timestamp> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn limits_are_asked_for_once_in_a_while_whatever_came_of_it() {
+        let five = std::time::Duration::from_secs(300);
+        let start = std::time::Instant::now();
+        let at = |secs| start + std::time::Duration::from_secs(secs);
+        // Nothing was merged in between: the read failed, or named no window.
+        assert!(claim_attempt_at("codex-test-attempts", five, at(0)));
+        for tick in [60, 120, 180, 240] {
+            assert!(!claim_attempt_at("codex-test-attempts", five, at(tick)), "a tick {tick} s after an attempt asks nothing");
+        }
+        assert!(claim_attempt_at("codex-test-attempts", five, at(300)));
+        assert!(!claim_attempt_at("codex-test-attempts", five, at(360)));
+        assert!(claim_attempt_at("another-instance", five, at(360)), "each instance by its own clock");
+    }
 
     #[test]
     fn claude_events_become_windows_and_say_when_blocked() {
@@ -366,7 +406,7 @@ mod tests {
     #[test]
     fn codex_snapshots_become_windows() {
         // As codex-cli 0.170 sends one.
-        let soon = domovoi_contracts::time_fmt::now_millis() / 1000 + 3600;
+        let soon = crate::time_fmt::now_millis() / 1000 + 3600;
         let snapshot = json!({ "limitId": "codex", "primary": { "usedPercent": 100, "windowDurationMins": 300, "resetsAt": soon },
             "secondary": { "usedPercent": 4, "windowDurationMins": 10080, "resetsAt": soon + 86_400 }, "planType": "plus", "individualLimit": null });
         let w = codex_windows(&snapshot);

@@ -7,6 +7,13 @@ struct ThreadRowBadges: View {
     let thread: ThreadRowView
 
     var body: some View {
+        if thread.scheduledTaskCount > 0 {
+            Image(systemName: "calendar.badge.clock")
+                .foregroundStyle(thread.scheduledActive ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
+                .help(thread.scheduledTaskCount == 1
+                    ? (thread.scheduledActive ? "Scheduled task active on this thread" : "Scheduled task paused on this thread")
+                    : "\(thread.scheduledTaskCount) scheduled tasks on this thread")
+        }
         if thread.inWorktree {
             Image(systemName: "square.stack.3d.up")
                 .help("In its own worktree")
@@ -15,6 +22,9 @@ struct ThreadRowBadges: View {
             Image(systemName: "list.bullet.clipboard")
                 .foregroundStyle(Tint.plan)
                 .help("Plan ready")
+        }
+        if let issue = thread.issueBadge {
+            Text(issue).badgeCapsule(tint: .secondary)
         }
         if !thread.pullRequest.isEmpty {
             HStack(spacing: Space.xxs) {
@@ -62,7 +72,8 @@ extension ThreadRowView {
 
     /// The row's marks for VoiceOver ("pull request #12 merged").
     var spokenBadges: String {
-        [planReady && statusLabel != "Plan ready" ? "Plan ready" : "",
+        [scheduledTaskCount > 0 ? (scheduledTaskCount == 1 ? (scheduledActive ? "scheduled" : "scheduled, paused") : "\(scheduledTaskCount) scheduled tasks") : "",
+         planReady && statusLabel != "Plan ready" ? "Plan ready" : "",
          inWorktree ? "in its own worktree" : "",
          pullRequest.isEmpty ? "" : "pull request \(pullRequest)\(pullRequestState.isEmpty ? "" : " \(pullRequestState)")"]
             .filter { !$0.isEmpty }.joined(separator: ", ")

@@ -1,27 +1,84 @@
-//! Codex's current model catalog, queried without creating a thread.
+//! What every Codex process Domovoi starts has in common (who Domovoi says it
+//! is, what it must not inherit, how it is ended), and Codex's current model
+//! catalog, queried without creating a thread.
 #![expect(clippy::disallowed_types, clippy::disallowed_macros, reason = "Codex model/list JSON-RPC responses")]
 
 use super::{choice, select};
-use crate::jsonrpc::RpcClient;
+use crate::jsonrpc::{Incoming, RpcClient, RpcError, SpawnOptions};
 use domovoi_model::typed::{ModelCapabilities, ServerProviderModel};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
-/// A short-lived app-server uses the same executable and account as turns.
-/// Bound the entire exchange, and stop the child on success, error or timeout.
-pub(super) async fn discover(exe: &Path) -> Result<Vec<ServerProviderModel>, String> {
-    let (rpc, mut events) = RpcClient::spawn(&exe.to_string_lossy(), &["app-server"], None, |_, _| {}).map_err(|e| e.to_string())?;
-    let drain = tokio::spawn(async move { while events.recv().await.is_some() {} });
-    let result = tokio::time::timeout(Duration::from_secs(10), list_models(&rpc)).await;
-    // The same app-server reads the account's limits.
-    if result.as_ref().is_ok_and(Result::is_ok) {
-        let _ = tokio::time::timeout(Duration::from_secs(5), read_limits(&rpc)).await;
+/// Who Domovoi says it is to Codex (`initialize`'s `clientInfo.name`). Codex
+/// passes it on to OpenAI as the origin of what it requests, and writes it
+/// into each session it keeps (`originator`), so it is one name, and
+/// Domovoi's own.
+pub const CLIENT_NAME: &str = "domovoi";
+
+/// What a Codex session gives the commands it runs, and what says whose
+/// requests a Codex makes. A server started from inside one (an agent's
+/// shell, a terminal of another app that runs Codex) inherits them, and a
+/// Codex given them would count as that session's, or as that app's. No Codex
+/// process Domovoi starts sees them. (The names `codex` 0.170 reads.)
+pub const REMOVED_ENV: [&str; 3] = ["CODEX_INTERNAL_ORIGINATOR_OVERRIDE", "CODEX_THREAD_ID", "CODEX_TOOL_CALL_ID"];
+
+/// How long a Codex process gets to end by itself once its input closes: it
+/// may be renewing its sign-in, which a kill would lose.
+pub const CLOSE_GRACE: Duration = Duration::from_secs(5);
+
+/// Takes [`REMOVED_ENV`] out of what `cmd`'s process inherits.
+pub fn scrub(cmd: &mut tokio::process::Command) {
+    for name in REMOVED_ENV {
+        cmd.env_remove(name);
     }
-    rpc.kill().await;
+}
+
+/// Starts `codex app-server`, which answers on its output until its input closes.
+pub(crate) fn spawn(
+    exe: &Path,
+    log: impl Fn(&str, &Value) + Send + Sync + 'static,
+) -> Result<(Arc<RpcClient>, tokio::sync::mpsc::UnboundedReceiver<Incoming>), RpcError> {
+    let options = SpawnOptions { remove_env: REMOVED_ENV.iter().map(|n| (*n).to_owned()).collect(), ..SpawnOptions::default() };
+    RpcClient::spawn_opts(&exe.to_string_lossy(), &["app-server"], None, options, log)
+}
+
+/// The handshake of every app-server Domovoi starts. `experimental` asks for
+/// the parts of the protocol Codex does not promise to keep, which only
+/// turns use (a turn's collaboration mode, and the context Domovoi adds to it).
+pub(crate) async fn initialize(rpc: &RpcClient, experimental: bool) -> Result<(), String> {
+    let mut params = json!({ "clientInfo": { "name": CLIENT_NAME, "title": "Domovoi", "version": crate::wire::environment::SERVER_VERSION } });
+    if experimental {
+        params["capabilities"] = json!({ "experimentalApi": true });
+    }
+    rpc.request("initialize", params).await.map_err(|e| e.to_string())?;
+    rpc.notify("initialized", None).await.map_err(|e| e.to_string())
+}
+
+/// A short-lived app-server uses the same executable and account as turns.
+/// Bound the entire exchange, and end the child on success, error or timeout.
+pub(super) async fn discover(exe: &Path) -> Result<Vec<ServerProviderModel>, String> {
+    let (rpc, mut events) = spawn(exe, |_, _| {}).map_err(|e| e.to_string())?;
+    let drain = tokio::spawn(async move { while events.recv().await.is_some() {} });
+    let result = match tokio::time::timeout(Duration::from_secs(10), initialize(&rpc, false)).await {
+        Ok(Ok(())) => {
+            let models = tokio::time::timeout(Duration::from_secs(10), list_models(&rpc)).await.unwrap_or_else(|_| Err("Codex model discovery timed out".to_owned()));
+            // The same app-server says who is signed in and reads the account's limits.
+            let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                crate::codex_account::read(&rpc).await;
+                read_limits(&rpc).await;
+            })
+            .await;
+            models
+        }
+        Ok(Err(e)) => Err(e),
+        Err(_) => Err("Codex model discovery timed out".to_owned()),
+    };
+    rpc.close(CLOSE_GRACE).await;
     drain.abort();
-    result.map_err(|_| "Codex model discovery timed out".to_owned())?
+    result
 }
 
 /// The account's limits (`account/rateLimits/read`), kept as the provider's.
@@ -31,30 +88,8 @@ pub(crate) async fn read_limits(rpc: &RpcClient) {
     }
 }
 
-/// Reads the account's limits with an app-server of its own.
-pub(crate) async fn refresh_limits(exe: &Path) {
-    let Ok((rpc, mut events)) = RpcClient::spawn(&exe.to_string_lossy(), &["app-server"], None, |_, _| {}) else { return };
-    let drain = tokio::spawn(async move { while events.recv().await.is_some() {} });
-    let _ = tokio::time::timeout(Duration::from_secs(10), async {
-        initialize(&rpc).await?;
-        read_limits(&rpc).await;
-        Ok::<(), String>(())
-    })
-    .await;
-    rpc.kill().await;
-    drain.abort();
-}
-
-async fn initialize(rpc: &RpcClient) -> Result<(), String> {
-    rpc.request("initialize", json!({
-        "clientInfo": { "name": "domovoi", "version": domovoi_contracts::environment::SERVER_VERSION },
-        "capabilities": { "experimentalApi": true },
-    })).await.map_err(|e| e.to_string())?;
-    rpc.notify("initialized", None).await.map_err(|e| e.to_string())
-}
-
+/// The models an app-server past its handshake lists.
 async fn list_models(rpc: &RpcClient) -> Result<Vec<ServerProviderModel>, String> {
-    initialize(rpc).await?;
     let mut models = vec![];
     let mut cursor = None;
     let mut cursors = HashSet::new();
@@ -141,7 +176,8 @@ for line in sys.stdin:
     m = json.loads(line)
     method = m.get('method')
     if method == 'initialize':
-        assert m['params']['capabilities']['experimentalApi']
+        assert m['params']['clientInfo'] == {'name': 'domovoi', 'title': 'Domovoi', 'version': sys.argv[2]}, m['params']
+        assert 'capabilities' not in m['params'], 'the catalog is read with the stable protocol'
         result = {}
     elif method == 'initialized':
         continue
@@ -170,8 +206,13 @@ for line in sys.stdin:
 "#;
 
     async fn fake_catalog(scenario: &str) -> Result<Vec<ServerProviderModel>, String> {
-        let (rpc, _events) = RpcClient::spawn(if cfg!(windows) { "python" } else { "python3" }, &["-c", FAKE, scenario], None, |_, _| {}).unwrap();
-        let result = tokio::time::timeout(Duration::from_secs(5), list_models(&rpc)).await.unwrap();
+        let (rpc, _events) = RpcClient::spawn(if cfg!(windows) { "python" } else { "python3" }, &["-c", FAKE, scenario, crate::wire::environment::SERVER_VERSION], None, |_, _| {}).unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(5), async {
+            initialize(&rpc, false).await?;
+            list_models(&rpc).await
+        })
+        .await
+        .unwrap();
         rpc.kill().await;
         result
     }

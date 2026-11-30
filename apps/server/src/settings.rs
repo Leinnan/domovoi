@@ -30,13 +30,15 @@ use domovoi_model::typed::{ModelFavorite, ProviderModelPreference, ServerSetting
 use tokio::sync::broadcast;
 
 /// Keys whose patch value replaces the current value wholesale.
-const REPLACE: [&str; 6] = [
+const REPLACE: [&str; 8] = [
     "defaultModelSelection",
     "fallbackModelSelection",
     "speechPostProcessingModelSelection",
     "defaultProjectScripts",
     "textGenerationModelSelection",
     "providerInstances",
+    "aiReviewModelSelection",
+    "failoverPools",
 ];
 /// Keyed maps: each entry merges into the saved one; a `null` entry removes it.
 const ENTRY_MAPS: [&str; 7] =
@@ -147,11 +149,6 @@ fn remove_at(document: &mut Map<String, Value>, path: &serde_path_to_error::Path
 }
 
 impl Settings {
-    /// Reads an optional boolean flag stored in unknown/extension settings keys.
-    pub fn unknown_bool(&self, key: &str) -> bool {
-        self.unknown.get(key).and_then(Value::as_bool).unwrap_or(false)
-    }
-
     /// The settings a document holds. The record reads as much of it as fits:
     /// a value that does not, however deep, is left to `unknown` (with the
     /// list or entry it makes unreadable), and the record has the default there.
@@ -260,19 +257,6 @@ impl Settings {
         Settings::from_document(fields)
     }
 
-    /// Sets settings on the record. A setting whose written form changed
-    /// replaces what the document held for it (objects merge key by key, so
-    /// the keys of another build inside them stay); one set to `None` keeps
-    /// what the document held.
-    pub fn update(&mut self, change: impl FnOnce(&mut ServerSettings)) {
-        let before = encoded(&self.record);
-        let mut record = self.record.clone();
-        change(&mut record);
-        let changed: Map<String, Value> = encoded(&record).into_iter().filter(|(key, value)| before.get(key) != Some(value)).collect();
-        let mut fields = self.fields();
-        merge(&mut fields, &changed);
-        *self = Settings::from_document(fields);
-    }
 }
 
 /// What `server.updateSettings` is asked to change (`ClientServerSettingsPatch`).
@@ -367,7 +351,7 @@ fn deep_merge(current: &mut Value, patch: &Value) {
 
 /// The built-in defaults as a settings document.
 pub fn default_document() -> Map<String, Value> {
-    encoded(&domovoi_contracts::defaults::settings())
+    encoded(&crate::defaults::settings())
 }
 
 /// The settings file as saved, if it holds an object.
@@ -384,6 +368,8 @@ pub fn load(userdata: &Path) -> Settings {
     let fields = crate::policy::current().loaded(&default_document(), saved(userdata).as_ref());
     let settings = Settings::from_document(fields);
     crate::providers::remember_instances(&settings);
+    crate::claude_acp::remember_settings(&settings);
+    crate::codex_account::remember_settings(&settings);
     settings
 }
 
@@ -407,6 +393,8 @@ pub fn save(userdata: &Path, settings: &Settings) -> Result<(), Failure> {
     std::fs::write(&tmp, serde_json::to_string_pretty(&fields).expect("a JSON object serializes")).map_err(failed)?;
     std::fs::rename(&tmp, &p).map_err(failed)?;
     crate::providers::remember_instances(settings);
+    crate::claude_acp::remember_settings(settings);
+    crate::codex_account::remember_settings(settings);
     let _ = updates().send(settings.clone());
     Ok(())
 }
@@ -600,7 +588,7 @@ mod tests {
     }
 
     #[test]
-    fn patch_operations_follow_t3code() {
+    fn patch_operations_are_applied() {
         let current = fields(json!({ "enableAssistantStreaming": false, "favorites": [{ "provider": "codex", "model": "a" }],
             "secretProviders": { "x": { "kind": "env" }, "y": { "kind": "env" } }, "nested": { "a": 1, "b": 2 },
             "worktreesDirectory": "/old", "previousWorktreesDirectories": [] }));
@@ -655,7 +643,7 @@ mod tests {
         let mut rx = subscribe();
         let mut settings = load(&dir);
         assert_eq!(settings.keep_awake_while_agents_work, Some(true), "the defaults are read");
-        settings.update(|s| s.keep_awake_while_agents_work = Some(false));
+        settings = settings.patched(&serde_json::from_value(json!({ "keepAwakeWhileAgentsWork": false })).unwrap());
         save(&dir, &settings).unwrap();
         assert_eq!(load(&dir).keep_awake_while_agents_work, Some(false));
         // Other tests save settings too: ours is among what was announced.
@@ -713,7 +701,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(path(&dir), odd().to_string()).unwrap();
         let loaded = load(&dir);
-        let mut expected = Value::Object(encoded(&domovoi_contracts::defaults::settings()));
+        let mut expected = Value::Object(encoded(&crate::defaults::settings()));
         deep_merge(&mut expected, &odd());
         assert_eq!(loaded.document(), expected, "the file over the defaults");
         save(&dir, &loaded).unwrap();
@@ -723,7 +711,7 @@ mod tests {
 
         // A file that is no object is no settings file.
         std::fs::write(path(&dir), "[1, 2]").unwrap();
-        assert_eq!(load(&dir).document(), Value::Object(encoded(&domovoi_contracts::defaults::settings())));
+        assert_eq!(load(&dir).document(), Value::Object(encoded(&crate::defaults::settings())));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -739,17 +727,6 @@ mod tests {
         assert_eq!(document["storageCleanup"], json!({ "futureRule": 1, "logsAfterDays": 3, "worktreeOnMerge": true, "newerRule": "x" }));
         assert_eq!(serde_json::from_value::<SettingsPatch>(json!([1])).unwrap(), SettingsPatch::default(), "a patch that is no object changes nothing");
 
-        let mut updated = settings.clone();
-        updated.update(|s| {
-            s.default_auto_pull = Some(false);
-            s.storage_cleanup.as_mut().unwrap().worktree_on_delete = Some(true);
-        });
-        assert_eq!(updated.default_auto_pull, Some(false), "a set value replaces one of a wrong type");
-        let document = updated.document();
-        assert_eq!(document["defaultAutoPull"], false);
-        assert_eq!(document["storageCleanup"], json!({ "futureRule": 1, "logsAfterDays": "soon", "worktreeOnMerge": true, "worktreeOnDelete": true }));
-        assert_eq!(document["futureSetting"], odd()["futureSetting"]);
-
         let with = settings.with_instance(&mutation(json!({ "operation": "upsert", "instanceId": "codex-9", "instance": { "driver": "codex", "futureField": 2 } })));
         assert!(with.provider_instances.as_ref().unwrap().contains_key("codex-9"));
         assert_eq!(with.document()["providerInstances"]["codex-9"], json!({ "driver": "codex", "futureField": 2 }));
@@ -757,8 +734,8 @@ mod tests {
 
     #[test]
     fn the_default_settings_are_all_read() {
-        let settings = Settings::from_document(encoded(&domovoi_contracts::defaults::settings()));
+        let settings = Settings::from_document(encoded(&crate::defaults::settings()));
         assert!(settings.unknown.is_empty());
-        assert_eq!(*settings, domovoi_contracts::defaults::settings());
+        assert_eq!(*settings, crate::defaults::settings());
     }
 }

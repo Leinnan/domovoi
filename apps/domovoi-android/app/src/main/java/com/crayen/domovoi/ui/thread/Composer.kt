@@ -578,7 +578,7 @@ private fun ActionButtons(composer: ComposerView, typed: Boolean, planning: Bool
                 modifier = Modifier.size(40.dp),
             ) {
                 if (composer.sending) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.onPrimary)
-                else Icon(Icons.Filled.ArrowUpward, if (composer.canStop || composer.queuesOffline) "Queue message" else "Send")
+                else Icon(Icons.Filled.ArrowUpward, if (composer.canStop || composer.queuesOffline) "Queue message" else if (composer.issueChip != null) "Start thread" else "Send")
             }
         }
     }

@@ -30,7 +30,10 @@ import androidx.compose.material.icons.filled.PanTool
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -46,6 +49,7 @@ import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.CallSplit
 import androidx.compose.material.icons.automirrored.outlined.Undo
 import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.CalendarMonth
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.CreateNewFolder
 import androidx.compose.material.icons.outlined.Difference
@@ -75,6 +79,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.TopAppBar
@@ -141,6 +146,7 @@ fun ThreadScreen(core: Core, threadId: String, nav: Navigator, snackbars: Snackb
     var menu by remember { mutableStateOf(false) }
     // A scheduled task for this thread, being set up.
     var scheduling by remember { mutableStateOf<com.crayen.domovoi.app.ScheduledTaskEdit?>(null) }
+    var inspectingTaskId by remember { mutableStateOf<String?>(null) }
     var artifacts by remember(threadId) { mutableStateOf(false) }
     var artifactJump by remember(threadId) { mutableStateOf<String?>(null) }
     var progress by remember(threadId) { mutableStateOf(false) }
@@ -241,11 +247,28 @@ fun ThreadScreen(core: Core, threadId: String, nav: Navigator, snackbars: Snackb
                                 })
                                 DropdownMenuItem(text = { Text("Thread info") }, onClick = { menu = false; info = true })
                                 DropdownMenuItem(text = { Text("Copy thread ID") }, onClick = { menu = false; copyText(context, thread.id) })
-                                DropdownMenuItem(text = { Text("Schedule this thread…") }, enabled = !thread.archived, onClick = {
-                                    menu = false
-                                    core.update(Event.LoadSettings("scheduled"))
-                                    scheduling = com.crayen.domovoi.ui.settings.scheduledTaskFromThread(thread)
-                                })
+                                val boundTasks = thread.scheduledTasks.filter { it.relation == "bound" }
+                                boundTasks.forEach { task ->
+                                    DropdownMenuItem(
+                                        text = { Text(if (task.enabled) "Schedule: ${task.name}" else "Schedule: ${task.name} (Paused)") },
+                                        leadingIcon = { Icon(Icons.Outlined.CalendarMonth, null) },
+                                        onClick = {
+                                            menu = false
+                                            core.update(Event.LoadSettings("scheduled"))
+                                            inspectingTaskId = task.id
+                                        },
+                                    )
+                                }
+                                DropdownMenuItem(
+                                    text = { Text(if (boundTasks.isEmpty()) "Schedule this thread…" else "Add another schedule…") },
+                                    leadingIcon = { Icon(Icons.Outlined.CalendarMonth, null) },
+                                    enabled = !thread.archived,
+                                    onClick = {
+                                        menu = false
+                                        core.update(Event.LoadSettings("scheduled"))
+                                        scheduling = com.crayen.domovoi.ui.settings.scheduledTaskFromThread(thread)
+                                    },
+                                )
                                 DropdownMenuItem(text = { Text("Forget allowed tools") }, onClick = { menu = false; core.update(Event.ForgetThreadPermissions(thread.id)) })
                                 HorizontalDivider()
                                 DropdownMenuItem(
@@ -302,7 +325,35 @@ fun ThreadScreen(core: Core, threadId: String, nav: Navigator, snackbars: Snackb
         Column(Modifier.fillMaxSize().padding(top = padding.calculateTopPadding())) {
             ConnectionBanner(core)
             thread?.find?.let { FindBar(it, core::update) }
+            thread?.let { ThreadPullRequestControls(core, it) }
             thread?.links?.let { WorkLinksStrip(it) }
+            thread?.scheduledTasks?.takeIf { it.isNotEmpty() }?.let { tasks ->
+                FlowRow(
+                    Modifier.fillMaxWidth().padding(horizontal = Space.l, vertical = Space.xs),
+                    horizontalArrangement = Arrangement.spacedBy(Space.xs),
+                ) {
+                    tasks.forEach { task ->
+                        val label = buildString {
+                            if (task.relation != "bound") append("From ")
+                            append(task.name.ifEmpty { "Scheduled task" })
+                            if (task.relation == "bound") {
+                                if (!task.enabled) append(" · Paused")
+                                else if (task.runState.isNotEmpty()) append(" · ${task.runState}")
+                                else if (task.nextRun.isNotEmpty() && task.nextRun != "—") append(" · ${task.nextRun}")
+                                else if (task.schedule.isNotEmpty()) append(" · ${task.schedule}")
+                            }
+                        }
+                        AssistChip(
+                            onClick = {
+                                core.update(Event.LoadSettings("scheduled"))
+                                inspectingTaskId = task.id
+                            },
+                            leadingIcon = { Icon(Icons.Outlined.CalendarMonth, null, modifier = Modifier.size(16.dp)) },
+                            label = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        )
+                    }
+                }
+            }
             when {
                 thread != null -> Transcript(
                     thread, retryBlocked, actions,
@@ -345,6 +396,28 @@ fun ThreadScreen(core: Core, threadId: String, nav: Navigator, snackbars: Snackb
     }
     if (info && thread != null) ThreadInfoDialog(thread) { info = false }
     scheduling?.let { draft -> com.crayen.domovoi.ui.settings.ScheduledTaskEditorFor(core, draft) { scheduling = null } }
+    inspectingTaskId?.let { id ->
+        com.crayen.domovoi.ui.settings.ScheduledTaskDetailSheet(
+            core = core,
+            taskId = id,
+            onDismiss = { inspectingTaskId = null },
+            onEdit = { task ->
+                inspectingTaskId = null
+                scheduling = com.crayen.domovoi.ui.settings.editedScheduledTask(task)
+            },
+            onDuplicate = { task ->
+                inspectingTaskId = null
+                scheduling = com.crayen.domovoi.ui.settings.duplicateScheduledTask(task)
+            },
+            onOpenThread = { target ->
+                inspectingTaskId = null
+                if (target != threadId) {
+                    core.update(Event.SelectThread(target))
+                    nav.show(Screen.Thread(target))
+                }
+            },
+        )
+    }
     if (renaming && thread != null) {
         NameDialog(title = "Rename thread", label = "Title", confirm = "Rename", initial = thread.title, onDismiss = { renaming = false }) {
             renaming = false
@@ -643,7 +716,10 @@ fun NewThreadScreen(core: Core, nav: Navigator, snackbars: SnackbarHostState, sh
             )
         },
         snackbarHost = { SnackbarHost(snackbars) },
-        bottomBar = { Column(Modifier.background(MaterialTheme.colorScheme.surface).navigationBarsPadding().imePadding()) { Composer(core) } },
+        bottomBar = { Column(Modifier.background(MaterialTheme.colorScheme.surface).navigationBarsPadding().imePadding()) {
+            IssueComposerControls(core, composer)
+            Composer(core)
+        } },
     ) { padding ->
         Column(
             Modifier.fillMaxSize().padding(padding).padding(horizontal = Space.xl),
@@ -661,11 +737,13 @@ fun NewThreadScreen(core: Core, nav: Navigator, snackbars: SnackbarHostState, sh
                 ChoiceChip(project?.title ?: "Project", Icons.Outlined.Folder, sidebar.projects.map { it.id to it.title }) { core.update(Event.NewThread(it)) }
                 if (composer.prWorktree.isEmpty()) {
                     val worktree = composer.workspaceMode == "worktree"
-                    ChoiceChip(
-                        if (worktree) "New worktree" else "Current checkout",
-                        if (worktree) Icons.AutoMirrored.Outlined.CallSplit else Icons.Outlined.Laptop,
-                        listOf("local" to "Current checkout", "worktree" to "New worktree"),
-                    ) { core.update(Event.SetWorkspaceMode(it)) }
+                    if (!composer.workspaceRequired) {
+                        ChoiceChip(
+                            if (worktree) "New worktree" else "Current checkout",
+                            if (worktree) Icons.AutoMirrored.Outlined.CallSplit else Icons.Outlined.Laptop,
+                            listOf("local" to "Current checkout", "worktree" to "New worktree"),
+                        ) { core.update(Event.SetWorkspaceMode(it)) }
+                    }
                     if (worktree && composer.branches.isNotEmpty()) {
                         ChoiceChip("from ${composer.baseBranch ?: "HEAD"}", Icons.AutoMirrored.Outlined.CallSplit, composer.branches.map { it to it }) { core.update(Event.SetBaseBranch(it)) }
                     }
@@ -673,7 +751,7 @@ fun NewThreadScreen(core: Core, nav: Navigator, snackbars: SnackbarHostState, sh
                     AssistChip(onClick = {}, label = { Text(composer.prWorktree) }, leadingIcon = { Icon(Icons.AutoMirrored.Outlined.CallSplit, null, modifier = Modifier.size(18.dp)) })
                 }
             }
-            Text(
+            if (!composer.workspaceRequired) Text(
                 if (composer.workspaceMode == "worktree") "A new worktree keeps the agent's changes apart from your checkout." else "The agent works in your current checkout.",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center,
             )
@@ -736,4 +814,199 @@ private fun WorkProgressSheet(
             }
         }
     }
+}
+
+@Composable
+private fun IssueComposerControls(core: Core, composer: com.crayen.domovoi.app.ComposerView) {
+    val keyboard = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
+    fun open(fromDraft: Boolean) {
+        keyboard?.hide()
+        core.update(Event.OpenIssuePicker(null, fromDraft))
+    }
+    val issue = composer.issueChip
+    if (issue != null) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = Space.s)) {
+            Text(issue, style = MaterialTheme.typography.labelLarge)
+            FlowRow {
+                if (composer.workspaceRequired) {
+                    ChoiceChip("Choose workspace", Icons.Outlined.Folder, listOf("local" to "Current checkout", "worktree" to "New worktree")) {
+                        core.update(Event.SetWorkspaceMode(it))
+                    }
+                }
+                var options by remember { mutableStateOf(false) }
+                Box {
+                    TextButton(onClick = { options = true }) { Text("Issue options") }
+                    DropdownMenu(expanded = options, onDismissRequest = { options = false }) {
+                        DropdownMenuItem(text = { Text("Change issue") }, onClick = { options = false; open(false) })
+                        DropdownMenuItem(text = { Text("Remove issue") }, onClick = { options = false; core.update(Event.DetachIssue) })
+                        if (composer.issueCanAssign) {
+                            DropdownMenuItem(
+                                text = { Text(if (composer.issueAssignToMe) "✓ Assign to me" else "Assign to me") },
+                                onClick = { options = false; core.update(Event.SetAssignIssueToMe(!composer.issueAssignToMe)) },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    } else if (composer.issueAvailable) {
+        TextButton(onClick = { open(composer.issueReferenceInDraft) }) {
+            Text(if (composer.issueReferenceInDraft) "Attach issue from draft" else "Attach issue")
+        }
+    }
+}
+
+@Composable
+fun IssuePickerDialog(core: Core) {
+    val composer by core.view.composer.watch()
+    val picker = composer.issuePicker ?: return
+    var query by remember(picker.issuePickerProject) { mutableStateOf(picker.issuePickerQuery) }
+    val keyboard = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
+    fun search() {
+        keyboard?.hide()
+        core.update(Event.SetIssuePickerQuery(query))
+        core.update(Event.SearchIssuePicker)
+    }
+    AlertDialog(
+        onDismissRequest = { core.update(Event.CloseIssuePicker) },
+        title = { Text("Attach issue") },
+        text = {
+            LazyColumn(Modifier.heightIn(max = 440.dp), verticalArrangement = Arrangement.spacedBy(Space.s)) {
+                item {
+                    Text(picker.issuePickerProject, style = MaterialTheme.typography.titleSmall)
+                    OutlinedTextField(
+                        query, { query = it },
+                        modifier = Modifier.fillMaxWidth(), label = { Text("Search issues, #123, or a URL") }, singleLine = true,
+                        keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(imeAction = androidx.compose.ui.text.input.ImeAction.Search),
+                        keyboardActions = androidx.compose.foundation.text.KeyboardActions(onSearch = { search() }),
+                    )
+                    TextButton(onClick = { search() }) { Text("Search") }
+                }
+                if (picker.issuePickerLoading) item { Text("Loading issues…") }
+                picker.issuePickerNotice?.let { notice -> item { Text(notice) } }
+                if (picker.issuePickerRetry) item {
+                    TextButton(onClick = { search() }) { Text("Retry") }
+                }
+                val confirmation = picker.issuePickerConfirmation
+                if (confirmation != null) item {
+                    Text(confirmation)
+                    TextButton(onClick = { core.update(Event.ConfirmOutsideIssue) }) { Text("Attach to this thread") }
+                } else {
+                    items(picker.issuePickerRows, key = { it.issueId }) { issue ->
+                        Column {
+                            IssueResultLabel(issue)
+                            val thread = issue.linkedThreadId
+                            if (thread != null) {
+                                TextButton(onClick = { core.update(Event.SelectThread(thread)) }) {
+                                    Text("Open thread")
+                                }
+                                issue.linkedThreadTitle?.let { Text(it, style = MaterialTheme.typography.labelSmall) }
+                            } else {
+                                TextButton(
+                                    onClick = { core.update(Event.SelectIssuePickerResult(issue.issueId)) },
+                                    enabled = !picker.issuePickerLoading,
+                                ) { Text("Attach") }
+                            }
+                        }
+                    }
+                    if (picker.issuePickerMore) item {
+                        TextButton(onClick = { core.update(Event.LoadMoreIssuePicker) }, enabled = !picker.issuePickerLoading) { Text("Load more") }
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = { core.update(Event.CloseIssuePicker) }) { Text("Close") } },
+    )
+}
+
+@Composable
+fun IssueResultLabel(issue: com.crayen.domovoi.app.IssueRowView) {
+    Column {
+        Text(issue.issueLabel, style = MaterialTheme.typography.titleSmall)
+        Text(issue.issueSource, style = MaterialTheme.typography.labelMedium)
+    }
+}
+
+@Composable
+private fun ThreadPullRequestControls(core: Core, thread: com.crayen.domovoi.app.ThreadPageView) {
+    val uri = androidx.compose.ui.platform.LocalUriHandler.current
+    val pr = thread.pullRequestStatus
+    Column(Modifier.padding(horizontal = Space.s)) {
+        if (pr != null) {
+            TextButton(onClick = { uri.openUri(pr.prStatusUrl) }) { Text(pr.prStatusLabel) }
+            val state = listOfNotNull(pr.prStatusChecks, pr.prStatusReview).joinToString(" · ")
+            if (state.isNotEmpty()) Text(state, style = MaterialTheme.typography.labelSmall)
+            if (pr.prStatusHasComments) {
+                TextButton(onClick = { core.update(Event.HandReviewCommentsToAgent) }) { Text("Send review to agent") }
+            }
+            if (pr.prStatusFollowing) {
+                TextButton(onClick = { core.update(Event.StopFollowingPullRequest) }) { Text("Stop following") }
+            }
+        }
+        if (thread.canCreatePullRequest && pr == null) {
+            TextButton(onClick = { core.update(Event.PreparePullRequest) }) { Text("Create pull request") }
+        }
+    }
+}
+
+@Composable
+fun PullRequestReviewDialog(core: Core) {
+    val thread by core.view.thread.watch()
+    val sheet = thread?.pullRequestSheet ?: return
+    val uri = androidx.compose.ui.platform.LocalUriHandler.current
+    fun field(field: String, value: String) = core.update(Event.SetPullRequestSheetField(field, value))
+    AlertDialog(
+        onDismissRequest = { core.update(Event.ClosePullRequestSheet) },
+        title = { Text("Create pull request") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(Space.s)) {
+                sheet.prSheetBranch?.let { Text("$it → ${sheet.prSheetBase}") }
+                sheet.prSheetRepository?.let { Text(it) }
+                sheet.prSheetNotice?.let { Text(it) }
+                sheet.prSheetProgress?.let { Text(it) }
+                val existing = sheet.prSheetExistingUrl
+                if (existing != null) {
+                    TextButton(onClick = { uri.openUri(existing) }) { Text("Open existing pull request") }
+                } else {
+                    OutlinedTextField(sheet.prSheetTitle, { field("title", it) }, label = { Text("Title") }, singleLine = true)
+                    OutlinedTextField(sheet.prSheetBody, { field("body", it) }, label = { Text("Description") }, minLines = 3)
+                    sheet.prSheetLinkedTicket?.let { Text("Ticket $it") }
+                    sheet.prSheetTicket?.let { ticket ->
+                        OutlinedTextField(ticket, { field("ticket", it) }, label = { Text("Ticket number (optional)") }, singleLine = true)
+                    }
+                    if (sheet.prSheetTemplates.size > 1) {
+                        ChoiceChip(sheet.prSheetTemplate ?: "Choose a PR template", Icons.AutoMirrored.Outlined.CallSplit, sheet.prSheetTemplates.map { it to it }) {
+                            field("template", it)
+                        }
+                    }
+                    if (sheet.prSheetTicket != null || sheet.prSheetLinkedTicket != null) {
+                        TextButton(onClick = { core.update(Event.GeneratePullRequestDraft) }, enabled = sheet.prSheetCanGenerate) {
+                            Text(if (sheet.prSheetGenerating) "Generating…" else "Generate with AI")
+                        }
+                    }
+                    if (sheet.prSheetBases.isNotEmpty()) {
+                        ChoiceChip("Base: ${sheet.prSheetBase}", Icons.AutoMirrored.Outlined.CallSplit, sheet.prSheetBases.map { it to it }) { field("base", it) }
+                    }
+                    if (sheet.prSheetSupportsDraft) {
+                        TextButton(onClick = { field("draft", (!sheet.prSheetDraft).toString()) }) { Text(if (sheet.prSheetDraft) "✓ Draft" else "Draft") }
+                    }
+                    sheet.prSheetFiles.forEach { file ->
+                        TextButton(onClick = { core.update(Event.TogglePullRequestFile(file.prFilePath)) }) {
+                            Text(if (file.prFileSelected) "✓ ${file.prFilePath}" else file.prFilePath)
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { core.update(Event.CreatePullRequest) }, enabled = sheet.prSheetCanCreate) {
+                Text(when {
+                    sheet.prSheetLoading -> "Working…"
+                    sheet.prSheetFiles.any { it.prFileSelected } -> "Commit, Push & Create PR"
+                    else -> "Create Pull Request"
+                })
+            }
+        },
+        dismissButton = { TextButton(onClick = { core.update(Event.ClosePullRequestSheet) }) { Text("Close") } },
+    )
 }

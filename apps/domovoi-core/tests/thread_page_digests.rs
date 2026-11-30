@@ -105,7 +105,6 @@ fn opened(row: &Value) -> Model {
     let thread = row["threadId"].as_str().unwrap_or_default();
     let mut projection: Map<String, Value> = RecordKind::ALL.iter().map(|kind| (kind.collection().to_owned(), records(row, kind.collection()).cloned().collect())).collect();
     projection.insert("thread".into(), row["thread"].clone());
-    projection.insert("visibleTurnItems".into(), json!([]));
     projection.insert("updatedAt".into(), row["thread"]["updatedAt"].clone());
     let mut model = Model::default();
     model.connection = Connection::Connected;
@@ -148,13 +147,13 @@ fn explore(model: &mut Model, row: &Value) {
     model.changes.wide();
 }
 
-/// The recorded TypeScript-server sessions.
-const FIXTURES: [&str; 2] = ["ts-session1", "ts-session2-boot"];
+/// The recorded sessions.
+const FIXTURES: [&str; 1] = ["session1"];
 
 /// The subscription chunks of a recorded session, in the order they were
 /// sent: `(request tag, thread subscribed to, the chunk's values)`.
 fn recorded_chunks(name: &str) -> Vec<(String, String, Vec<Value>)> {
-    let path = format!("{}/../../fixtures/golden/{name}/wire.ndjson", env!("CARGO_MANIFEST_DIR"));
+    let path = format!("{}/../../fixtures/native/{name}/wire.ndjson", env!("CARGO_MANIFEST_DIR"));
     let text = std::fs::read_to_string(path).expect("the recorded session");
     let mut requests: BTreeMap<(i64, String), Value> = BTreeMap::new();
     let mut chunks = vec![];

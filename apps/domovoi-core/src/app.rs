@@ -303,6 +303,7 @@ pub enum Event {
     CancelSend { id: String },
     /// Shows a row's long output in full.
     ExpandItem { id: String },
+    LoadEarlier,
     /// Puts a message's text in the composer to change and send again.
     EditMessage { text: String },
     /// Adds `text` to the end of the draft (a quoted diff line), on its own paragraph.
@@ -427,7 +428,36 @@ pub enum Event {
     RevokeClient { session_id: String },
 
     // Pull requests and usage
+    ConnectIssueTracker { token: Option<String> },
+    BindProjectIssueTracker { project_id: String, scope: Option<String> },
+    LoadIssues { project_id: String },
+    SetIssueFilter { filter: String },
+    LoadMoreIssues,
+    SelectIssue { issue_id: String },
+    StartIssueThread { issue_id: String },
+    OpenIssuePicker { project_id: Option<String>, from_draft: bool },
+    SetIssuePickerQuery { query: String },
+    SearchIssuePicker,
+    LoadMoreIssuePicker,
+    SelectIssuePickerResult { issue_id: String },
+    ConfirmOutsideIssue,
+    CloseIssuePicker,
+    DetachIssue,
+    SetAssignIssueToMe { assign: bool },
+    PreparePullRequest,
+    GeneratePullRequestDraft,
+    SetPullRequestSheetField { field: String, value: String },
+    TogglePullRequestFile { path: String },
+    CreatePullRequest,
+    ClosePullRequestSheet,
+    HandReviewCommentsToAgent,
+    StopFollowingPullRequest,
     LoadPullRequests,
+    FilterPullRequests { project_id: String, state: String, query: String, involvement: String },
+    CheckProjectIntegration { project_id: String },
+    LoadPullRequestFiles { key: String },
+    SearchIssues { query: String },
+    LoadOlderIssueComments,
     /// `merge` (with `merge_method` `merge` | `squash` | `rebase`) | `close` |
     /// `reopen` | `ready` | `draft`.
     PullRequestAction { key: String, action: String, merge_method: String },
@@ -437,6 +467,15 @@ pub enum Event {
     /// Checks the pull request out in a worktree and starts a new thread there.
     StartPullRequestThread { key: String },
     SelectPullRequest { key: String },
+    /// Starts an evidence-checked AI code review on the pull request (`full: true` skips incremental reuse).
+    StartPrReview { key: String, full: bool },
+    CancelPrReview { run_id: String },
+    TogglePrFinding { run_id: String, finding_id: String, selected: bool },
+    PublishPrReview { key: String, run_id: String },
+    /// Rebuilds the local SQLite codebase index for a project.
+    ReindexProject { project_id: String },
+    /// Updates or creates a priority-ordered provider failover pool.
+    SaveFailoverPool { pool_id: String, name: String, instance_ids: Vec<String>, same_driver_first: bool, allow_cross_provider: bool },
     LoadUsage { days: u32 },
     /// Restricts the Usage page to one provider (`""` shows all).
     FilterUsageProvider { provider: String },
@@ -445,6 +484,10 @@ pub enum Event {
     /// The device's IANA time zone and current UTC offset in seconds, for
     /// local calendar boundaries on Usage.
     SetTimeZone { iana: String, utc_offset_secs: i32 },
+
+    /// A split-view selection. Let the transcript lay out before refreshing an open Artifacts pane.
+    SelectThreadForPresentation { thread_id: String },
+    ThreadTranscriptPresented { thread_id: String },
 
     #[serde(skip)]
     #[facet(skip)]

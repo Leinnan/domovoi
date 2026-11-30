@@ -90,13 +90,13 @@ fn sanitize(value: &Value, budget: &mut Budget, depth: u32) -> Option<Value> {
     }
 }
 
-/// A tool payload with its text bounded (t3code `sanitizeAntigravityToolPayload`).
+/// A tool payload with its text bounded.
 pub fn sanitize_payload(payload: &Value) -> Value {
     sanitize(payload, &mut Budget { nodes: 512, text: 64_000 }, 0).unwrap_or(Value::Null)
 }
 
-/// A `tool_call` or `tool_call_update` with every part bounded
-/// (t3code `normalizeAntigravitySessionUpdate`). Other updates are left as they are.
+/// A `tool_call` or `tool_call_update` with every part bounded.
+/// Other updates are left as they are.
 pub fn normalize_update(u: &mut Value) {
     if !matches!(u["sessionUpdate"].as_str(), Some("tool_call" | "tool_call_update")) {
         return;
@@ -370,7 +370,7 @@ pub fn read_pre_edit_file(path: &str) -> Option<String> {
     (meta.is_file() && meta.len() <= PRE_EDIT_FILE_LIMIT).then(|| std::fs::read_to_string(path).ok()).flatten()
 }
 
-/// An edit's patch (t3code `antigravityEditPatch`). `pre_edit` is the
+/// An edit's patch. `pre_edit` is the
 /// file's text while the edit is pending (it still holds the old text).
 /// `None` when the call is no edit the agent describes this way.
 pub fn edit_patch(path: &str, raw_input: &Value, locations: &Value, pre_edit: Option<&str>) -> Option<EditPatch> {
@@ -485,8 +485,7 @@ pub fn patch_for(call: &Value) -> Option<EditPatch> {
 
 /// Reads of the client's files the agent announces (`client_view_file`) and
 /// never completes: one Domovoi served is reported as done, and the
-/// unrelated error the agent later fails it with is dropped
-/// (t3code `makeAntigravityReadRepair`).
+/// unrelated error the agent later fails it with is dropped.
 #[derive(Default)]
 pub struct ReadRepair {
     /// Open reads by tool call: (path, served?).
@@ -546,7 +545,7 @@ impl ReadRepair {
 }
 
 /// Why a `/goal` message can't go to Antigravity: it takes `/goal` with an
-/// objective only (t3code `ensureGoalCommandSupported`); a bare `/goal`,
+/// objective only; a bare `/goal`,
 /// `edit`, `clear`, `pause` or `resume` would become an objective.
 pub fn goal_control(text: &str, attachments: bool) -> Option<&'static str> {
     let rest = text.trim().strip_prefix("/goal")?;
@@ -739,11 +738,10 @@ fn reset_at(text: &str, now_ms: i64) -> Option<String> {
     }
     let delay = regex::Regex::new(r"\b(?:quotaResetDelay|retryDelay):((?:\d+(?:\.\d+)?(?:ns|us|µs|μs|ms|h|m|s))+)(?:[\s\]]|$)").ok()?.captures(text).map(|c| c[1].to_owned())?;
     let ms = go_duration_ms(&delay)?;
-    Some(domovoi_contracts::time_fmt::iso_from_millis(now_ms + ms as i64))
+    Some(crate::time_fmt::iso_from_millis(now_ms + ms as i64))
 }
 
-/// The failure a turn's last step (and the answer's stop reason) shows
-/// (t3code `turnFailure`).
+/// The failure a turn's last step (and the answer's stop reason) shows.
 pub fn failure(stop_reason: Option<&str>, step: Option<(i64, &[u8])>, now_ms: i64) -> Option<Failure> {
     let error = step.filter(|(t, _)| *t == ERROR_STEP).map(|(_, p)| String::from_utf8_lossy(p).into_owned());
     let refusal = stop_reason == Some("refusal");
@@ -765,7 +763,7 @@ pub fn failure(stop_reason: Option<&str>, step: Option<(i64, &[u8])>, now_ms: i6
 /// The real outcome of a turn: what its last step after `mark` shows.
 pub fn outcome(profile_home: &Path, session_id: &str, mark: Option<i64>, stop_reason: Option<&str>) -> Option<Failure> {
     let step = mark.and_then(|m| last_step_after(profile_home, session_id, m));
-    failure(stop_reason, step.as_ref().map(|(t, p)| (*t, p.as_slice())), domovoi_contracts::time_fmt::now_millis())
+    failure(stop_reason, step.as_ref().map(|(t, p)| (*t, p.as_slice())), crate::time_fmt::now_millis())
 }
 
 #[cfg(test)]
@@ -912,7 +910,7 @@ mod tests {
         let quota = b"Error 429, Message: Quota exceeded, Status: RESOURCE_EXHAUSTED [reason:QUOTA_EXHAUSTED quotaResetDelay:1h30m0s]";
         let f = failure(Some("end_turn"), Some((17, quota)), now).unwrap();
         assert!(f.usage_limit && f.message.contains("quota"));
-        assert_eq!(f.reset_at.as_deref(), Some(domovoi_contracts::time_fmt::iso_from_millis(now + 90 * 60_000).as_str()));
+        assert_eq!(f.reset_at.as_deref(), Some(crate::time_fmt::iso_from_millis(now + 90 * 60_000).as_str()));
         let rate = b"Error 429, Message: Too many requests, Status: RESOURCE_EXHAUSTED [retryDelay:30s]";
         assert!(failure(Some("end_turn"), Some((17, rate)), now).unwrap().usage_limit);
         let server = b"Error 503, Message: The model is overloaded, Status: UNAVAILABLE";

@@ -1,0 +1,54 @@
+---
+import BaseLayout from '../layouts/BaseLayout.astro';
+import HearthAtmosphere from '../components/landing/HearthAtmosphere.astro';
+import Hero from '../components/landing/Hero.astro';
+import ZeroDataSection from '../components/landing/ZeroDataSection.astro';
+import IrohSecuritySection from '../components/landing/IrohSecuritySection.astro';
+import NativeClientsSection from '../components/landing/NativeClientsSection.astro';
+import ControlPlaneSection from '../components/landing/ControlPlaneSection.astro';
+import FeatureShowcase from '../components/landing/FeatureShowcase.astro';
+import DownloadQuickstart from '../components/landing/DownloadQuickstart.astro';
+---
+
+<BaseLayout
+  title="Domovoi — Local-First Control Plane & Native Apps for Coding Agents"
+  description="Run Claude Code, Codex, OpenCode, pi, Google Antigravity, and any ACP agent on your own hardware and drive them from true native apps (SwiftUI, WinUI 3, Jetpack Compose, Rust Iced). End-to-end encrypted over iroh with zero data collection."
+>
+  <HearthAtmosphere />
+  <div class="landing-content">
+    <Hero />
+    <div class="privacy-story">
+      <ZeroDataSection />
+      <div class="hearth-divider" aria-hidden="true"></div>
+      <IrohSecuritySection />
+    </div>
+    <div class="hearth-divider" aria-hidden="true"></div>
+    <NativeClientsSection />
+    <div class="hearth-divider" aria-hidden="true"></div>
+    <ControlPlaneSection />
+    <div class="hearth-divider" aria-hidden="true"></div>
+    <FeatureShowcase />
+    <div class="hearth-divider" aria-hidden="true"></div>
+    <DownloadQuickstart />
+  </div>
+</BaseLayout>
+
+<script>
+  import '../scripts/landing-motion';
+</script>
+
+<style>
+  .landing-content {
+    position: relative;
+    z-index: 1;
+  }
+
+  .privacy-story {
+    background: linear-gradient(
+      to bottom,
+      transparent 0%,
+      color-mix(in srgb, var(--bg-sunken) 62%, transparent) 42%,
+      transparent 100%
+    );
+  }
+</style>

@@ -23,7 +23,7 @@ impl Drop for Guard {
 /// above of Domovoi's own crates, whatever `RUST_LOG` says (t3code's
 /// `T3CODE_TRACE_MIN_LEVEL` defaults to `Info`).
 fn trace_filter() -> tracing_subscriber::filter::Targets {
-    tracing_subscriber::filter::Targets::new().with_target("domovoi_server", tracing::Level::INFO).with_target("effect_rpc", tracing::Level::INFO)
+    tracing_subscriber::filter::Targets::new().with_target("domovoi_server", tracing::Level::INFO).with_target("domovoi_rpc", tracing::Level::INFO)
 }
 
 fn filter() -> EnvFilter {
@@ -91,7 +91,7 @@ pub fn protocol_log(path: std::path::PathBuf) -> impl Fn(&str, &serde_json::Valu
     std::thread::spawn(move || write_protocol_log(&path, &queued, PROTOCOL_LOG_MAX_BYTES));
     let lines = std::sync::Mutex::new(lines);
     move |direction: &str, msg: &serde_json::Value| {
-        let line = serde_json::json!({ "t": domovoi_contracts::iso_now(), "direction": direction, "payload": msg }).to_string();
+        let line = serde_json::json!({ "t": crate::time_fmt::iso_now(), "direction": direction, "payload": msg }).to_string();
         let _ = crate::util::locked(&lines).send(line);
     }
 }

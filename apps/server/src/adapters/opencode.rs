@@ -3,7 +3,7 @@
 //! generated password, serves every thread; its `/api/event` stream is
 //! routed by session (a session's child sessions go to its turn too). A
 //! thread is an OpenCode session in the thread's folder; a turn is a prompt
-//! (whose message id Domovoi picks, `msg_t3_turn_…`, so it marks where a fork
+//! (whose message id Domovoi picks, `msg_domovoi_turn_…`, so it marks where a fork
 //! or rollback cuts), ended by `session.execution.*`.
 //!
 //! Permissions follow the runtime mode as t3code sets them (full access
@@ -60,7 +60,10 @@ const DECLINED: &str = "The user declined this request.";
 /// step, and a background subagent never reports.
 const DISMISSED: &str = "The user dismissed this question. Continue without an answer.";
 /// The session's instruction entry Domovoi writes.
-const INSTRUCTIONS_KEY: &str = "t3-code";
+const INSTRUCTIONS_KEY: &str = "domovoi";
+/// The key the entry had while the tools were a server `t3`'s: a session
+/// from then still holds it, with the tools' old names.
+const OLD_INSTRUCTIONS_KEY: &str = "t3-code";
 /// OpenCode before 2.2.6 loads a new MCP server's tools 100 ms after it
 /// connects: a prompt sent sooner lacks them.
 const MCP_TOOL_SETTLE: Duration = Duration::from_millis(250);
@@ -103,26 +106,28 @@ pub fn rules(runtime_mode: &str, mcp: Option<&str>) -> Value {
         ]
     };
     if let Some(name) = mcp {
+        // Every thread's MCP server but this one's, under the name it has now and the one it had.
+        rules.push(json!({ "action": "domovoi-*", "resource": "*", "effect": "deny" }));
         rules.push(json!({ "action": "t3-code-*", "resource": "*", "effect": "deny" }));
         rules.push(json!({ "action": format!("{name}_*"), "resource": "*", "effect": "allow" }));
     }
     Value::Array(rules)
 }
 
-/// The thread's MCP server name (t3code `t3McpServerName`). OpenCode hides
+/// The thread's MCP server name. OpenCode hides
 /// tools whose names pass 64 characters, so long thread ids are hashed.
 pub fn mcp_server_name(thread_id: &str) -> String {
     let safe: String = thread_id.encode_utf16().map(|unit| match char::from_u32(u32::from(unit)) {
         Some(c) if c.is_ascii_alphanumeric() || c == '_' || c == '-' => c,
         _ => '_',
     }).collect();
-    let name = format!("t3-code-{safe}");
+    let name = format!("domovoi-{safe}");
     if name.len() <= 64 {
         return name;
     }
     use sha2::Digest as _;
     let digest = hex::encode(sha2::Sha256::digest(thread_id.as_bytes()));
-    format!("t3-code-{}", &digest[..16])
+    format!("domovoi-{}", &digest[..16])
 }
 
 /// `providerID/modelID` as OpenCode's model ref.
@@ -248,7 +253,7 @@ impl Form {
         Some(Self { id: id.into(), session: session.into(), questions })
     }
 
-    /// The answer as OpenCode takes it (t3code `formAnswer`): a multiselect's
+    /// The answer as OpenCode takes it: a multiselect's
     /// values, any other field's joined; blank values and fields left out.
     fn reply(&self, answers: &super::Answers) -> Value {
         let answer = self.questions.iter().filter_map(|question| {
@@ -276,11 +281,11 @@ fn session_of_event(event: &Value) -> Option<&str> {
 }
 
 /// The prompt message id of a turn: OpenCode takes it as given, so it is
-/// known before the prompt is (t3code `turnPromptId`). Kept to characters a
+/// known before the prompt is. Kept to characters a
 /// URL path takes as they are.
 fn prompt_id(session: &str, attempt: &str) -> String {
     let attempt: String = attempt.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':' | '.') { c } else { '_' }).collect();
-    format!("msg_t3_turn_{session}:{attempt}")
+    format!("msg_domovoi_turn_{session}:{attempt}")
 }
 
 /// Whether a recorded native turn is a prompt's message id, which a fork
@@ -304,7 +309,7 @@ fn percent(value: f64) -> serde_json::Number {
 
 fn reset_time(ms: &Value) -> Option<Timestamp> {
     let ms = ms.as_f64().filter(|ms| ms.is_finite())?;
-    Some(Timestamp::from(domovoi_contracts::time_fmt::iso_from_millis(ms as i64)))
+    Some(Timestamp::from(crate::time_fmt::iso_from_millis(ms as i64)))
 }
 
 fn unavailable(checked_at: &Timestamp, reason: ServerProviderUsageUnavailableReason, message: Option<&str>) -> ServerProviderUsageLimits {
@@ -324,8 +329,8 @@ fn needs_console_providers(body: &Value) -> bool {
     body["data"]["budgets"].as_array().into_iter().flatten().any(|budget| budget["coverage"] == "all" && budget["per"] == "set")
 }
 
-/// A workspace's usage limits as `/api/experimental/usage/limits` answers
-/// (t3code `readServerUsageLimits`): Go's rolling, weekly and monthly meters
+/// A workspace's usage limits as `/api/experimental/usage/limits` answers:
+/// Go's rolling, weekly and monthly meters
 /// and each spend limit. `console_providers`: the providers an all-spend
 /// limit covers. `None` for an answer of another shape.
 pub fn usage_limits_from(body: &Value, console_providers: &[String], checked_at: Timestamp) -> Option<ServerProviderUsageLimits> {
@@ -558,7 +563,7 @@ impl OpenCodeServer {
     /// Reads the workspace's usage limits for `instance` (in the location of
     /// `directory`). An OpenCode without the endpoint leaves them as they were.
     pub async fn read_usage_limits(&self, instance: &str, directory: &str) {
-        let checked_at = Timestamp::from(domovoi_contracts::iso_now());
+        let checked_at = Timestamp::from(crate::time_fmt::iso_now());
         let read = async {
             let mut url = reqwest::Url::parse(&format!("{}/api/experimental/usage/limits", self.base)).map_err(|e| e.to_string())?;
             url.query_pairs_mut().extend_pairs(located(directory));
@@ -655,6 +660,11 @@ impl OpenCodeServer {
         let held = self.instructed.lock().await.get(session).cloned();
         if held == text {
             return;
+        }
+        if held.is_none() {
+            // The first word to this session: an entry under the old key goes.
+            let old = format!("/api/experimental/session/{session}/instructions/entries/{OLD_INSTRUCTIONS_KEY}");
+            let _ = self.call(reqwest::Method::DELETE, &old, None).await;
         }
         let path = format!("/api/experimental/session/{session}/instructions/entries/{INSTRUCTIONS_KEY}");
         let sent = match &text {
@@ -917,7 +927,7 @@ impl<'a> Live<'a> {
                     return Some((TurnEnd::Interrupted, None));
                 }
                 let _ = self.post(&format!("/api/session/{}/interrupt", self.session), None).await;
-                // Its subagents' sessions stop with it (t3code `stopStrays`).
+                // Its subagents' sessions stop with it.
                 for session in self.sessions_of(|_| true) {
                     let _ = self.post(&format!("/api/session/{session}/interrupt"), None).await;
                 }
@@ -1306,13 +1316,14 @@ mod tests {
 
     #[test]
     fn each_thread_allows_only_its_own_mcp_server() {
-        assert_eq!(mcp_server_name("thread:1/é"), "t3-code-thread_1__");
+        assert_eq!(mcp_server_name("thread:1/é"), "domovoi-thread_1__");
         let long = mcp_server_name(&"x".repeat(80));
-        assert_eq!(long.len(), "t3-code-".len() + 16);
-        assert!(long.starts_with("t3-code-") && long[8..].chars().all(|c| c.is_ascii_hexdigit()));
-        let r = rules("full-access", Some("t3-code-t1"));
-        assert_eq!(r[1], json!({ "action": "t3-code-*", "resource": "*", "effect": "deny" }));
-        assert_eq!(r[2], json!({ "action": "t3-code-t1_*", "resource": "*", "effect": "allow" }));
+        assert_eq!(long.len(), "domovoi-".len() + 16);
+        assert!(long.starts_with("domovoi-") && long[8..].chars().all(|c| c.is_ascii_hexdigit()));
+        let r = rules("full-access", Some("domovoi-t1"));
+        assert_eq!(r[1], json!({ "action": "domovoi-*", "resource": "*", "effect": "deny" }));
+        assert_eq!(r[2], json!({ "action": "t3-code-*", "resource": "*", "effect": "deny" }));
+        assert_eq!(r[3], json!({ "action": "domovoi-t1_*", "resource": "*", "effect": "allow" }));
     }
 
     #[test]

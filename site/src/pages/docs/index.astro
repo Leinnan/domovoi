@@ -1,0 +1,152 @@
+---
+import BaseLayout from '../../layouts/BaseLayout.astro';
+import { CONTRIBUTOR_DOCS, DOC_SECTIONS, USER_DOCS } from '../../docs.manifest';
+import { GITHUB_BLOB_BASE, withBase } from '../../lib/url';
+---
+
+<BaseLayout
+  title="Documentation — Domovoi"
+  description="User documentation for Domovoi: getting started, zero-telemetry security & iroh protocol, native apps on every OS, remote access, and upgrading."
+>
+  <section class="docs-hub">
+    <div class="container">
+      <div class="section-header">
+        <h1 class="section-title docs-hub-title">Domovoi Documentation</h1>
+        <p class="section-lead">
+          Everything you need to install Domovoi Server, connect native clients over iroh, harden
+          remote access, and run coding agents on your own hardware.
+        </p>
+      </div>
+
+      {DOC_SECTIONS.map((section) => (
+        <div class="hub-group">
+          <h2 class="hub-heading">{section}</h2>
+          <div class="hub-grid">
+            {USER_DOCS.filter((d) => d.section === section).map((doc) => (
+              <a href={withBase(`/docs/${doc.slug}/`)} class="bento-card hub-card">
+                <div class="hub-card-top">
+                  <h3 class="panel-title">{doc.title}</h3>
+                  <span class="hub-arrow" aria-hidden="true">›</span>
+                </div>
+                <p>{doc.description}</p>
+                <span class="mono-tag">docs/{doc.sourceFile}</span>
+              </a>
+            ))}
+          </div>
+        </div>
+      ))}
+
+      <div class="hub-group">
+        <h2 class="hub-heading">Contributors & Engineering (GitHub)</h2>
+        <div class="hub-grid">
+          {CONTRIBUTOR_DOCS.map((doc) => (
+            <a
+              href={`${GITHUB_BLOB_BASE}/docs/${doc.sourceFile}`}
+              class="bento-card hub-card"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              <div class="hub-card-top">
+                <h3 class="panel-title">{doc.title}</h3>
+                <span class="hub-arrow" aria-hidden="true">↗</span>
+              </div>
+              <p>{doc.description}</p>
+              <span class="mono-tag">GitHub · docs/{doc.sourceFile}</span>
+            </a>
+          ))}
+        </div>
+      </div>
+    </div>
+  </section>
+</BaseLayout>
+
+<style>
+  .docs-hub {
+    padding-block: var(--space-16) var(--space-24);
+  }
+
+  .docs-hub-title {
+    font-size: var(--text-h1);
+  }
+
+  .hub-group {
+    margin-bottom: var(--space-12);
+  }
+
+  .hub-group:last-child {
+    margin-bottom: 0;
+  }
+
+  .hub-heading {
+    margin: 0 0 var(--space-4);
+    font-family: var(--font-display);
+    font-size: var(--text-h2);
+    font-weight: 500;
+    line-height: var(--lh-heading);
+    letter-spacing: var(--ls-display);
+  }
+
+  .hub-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--space-6);
+  }
+
+  .hub-card {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-3);
+    text-decoration: none;
+    transition:
+      border-color var(--dur-fast) var(--ease-apple),
+      background-color var(--dur-fast) var(--ease-apple),
+      transform var(--dur-fast) var(--ease-apple);
+  }
+
+  .hub-card:hover {
+    border-color: var(--brass-border);
+    background: var(--bg-raised);
+    transform: translateY(-2px);
+  }
+
+  .hub-card-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-3);
+  }
+
+  .hub-card h3 {
+    margin: 0;
+    color: var(--text);
+  }
+
+  .hub-arrow {
+    color: var(--accent);
+    font-size: var(--text-h3);
+    line-height: 1;
+    transition: transform var(--dur-fast) var(--ease-apple);
+  }
+
+  .hub-card:hover .hub-arrow {
+    transform: translateX(2px);
+  }
+
+  .hub-card p {
+    margin: 0;
+    font-size: var(--text-body);
+    color: var(--text-muted);
+    line-height: var(--lh-body);
+    flex: 1;
+  }
+
+  .hub-card .mono-tag {
+    align-self: flex-start;
+  }
+
+  @media (max-width: 860px) {
+    .hub-grid {
+      grid-template-columns: 1fr;
+    }
+  }
+</style>

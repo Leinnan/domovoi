@@ -25,8 +25,8 @@ use super::record::{Put, Record, RecordRef, Records, StoredRecord};
 use super::run::{ExecutionNode, Run, RunAttempt, Subagent};
 use super::stream::{ThreadProjection, ThreadSnapshot};
 use super::thread::AppThread;
-use super::turn_item::{ItemVisibility, TurnItem};
-use rustc_hash::FxHashSet;
+use super::common::Timestamp;
+use super::turn_item::{Appended, TurnItem};
 
 /// A thread: its own record and every record that belongs to it, each at its
 /// latest version.
@@ -121,16 +121,9 @@ impl Thread {
         Self { snapshot_sequence: snapshot.snapshot_sequence, ..Self::from_projection(snapshot.projection) }
     }
 
-    /// The thread a projection describes. Turn items the projection left to
-    /// its visible rows (`turnItemsOmitLocalVisible`) are restored from them.
+    /// The thread a projection describes.
     pub fn from_projection(projection: ThreadProjection) -> Self {
-        let mut turn_items = projection.turn_items;
-        let mut held: FxHashSet<TurnItemId> = turn_items.iter().map(|item| item.id().clone()).collect();
-        for visible in projection.visible_turn_items {
-            if visible.visibility == ItemVisibility::Local && held.insert(visible.item.id().clone()) {
-                turn_items.push(visible.item);
-            }
-        }
+        let turn_items = projection.turn_items;
         Self {
             record: projection.thread,
             runs: Records::from_shared(projection.runs),
@@ -173,7 +166,6 @@ impl Thread {
             checkpoints: Vec::new(),
             context_handoffs: Vec::new(),
             context_transfers: Vec::new(),
-            visible_turn_items: Vec::new(),
         };
         for record in records {
             match record {
@@ -256,6 +248,24 @@ impl Thread {
         applied
     }
 
+    /// Adds `text` to the growing text of the turn item `item`, which must be
+    /// `at` bytes long ([`ThreadStreamItem::Append`]), and says what changed:
+    /// the item with more text, nothing (the thread already held the text),
+    /// or `None` when the thread does not hold what the text follows. Then
+    /// something was missed, and the thread is to be read again.
+    pub fn append(&mut self, item: &TurnItemId, at: u64, text: &str, updated_at: &Timestamp) -> Option<Applied> {
+        let mut appended = None;
+        let known = self.turn_items.change(item, |held| appended = Some(held.append(usize::try_from(at).unwrap_or(usize::MAX), text, updated_at)));
+        match (known, appended) {
+            (true, Some(Appended::Added)) => {
+                self.record.updated_at = updated_at.clone();
+                Some(Applied::Replaced { record: RecordRef::TurnItem(item.clone()), order_changed: false, only_text_grew: true })
+            }
+            (true, Some(Appended::AlreadyThere)) => Some(Applied::Nothing),
+            _ => None,
+        }
+    }
+
     /// Replaces the thread's link to the same pull request as `link` (same
     /// host, repository and number, as written) with `link`.
     fn replace_pull_request_link(&mut self, link: PullRequestLink) -> Applied {
@@ -266,6 +276,28 @@ impl Thread {
                 Applied::Thread
             }
             None => Applied::Nothing,
+        }
+    }
+
+    /// Hydrates a command's preview if it still represents the same revision.
+    pub fn hydrate_item(&mut self, item: TurnItem) {
+        if let Some(TurnItem::CommandExecution(held)) = self.turn_items.get(item.id())
+            && held.output_omitted == Some(true)
+            && &held.updated_at == item.updated_at()
+        {
+            self.turn_items.put(item);
+        }
+    }
+
+    /// Fills gaps in a paged transcript. A live record already held is authoritative.
+    pub fn extend_history(&mut self, page: super::ThreadHistory) {
+        let mut items = self.turn_items.as_slice().to_vec();
+        items.extend(page.items.into_iter().filter(|item| !self.turn_items.contains(item.id())));
+        self.turn_items = Records::from_shared(items);
+        if !page.subagents.is_empty() {
+            let mut subagents = self.subagents.as_slice().to_vec();
+            subagents.extend(page.subagents.into_iter().filter(|agent| !self.subagents.contains(&agent.id)));
+            self.subagents = Records::from_shared(subagents);
         }
     }
 
@@ -288,7 +320,6 @@ impl Thread {
             checkpoints: self.checkpoints.as_slice().to_vec(),
             context_handoffs: self.context_handoffs.as_slice().to_vec(),
             context_transfers: self.context_transfers.as_slice().to_vec(),
-            visible_turn_items: self.visible_turn_items(),
             updated_at: self.record.updated_at.clone(),
         }
     }

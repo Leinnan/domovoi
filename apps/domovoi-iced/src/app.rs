@@ -72,18 +72,45 @@ pub enum ComposerPopover {
 pub enum SettingsSection {
     #[default]
     Appearance,
+    Servers,
     General,
     Providers,
-    Keybindings,
-    Scheduled,
-    Archived,
     Projects,
-    Maintenance,
+    Integrations,
+    Scheduled,
+    Keybindings,
     Access,
+    Archived,
+    Maintenance,
     Companion,
 }
 
 impl SettingsSection {
+    pub fn is_server_scoped(self) -> bool {
+        !matches!(self, SettingsSection::Appearance | SettingsSection::Servers)
+    }
+
+    pub fn requires_connection(self) -> bool {
+        self.is_server_scoped() && self != SettingsSection::Companion
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            SettingsSection::Appearance => "Appearance",
+            SettingsSection::Servers => "Servers",
+            SettingsSection::General => "General",
+            SettingsSection::Providers => "Providers",
+            SettingsSection::Projects => "Projects",
+            SettingsSection::Integrations => "Integrations",
+            SettingsSection::Scheduled => "Scheduled Tasks",
+            SettingsSection::Keybindings => "Keybindings",
+            SettingsSection::Access => "Access & Remote",
+            SettingsSection::Archived => "Archived Threads",
+            SettingsSection::Maintenance => "Maintenance",
+            SettingsSection::Companion => "Companion",
+        }
+    }
+
     pub fn core_name(self) -> Option<&'static str> {
         match self {
             SettingsSection::General => Some("general"),
@@ -94,7 +121,7 @@ impl SettingsSection {
             SettingsSection::Projects => Some("projects"),
             SettingsSection::Maintenance => Some("storage"),
             SettingsSection::Access => Some("access"),
-            SettingsSection::Appearance | SettingsSection::Companion => None,
+            SettingsSection::Appearance | SettingsSection::Servers | SettingsSection::Companion | SettingsSection::Integrations => None,
         }
     }
 }
@@ -103,6 +130,7 @@ impl SettingsSection {
 pub enum Overlay {
     Settings(SettingsSection),
     ServerMenu,
+    SidebarAddMenu,
     ThreadMenu(String),
     ProjectMenu(String),
     RenameThread { thread_id: String, value: String },
@@ -112,6 +140,7 @@ pub enum Overlay {
     ConfirmRemoveProject { project_id: String, title: String },
     ConfirmForgetServer { env_id: String, label: String },
     ConfirmFullAccess,
+    ConfirmPullRequest { key: String, action: String, method: String, title: String, message: String },
     SnoozeThread { thread_id: String, title: String },
     NewProject { name: String, path: String },
     FolderBrowser,
@@ -224,6 +253,8 @@ impl TerminalSplitGrid {
 pub struct App {
     pub host: Option<HostHandle>,
     pub vm: ViewModel,
+    pub issue_picker_query: String,
+    pub pr_body: iced::widget::text_editor::Content,
     pub images: HashMap<String, image::Handle>,
     /// Image URLs whose fetch failed: shown with Retry, not asked for again by themselves.
     pub failed_images: HashSet<String>,
@@ -294,11 +325,17 @@ pub struct App {
     pub artifact_quick_edit: String,
 
     // Pull Requests local state
-    pub pr_review: PrReviewDraft,
+    pub pr_review_drafts: std::collections::HashMap<String, PrReviewDraft>,
+    pub pr_sending: Option<(String, bool)>,
+    pub pr_search: String,
+    pub issue_search: String,
+    pub work_show_detail: bool,
+    pub pr_section: String,
+    pub pr_expanded_file: Option<String>,
 
     // Settings local state
     pub provider_redirect_inputs: HashMap<String, String>,
-    pub companion_server_id: Option<String>,
+    pub settings_server_picker_open: bool,
     pub pairing_qr: Option<(String, iced::widget::qr_code::Data)>,
     pub setting_text_drafts: HashMap<String, String>,
 
@@ -311,6 +348,9 @@ pub struct App {
 pub enum Message {
     Host(HostMsg),
     Core(Box<Event>),
+    IssuePickerQuery(String),
+    SubmitIssueSearch,
+    EditPullRequestBody(iced::widget::text_editor::Action),
     // System & window
     SystemTheme(iced::theme::Mode),
     Tick,
@@ -437,13 +477,22 @@ pub enum Message {
     PrReviewBodyChanged(String),
     PrCommentChanged(String),
     PrMergeMethodChanged(String),
+    WorkShowList,
+    OpenRelatedPullRequest(String),
+    PullRequestSection(String),
+    TogglePullRequestDiff(String),
+    PullRequestSearch(String),
+    IssueBrowserSearch(String),
     SubmitPrReview(String),
     SubmitPrComment(String),
     // Settings & Companion
     OpenSettings(SettingsSection),
+    ToggleSettingsServerPicker,
+    SelectSettingsServer(String),
+    ConfigureServer(String),
     ProviderRedirectChanged { instance_id: String, url: String },
+    ConnectLinear,
     SettingTextChanged { key: String, value: String },
-    CompanionServerSelected(String),
     CompanionLookChanged { env_id: String, look: CompanionLook },
     PokeCompanion,
     ClearCompanionPoke,
@@ -477,6 +526,8 @@ impl App {
         let app = Self {
             host: None,
             vm: ViewModel::default(),
+            issue_picker_query: String::new(),
+            pr_body: iced::widget::text_editor::Content::new(),
             images: HashMap::new(),
             failed_images: HashSet::new(),
             requested_thumbnails: HashSet::new(),
@@ -526,9 +577,15 @@ impl App {
             file_edit: None,
             file_editor: text_editor::Content::new(),
             artifact_quick_edit: String::new(),
-            pr_review: PrReviewDraft { verdict: "comment".into(), merge_method: "squash".into(), ..Default::default() },
+            pr_review_drafts: Default::default(),
+            pr_sending: None,
+            pr_search: String::new(),
+            issue_search: String::new(),
+            work_show_detail: false,
+            pr_section: "overview".into(),
+            pr_expanded_file: None,
             provider_redirect_inputs: HashMap::new(),
-            companion_server_id: None,
+            settings_server_picker_open: false,
             pairing_qr: None,
             setting_text_drafts: HashMap::new(),
             overlay: None,
@@ -576,6 +633,17 @@ impl App {
         }
     }
 
+    fn load_settings_section(&self, section: SettingsSection) {
+        if let Some(name) = section.core_name() {
+            self.send_core(Event::LoadSettings { section: name.into() });
+            if section == SettingsSection::Access {
+                self.send_core(Event::LoadRemoteAccess);
+            } else if section == SettingsSection::Maintenance {
+                self.send_core(Event::LoadSettings { section: "diagnostics".into() });
+            }
+        }
+    }
+
     pub fn subscription(&self) -> Subscription<Message> {
         let mut subs = vec![
             host::subscription().map(Message::Host),
@@ -614,11 +682,34 @@ impl App {
         }
     }
 
+    fn current_pr_draft(&mut self) -> Option<&mut PrReviewDraft> {
+        let key = self.vm.pull_requests.selected.as_ref()?.key.clone();
+        Some(self.pr_review_drafts.entry(key).or_default())
+    }
+
     pub fn update(&mut self, msg: Message) -> Task<Message> {
         match msg {
             Message::Host(host_msg) => return self.handle_host(host_msg),
             Message::Core(ev) => {
+                if matches!(*ev, Event::OpenIssuePicker { .. }) {
+                    self.overlay = None;
+                }
+                if matches!(*ev, Event::SelectIssue { .. } | Event::SelectPullRequest { .. }) {
+                    self.work_show_detail = true;
+                }
                 self.send_core(*ev);
+            }
+            Message::IssuePickerQuery(query) => self.issue_picker_query = query,
+            Message::SubmitIssueSearch => {
+                self.send_core(Event::SetIssuePickerQuery { query: self.issue_picker_query.clone() });
+                self.send_core(Event::SearchIssuePicker);
+            }
+            Message::EditPullRequestBody(action) => {
+                let edit = action.is_edit();
+                self.pr_body.perform(action);
+                if edit {
+                    self.send_core(Event::SetPullRequestSheetField { field: "body".into(), value: self.pr_body.text() });
+                }
             }
             Message::SystemTheme(mode) => {
                 self.system_dark = mode != iced::theme::Mode::Light;
@@ -731,6 +822,8 @@ impl App {
                     } else {
                         self.send_core(Event::ClosePalette);
                     }
+                } else if self.vm.composer.issue_picker.is_some() {
+                    self.send_core(Event::CloseIssuePicker);
                 } else if self.overlay.is_some() {
                     self.overlay = None;
                 } else if self.composer_popover.is_some() {
@@ -1130,41 +1223,91 @@ impl App {
                     }
             }
             // Pull requests
-            Message::PrReviewVerdictChanged(v) => self.pr_review.verdict = v,
-            Message::PrReviewBodyChanged(b) => self.pr_review.body = b,
-            Message::PrCommentChanged(c) => self.pr_review.comment = c,
-            Message::PrMergeMethodChanged(m) => self.pr_review.merge_method = m,
+            Message::OpenRelatedPullRequest(key) => {
+                self.work_show_detail = true;
+                self.send_core(Event::ShowRoute { route: "pull-requests".into() });
+                self.send_core(Event::SelectPullRequest { key });
+            }
+            Message::WorkShowList => self.work_show_detail = false,
+            Message::TogglePullRequestDiff(path) => {
+                self.pr_expanded_file = (self.pr_expanded_file.as_ref() != Some(&path)).then_some(path);
+            }
+            Message::PullRequestSection(section) => {
+                if section == "files" && let Some(pr) = self.vm.pull_requests.selected.as_ref().filter(|pr| !pr.files_loaded && !pr.files_loading) {
+                    self.send_core(Event::LoadPullRequestFiles { key: pr.key.clone() });
+                }
+                self.pr_section = section;
+            }
+            Message::PullRequestSearch(query) => self.pr_search = query,
+            Message::IssueBrowserSearch(query) => self.issue_search = query,
+            Message::PrReviewVerdictChanged(value) => {
+                if let Some(draft) = self.current_pr_draft() { draft.verdict = value; }
+            }
+            Message::PrReviewBodyChanged(value) => {
+                if let Some(draft) = self.current_pr_draft() { draft.body = value; }
+            }
+            Message::PrCommentChanged(value) => {
+                if let Some(draft) = self.current_pr_draft() { draft.comment = value; }
+            }
+            Message::PrMergeMethodChanged(value) => {
+                if let Some(draft) = self.current_pr_draft() { draft.merge_method = value; }
+            }
             Message::SubmitPrReview(key) => {
-                let verdict = if self.pr_review.verdict.is_empty() { "comment".into() } else { self.pr_review.verdict.clone() };
-                let body = std::mem::take(&mut self.pr_review.body);
-                self.send_core(Event::ReviewPullRequest { key, verdict, body });
+                if !self.vm.pull_requests.busy && let Some(pr) = self.vm.pull_requests.selected.as_ref().filter(|pr| pr.key == key) {
+                    let draft = self.pr_review_drafts.entry(key.clone()).or_default();
+                    let verdict = pr.review_verdicts.iter().find(|verdict| **verdict == draft.verdict).or_else(|| pr.review_verdicts.first()).cloned();
+                    if let Some(verdict) = verdict.filter(|verdict| verdict == "approve" || !draft.body.trim().is_empty()) {
+                        let body = draft.body.clone();
+                        self.pr_sending = Some((key.clone(), false));
+                        self.send_core(Event::ReviewPullRequest { key, verdict, body });
+                    }
+                }
             }
             Message::SubmitPrComment(key) => {
-                let body = std::mem::take(&mut self.pr_review.comment);
-                if !body.trim().is_empty() {
+                if !self.vm.pull_requests.busy && let Some(draft) = self.pr_review_drafts.get(&key).filter(|draft| !draft.comment.trim().is_empty()) {
+                    let body = draft.comment.clone();
+                    self.pr_sending = Some((key.clone(), true));
                     self.send_core(Event::CommentOnPullRequest { key, body });
                 }
             }
             // Settings & Companion
             Message::OpenSettings(section) => {
-                if let Some(name) = section.core_name() {
-                    self.send_core(Event::LoadSettings { section: name.into() });
-                    if section == SettingsSection::Access {
-                        self.send_core(Event::LoadRemoteAccess);
-                    } else if section == SettingsSection::Maintenance {
-                        self.send_core(Event::LoadSettings { section: "diagnostics".into() });
-                    }
+                self.settings_server_picker_open = false;
+                if matches!(self.vm.connection.state.as_str(), "connected" | "reconnecting") {
+                    self.load_settings_section(section);
                 }
                 self.overlay = Some(Overlay::Settings(section));
+            }
+            Message::ToggleSettingsServerPicker => {
+                self.settings_server_picker_open = !self.settings_server_picker_open;
+            }
+            Message::SelectSettingsServer(id) => {
+                self.settings_server_picker_open = false;
+                if self.vm.connection.active_environment_id != id {
+                    self.setting_text_drafts.clear();
+                    self.send_core(Event::SelectEnvironment { id });
+                }
+            }
+            Message::ConfigureServer(id) => {
+                self.settings_server_picker_open = false;
+                if self.vm.connection.active_environment_id != id {
+                    self.setting_text_drafts.clear();
+                    self.send_core(Event::SelectEnvironment { id });
+                } else if matches!(self.vm.connection.state.as_str(), "connected" | "reconnecting") {
+                    self.load_settings_section(SettingsSection::General);
+                }
+                self.overlay = Some(Overlay::Settings(SettingsSection::General));
             }
             Message::ProviderRedirectChanged { instance_id, url } => {
                 self.provider_redirect_inputs.insert(instance_id, url);
             }
+            Message::ConnectLinear => {
+                if let Some(token) = self.setting_text_drafts.remove("linear-api-key") {
+                    self.send_core(Event::ConnectIssueTracker { token: Some(token) });
+                }
+            }
             Message::SettingTextChanged { key, value } => {
                 self.setting_text_drafts.insert(key, value);
-            }
-            Message::CompanionServerSelected(id) => {
-                self.companion_server_id = Some(id);
             }
             Message::CompanionLookChanged { env_id, look } => {
                 self.send_core(Event::SetCompanion { id: env_id, look });
@@ -1219,6 +1362,9 @@ impl App {
                         }
                         Overlay::ConfirmForgetServer { env_id, .. } => {
                             self.send_core(Event::ForgetEnvironment { id: env_id });
+                        }
+                        Overlay::ConfirmPullRequest { key, action, method, .. } => {
+                            self.send_core(Event::PullRequestAction { key, action, merge_method: method });
                         }
                         Overlay::ConfirmFullAccess => {
                             self.send_core(Event::SetRuntimeMode { mode: "full-access".into() });
@@ -1387,7 +1533,39 @@ impl App {
             }
             HostMsg::Delta(delta) => {
                 let prev_state = self.vm.connection.state.clone();
+                let prev_env = self.vm.connection.active_environment_id.clone();
+                let old_body = self.vm.thread.as_ref().and_then(|t| t.pull_request_sheet.as_ref()).map(|s| s.pr_sheet_body.clone());
+                let was_picking_issue = self.vm.composer.issue_picker.is_some();
+                let old_query = self.vm.issues.issue_query.clone();
+                let old_pr_query = self.vm.pull_requests.query.clone();
+                let old_pr_key = self.vm.pull_requests.selected.as_ref().map(|pr| pr.key.clone());
                 delta.apply(&mut self.vm);
+                if old_query != self.vm.issues.issue_query { self.issue_search.clone_from(&self.vm.issues.issue_query); }
+                if old_pr_query != self.vm.pull_requests.query { self.pr_search.clone_from(&self.vm.pull_requests.query); }
+                if old_pr_key.as_ref() != self.vm.pull_requests.selected.as_ref().map(|pr| &pr.key) { self.pr_section = "overview".into(); self.pr_expanded_file = None; }
+                if let Some((key, comment)) = &self.pr_sending
+                    && let Some(result) = self.vm.pull_requests.selected.as_ref().filter(|pr| pr.key == *key).and_then(|pr| pr.submission_result.as_ref()) {
+                    if result.is_empty() && let Some(draft) = self.pr_review_drafts.get_mut(key) {
+                        if *comment { draft.comment.clear(); } else { draft.body.clear(); }
+                    }
+                    self.pr_sending = None;
+                }
+                if self.vm.connection.active_environment_id != prev_env {
+                    self.pr_review_drafts.clear();
+                    self.pr_sending = None;
+                    self.work_show_detail = false;
+                }
+                if !was_picking_issue && let Some(picker) = &self.vm.composer.issue_picker {
+                    self.issue_picker_query.clone_from(&picker.issue_picker_query);
+                }
+                let body = self.vm.thread.as_ref().and_then(|t| t.pull_request_sheet.as_ref()).map(|s| &s.pr_sheet_body);
+                if old_body.as_ref() != body {
+                    let body = body.map_or("", String::as_str);
+                    let held = self.pr_body.text();
+                    if held != body && held.strip_suffix('\n') != Some(body) {
+                        self.pr_body = iced::widget::text_editor::Content::with_text(body);
+                    }
+                }
                 if let Some(split) = &self.vm.panel.terminal.split {
                     if self.terminal_grid.stacked != split.stacked {
                         self.terminal_grid = TerminalSplitGrid::new(split.stacked);
@@ -1398,10 +1576,20 @@ impl App {
                 let asked = self.vm.thread.as_ref().map(|t| &t.secret_requests);
                 self.secret_drafts.retain(|id, _| asked.is_some_and(|asked| asked.iter().any(|r| r.item_id == *id)));
 
-                if self.vm.connection.state == "connected" && prev_state != "connected" {
+                let env_changed = self.vm.connection.active_environment_id != prev_env;
+                let became_connected = self.vm.connection.state == "connected" && prev_state != "connected";
+                if became_connected {
                     self.connect.adding_server = false;
                     self.connect.pairing_code.clear();
                     self.connect.remote_link.clear();
+                }
+                if env_changed {
+                    self.setting_text_drafts.clear();
+                }
+                if (became_connected || (env_changed && self.vm.connection.state == "connected"))
+                    && let Some(Overlay::Settings(sec)) = self.overlay
+                {
+                    self.load_settings_section(sec);
                 }
 
                 // Sync composer text editor when core explicitly replaces the draft.

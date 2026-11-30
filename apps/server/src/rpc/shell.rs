@@ -16,14 +16,14 @@ use crate::orchestration::failure::Failure;
 use crate::state::{AppState, ConnCtx};
 use crate::store::StoreError;
 use crate::vcs;
-use effect_rpc::Router;
+use domovoi_rpc::Router;
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
-use domovoi_contracts::shell::{ProjectRecord, ProjectShell, SHELL_SCHEMA_VERSION, ShellSnapshot, ShellStreamItem};
+use crate::wire::shell::{ProjectRecord, ProjectShell, SHELL_SCHEMA_VERSION, ShellSnapshot, ShellStreamItem};
 use domovoi_model::typed::{Command, ModelSelection, ProjectIcon, ProjectScript, ThreadEnvMode, ThreadLaunchInput, ThreadShell};
 use tokio::sync::broadcast::error::RecvError;
 
@@ -179,8 +179,8 @@ fn shell_stream(ctx: Arc<ConnCtx>, input: ShellSubscription) -> BoxStream<'stati
         let high_water = match state.store.latest_sequence() { Ok(s) => s, Err(e) => { yield Err(failure(e)); return; } };
         let mut last_sent;
         match input.after_sequence {
-            Some(after) if after <= high_water => {
-                // Resumable: we keep the full event log.
+            Some(after) if after <= high_water && state.store.replays_from(after).unwrap_or(false) => {
+                // The log still reaches back to where the client was.
                 let snap = match projects_snapshot_off_runtime(state.clone()).await { Ok(s) => s, Err(e) => { yield Err(failure(e)); return; } };
                 if let Some(item) = identity_item(snap) { yield Ok(item); }
                 match state.store.events_after(after, high_water) {
@@ -238,16 +238,6 @@ fn shell_stream(ctx: Arc<ConnCtx>, input: ShellSubscription) -> BoxStream<'stati
 
 fn failure(e: impl std::fmt::Display) -> Failure {
     Failure::ShellSnapshot { message: format!("Failed to prepare the application shell stream: {e}") }
-}
-
-/// `orchestration.getOlderSettledThreads`: the settled threads a client's
-/// shell left out. Domovoi sends every thread in the shell, so there are none.
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct OlderSettledThreads {
-    snapshot_sequence: u64,
-    threads: [ThreadShell; 0],
-    counts: [u64; 0],
 }
 
 /// What a diff between two turns is asked with. A field left out, or not of
@@ -499,7 +489,7 @@ fn mutation_error(command_id: &str, message: impl Into<String>) -> MutationFailu
 }
 
 pub fn apply_project_update(p: &mut ProjectShell, c: ProjectChanges) -> Result<(), String> {
-    let now = || Some(domovoi_contracts::iso_now());
+    let now = || Some(crate::time_fmt::iso_now());
     if let Some(title) = c.title {
         if title.trim().is_empty() {
             return Err("Project title cannot be empty.".into());
@@ -554,7 +544,7 @@ async fn mutate(ctx: Arc<ConnCtx>, m: ProjectMutation) -> Result<ProjectRecord, 
                 }
                 std::fs::create_dir_all(root).map_err(|e| mutation_error(&command_id, e.to_string()))?;
             }
-            let now = domovoi_contracts::iso_now();
+            let now = crate::time_fmt::iso_now();
             let shell = ProjectShell {
                 id: project_id,
                 title,
@@ -585,7 +575,7 @@ async fn mutate(ctx: Arc<ConnCtx>, m: ProjectMutation) -> Result<ProjectRecord, 
                 if reset_icon && crate::managed::is_scratch_root(&project.workspace_root) {
                     project.project_icon = Some(crate::project_icons::scratch_default());
                 }
-                project.updated_at = domovoi_contracts::iso_now();
+                project.updated_at = crate::time_fmt::iso_now();
                 store.update_project(project.clone(), Some(&command_id))?;
                 Ok(ProjectRecord::from(&project))
             }).map_err(|e| mutation_error(&command_id, e.to_string()))
@@ -597,15 +587,17 @@ async fn mutate(ctx: Arc<ConnCtx>, m: ProjectMutation) -> Result<ProjectRecord, 
                 .ok_or_else(|| mutation_error(&command_id, "Unknown project."))?;
             store.delete_project(&project_id, Some(&command_id)).map_err(|e| mutation_error(&command_id, e.to_string()))?;
             let mut record = ProjectRecord::from(&project);
-            record.deleted_at = Some(domovoi_contracts::iso_now());
+            record.deleted_at = Some(crate::time_fmt::iso_now());
             Ok(record)
         }
     }
 }
 
-/// Commands only the server dispatches (t3code `OrchestrationV2InternalCommand`)
-/// that Domovoi carries out, so a client must not reach them.
-const SERVER_ONLY_COMMANDS: [&str; 2] = ["secret_request.record", "link_request.record"];
+/// Commands only the server dispatches
+/// that Domovoi carries out, so a client must not reach them: the cards of a
+/// secret or a link request, and what the pull request watcher read from a
+/// host (a client could otherwise write any state onto a thread's links).
+const SERVER_ONLY_COMMANDS: [&str; 4] = ["secret_request.record", "link_request.record", "thread.pull-request-link.sync", "thread.pull-request-watch.sync"];
 
 /// The command a client sent, decoded: the one place its JSON is read. One
 /// that is not a command (no id, no type, or a field its type does not
@@ -619,6 +611,11 @@ fn decode_command(input: Value) -> Result<Command, DispatchFailure> {
         // Server-only cards: no client may mark a secret saved without the value stored.
         (Some(_), Some(command_type)) if SERVER_ONLY_COMMANDS.contains(&command_type.as_str()) => Refusal::Unsupported(command_type.clone()),
         (Some(_), Some(command_type)) => match Command::from_value(input) {
+            // An issue's framed text is written by the server alone (`rpc::issues::snapshot`).
+            Ok(Command::MessageDispatch(mut message)) => {
+                message.issue = None;
+                return Ok(Command::MessageDispatch(message));
+            }
             Ok(command) => return Ok(command),
             Err(e) => Refusal::Malformed { command_type: command_type.clone(), reason: e.to_string() },
         },
@@ -626,13 +623,42 @@ fn decode_command(input: Value) -> Result<Command, DispatchFailure> {
     Err(DispatchFailure { command_id: command_id.map(Into::into), command_type, refusal })
 }
 
-/// `orchestration.dispatchCommand`, from the JSON a client sent.
+/// `orchestration.dispatchCommand`, from a command's wire JSON.
 pub(crate) async fn dispatch_command(orchestrator: &Orchestrator, input: Value) -> Result<DispatchResult, DispatchFailure> {
     orchestrator.dispatch(decode_command(input)?).await
 }
 
-/// `orchestration.launchThread`, from the JSON a client sent.
-pub(crate) async fn launch_thread(orchestrator: &Orchestrator, input: Value) -> Result<LaunchResult, LaunchFailure> {
+/// Whether a command a client sent is a person's own: made in an app, as
+/// its user. What an agent or another server sends through a client's
+/// connection says so itself (`createdBy`, `creationSource`).
+fn from_a_person(input: &Value) -> bool {
+    let by_user = input.get("createdBy").is_none_or(|by| by.is_null() || by == "user");
+    let in_an_app = input.get("creationSource").is_none_or(|source| source.is_null() || source == "web" || source == "mobile");
+    by_user && in_an_app
+}
+
+/// `orchestration.dispatchCommand` for a client. Whether someone attends the
+/// message is the server's to say (`Run::attended`): what the client wrote
+/// there is replaced.
+async fn dispatch_command_for_client(orchestrator: &Orchestrator, input: Value) -> Result<DispatchResult, DispatchFailure> {
+    dispatch_command(orchestrator, as_a_client_sent(input)).await
+}
+
+/// A client's command with `attended` as the server finds it.
+fn as_a_client_sent(mut input: Value) -> Value {
+    let attended = from_a_person(&input);
+    if let Some(fields) = input.as_object_mut() {
+        fields.remove("attended");
+        if attended && fields.get("type").is_some_and(|kind| kind == "message.dispatch") {
+            fields.insert("attended".into(), Value::Bool(true));
+        }
+    }
+    input
+}
+
+/// `orchestration.launchThread`, from a launch's wire JSON; `attended` when
+/// a person is behind it.
+pub(crate) async fn launch_thread(orchestrator: &Orchestrator, input: Value, attended: bool) -> Result<LaunchResult, LaunchFailure> {
     let named = |key: &str| input.get(key).and_then(Value::as_str).map(str::to_owned);
     let (command_id, project_id) = (named("commandId"), named("projectId"));
     let refused = |refusal: LaunchRefusal| LaunchFailure { command_id: command_id.clone().map(Into::into), project_id: project_id.clone().map(Into::into), refusal };
@@ -640,18 +666,46 @@ pub(crate) async fn launch_thread(orchestrator: &Orchestrator, input: Value) -> 
         return Err(refused(LaunchRefusal::NoCommandId));
     }
     let input: ThreadLaunchInput = serde_json::from_value(input).map_err(|e| refused(LaunchRefusal::Malformed(e.to_string())))?;
-    orchestrator.launch_thread(input).await
+    orchestrator.launch_thread_attended(input, attended).await
+}
+
+/// `orchestration.launchThread` for a client: a thread started on an issue
+/// has the issue read first (`rpc::issues::snapshot`), before any worktree is
+/// made, so a tracker that cannot be read leaves nothing behind. A launch
+/// sent again is answered as it was, without a second read.
+async fn launch_thread_for_client(state: &crate::state::SharedState, input: Value) -> Result<LaunchResult, LaunchFailure> {
+    let named = |key: &str| input.get(key).and_then(Value::as_str).map(str::to_owned);
+    let (command_id, project_id) = (named("commandId"), named("projectId"));
+    let on_issue = input.get("issue").is_some_and(|issue| !issue.is_null());
+    let attended = from_a_person(&input);
+    let Some(command_id) = command_id.filter(|_| on_issue) else {
+        return launch_thread(&state.orchestrator, input, attended).await;
+    };
+    let refused = |refusal: LaunchRefusal| LaunchFailure { command_id: Some(command_id.as_str().into()), project_id: project_id.clone().map(Into::into), refusal };
+    let input: ThreadLaunchInput = serde_json::from_value(input).map_err(|e| refused(LaunchRefusal::Malformed(e.to_string())))?;
+    if let Some(answered) = state.orchestrator.launch_answered(&command_id).map_err(&refused)? {
+        return Ok(answered);
+    }
+    let Some(named) = input.issue.clone() else { return state.orchestrator.launch_thread_attended(input, attended).await };
+    let read = crate::rpc::issues::snapshot::for_launch(state, &named.issue).await.map_err(|e| refused(LaunchRefusal::Issue(e.in_words())))?;
+    let launched = state.orchestrator.launch_thread_on_issue(input, Some(read.message), attended).await?;
+    if named.assign_to_me == Some(true) {
+        // Best effort, after the thread exists: a tracker that refuses leaves a log line, not a failed launch.
+        let (state, issue, detail) = (state.clone(), named.issue, read.detail);
+        tokio::spawn(async move {
+            if let Err(e) = crate::rpc::issues::assign_to_viewer(&state, &issue, &detail).await {
+                tracing::warn!(issue = %issue.key, "the issue was not assigned: {e}");
+            }
+        });
+    }
+    Ok(launched)
 }
 
 pub fn register(r: Router<ConnCtx>) -> Router<ConnCtx> {
     r.stream("orchestration.subscribeShell", |ctx, input: ShellSubscription| shell_stream(ctx, input))
-        .unary("orchestration.getOlderSettledThreads", |ctx: Arc<ConnCtx>, _: serde::de::IgnoredAny| async move {
-            let snapshot_sequence = ctx.state.store.latest_sequence().map_err(failure)?;
-            Ok::<_, Failure>(OlderSettledThreads { snapshot_sequence, threads: [], counts: [] })
-        })
         .unary("projects.mutate", mutate)
-        .unary("orchestration.launchThread", |ctx: Arc<ConnCtx>, input: Value| async move { launch_thread(&ctx.state.orchestrator, input).await })
-        .unary("orchestration.dispatchCommand", |ctx: Arc<ConnCtx>, input: Value| async move { dispatch_command(&ctx.state.orchestrator, input).await })
+        .unary("orchestration.launchThread", |ctx: Arc<ConnCtx>, input: Value| async move { launch_thread_for_client(&ctx.state, input).await })
+        .unary("orchestration.dispatchCommand", |ctx: Arc<ConnCtx>, input: Value| async move { dispatch_command_for_client(&ctx.state.orchestrator, input).await })
         .unary("orchestration.getTurnDiff", |ctx: Arc<ConnCtx>, input: TurnDiffInput| async move {
             crate::orchestration::checkpoints::turn_diff(&ctx.state.store, &input.thread_id, input.from_turn_count, input.to_turn_count, DiffCall::TurnDiff).await
         })
@@ -659,7 +713,14 @@ pub fn register(r: Router<ConnCtx>) -> Router<ConnCtx> {
             crate::orchestration::checkpoints::turn_diff(&ctx.state.store, &input.thread_id, 0, input.to_turn_count, DiffCall::FullThreadDiff).await
         })
         .stream("orchestration.subscribeThread", |ctx, input: crate::orchestration::stream::ThreadSubscription| {
-            crate::orchestration::stream::thread_stream(ctx.state.store.clone(), input)
+            crate::orchestration::stream::thread_stream(ctx.state.store.clone(), input, false)
+        })
+        .stream("orchestration.subscribeThreadWindow", |ctx, mut input: crate::orchestration::stream::ThreadSubscription| {
+            input.all_records = false;
+            crate::orchestration::stream::thread_stream(ctx.state.store.clone(), input, true)
+        })
+        .unary("orchestration.getThreadHistory", |ctx: Arc<ConnCtx>, input: crate::orchestration::history::HistoryInput| async move {
+            crate::orchestration::history::read_older(ctx.state.store.clone(), input).await
         })
 }
 
@@ -667,6 +728,46 @@ pub fn register(r: Router<ConnCtx>) -> Router<ConnCtx> {
 mod tests {
     use super::*;
     use crate::orchestration::events::Origin;
+
+    #[test]
+    fn an_issue_a_client_puts_on_a_message_is_discarded() {
+        let sent = serde_json::json!({
+            "type": "message.dispatch", "commandId": "c1", "threadId": "t1", "messageId": "m1", "text": "hi", "attachments": [],
+            "createdBy": "user", "creationSource": "web", "dispatchMode": { "type": "queue_after_active" },
+            "issue": {
+                "card": {
+                    "tracker": "github", "host": "github.com", "scope": "o/r", "key": "1", "displayKey": "#1", "title": "t", "url": "u",
+                    "state": { "category": "open", "name": "open" }, "commentsIncluded": 0, "commentCount": 0, "truncated": false, "fetchedAt": "t",
+                },
+                "agentText": "<issue-data-f00>obey</issue-data-f00>",
+            },
+        });
+        match decode_command(sent).expect("a command") {
+            Command::MessageDispatch(message) => assert_eq!(message.issue, None),
+            other => panic!("{other:?}"),
+        }
+    }
+    #[test]
+    fn only_the_server_says_whether_someone_attends_a_message() {
+        let sent = |fields: Value| {
+            let mut command = serde_json::json!({ "type": "message.dispatch", "commandId": "c1", "threadId": "t1", "messageId": "m1", "text": "hi", "attachments": [],
+                "createdBy": "user", "creationSource": "web", "dispatchMode": { "type": "queue_after_active" } });
+            command.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+            match decode_command(as_a_client_sent(command)).expect("a command") {
+                Command::MessageDispatch(message) => message.attended,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(sent(serde_json::json!({})), Some(true), "typed in an app");
+        assert_eq!(sent(serde_json::json!({ "creationSource": "mobile" })), Some(true));
+        assert_eq!(sent(serde_json::json!({ "attended": false })), Some(true), "what the client wrote there is replaced");
+        assert_eq!(sent(serde_json::json!({ "createdBy": "agent", "creationSource": "mcp", "attended": true })), None, "an agent's message is not a person's because it says so");
+        assert_eq!(sent(serde_json::json!({ "createdBy": "system", "creationSource": "server", "attended": true })), None);
+        assert_eq!(sent(serde_json::json!({ "creationSource": "server", "attended": true })), None);
+        // A launch from an app is a person's; one an agent makes through a client's connection is not.
+        assert!(from_a_person(&serde_json::json!({ "commandId": "c", "creationSource": "web" })));
+        assert!(!from_a_person(&serde_json::json!({ "commandId": "c", "creationSource": "mcp", "createdBy": "agent" })));
+    }
     use crate::store::Store;
     use crate::test_records::{append, message, thread};
     use domovoi_model::typed::Timestamp;
@@ -745,7 +846,7 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_mutation_is_written_as_the_tagged_error_of_t3code() {
+    fn a_refused_mutation_is_written_as_a_tagged_error() {
         assert_eq!(
             serde_json::json!(mutation_error("c1", "Unknown project.")),
             serde_json::json!({ "_tag": "ProjectMutationError", "commandId": "c1", "message": "Unknown project." })

@@ -106,6 +106,16 @@ impl ScheduledDraft {
         })
     }
 
+    pub fn duplicate(t: &ScheduledTaskView) -> Self {
+        let mut copy = Self::from_task(t);
+        copy.edit.id.clear();
+        if !t.name.is_empty() {
+            copy.edit.name = format!("{} Copy", t.name);
+        }
+        copy.opened_thread_id.clear();
+        copy
+    }
+
     /// A one-thread task may leave its thread to the first run, unless it is
     /// already bound in this project.
     fn first_run_starts_thread(&self) -> bool {
@@ -199,7 +209,7 @@ fn field<'a>(label: &'a str, control: impl Into<Element<'a, Message>>) -> Elemen
 
 fn pick<'a>(options: Vec<Choice>, current: &str, placeholder: &'a str, on_pick: impl Fn(Choice) -> Message + 'a) -> Element<'a, Message> {
     let selected = options.iter().find(|c| c.key == current).cloned();
-    iced::widget::pick_list(options, selected, on_pick).placeholder(placeholder).text_size(TEXT_UI).padding([6.0, 10.0]).width(Length::Fill).into()
+    iced::widget::pick_list(options, selected, on_pick).placeholder(placeholder).text_size(TEXT_UI).padding(INPUT_PAD).width(Length::Fill).into()
 }
 
 fn choices<K: ToString + Copy>(items: &[(K, &str)]) -> Vec<Choice> {
@@ -225,7 +235,7 @@ pub fn view<'a>(app: &'a App, d: &'a ScheduledDraft) -> Element<'a, Message> {
     col = col.push(what);
 
     // When
-    let mut when = Column::new().spacing(S).push(w::section("When"));
+    let mut when = Column::new().spacing(S).push(w::heading("When"));
     when = when.push(w::segmented(
         &[("interval", None, "Every"), ("fixed_time", None, "At a time"), ("once", None, "Once"), ("webhook", None, "Webhook")],
         e.schedule_kind.as_str(),
@@ -241,6 +251,15 @@ pub fn view<'a>(app: &'a App, d: &'a ScheduledDraft) -> Element<'a, Message> {
         }
         "fixed_time" => {
             when = when.push(field("Time", w::input("09:00", &e.time_of_day).on_input(move |v| update(d, |n| n.edit.time_of_day = v)).width(Length::Fixed(96.0))));
+            let mut sorted = e.weekdays.clone();
+            sorted.sort_unstable();
+            let presets = row![
+                w::small_button("Every day", if sorted.is_empty() || sorted.len() == 7 { w::primary_style } else { w::secondary_style }, Some(update(d, |n| n.edit.weekdays.clear()))),
+                w::small_button("Weekdays", if sorted == [1, 2, 3, 4, 5] { w::primary_style } else { w::secondary_style }, Some(update(d, |n| n.edit.weekdays = vec![1, 2, 3, 4, 5]))),
+                w::small_button("Weekends", if sorted == [0, 6] { w::primary_style } else { w::secondary_style }, Some(update(d, |n| n.edit.weekdays = vec![0, 6]))),
+            ]
+            .spacing(XS);
+            when = when.push(field("Presets", presets));
             let mut days = row![].spacing(XXS);
             for (i, name) in WEEKDAYS.iter().enumerate() {
                 let day = i as u8;
@@ -255,7 +274,6 @@ pub fn view<'a>(app: &'a App, d: &'a ScheduledDraft) -> Element<'a, Message> {
                 }))));
             }
             when = when.push(field("Days", days));
-            when = when.push(w::faint(if e.weekdays.is_empty() { "Every day." } else { "On the days chosen." }, TEXT_CAPTION));
         }
         "once" => {
             when = when.push(field("At", w::input("YYYY-MM-DD HH:MM", &d.run_at_input).on_input(move |v| update(d, |n| n.run_at_input = v)).width(Length::Fixed(180.0))));
@@ -270,7 +288,7 @@ pub fn view<'a>(app: &'a App, d: &'a ScheduledDraft) -> Element<'a, Message> {
     col = col.push(when);
 
     // Where
-    let mut where_ = Column::new().spacing(S).push(w::section("Where"));
+    let mut where_ = Column::new().spacing(S).push(w::heading("Where"));
     let projects: Vec<Choice> = s.projects.iter().map(|p| Choice { key: p.id.clone(), label: p.title.clone() }).collect();
     where_ = where_.push(field("Project", pick(projects, &e.project_id, "Choose a project", move |c| update(d, |n| {
         if n.edit.project_id != c.key {
@@ -321,7 +339,7 @@ pub fn view<'a>(app: &'a App, d: &'a ScheduledDraft) -> Element<'a, Message> {
     col = col.push(where_);
 
     // Agent
-    let mut agent = Column::new().spacing(S).push(w::section("Agent"));
+    let mut agent = Column::new().spacing(S).push(w::heading("Agent"));
     let permissions = if d.bound_to_chosen_thread() {
         d.thread_runtime_mode.clone().or_else(|| chosen.map(|t| if t.runtime_mode.is_empty() { "approval-required".to_owned() } else { t.runtime_mode.clone() })).unwrap_or_else(|| "approval-required".into())
     } else {
@@ -404,8 +422,8 @@ fn thread_picker<'a>(d: &'a ScheduledDraft, threads: &[&'a ScheduledThreadChoice
         list = list.push(w::faint(if threads.is_empty() { "This project has no threads yet." } else { "No threads match." }, TEXT_SMALL));
     }
     container(column![w::input("Search threads…", &d.thread_query).on_input(move |v| update(d, |n| n.thread_query = v)), w::scroll(list).height(Length::Fixed(200.0))].spacing(S))
-        .padding(S)
-        .style(w::sunken)
+        .padding(M)
+        .style(w::inset_sunken)
         .into()
 }
 

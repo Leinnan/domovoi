@@ -23,13 +23,13 @@ use domovoi_model::typed::{
     ThreadSnapshot, ThreadStreamItem,
 };
 
-const FIXTURES: [&str; 2] = ["ts-session1", "ts-session2-boot"];
+const FIXTURES: [&str; 1] = ["session1"];
 
 /// The collections of a thread's projection, in its order.
 const KINDS: [RecordKind; 15] = RecordKind::ALL;
 
 fn fixture(name: &str) -> Vec<Value> {
-    let path = format!("{}/../../fixtures/golden/{name}/wire.ndjson", env!("CARGO_MANIFEST_DIR"));
+    let path = format!("{}/../../fixtures/native/{name}/wire.ndjson", env!("CARGO_MANIFEST_DIR"));
     std::fs::read_to_string(&path).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect()
 }
 
@@ -142,8 +142,9 @@ impl Checked {
 
         // The timeline as shown: each row carries the item at its place, and the shell counts the rows.
         let visible = self.thread.visible_turn_item_refs();
-        assert_eq!(projection.visible_turn_items.len(), visible.len(), "the visible turn items differ after {after}");
-        for (position, (row, item)) in (0..).zip(projection.visible_turn_items.iter().zip(&visible)) {
+        let rows = self.thread.visible_turn_items();
+        assert_eq!(rows.len(), visible.len(), "the visible turn items differ after {after}");
+        for (position, (row, item)) in (0..).zip(rows.iter().zip(&visible)) {
             let own = row.position == position && row.visibility == typed::ItemVisibility::Local;
             assert!(own && *row.item == **item && row.source_item_id == *item.id(), "the visible row {position} is not its item after {after}");
         }
@@ -254,7 +255,7 @@ fn applied_name(applied: &Applied) -> String {
 fn recorded_threads_follow_the_rules() {
     // By thread: the thread and the sequence of the last event it holds.
     let mut threads: BTreeMap<String, (Checked, u64)> = BTreeMap::new();
-    let (mut snapshots, mut events, mut repeated, mut unheld) = (0, 0, 0, 0);
+    let (mut snapshots, mut events, mut appends, mut repeated, mut unheld) = (0, 0, 0, 0, 0);
     let mut applied_kinds: BTreeMap<String, usize> = BTreeMap::new();
     for name in FIXTURES {
         for (thread, item) in thread_stream(name) {
@@ -283,6 +284,24 @@ fn recorded_threads_follow_the_rules() {
                         None => unheld += 1,
                     }
                 }
+                // The text a flush added to a reply that streams.
+                Some("append") => {
+                    let ThreadStreamItem::Append { sequence, item_id, at, text, updated_at, .. } = typed_item else { panic!("an append") };
+                    match threads.get_mut(&thread) {
+                        Some((checked, held)) if sequence > *held => {
+                            let before = checked.thread.turn_items.get(&item_id).and_then(|item| item.growing_text()).map(str::len);
+                            let applied = checked.thread.append(&item_id, at, &text, &updated_at).unwrap_or_else(|| panic!("the text at {sequence} follows what the thread holds"));
+                            let after = checked.thread.turn_items.get(&item_id).and_then(|item| item.growing_text()).map(str::len);
+                            assert_eq!(after, before.map(|was| was + text.len()), "the reply grew by the text sent at {sequence}");
+                            checked.check(&format!("the text added at {sequence}"));
+                            *applied_kinds.entry(format!("Append:{}", applied_name(&applied))).or_default() += 1;
+                            *held = sequence;
+                            appends += 1;
+                        }
+                        Some(_) => repeated += 1,
+                        None => unheld += 1,
+                    }
+                }
                 _ => {}
             }
         }
@@ -295,8 +314,8 @@ fn recorded_threads_follow_the_rules() {
         checked.check_stored();
         println!("  {thread}: {} turn items, {} records in all, up to event {held}", checked.thread.turn_items.len(), record_count(&checked.held));
     }
-    assert_eq!((snapshots, unheld), (4, 0), "the fixtures hold 4 snapshots, and every event follows one");
-    assert!(events >= 220, "the fixtures hold over 220 events");
+    assert_eq!((snapshots, unheld), (4, 0), "the fixture holds 4 snapshots, and every event follows one");
+    assert!(events >= 80 && appends >= 40, "the fixture holds events ({events}) and the text added to replies that streamed ({appends})");
 }
 
 /// A small deterministic generator (xorshift64*).
@@ -332,12 +351,10 @@ const ITEM_TYPES: [&str; 10] = [
     "run_interrupt_result", "system_notice", "hologram",
 ];
 
-/// The capabilities of a provider session, as the TypeScript server sent them.
+/// The capabilities of a provider session, as the server writes them for a Codex session.
 fn capabilities() -> Value {
-    thread_stream("ts-session1")
-        .into_iter()
-        .find_map(|(_, item)| (item["event"]["type"] == "provider-session.updated").then(|| item["event"]["payload"]["capabilities"].clone()))
-        .expect("the fixture holds a provider session")
+    let by_driver: Value = serde_json::from_str(include_str!("../../../apps/server/defaults/provider-capabilities.json")).unwrap();
+    by_driver["codex"].clone()
 }
 
 /// Generates events for a thread: records of every kind that fit the schema,
@@ -363,7 +380,7 @@ impl Generator {
             "lineage": { "parentThreadId": null, "relationshipToParent": null, "rootThreadId": THREAD }, "forkedFrom": null,
             "createdAt": "2026-01-01T00:00:00.000Z", "updatedAt": "2026-01-01T00:00:00.000Z", "archivedAt": null, "deletedAt": null,
         });
-        let mut projection = json!({ "thread": thread, "visibleTurnItems": [], "updatedAt": "2026-01-01T00:00:00.000Z" });
+        let mut projection = json!({ "thread": thread, "updatedAt": "2026-01-01T00:00:00.000Z" });
         for kind in KINDS {
             projection[kind.collection()] = json!([]);
         }
@@ -952,26 +969,6 @@ fn generated_events_follow_the_rules() {
     for status in ["approval", "working", "failed", "interrupted", "completed", "idle"] {
         assert!(generator.statuses.get(status).copied().unwrap_or(0) > 5, "the generated thread's shell was `{status}` too rarely");
     }
-
-    // A snapshot of the thread as it is now, sent the compact way: the items of
-    // its visible rows left out of `turnItems`. A row inherited from another
-    // thread is not one of this thread's items, and is not restored as one.
-    generator.checked.check_stored();
-    let mut projection = generator.checked.held.clone();
-    let visible: Vec<Value> = projection["visibleTurnItems"].as_array().unwrap().clone();
-    assert!(visible.len() > 20 && visible.len() < generator.checked.thread.turn_items.len(), "some items are visible and some are hidden");
-    projection["turnItems"].as_array_mut().unwrap().retain(|item| !visible.iter().any(|row| row["sourceItemId"] == item["id"]));
-    let mut inherited = visible[0].clone();
-    inherited["visibility"] = json!("inherited");
-    inherited["sourceThreadId"] = json!("thread-parent");
-    inherited["sourceItemId"] = json!("item-inherited");
-    inherited["item"]["id"] = json!("item-inherited");
-    inherited["item"]["threadId"] = json!("thread-parent");
-    projection["visibleTurnItems"].as_array_mut().unwrap().insert(0, inherited);
-    let mut restored = Checked::from_snapshot(&json!({ "kind": "snapshot", "snapshotSequence": 9, "projection": projection, "turnItemsOmitLocalVisible": true }));
-    restored.check("a snapshot that leaves visible items out");
-    assert_eq!(restored.held, generator.checked.held, "the thread is the one the snapshot was taken of");
-    assert!(!restored.thread.turn_items.contains("item-inherited"));
 
     for case in [
         "a new record", "text grows", "a status flips", "an ordinal changes", "a provider session is detached", "an event of an unknown type",

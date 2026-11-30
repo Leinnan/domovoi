@@ -96,11 +96,27 @@ struct ThreadScreen: View {
                         Button("Copy Thread ID") { Platform.copy(thread.id) }
                     }
                     Section {
-                        Button {
-                            core.update(.loadSettings(section: "scheduled"))
-                            scheduling = ScheduledTaskEditor.new(thread: thread)
-                        } label: { Label("Schedule This Thread…", systemImage: "calendar.badge.clock") }
-                        .disabled(thread.archived)
+                        let boundTasks = thread.scheduledTasks.filter(\.isBound)
+                        if !boundTasks.isEmpty {
+                            ForEach(boundTasks, id: \.id) { task in
+                                Button {
+                                    open(.scheduledTask(task.id))
+                                } label: {
+                                    Label(task.enabled ? "Schedule: \(task.name)" : "Schedule: \(task.name) (Paused)", systemImage: task.statusIcon)
+                                }
+                            }
+                            Button {
+                                core.update(.loadSettings(section: "scheduled"))
+                                scheduling = ScheduledTaskEditor.new(thread: thread)
+                            } label: { Label("Add Another Schedule…", systemImage: "calendar.badge.plus") }
+                            .disabled(thread.archived)
+                        } else {
+                            Button {
+                                core.update(.loadSettings(section: "scheduled"))
+                                scheduling = ScheduledTaskEditor.new(thread: thread)
+                            } label: { Label("Schedule This Thread…", systemImage: "calendar.badge.clock") }
+                            .disabled(thread.archived)
+                        }
                         Button { core.update(.forgetThreadPermissions(threadId: thread.id)) } label: {
                             Label("Forget Allowed Tools", systemImage: "hand.raised")
                         }
@@ -144,7 +160,17 @@ struct ThreadScreen: View {
                 }
                 // One per thread (as on the Mac): another thread starts at its
                 // own end (or where it was read), not with this one's scroll state.
+                ThreadPullRequestControls(core: core, showSheet: false)
                 WorkLinksStrip(links: thread.links)
+                ThreadScheduledTasksStrip(
+                    core: core,
+                    tasks: thread.scheduledTasks,
+                    onOpenTask: { open(.scheduledTask($0.id)) },
+                    onEditTask: { task in
+                        core.update(.loadSettings(section: "scheduled"))
+                        scheduling = ScheduledTaskEditor.from(task)
+                    }
+                )
                 Transcript(core: core, thread: thread, artifactJump: artifactJump)
                     .id(thread.id)
                     .environment(\.openDiff) { open(.diff) }
@@ -251,7 +277,7 @@ struct ThreadScreen: View {
         .sheet(item: $scheduling) { draft in
             NavigationStack {
                 ScheduledTaskEditor(core: core, draft: draft) { scheduling = nil }
-                    .navigationTitle("Schedule Thread")
+                    .navigationTitle(draft.id.isEmpty ? "Schedule Thread" : "Edit Task")
                     .navigationBarTitleDisplayMode(.inline)
             }
             // An editor: the whole height, not half.
@@ -316,7 +342,7 @@ struct NewThreadScreen: View {
                 FlowChips {
                     projectMenu
                     if composer.prWorktree.isEmpty {
-                        workspaceMenu
+                        if !composer.workspaceRequired { workspaceMenu }
                         if composer.workspaceMode == "worktree", !composer.branches.isEmpty { branchMenu }
                     } else {
                         // Checked out from a pull request: the thread works there.
@@ -325,11 +351,13 @@ struct NewThreadScreen: View {
                 }
             }
             .padding(.horizontal, Space.l)
-            Text(composer.workspaceMode == "worktree" ? "A new worktree keeps the agent's changes apart from your checkout." : "The agent works in your current checkout.")
-                .font(TypeRole.meta)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, Space.l)
+            if !composer.workspaceRequired {
+                Text(composer.workspaceMode == "worktree" ? "A new worktree keeps the agent's changes apart from your checkout." : "The agent works in your current checkout.")
+                    .font(TypeRole.meta)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, Space.l)
+            }
             Spacer()
             Spacer()
         }
@@ -377,11 +405,12 @@ struct NewThreadScreen: View {
                 get: { composer.workspaceMode },
                 set: { core.update(.setWorkspaceMode(mode: $0)) }
             )) {
+                if composer.workspaceRequired { Text("Choose workspace").tag("").disabled(true) }
                 Label("Current checkout", systemImage: "folder").tag("local")
                 Label("New worktree", systemImage: "arrow.triangle.branch").tag("worktree")
             }
         } label: {
-            chipLabel(composer.workspaceMode == "worktree" ? "New worktree" : "Current checkout", composer.workspaceMode == "worktree" ? "arrow.triangle.branch" : "laptopcomputer")
+            chipLabel(composer.workspaceRequired ? "Choose workspace" : composer.workspaceMode == "worktree" ? "New worktree" : "Current checkout", composer.workspaceMode == "worktree" ? "arrow.triangle.branch" : "laptopcomputer")
         }
         .accessibilityLabel("Workspace")
     }

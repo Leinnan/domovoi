@@ -1,4 +1,4 @@
-//! Server-managed project folders (t3code `ManagedProjectFolders`): the
+//! Server-managed project folders: the
 //! "No project" scratch project with one folder per thread, and new named
 //! projects scaffolded as git repositories under `<home>/projects`.
 
@@ -78,7 +78,7 @@ pub fn folder_words(text: &str) -> String {
 pub fn folder_for_thread(project_root: &str, thread_id: &str, text: &str) -> std::io::Result<Option<String>> {
     let Some(root) = scratch_root().filter(|r| same_dir(Path::new(project_root), r)) else { return Ok(None) };
     std::fs::create_dir_all(&root)?;
-    let date = &domovoi_contracts::iso_now()[..10];
+    let date = &crate::time_fmt::iso_now()[..10];
     let words = folder_words(text);
     let id: String = thread_id.to_lowercase().chars().filter(|c| c.is_ascii_alphanumeric()).collect();
     let folder_for = |id_part: &str| root.join([date, &words, id_part].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join("-"));
@@ -141,7 +141,7 @@ pub fn icon_svg(name: &str) -> String {
 }
 
 fn readme(name: &str) -> String {
-    format!("<img src=\"assets/icon.svg\" width=\"64\" height=\"64\" alt=\"\">\n\n# {name}\n\nCreated in [T3 Code](https://t3.codes).\n")
+    format!("<img src=\"assets/icon.svg\" width=\"64\" height=\"64\" alt=\"\">\n\n# {name}\n\nCreated in Domovoi.\n")
 }
 
 fn describe_commit_failure(stderr: &str) -> String {
@@ -197,7 +197,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn names_follow_t3code() {
+    fn names_are_derived() {
         assert_eq!(folder_words("Fix the Login bug, please now and later!"), "fix-the-login-bug-please");
         assert_eq!(project_folder_name("  Café Été  "), "cafe-ete");
         assert_eq!(project_folder_name("!!!"), "project");

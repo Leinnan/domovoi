@@ -19,6 +19,7 @@ pub struct ViewModel {
     pub palette: Option<PaletteView>,
     pub settings: SettingsView,
     pub pull_requests: PullRequestsView,
+    pub issues: IssuesView,
     pub usage: UsageView,
     /// The import picker (after `ScanAgentSessions`).
     pub agent_sessions: AgentSessionsView,
@@ -204,7 +205,7 @@ pub struct EnvironmentView {
 /// Settings → Remote Access: the connected server's iroh side.
 #[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct RemoteAccessView {
-    /// The server supports it (Domovoi servers do; t3code servers do not).
+    /// The server has remote access routes.
     pub available: bool,
     pub enabled: bool,
     pub running: bool,
@@ -318,6 +319,7 @@ pub struct SidebarProjectView {
 
 #[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct ThreadRowView {
+    pub issue_badge: Option<String>,
     pub project_icon: ProjectIconView,
     pub id: String,
     pub project_id: String,
@@ -357,6 +359,10 @@ pub struct ThreadRowView {
     pub pull_request: String,
     /// `open` | `draft` | `merged` | `closed` (empty when not known).
     pub pull_request_state: String,
+    /// Number of scheduled tasks bound directly to this thread.
+    pub scheduled_task_count: u32,
+    /// True when at least one scheduled task bound to this thread is enabled.
+    pub scheduled_active: bool,
 }
 
 #[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
@@ -372,6 +378,9 @@ pub struct SearchHitView {
 
 #[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct ThreadPageView {
+    pub can_create_pull_request: bool,
+    pub pull_request_sheet: Option<PullRequestSheetView>,
+    pub pull_request_status: Option<PullRequestStatusView>,
     pub id: String,
     pub title: String,
     pub project_id: String,
@@ -389,6 +398,8 @@ pub struct ThreadPageView {
     pub status: String,
     pub working: bool,
     pub loading: bool,
+    pub has_earlier: bool,
+    pub loading_earlier: bool,
     pub pinned: bool,
     pub settled: bool,
     pub archived: bool,
@@ -441,6 +452,31 @@ pub struct ThreadPageView {
     /// The pull requests and issues linked to the thread (by an agent or by
     /// hand), pull requests first; each opens its `url` in the browser.
     pub links: Vec<WorkLinkView>,
+    /// Scheduled tasks connected to this thread (bound to post into it, or
+    /// the new-thread task that started it).
+    pub scheduled_tasks: Vec<ThreadScheduledTaskView>,
+}
+
+/// Summary of a scheduled task connected to the open thread.
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ThreadScheduledTaskView {
+    pub id: String,
+    pub name: String,
+    pub schedule: String,
+    pub schedule_kind: String,
+    pub next_run: String,
+    pub next_run_at: String,
+    pub enabled: bool,
+    /// `continue` | `fresh_session` | `new_thread`
+    pub thread_mode: String,
+    /// `bound` (future runs go into this thread) | `origin` (started this thread)
+    pub relation: String,
+    /// `Running` | `Needs you` | `Waiting in its thread` | empty
+    pub run_state: String,
+    /// `never` | `running` | `succeeded` | `failed`
+    pub last_run_status: String,
+    pub last_error: String,
+    pub blocked_by_policy: String,
 }
 
 /// A secret the agent asked for, as its card shows it. The value typed is
@@ -650,6 +686,7 @@ pub struct PendingSendView {
 // serializes as what it holds, so shells see the same types and bytes.
 #[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct ItemView {
+    pub issue_card: Option<IssueCardView>,
     pub id: String,
     /// `user` | `assistant` | `reasoning` | `command` | `file_change` | `tool` |
     /// `approval` | `question` | `plan` | `checkpoint` | `error` | `notice`
@@ -884,6 +921,14 @@ pub struct FindView {
 
 #[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct ComposerView {
+    pub issue_chip: Option<String>,
+    pub issue_available: bool,
+    pub issue_picker: Option<IssuePickerView>,
+    pub issue_reference_in_draft: bool,
+    pub issue_can_assign: bool,
+    pub issue_assign_to_me: bool,
+    pub workspace_required: bool,
+    pub issue_handoff: u32,
     pub draft: String,
     /// Bumped whenever the core replaces the draft (the shell then reloads it).
     pub draft_revision: u32,
@@ -1373,6 +1418,7 @@ pub struct PaletteItemView {
 
 #[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct SettingsView {
+    pub linear_settings: Option<LinearSettingsView>,
     pub groups: Vec<SettingGroupView>,
     pub providers: Vec<ProviderView>,
     /// Another Antigravity instance can be added (with an API key or Vertex).
@@ -1398,6 +1444,28 @@ pub struct SettingsView {
     pub projects: Vec<ProjectSettingsView>,
     pub project_icon_files: ProjectIconFilesView,
     pub remote: RemoteAccessView,
+    pub failover_pools: Vec<FailoverPoolView>,
+    pub failover_instances: Vec<FailoverInstanceView>,
+}
+
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct FailoverPoolView {
+    pub id: String,
+    pub name: String,
+    pub instance_ids: Vec<String>,
+    pub same_driver_first: bool,
+    pub allow_cross_provider: bool,
+}
+
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct FailoverInstanceView {
+    pub instance_id: String,
+    pub driver: String,
+    pub display_name: String,
+    pub available: bool,
+    pub limited_until: Option<String>,
+    pub last_error: Option<String>,
+    pub active_jobs: u32,
 }
 
 #[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
@@ -1510,7 +1578,15 @@ pub struct ScheduledTaskView {
     pub schedule: String,
     pub enabled: bool,
     pub next_run: String,
+    /// Raw ISO timestamp of the next scheduled run; empty when none.
+    pub next_run_at: String,
     pub last_run: String,
+    /// `never` | `running` | `succeeded` | `failed`
+    pub last_run_status: String,
+    /// Relative age of the last run (e.g. `2h`, `now`); empty when never run.
+    pub last_run_age: String,
+    /// Total number of runs recorded for this task.
+    pub run_count: u32,
     pub project_title: String,
     /// What the editor opens with (see `ScheduledTaskEdit`).
     pub project_id: String,
@@ -1532,10 +1608,14 @@ pub struct ScheduledTaskView {
     pub base_branch: String,
     pub model_instance: String,
     pub model: String,
+    /// Resolved human-readable model label (or the bound thread's model).
+    pub model_label: String,
     pub runtime_mode: String,
     pub interaction_mode: String,
     /// Why the last run failed; empty otherwise.
     pub last_error: String,
+    /// Why a managed policy prevents this task from running; empty otherwise.
+    pub blocked_by_policy: String,
     /// A webhook task's URL (or its path, when the server has no public address).
     pub webhook_url: String,
 }
@@ -1621,6 +1701,7 @@ pub struct AccessEntryView {
 
 #[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProjectSettingsView {
+    pub linear_scope: Option<String>,
     pub id: String,
     pub title: String,
     pub workspace_root: String,
@@ -1629,6 +1710,21 @@ pub struct ProjectSettingsView {
     pub is_scratch: bool,
     pub icon: ProjectIconView,
     pub automatic_icon: ProjectIconView,
+    pub index: ProjectIndexView,
+}
+
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProjectIndexView {
+    /// `idle` | `indexing` | `ready` | `failed`
+    pub status: String,
+    pub commit_sha: String,
+    pub indexed_at: String,
+    pub file_count: u32,
+    pub package_count: u32,
+    pub edge_count: u32,
+    pub symbol_count: u32,
+    pub convention_paths: Vec<String>,
+    pub error: Option<String>,
 }
 
 #[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
@@ -1658,6 +1754,14 @@ pub struct PullRequestsView {
     pub notice: Option<String>,
     pub items: Vec<PullRequestRowView>,
     pub selected: Option<PullRequestDetailView>,
+    pub project_id: Option<String>,
+    pub state_filter: String,
+    pub query: String,
+    pub involvement: String,
+    pub truncated: bool,
+    pub project_errors: Vec<String>,
+    pub viewers: Vec<String>,
+    pub integration: Option<ProjectIntegrationView>,
     /// An action on the selected pull request, or its checkout, is under way.
     pub busy: bool,
 }
@@ -1676,6 +1780,7 @@ pub struct PullRequestRowView {
     pub base: String,
     pub age: String,
     pub checks: String,
+    pub review_status: String,
 }
 
 #[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
@@ -1696,6 +1801,94 @@ pub struct PullRequestDetailView {
     pub base: String,
     /// The branch it comes from.
     pub head: String,
+    pub ai_review: Option<PrReviewView>,
+    pub error: Option<String>,
+    pub repository: String,
+    pub provider: String,
+    pub author: String,
+    pub review_status: String,
+    pub merge_status: String,
+    pub allowed_actions: Vec<String>,
+    pub merge_methods: Vec<String>,
+    pub review_verdicts: Vec<String>,
+    pub can_comment: bool,
+    pub linked_thread_id: Option<String>,
+    pub linked_thread_title: Option<String>,
+    pub conversation: Vec<WorkCommentView>,
+    pub conversation_loading: bool,
+    pub conversation_error: Option<String>,
+    pub conversation_truncated: bool,
+    pub submission_result: Option<String>,
+    pub files: Vec<DiffFileView>,
+    pub files_loading: bool,
+    pub files_loaded: bool,
+    pub files_truncated: bool,
+    pub files_error: Option<String>,
+}
+
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProjectIntegrationView {
+    pub project_id: String,
+    pub host: String,
+    pub provider: String,
+    pub repository: String,
+    pub account: String,
+    pub status: String,
+    pub message: String,
+}
+
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkCommentView {
+    pub author: String,
+    pub time: String,
+    pub body: Vec<MarkdownBlock>,
+    pub url: String,
+}
+
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct PrReviewRiskDriverView {
+    pub points: i32,
+    pub label: String,
+    pub detail: String,
+}
+
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct PrReviewFindingView {
+    pub id: String,
+    /// `finding` | `suggestion` | `question`
+    pub kind: String,
+    /// `high` | `medium` | `low`
+    pub severity: String,
+    pub title: String,
+    pub detail: String,
+    pub action: String,
+    pub path: String,
+    pub line: u32,
+    pub side: String,
+    pub evidence_quotes: Vec<String>,
+    pub selected: bool,
+    pub source_stage: String,
+}
+
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct PrReviewView {
+    pub run_id: String,
+    /// `idle` | `queued` | `running` | `validated` | `failed` | `cancelled` | `published` | `superseded`
+    pub status: String,
+    pub phase: String,
+    pub phase_message: Option<String>,
+    pub scope_mode: String,
+    pub head_sha: String,
+    pub is_stale: bool,
+    pub risk_score: u32,
+    pub risk_drivers: Vec<PrReviewRiskDriverView>,
+    pub summary: String,
+    pub findings: Vec<PrReviewFindingView>,
+    pub selected_count: u32,
+    pub published_review_id: Option<String>,
+    pub error: Option<String>,
+    pub can_publish: bool,
+    pub busy: bool,
 }
 
 #[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
@@ -1819,4 +2012,124 @@ pub struct UsageRowView {
     pub sessions: u64,
     /// `$0.42`; empty when the server has no prices.
     pub cost: String,
+}
+
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct IssuesView {
+    pub issue_project: Option<String>,
+    pub issue_filter: String,
+    pub issue_rows: Vec<IssueRowView>,
+    pub issue_detail: Option<IssueDetailView>,
+    pub issues_loading: bool,
+    pub issues_notice: Option<String>,
+    pub more_issues: bool,
+    pub issue_query: String,
+    pub issue_selected: Option<IssueRowView>,
+    pub issue_detail_loading: bool,
+    pub issue_detail_error: Option<String>,
+}
+
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct IssuePickerView {
+    pub issue_picker_project: String,
+    pub issue_picker_query: String,
+    pub issue_picker_rows: Vec<IssueRowView>,
+    pub issue_picker_loading: bool,
+    pub issue_picker_notice: Option<String>,
+    pub issue_picker_retry: bool,
+    pub issue_picker_more: bool,
+    pub issue_picker_confirmation: Option<String>,
+}
+
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct IssueRowView {
+    pub issue_id: String,
+    pub issue_source: String,
+    pub issue_label: String,
+    pub issue_url: String,
+    pub issue_state: String,
+    pub issue_assignees: String,
+    pub linked_thread_id: Option<String>,
+    pub linked_thread_title: Option<String>,
+}
+
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct IssueDetailView {
+    pub issue_body: String,
+    pub issue_comments: Vec<String>,
+    pub closing_pull_request_url: Option<String>,
+    pub description: Vec<MarkdownBlock>,
+    pub comments: Vec<WorkCommentView>,
+    pub related: Vec<IssueRelatedPullRequestView>,
+    pub older_comments: bool,
+    pub loading_comments: bool,
+    pub comments_error: Option<String>,
+}
+
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct IssueRelatedPullRequestView {
+    pub title: String,
+    pub state: String,
+    pub url: String,
+    pub key: Option<String>,
+}
+
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct IssueCardView {
+    pub issue_label: String,
+    pub issue_url: String,
+}
+
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct PullRequestSheetView {
+    pub pr_sheet_title: String,
+    pub pr_sheet_body: String,
+    pub pr_sheet_draft: bool,
+    pub pr_sheet_supports_draft: bool,
+    pub pr_sheet_base: String,
+    pub pr_sheet_repository: Option<String>,
+    pub pr_sheet_bases: Vec<String>,
+    pub pr_sheet_files: Vec<PullRequestFileView>,
+    pub pr_sheet_branch: Option<String>,
+    pub pr_sheet_existing_url: Option<String>,
+    pub pr_sheet_notice: Option<String>,
+    pub pr_sheet_loading: bool,
+    pub pr_sheet_progress: Option<String>,
+    pub pr_sheet_can_create: bool,
+    pub pr_sheet_can_generate: bool,
+    pub pr_sheet_generating: bool,
+    pub pr_sheet_linked_ticket: Option<String>,
+    pub pr_sheet_ticket: Option<String>,
+    pub pr_sheet_template: Option<String>,
+    pub pr_sheet_templates: Vec<String>,
+}
+
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct PullRequestFileView {
+    pub pr_file_path: String,
+    pub pr_file_selected: bool,
+}
+
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct PullRequestStatusView {
+    pub pr_status_label: String,
+    pub pr_status_url: String,
+    pub pr_status_checks: Option<String>,
+    pub pr_status_review: Option<String>,
+    pub pr_status_following: bool,
+    pub pr_status_has_comments: bool,
+}
+
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct LinearSettingsView {
+    pub linear_account: Option<String>,
+    pub linear_notice: Option<String>,
+    pub linear_connected: bool,
+    pub linear_teams: Vec<LinearTeamView>,
+}
+
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct LinearTeamView {
+    pub linear_team_key: String,
+    pub linear_team_name: String,
 }

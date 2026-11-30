@@ -86,12 +86,12 @@ fn credential_name(name: &str) -> bool {
 
 const REDACTED: &str = "[redacted]";
 
-/// Headers with credentials blanked (t3code `redactHeaders`).
+/// Headers with credentials blanked.
 pub fn redact_headers(headers: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     headers.iter().map(|(k, v)| (k.clone(), if credential_name(k) { REDACTED.to_owned() } else { v.clone() })).collect()
 }
 
-/// A query with credential parameters blanked (t3code `redactQuery`).
+/// A query with credential parameters blanked.
 pub fn redact_query(query: &str) -> String {
     if query.is_empty() {
         return String::new();
@@ -155,7 +155,7 @@ fn wildcard(segment: &str) -> Option<&str> {
 }
 
 /// Walks `segments` from `root`; `name[]` maps the rest of the path over an
-/// array (t3code `lookup`). `None` for a path that isn't there.
+/// array. `None` for a path that isn't there.
 fn lookup(root: &Value, segments: &[&str]) -> Option<Value> {
     let mut current = root;
     for (index, segment) in segments.iter().enumerate() {
@@ -238,51 +238,8 @@ fn stringify(value: &Value) -> String {
     }
 }
 
-/// Breaks what agent CLIs would read as a mention or command in copied text
-/// (t3code `MENTION`): currency signs, `@`, a word-initial `/command`,
-/// `t3-context:` and the frame tag's own name, each followed by a word joiner.
-fn break_mentions(text: &str) -> String {
-    const JOINER: char = '\u{2060}';
-    let chars: Vec<char> = text.chars().collect();
-    let mut out = String::with_capacity(text.len());
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        let at_word_start = i == 0 || chars[i - 1].is_whitespace();
-        let rest: String = chars[i..].iter().take(16).collect();
-        if c == '@' || is_currency(c) {
-            out.push(c);
-            out.push(JOINER);
-        } else if c == '/' && at_word_start && slash_command(&chars[i + 1..]) {
-            out.push(c);
-            out.push(JOINER);
-        } else if rest.to_ascii_lowercase().starts_with("t3-context:") {
-            out.push_str(&rest[..10]);
-            out.push(JOINER);
-            i += 10;
-            continue;
-        } else if rest.to_ascii_lowercase().starts_with("webhook-data") {
-            out.push_str(&rest[..7]);
-            out.push(JOINER);
-            i += 7;
-            continue;
-        } else {
-            out.push(c);
-        }
-        i += 1;
-    }
-    out
-}
-
-/// After a `/`: one or more characters that are neither space nor `/`, then a space or the end.
-fn slash_command(after: &[char]) -> bool {
-    let word: Vec<&char> = after.iter().take_while(|c| !c.is_whitespace()).collect();
-    !word.is_empty() && !word.iter().any(|c| **c == '/')
-}
-
-fn is_currency(c: char) -> bool {
-    matches!(c, '$' | '¢' | '£' | '¤' | '¥' | '֏' | '؋' | '৲' | '৳' | '฿' | '៛' | '₠'..='₿' | '﷼' | '﹩' | '＄' | '￠' | '￡' | '￥' | '￦')
-}
+/// The kind of frame a request's values are put in (`crate::untrusted`).
+const FRAME_KIND: &str = "webhook-data";
 
 /// A template filled in from a request, and the placeholders the request lacked.
 #[derive(Debug, PartialEq)]
@@ -291,20 +248,20 @@ pub struct Rendered {
     pub missing: Vec<String>,
 }
 
-/// Fills in `{{expression}}` placeholders (t3code `renderWebhookPrompt`).
+/// Fills in `{{expression}}` placeholders.
 /// Values are framed in `<webhook-data-<frame>>` tags, with mentions broken,
 /// and the prompt ends by saying the framed text is untrusted. `raw` gives
 /// the values as they are (a dedupe key), where an empty value is missing.
 pub fn render(template: &str, request: &WebhookRequest, frame: &str, raw: bool) -> Rendered {
     let resolver = Resolver::new(request);
-    let tag = format!("webhook-data-{frame}");
+    let tag = crate::untrusted::tag(FRAME_KIND, frame);
     let mut missing: Vec<String> = vec![];
     let mut framed = false;
     let mut prompt = String::with_capacity(template.len());
     let mut rest = template;
     while let Some(start) = rest.find("{{") {
         let after = &rest[start + 2..];
-        // The placeholder's text holds no brace (t3code `/\{\{([^{}]*)\}\}/`).
+        // The placeholder's text holds no brace.
         let Some(end) = after.find(|c| c == '{' || c == '}').filter(|&e| after[e..].starts_with("}}")) else {
             prompt.push_str(&rest[..start + 2]);
             rest = after;
@@ -327,7 +284,7 @@ pub fn render(template: &str, request: &WebhookRequest, frame: &str, raw: bool) 
             Some(t) if raw => prompt.push_str(&t),
             Some(t) => {
                 framed = true;
-                prompt.push_str(&format!("<{tag}>{}</{tag}>", break_mentions(&t)));
+                prompt.push_str(&crate::untrusted::framed(FRAME_KIND, frame, &t));
             }
         }
         rest = &after[end + 2..];
@@ -683,7 +640,7 @@ impl Answer {
 }
 
 fn now_ms() -> i64 {
-    domovoi_contracts::time_fmt::now_millis()
+    crate::time_fmt::now_millis()
 }
 
 fn sha256_hex(s: &str) -> String {
@@ -736,10 +693,6 @@ fn pending_count(store: &Store, task: &str) -> usize {
         .max(0) as usize
 }
 
-fn frame_id() -> String {
-    crate::util::random_bytes::<6>().iter().map(|b| format!("{b:02x}")).collect()
-}
-
 /// `triggerWebhook`: what a request to `/api/hooks/<task_id>/<token>` does.
 pub async fn trigger(service: Arc<ScheduledTasks>, task_id: &str, token: &str, request: WebhookRequest) -> Answer {
     // Refused before any lookup or log, so a blocked hook neither runs nor records a delivery.
@@ -755,7 +708,7 @@ pub async fn trigger(service: Arc<ScheduledTasks>, task_id: &str, token: &str, r
     let Ok(Some(task)) = crate::scheduled_tasks::find(&store, task_id) else { return Answer::NotFound };
     let ScheduledTaskSchedule::Webhook(schedule) = task.schedule.clone() else { return Answer::NotFound };
     let now = now_ms();
-    let received_at = domovoi_contracts::time_fmt::iso_from_millis(now);
+    let received_at = crate::time_fmt::iso_from_millis(now);
     let delivery_id = format!("delivery:{}", crate::util::new_uuid());
     let log = |outcome: &str, verified: bool, missing: &[String], prompt: Option<&str>, error: Option<&str>, pending: bool| {
         record(&store, LogEntry {
@@ -880,7 +833,7 @@ pub async fn trigger(service: Arc<ScheduledTasks>, task_id: &str, token: &str, r
         return Answer::Accepted { delivery_id, outcome: "accepted" };
     }
 
-    let rendered = render(&task.prompt, &request, &frame_id(), false);
+    let rendered = render(&task.prompt, &request, &crate::untrusted::frame_id(), false);
     // Providers trim the prompt before they measure it.
     if rendered.prompt.trim().chars().count() > MAX_PROMPT_CHARS {
         log("dispatch_failed", verified, &rendered.missing, Some(&rendered.prompt), Some(PROMPT_TOO_LONG), false);
@@ -908,6 +861,12 @@ pub async fn trigger(service: Arc<ScheduledTasks>, task_id: &str, token: &str, r
         return Answer::RateLimited("rate_limited");
     }
     claim_replay_key(&store, task_id, &replay_key, &delivery_id, now);
+    // Wake the PR watcher immediately when a webhook carries a GitHub/GitLab PR or MR event.
+    if let Ok(parsed_body) = serde_json::from_str::<Value>(&request.body_text)
+        && crate::pr_watcher::webhook_pr_event_number(&parsed_body).is_some()
+    {
+        crate::pr_watcher::wake_now();
+    }
     log("accepted", verified, &rendered.missing, Some(&rendered.prompt), None, false);
     let (id, owner) = (delivery_id.clone(), task_id.to_owned());
     tokio::spawn(async move {
@@ -991,7 +950,7 @@ pub fn run_closed_windows(service: &Arc<ScheduledTasks>) {
                 done(&store);
                 return;
             }
-            let rendered = render(&task.prompt, &request, &frame_id(), false);
+            let rendered = render(&task.prompt, &request, &crate::untrusted::frame_id(), false);
             let _ = store.db().with(|c| {
                 c.execute(
                     "UPDATE scheduled_task_webhook_deliveries SET rendered_prompt = ?2, missing_json = ?3, pending_window = NULL WHERE delivery_id = ?1",
@@ -1052,7 +1011,7 @@ mod tests {
     }
 
     #[test]
-    fn filters_match_as_t3code_does() {
+    fn filters_match_rows() {
         let r = request(r#"{"ref":"refs/heads/main","n":3,"draft":false,"labels":[{"name":"bug"},{"name":"ui"}],"none":null}"#, &[("x-event", "push")], "");
         let f = |v: Value| -> Vec<WebhookFilter> { serde_json::from_value(v).unwrap() };
         assert_eq!(failed_filter(&f(json!([{ "path": "body.ref", "op": "equals", "value": "refs/heads/main" }, { "path": "headers.x-event", "op": "in", "value": ["push", "tag"] }])), &r), None);

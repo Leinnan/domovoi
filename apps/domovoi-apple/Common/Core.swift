@@ -76,6 +76,30 @@ final class Core: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
     }
     @Published private(set) var keychainState: KeychainState
     private var pendingPairingLink: Event?
+    private var threadSwitch: ThreadSwitchTrace?
+    private var awaitingThreadSwitch = false
+    private var lastTranscriptLayout: (id: String, lines: Int, atTarget: Bool)?
+
+    var threadSwitchInProgress: Bool { threadSwitch != nil }
+
+    func isPresentingThread(_ id: String) -> Bool {
+        view.route == "thread" && view.threadId == id && (!awaitingThreadSwitch || threadSwitch?.threadID == id)
+    }
+
+    func transcriptDidLayout(threadID: String, visibleLines: Int, scrollMoves: Int, atTarget: Bool) {
+        guard isPresentingThread(threadID) else { return }
+        lastTranscriptLayout = (threadID, visibleLines, atTarget)
+        if let trace = threadSwitch, trace.threadID == threadID {
+            threadSwitch = nil
+            trace.mark("thread first layout", "lines \(visibleLines), scroll moves \(scrollMoves), at target \(atTarget)")
+            if view.panelOpen, view.panel.tab == "artifacts" {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.threadSwitch == nil, self.isPresentingThread(threadID) else { return }
+                    self.update(.threadTranscriptPresented(threadId: threadID))
+                }
+            }
+        }
+    }
     #endif
     /// A notification was tapped: the screen should show this thread even if
     /// it is already the selected one.
@@ -94,8 +118,28 @@ final class Core: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
         engine.attach(
             perform: { [weak self] request in self?.handle(request.value) },
             show: { [weak self] update in
-                self?.view.apply(update.value)
-                self?.scheduleReconnectIfNeeded()
+                guard let self else { return }
+                #if os(macOS)
+                let trace = update.value.threadSwitch
+                if let trace, trace === self.threadSwitch { self.awaitingThreadSwitch = false }
+                let applyStart = Perf.now()
+                #endif
+                self.view.apply(update.value)
+                #if os(macOS)
+                trace?.mark("thread view applied", "main actor \(Perf.ms(applyStart, Perf.now())) ms")
+                if let layout = self.lastTranscriptLayout {
+                    if !self.isPresentingThread(layout.id) {
+                        self.lastTranscriptLayout = nil
+                    } else if trace != nil {
+                        self.transcriptDidLayout(threadID: layout.id, visibleLines: layout.lines, scrollMoves: 0, atTarget: layout.atTarget)
+                    }
+                }
+                if self.view.route != "thread", update.value.route != nil {
+                    self.threadSwitch = nil
+                    self.awaitingThreadSwitch = false
+                }
+                #endif
+                self.scheduleReconnectIfNeeded()
             },
             relaunch: { [weak self] in self?.relaunch() })
         #if os(macOS)
@@ -207,6 +251,18 @@ final class Core: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
             case .connectRemote, .openLink: pendingPairingLink = event
             default: break
             }
+            return
+        }
+        if case .selectThread(let id) = event {
+            let inspector = view.panelOpen ? view.panel.tab : "closed"
+            let trace = ThreadSwitchTrace(threadID: id)
+            trace.mark("thread selected", "inspector \(inspector)")
+            threadSwitch = trace
+            awaitingThreadSwitch = true
+            // swiftlint:disable:next force_try
+            let event: Event = inspector == "artifacts" ? .selectThreadForPresentation(threadId: id) : event
+            let selection = try! event.bincodeSerialize()
+            engine.send(selection, selection: trace)
             return
         }
         #endif
@@ -702,9 +758,10 @@ final class Core: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
             guard current.task === task else { return }
             let next: @Sendable () -> Void = { read(task, requestId, engine, current, trace, failed: failed) }
             let message: @Sendable (String) -> Void = { text in
+                let received = Perf.now()
                 if let trace, text.contains(trace) { print("<< \(text.prefix(1000))") }
                 // swiftlint:disable:next force_try
-                engine.resolve(requestId, try! SocketEvent.message(text: text).bincodeSerialize(), then: next)
+                engine.resolve(requestId, try! SocketEvent.message(text: text).bincodeSerialize(), socketReceived: received, then: next)
             }
             switch result {
             case .success(.string(let text)): message(text)
@@ -755,6 +812,10 @@ final class CoreEngine: @unchecked Sendable {
     private let store: SecureStore
     // Only touched on `queue`.
     private var page = ThreadPageState()
+    private var threadSwitch: ThreadSwitchTrace?
+    private var firstSwitchView = false
+    private var switchResumesStream = false
+    private var lastSocketReceived: UInt64?
     private var viewScheduled = false
     private var perform: (@MainActor @Sendable (Unchecked<Request>) -> Void)?
     private var show: (@MainActor @Sendable (Unchecked<ViewUpdate>) -> Void)?
@@ -788,8 +849,15 @@ final class CoreEngine: @unchecked Sendable {
 
     /// An event for the core. `then` runs on the main actor after the
     /// effects the event asked of it.
-    func send(_ event: [UInt8], then: (@MainActor @Sendable () -> Void)? = nil) {
+    func send(_ event: [UInt8], selection: ThreadSwitchTrace? = nil, then: (@MainActor @Sendable () -> Void)? = nil) {
         queue.async {
+            if let selection {
+                self.threadSwitch = selection
+                self.firstSwitchView = true
+                self.switchResumesStream = false
+                self.lastSocketReceived = nil
+                selection.mark("thread core dequeued")
+            }
             let effects = self.ffi.update(data: Data(event))
             self.checkReset()
             self.process(effects)
@@ -801,8 +869,9 @@ final class CoreEngine: @unchecked Sendable {
 
     /// An effect's answer, from any thread. `then` runs on the core's queue
     /// once the answer has been applied.
-    func resolve(_ id: UInt32, _ output: [UInt8], then: (@Sendable () -> Void)? = nil) {
+    func resolve(_ id: UInt32, _ output: [UInt8], socketReceived: UInt64? = nil, then: (@Sendable () -> Void)? = nil) {
         queue.async {
+            if self.threadSwitch != nil, let socketReceived { self.lastSocketReceived = socketReceived }
             let effects = self.ffi.resolve(id: id, data: Data(output))
             self.checkReset()
             self.process(effects)
@@ -815,6 +884,13 @@ final class CoreEngine: @unchecked Sendable {
         // swiftlint:disable:next force_try
         let requests = try! Requests.bincodeDeserialize(input: [UInt8](effects)).value
         for request in requests {
+            if firstSwitchView, let trace = threadSwitch,
+               case .socket(.send(let frame)) = request.effect,
+               frame.contains("\"tag\":\"orchestration.subscribeThread") {
+                let mode = frame.contains("\"tag\":\"orchestration.subscribeThreadWindow\"") ? "window" : "full"
+                switchResumesStream = frame.contains("\"afterSequence\":")
+                trace.mark("thread subscription", "\(mode), \(switchResumesStream ? "resume" : "snapshot")")
+            }
             switch request.effect {
             case .render:
                 scheduleView()
@@ -864,6 +940,7 @@ final class CoreEngine: @unchecked Sendable {
         dispatchPrecondition(condition: .onQueue(queue))
         guard ffi.takeReset() else { return }
         page = ThreadPageState()
+        threadSwitch = nil
         scheduleView()
         if let relaunch {
             DispatchQueue.main.async { MainActor.assumeIsolated { relaunch() } }
@@ -912,8 +989,22 @@ final class CoreEngine: @unchecked Sendable {
         checkReset()
         // swiftlint:disable:next force_try
         let delta: ViewDelta = try! .bincodeDeserialize(input: [UInt8](bytes))
+        let decoded = Perf.now()
+        let wasLoading = page.page?.loading ?? false
         let page: ThreadPageView?? = delta.thread.map { self.page.apply($0) }
-        let update = ViewUpdate(delta, thread: page)
+        var update = ViewUpdate(delta, thread: page)
+        if let trace = threadSwitch, let current = self.page.page, current.id == trace.threadID {
+            if firstSwitchView || wasLoading && !current.loading {
+                update.threadSwitch = trace
+                let source = current.loading ? "loading" : switchResumesStream ? "cached" : "ready"
+                trace.mark("thread view built", "\(source), rows \(current.items.count), bytes \(bytes.count), core \(Perf.ms(start, built)) ms, decode \(Perf.ms(built, decoded)) ms, patch and grouping \(Perf.ms(decoded, Perf.now())) ms")
+                if !current.loading, !switchResumesStream, let received = lastSocketReceived {
+                    trace.mark("thread view ready after socket", "latest processed frame \(Perf.ms(received, Perf.now())) ms ago")
+                }
+                firstSwitchView = false
+            }
+            if !current.loading { threadSwitch = nil }
+        }
         Perf.signposter.endInterval("read view", state, "\(bytes.count) bytes")
         Perf.log("read view", since: start, detail: "\(bytes.count) bytes, core \(Perf.ms(start, built)) ms")
         return update
@@ -946,6 +1037,7 @@ final class LiveView {
     private(set) var panel: PanelView
     private(set) var palette: PaletteView?
     private(set) var settings: SettingsView
+    private(set) var issues: IssuesView
     private(set) var pullRequests: PullRequestsView
     private(set) var usage: UsageView
     private(set) var agentSessions: AgentSessionsView
@@ -972,7 +1064,7 @@ final class LiveView {
         guard let connection = first.connection, let toast = first.toast, let sidebar = first.sidebar,
               let route = first.route, let thread = first.thread, let composer = first.composer,
               let panel = first.panel, let palette = first.palette, let settings = first.settings,
-              let pullRequests = first.pullRequests, let usage = first.usage,
+              let issues = first.issues, let pullRequests = first.pullRequests, let usage = first.usage,
               let agentSessions = first.agentSessions, let folderBrowser = first.folderBrowser
         else { preconditionFailure("the core's first view must carry every part") }
         self.connection = connection
@@ -987,6 +1079,7 @@ final class LiveView {
         self.panel = panel
         self.palette = palette
         self.settings = settings
+        self.issues = issues
         self.pullRequests = pullRequests
         self.usage = usage
         self.agentSessions = agentSessions
@@ -1047,6 +1140,7 @@ final class LiveView {
         }
         if let v = update.palette { palette = v }
         if let v = update.settings { settings = v }
+        if let v = update.issues { issues = v }
         if let v = update.pullRequests { pullRequests = v }
         if let v = update.usage { usage = v }
         if let v = update.agentSessions { agentSessions = v }
@@ -1081,6 +1175,8 @@ struct ThreadHeader: Equatable {
     /// Subagents and side threads waiting on the user.
     let waitingChildren: [ThreadLinkView]
     let artifactCount: UInt32
+    /// Scheduled tasks connected to this thread (bound or origin).
+    let scheduledTasks: [ThreadScheduledTaskView]
 
     init(_ thread: ThreadPageView) {
         id = thread.id
@@ -1104,6 +1200,7 @@ struct ThreadHeader: Equatable {
         tasks = thread.tasks
         waitingChildren = thread.waitingChildren
         artifactCount = thread.artifactCount
+        scheduledTasks = thread.scheduledTasks
     }
 
     /// "Project · branch · model".
@@ -1157,6 +1254,7 @@ struct ViewUpdate {
     var panel: PanelView?
     var palette: PaletteView??
     var settings: SettingsView?
+    var issues: IssuesView?
     var pullRequests: PullRequestsView?
     var usage: UsageView?
     var agentSessions: AgentSessionsView?
@@ -1164,6 +1262,7 @@ struct ViewUpdate {
     var diagrams: [DiagramView]?
     /// The thread's rows changed (not only its header).
     var rowsChanged = false
+    var threadSwitch: ThreadSwitchTrace? = nil
     /// The transcript's lines, when the rows changed: built with the page,
     /// off the main thread.
     var lines: [TranscriptLine]?
@@ -1176,11 +1275,16 @@ struct ViewUpdate {
         if let v = later.toast { out.toast = v }
         if let v = later.sidebar { out.sidebar = v }
         if let v = later.route { out.route = v }
-        if let v = later.thread { out.thread = v }
+        if let v = later.thread {
+            out.thread = v
+            if v?.id != out.threadSwitch?.threadID { out.threadSwitch = nil }
+        }
+        if let trace = later.threadSwitch { out.threadSwitch = trace }
         if let v = later.composer { out.composer = v }
         if let v = later.panel { out.panel = v }
         if let v = later.palette { out.palette = v }
         if let v = later.settings { out.settings = v }
+        if let v = later.issues { out.issues = v }
         if let v = later.pullRequests { out.pullRequests = v }
         if let v = later.usage { out.usage = v }
         if let v = later.agentSessions { out.agentSessions = v }
@@ -1209,6 +1313,7 @@ struct ViewUpdate {
         panel = delta.panel
         palette = delta.palette.map(\.palette)
         settings = delta.settings
+        issues = delta.issues
         pullRequests = delta.pullRequests
         usage = delta.usage
         agentSessions = delta.agentSessions
@@ -1236,7 +1341,7 @@ struct ThreadPageState {
                 print("domovoi: a thread patch came without a page to patch; kept the page")
                 return page
             }
-            var items = page?.items ?? []
+            var items = page?.id == next.id ? page?.items ?? [] : []
             if let order = patch.order {
                 var byId = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
                 for row in patch.rows { byId[row.id] = row }
@@ -1267,6 +1372,13 @@ enum TranscriptLine: Identifiable {
         switch self {
         case .item(let item): return item.id
         case .group(let id, _, _): return "group-\(id)"
+        }
+    }
+
+    func contains(_ itemID: String) -> Bool {
+        switch self {
+        case .item(let item): return item.id == itemID
+        case .group(let id, _, let items): return "group-\(id)" == itemID || items.contains { $0.id == itemID }
         }
     }
 
@@ -1308,6 +1420,62 @@ extension SidebarView {
 /// Timing for the paths that can make the app feel slow: intervals in
 /// Instruments (os_signpost, subsystem com.crayen.domovoi, category Perf),
 /// and in debug builds a console line for any step over a frame.
+/// How long the main thread goes without running: a timer on another queue
+/// posts to the main queue every 2 ms and records how late each post runs.
+/// A frame is 8 to 16 ms, so a stall near that is a dropped frame in the app.
+final class MainStallProbe: @unchecked Sendable {
+    private let timer: DispatchSourceTimer
+    private let lock = NSLock()
+    private var pending = false
+    private var longest = 0.0
+
+    init() {
+        timer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "domovoi.perf.stall", qos: .userInteractive))
+        timer.schedule(deadline: .now(), repeating: .milliseconds(2), leeway: .microseconds(200))
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            lock.lock()
+            let waiting = pending
+            pending = true
+            lock.unlock()
+            if waiting { return }
+            let sent = DispatchTime.now().uptimeNanoseconds
+            DispatchQueue.main.async {
+                let late = Double(DispatchTime.now().uptimeNanoseconds - sent) / 1e6
+                self.lock.lock()
+                self.pending = false
+                self.longest = max(self.longest, late)
+                self.lock.unlock()
+            }
+        }
+        timer.resume()
+    }
+
+    /// The longest stall since the last call, in milliseconds.
+    func take() -> Double {
+        lock.lock()
+        defer { lock.unlock() }
+        let value = longest
+        longest = 0
+        return value
+    }
+}
+
+final class ThreadSwitchTrace: Sendable {
+    let threadID: String
+    private let id = Perf.signposter.makeSignpostID()
+    private let start = Perf.now()
+    private static let printsTimings = ProcessInfo.processInfo.environment["DOMOVOI_THREAD_SWITCH_PERF"] == "1"
+
+    init(threadID: String) { self.threadID = threadID }
+
+    func mark(_ name: StaticString, _ detail: String = "") {
+        let elapsed = Perf.ms(start, Perf.now())
+        Perf.signposter.emitEvent(name, id: id, "+\(elapsed) ms \(detail)")
+        if Self.printsTimings { print("thread-switch \(id.rawValue) \(name) +\(elapsed) ms \(detail)") }
+    }
+}
+
 enum Perf {
     static let signposter = OSSignposter(subsystem: "com.crayen.domovoi", category: "Perf")
     #if DEBUG

@@ -24,7 +24,14 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
 
+/// The socket URL names the version of the protocol the test speaks.
+const PROTOCOL: u32 = domovoi_model::PROTOCOL_VERSION;
+
 mod dump;
+/// Claude Code through its ACP adapter, scripted.
+mod claude_acp;
+/// Who pays for Codex's work, and what its processes are started with, scripted.
+mod codex_account;
 /// Turns of the real agent CLIs (`DOMOVOI_LIVE_*_MODEL`).
 mod live;
 
@@ -332,17 +339,41 @@ for line in sys.stdin:
         ev({"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "TAIL"}})
 "#;
 
-/// A stand-in for `codex`: answers the provider check, and as `app-server`
-/// speaks its JSON-RPC. A turn is scripted by a word in the message: `ALL`
-/// (one of every kind of item, with every kind of request, each waited for),
-/// `FAIL` (the turn fails), `WAIT` (works until interrupted, saying what it
-/// is steered with); anything else is answered `Done.`.
+/// A stand-in for `codex`: answers the provider check, writes a text as
+/// `exec` does, and as `app-server` speaks its JSON-RPC. A turn is scripted by
+/// a word in the message: `ALL` (one of every kind of item, with every kind
+/// of request, each waited for), `FAIL` (the turn fails), `WAIT` (works until
+/// interrupted, saying what it is steered with), `CRASH` (the process exits
+/// in the middle of it); anything else is answered `Done.`.
+///
+/// Who is signed in is `out/codex-account`: `chatgpt` (a ChatGPT plan, the
+/// default), `apiKey` or `none`. `codex-requests.log` has each start of an
+/// app-server (`start`, with the `CODEX_` variables it was given), each
+/// `exec` run and each request.
 const FAKE_CODEX: &str = r##"#!/usr/bin/python3
 import json, sys, os
-if "app-server" not in sys.argv:
-    print("Logged in using ChatGPT" if "login" in sys.argv else "codex-cli 0.99.0")
-    sys.exit(0)
 out = os.environ["FAKE_CLAUDE_OUT"]
+def account():
+    try:
+        return open(os.path.join(out, "codex-account")).read().strip()
+    except OSError:
+        return "chatgpt"
+def log(entry):
+    open(os.path.join(out, "codex-requests.log"), "a").write(json.dumps(entry) + "\n")
+if "app-server" not in sys.argv:
+    if "login" in sys.argv:
+        if account() == "none":
+            print("Not logged in")
+            sys.exit(1)
+        print("Logged in using an API key - sk-***" if account() == "apiKey" else "Logged in using ChatGPT")
+    elif "exec" in sys.argv:
+        sys.stdin.read()
+        log({"exec": sys.argv[1:], "env": {k: v for k, v in os.environ.items() if k.startswith("CODEX_")}})
+        open(sys.argv[sys.argv.index("--output-last-message") + 1], "w").write(json.dumps({"title": "Generated Title", "needsRefinement": False, "branch": "add-search", "subject": "Add the search bar", "body": "- search"}))
+    else:
+        print("codex-cli 0.99.0")
+    sys.exit(0)
+log({"start": sys.argv[1:], "env": {k: v for k, v in os.environ.items() if k.startswith("CODEX_")}})
 def send(m):
     sys.stdout.write(json.dumps(m) + "\n"); sys.stdout.flush()
 def note(method, **params):
@@ -360,7 +391,11 @@ def handle(m):
     elif method == "turn/steer":
         state["steered"].append(p["input"][-1]["text"])
     if "id" in m and method:
-        open(os.path.join(out, "codex-requests.log"), "a").write(json.dumps({"method": method, "params": p}) + "\n")
+        log({"method": method, "params": p})
+        if method == "account/read":
+            who = account()
+            signed_in = None if who == "none" else {"type": "apiKey"} if who == "apiKey" else {"type": "chatgpt", "email": "someone@example.com", "planType": "plus"}
+            return send({"id": m["id"], "result": {"account": signed_in, "requiresOpenaiAuth": True}})
         send({"id": m["id"], "result": {}})
 def ask(method, **params):
     state["next"] += 1
@@ -380,6 +415,8 @@ def turn(tid, turn_id, text):
         note("turn/completed", threadId=tid, turn={"id": turn_id, "status": status, "error": error})
     if "FAIL" in text:
         return done("failed", {"message": "The model is overloaded."})
+    if "CRASH" in text:
+        sys.exit(1)
     if "WAIT" in text:
         note("item/started", threadId=tid, item={"type": "agentMessage", "id": "msg-wait", "text": ""})
         note("item/agentMessage/delta", threadId=tid, itemId="msg-wait", delta="Working on it")
@@ -1516,6 +1553,7 @@ impl Drop for Server {
         let _ = self.child.kill();
         let _ = self.child.wait();
         live::keep_antigravity_logs_of(&self.dir, &name);
+        live::keep_claude_acp_logs_of(&self.dir, &name);
         // `DOMOVOI_KEEP_FAILED=1` keeps a failed test's home (its protocol logs) to look at.
         if std::thread::panicking() && std::env::var_os("DOMOVOI_KEEP_FAILED").is_some() {
             eprintln!("kept {}", self.dir.display());
@@ -1551,7 +1589,7 @@ fn start_with_env(name: &str, scripted: bool, env: &[(&str, &str)]) -> Server {
     if scripted {
         std::fs::write(dir.join("scripted"), "").unwrap();
     }
-    for (name, script) in [("claude", FAKE_CLAUDE), ("codex", FAKE_CODEX), ("opencode", FAKE_OPENCODE), ("pi", FAKE_PI), ("acp-agent", FAKE_ACP), ("agy", FAKE_AGY), ("grok", FAKE_ACP_CLI), ("kiro-cli", FAKE_ACP_CLI), ("fx", FAKE_ACP_CLI), ("devin", FAKE_ACP_CLI)] {
+    for (name, script) in [("claude", FAKE_CLAUDE), ("codex", FAKE_CODEX), ("opencode", FAKE_OPENCODE), ("pi", FAKE_PI), ("acp-agent", FAKE_ACP), ("agy", FAKE_AGY), ("grok", FAKE_ACP_CLI), ("kiro-cli", FAKE_ACP_CLI), ("fx", FAKE_ACP_CLI), ("devin", FAKE_ACP_CLI), ("claude-agent-acp", claude_acp::FAKE)] {
         let path = dir.join(name);
         std::fs::write(&path, script).unwrap();
         #[cfg(unix)]
@@ -1629,7 +1667,22 @@ fn spawn_in(dir: PathBuf, port: u16) -> Option<Server> {
         };
         (dir.join("claude"), if scripted { dir.join("codex") } else { false_exe }, path)
     };
-    let mut child = isolated_git(Command::new(server_bin()))
+    let extra: Vec<(String, String)> =
+        std::fs::read_to_string(dir.join("extra-env")).unwrap_or_default().lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.to_owned(), v.to_owned())).collect();
+    let mut server = isolated_git(Command::new(server_bin()));
+    if live {
+        // The driver this process names (the adapter, with nothing said), and a real adapter for it.
+        if let Some(adapter) = live::adapter() {
+            server.env("DOMOVOI_CLAUDE_ACP_BINARY", adapter);
+        }
+    } else if extra.iter().any(|(name, _)| name.starts_with("DOMOVOI_CLAUDE_ACP_")) {
+        // `claude_acp`'s tests: the adapter's stand-in, as the driver a server has with nothing said.
+        server.env_remove("DOMOVOI_CLAUDE_DRIVER");
+    } else {
+        // The scripted `claude` speaks stream-json: its tests are of the driver the adapter replaced.
+        server.env("DOMOVOI_CLAUDE_DRIVER", "stream-json");
+    }
+    let mut child = server
         .env("DOMOVOI_NO_SESSION_IMPORT", "1")
         .env("DOMOVOI_NO_SHELL_ENV", "1")
         .env("DOMOVOI_CLAUDE_BINARY", &claude)
@@ -1645,7 +1698,7 @@ fn spawn_in(dir: PathBuf, port: u16) -> Option<Server> {
         .env("DOMOVOI_AGENT_SESSIONS_HOME", dir.join("agent-home"))
         .env("DOMOVOI_USAGE_RECOVERY_EVERY_MS", "300")
         .env("RUST_LOG", "warn")
-        .envs(std::fs::read_to_string(dir.join("extra-env")).unwrap_or_default().lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.to_owned(), v.to_owned())).collect::<Vec<_>>())
+        .envs(extra)
         .args(["--home-dir", dir.join("home").to_str().unwrap(), "--port", &port.to_string()])
         .stdout(Stdio::piped())
         // `DOMOVOI_TEST_STDERR=1` shows the servers' logs.
@@ -1670,7 +1723,7 @@ async fn signed_in(server: &Server) -> String {
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     let code = text.lines().find_map(|l| l.split("#token=").nth(1)).unwrap().trim().to_owned();
     let body = format!(
-        "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange&subject_token={code}&subject_token_type=urn%3At3%3Aparams%3Aoauth%3Atoken-type%3Aenvironment-bootstrap&requested_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token&client_device_type=mobile"
+        "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange&subject_token={code}&subject_token_type=urn%3Adomovoi%3Aparams%3Aoauth%3Atoken-type%3Aenvironment-bootstrap&requested_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token&client_device_type=mobile"
     );
     let res: Value = http()
         .post(format!("http://127.0.0.1:{}/oauth/token", server.port))
@@ -1697,7 +1750,7 @@ async fn socket(server: &Server, token: &str) -> Ws {
         .json()
         .await
         .unwrap();
-    let url = format!("ws://127.0.0.1:{}/ws?orchestrationProtocol=2&wsTicket={}", server.port, res["ticket"].as_str().unwrap());
+    let url = format!("ws://127.0.0.1:{}/ws?protocol={PROTOCOL}&wsTicket={}", server.port, res["ticket"].as_str().unwrap());
     tokio_tungstenite::connect_async(url.into_client_request().unwrap()).await.unwrap().0
 }
 
@@ -1711,6 +1764,7 @@ fn fresh_id(prefix: &str) -> String {
 async fn call(ws: &mut Ws, id: &str, tag: &str, payload: Value) -> Value {
     let request = json!({ "_tag": "Request", "id": id, "tag": tag, "payload": payload, "headers": [] });
     record(&request);
+    Tap::write(2, "c2s", &request);
     ws.send(Message::Text(request.to_string().into())).await.unwrap();
     loop {
         let t = match ws.next().await {
@@ -1722,13 +1776,14 @@ async fn call(ws: &mut Ws, id: &str, tag: &str, payload: Value) -> Value {
         let v: Value = serde_json::from_str(&t).unwrap();
         if v["requestId"] == id && v["_tag"] == "Exit" {
             record(&v);
+            Tap::write(2, "s2c", &v);
             return v;
         }
     }
 }
 
-/// With `DOMOVOI_WIRE_OUT` set, appends a frame as `ws-tap` records it, for
-/// `node conformance/wire-check.ts` to decode with t3code's schemas.
+/// With `DOMOVOI_WIRE_OUT` set, appends a frame to that file, to read what a
+/// test's calls sent and got.
 fn record(frame: &Value) {
     use std::io::Write;
     // Tests run at once: one whole line at a time, or their frames interleave.
@@ -1743,7 +1798,7 @@ fn record(frame: &Value) {
 
 /// Every event of the thread so far (a replay from sequence 0).
 async fn events(ws: &mut Ws, id: &str, thread: &str) -> Vec<Value> {
-    let request = json!({ "_tag": "Request", "id": id, "tag": "orchestration.subscribeThread", "payload": { "threadId": thread, "afterSequence": 0, "requestCompletionMarker": true }, "headers": [] });
+    let request = json!({ "_tag": "Request", "id": id, "tag": "orchestration.subscribeThread", "payload": { "threadId": thread, "afterSequence": 0, "requestCompletionMarker": true, "allRecords": true }, "headers": [] });
     record(&request);
     ws.send(Message::Text(request.to_string().into())).await.unwrap();
     let mut out = vec![];
@@ -2112,8 +2167,9 @@ async fn a_new_worktree_runs_the_setup_script() {
     let mut ws = socket(&server, &token).await;
     let repo = server.dir.join("w").canonicalize().unwrap();
     // The terminal's shell: PowerShell on Windows, a POSIX shell elsewhere.
-    let command = if cfg!(windows) { r#"echo $env:T3CODE_PROJECT_ROOT > setup-ran.txt"# } else { r#"echo \"$T3CODE_PROJECT_ROOT\" > setup-ran.txt"# };
-    std::fs::write(repo.join("t3.json"), format!(r#"{{ "scripts": [{{ "name": "Setup", "command": "{command}", "runOnWorktreeCreate": true }}] }}"#)).unwrap();
+    // The script reads the project's root under the variable's name and under the one it had.
+    let command = if cfg!(windows) { r#"echo $env:DOMOVOI_PROJECT_ROOT $env:T3CODE_PROJECT_ROOT > setup-ran.txt"# } else { r#"echo \"$DOMOVOI_PROJECT_ROOT $T3CODE_PROJECT_ROOT\" > setup-ran.txt"# };
+    std::fs::write(repo.join("domovoi.json"), format!(r#"{{ "scripts": [{{ "name": "Setup", "command": "{command}", "runOnWorktreeCreate": true }}] }}"#)).unwrap();
     git(&repo, &["init", "-q", "-b", "main"]);
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-qm", "init"]);
@@ -2132,7 +2188,8 @@ async fn a_new_worktree_runs_the_setup_script() {
         assert!(tokio::time::Instant::now() < deadline, "the setup script didn't run in {worktree}");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert_eq!(std::fs::read_to_string(&marker).unwrap().trim(), repo.to_str().unwrap(), "with t3code's environment");
+    let root = repo.to_str().unwrap();
+    assert_eq!(std::fs::read_to_string(&marker).unwrap().trim(), format!("{root} {root}"), "the project's root, under both names");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2390,6 +2447,13 @@ async fn until_within(limit: Duration, ws: &mut Ws, thread: &str, what: &str, do
         assert!(tokio::time::Instant::now() < deadline, "timed out waiting for {what}");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+}
+
+/// Whether the event is a reply that says exactly `text` so far: its turn
+/// item while it streams (a reply's message is written when the reply is whole).
+fn says(event: &Value, text: &str) -> bool {
+    let reply = event["type"] == "message.updated" || (event["type"] == "turn-item.updated" && event["payload"]["type"] == "assistant_message");
+    reply && event["payload"]["text"] == text
 }
 
 fn last<'a>(all: &'a [Value], ty: &str) -> Option<&'a Value> {
@@ -2765,7 +2829,7 @@ async fn agents_use_the_mcp_tools_and_hear_back_from_a_delegated_task() {
     while configs.len() < 2 {
         for line in std::fs::read_to_string(&log).unwrap_or_default().lines() {
             let a: Vec<String> = serde_json::from_str(line).unwrap_or_default();
-            assert!(a.iter().any(|x| x.starts_with("--allowedTools=") && x.contains("mcp__t3__t3_thread_read")), "read-only tools are allowed: {a:?}");
+            assert!(a.iter().any(|x| x.starts_with("--allowedTools=") && x.contains("mcp__domovoi__thread_read")), "read-only tools are allowed: {a:?}");
             if let Some(c) = a.iter().find_map(|x| x.strip_prefix("--mcp-config=")) {
                 configs.insert(c.to_owned());
             }
@@ -2777,9 +2841,9 @@ async fn agents_use_the_mcp_tools_and_hear_back_from_a_delegated_task() {
     let mut lead = None;
     for c in &configs {
         let v: Value = serde_json::from_str(c).unwrap();
-        let url = v["mcpServers"]["t3"]["url"].as_str().unwrap().to_owned();
-        let tok = v["mcpServers"]["t3"]["headers"]["Authorization"].as_str().unwrap().trim_start_matches("Bearer ").to_owned();
-        let (_, r) = mcp(&url, Some(&tok), "tools/call", json!({ "name": "t3_thread_list", "arguments": {} })).await;
+        let url = v["mcpServers"]["domovoi"]["url"].as_str().unwrap().to_owned();
+        let tok = v["mcpServers"]["domovoi"]["headers"]["Authorization"].as_str().unwrap().trim_start_matches("Bearer ").to_owned();
+        let (_, r) = mcp(&url, Some(&tok), "tools/call", json!({ "name": "thread_list", "arguments": {} })).await;
         let ids: Vec<String> = r["result"]["structuredContent"]["threads"].as_array().unwrap().iter().map(|t| t["threadId"].as_str().unwrap().to_owned()).collect();
         if ids == ["t2"] {
             lead = Some((url, tok));
@@ -2791,10 +2855,10 @@ async fn agents_use_the_mcp_tools_and_hear_back_from_a_delegated_task() {
     assert_eq!(init["result"]["capabilities"]["tools"]["listChanged"], false);
     let (_, list) = mcp(&url, Some(&tok), "tools/list", json!({})).await;
     assert!(list["result"]["tools"].as_array().unwrap().iter().any(|t| t["name"] == "delegate_task"));
-    let (_, read) = mcp(&url, Some(&tok), "tools/call", json!({ "name": "t3_thread_read", "arguments": { "threadId": "t2" } })).await;
+    let (_, read) = mcp(&url, Some(&tok), "tools/call", json!({ "name": "thread_read", "arguments": { "threadId": "t2" } })).await;
     let texts: Vec<&str> = read["result"]["structuredContent"]["messages"].as_array().unwrap().iter().filter_map(|m| m["text"].as_str()).collect();
     assert!(texts.contains(&"DONE"), "{read}");
-    let (_, outside) = mcp(&url, Some(&tok), "tools/call", json!({ "name": "t3_thread_read", "arguments": { "threadId": "nope" } })).await;
+    let (_, outside) = mcp(&url, Some(&tok), "tools/call", json!({ "name": "thread_read", "arguments": { "threadId": "nope" } })).await;
     assert_eq!(outside["result"]["isError"], true);
 
     // Delegate: a child thread runs the task, and t1 is told when it is done.
@@ -3019,10 +3083,10 @@ async fn fail_steer_stop_and_roll_back(ws: &mut Ws, steers: bool) {
     assert_eq!(error["payload"]["failure"]["message"], "The model is overloaded.");
 
     say(ws, 3, "WAIT for me", json!({ "type": "queue_after_active" })).await;
-    until(ws, "t1", "the reply to start", |all| all.iter().any(|e| e["type"] == "message.updated" && e["payload"]["text"] == "Working on it")).await;
+    until(ws, "t1", "the reply to start", |all| all.iter().any(|e| says(e, "Working on it"))).await;
     say(ws, 4, "use tabs", json!({ "type": "steer_active", "targetRunId": "run:thread:t1:ordinal:3" })).await;
     if steers {
-        until(ws, "t1", "the steer to land", |all| all.iter().any(|e| e["type"] == "message.updated" && e["payload"]["text"] == "Steered: use tabs")).await;
+        until(ws, "t1", "the steer to land", |all| all.iter().any(|e| says(e, "Steered: use tabs"))).await;
     } else {
         // A provider that takes no more input while it works: the message waits its turn.
         until(ws, "t1", "the message to queue", |all| all.iter().any(|e| e["type"] == "run.created" && e["payload"]["ordinal"] == 4)).await;
@@ -3148,20 +3212,28 @@ async fn a_scripted_opencode_turn_records_every_kind_of_item() {
     // Domovoi's MCP server, for this thread only, and what its tools are for.
     let added = sent.iter().find(|r| r["method"] == "PUT" && r["path"].as_str().is_some_and(|p| p.starts_with("/api/experimental/mcp/"))).expect("the MCP server");
     let (path, query) = added["path"].as_str().unwrap().split_once('?').unwrap();
-    assert_eq!(path, "/api/experimental/mcp/t3-code-t1");
+    assert_eq!(path, "/api/experimental/mcp/domovoi-t1");
     let location: Vec<(String, String)> = url::form_urlencoded::parse(query.as_bytes()).into_owned().collect();
     assert_eq!(location, [("location[directory]".to_owned(), workspace.to_string_lossy().into_owned())]);
     let config = &added["body"]["config"];
     assert_eq!((config["type"].as_str(), config["oauth"].as_bool()), (Some("remote"), Some(false)));
     let token = config["headers"]["Authorization"].as_str().unwrap().strip_prefix("Bearer ").unwrap();
-    let (_, r) = mcp(config["url"].as_str().unwrap(), Some(token), "tools/call", json!({ "name": "t3_project_info", "arguments": {} })).await;
+    let (_, r) = mcp(config["url"].as_str().unwrap(), Some(token), "tools/call", json!({ "name": "project_info", "arguments": {} })).await;
     assert_eq!(r["result"]["structuredContent"]["threadId"], "t1", "{r}");
     let rules = created["body"]["permissions"].as_array().unwrap();
-    assert_eq!(rules[rules.len() - 2..], [json!({ "action": "t3-code-*", "resource": "*", "effect": "deny" }), json!({ "action": "t3-code-t1_*", "resource": "*", "effect": "allow" })]);
-    let instructed = sent.iter().find(|r| r["method"] == "PUT" && r["path"] == "/api/experimental/session/ses_1/instructions/entries/t3-code").expect("the instructions");
-    assert!(instructed["body"]["value"].as_str().unwrap().contains("## T3 Code orchestration"));
+    // Every thread's MCP server is denied, under its name and the one it had, but this thread's.
+    assert_eq!(rules[rules.len() - 3..], [
+        json!({ "action": "domovoi-*", "resource": "*", "effect": "deny" }),
+        json!({ "action": "t3-code-*", "resource": "*", "effect": "deny" }),
+        json!({ "action": "domovoi-t1_*", "resource": "*", "effect": "allow" }),
+    ]);
+    let instructed = sent.iter().find(|r| r["method"] == "PUT" && r["path"] == "/api/experimental/session/ses_1/instructions/entries/domovoi").expect("the instructions");
+    // What a session from before was told under the old key (the tools' old names) is taken out first.
+    let cleared = sent.iter().position(|r| r["method"] == "DELETE" && r["path"] == "/api/experimental/session/ses_1/instructions/entries/t3-code").expect("the old entry is deleted");
+    assert!(cleared < sent.iter().position(|r| std::ptr::eq(r, instructed)).unwrap());
+    assert!(instructed["body"]["value"].as_str().unwrap().contains("## Domovoi orchestration"));
     let prompt = sent.iter().find(|r| r["path"] == "/api/session/ses_1/prompt").unwrap();
-    assert!(prompt["body"]["id"].as_str().unwrap().starts_with("msg_t3_turn_ses_1:"), "{prompt}");
+    assert!(prompt["body"]["id"].as_str().unwrap().starts_with("msg_domovoi_turn_ses_1:"), "{prompt}");
 
     fail_steer_stop_and_roll_back(&mut ws, false).await;
     // The session is cut back to before the first undone turn's prompt.
@@ -3170,7 +3242,7 @@ async fn a_scripted_opencode_turn_records_every_kind_of_item() {
     assert_eq!(stage["body"]["files"], false, "files are the checkpoint's");
     assert!(sent.iter().any(|r| r["path"] == "/api/session/ses_1/revert/commit"));
     assert_eq!(opencode_prompts(&server, "ses_1"), ["ALL of it"]);
-    assert!(stage["body"]["messageID"].as_str().unwrap().starts_with("msg_t3_turn_ses_1:"));
+    assert!(stage["body"]["messageID"].as_str().unwrap().starts_with("msg_domovoi_turn_ses_1:"));
 }
 
 /// What the scripted `opencode serve` holds as a session's prompts.
@@ -3218,7 +3290,7 @@ async fn an_opencode_fork_continues_a_copy_of_the_session_cut_at_the_run() {
     let sent: Vec<Value> = std::fs::read_to_string(server.dir.join("out").join("opencode-requests.log")).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
     let forks: Vec<&Value> = sent.iter().filter(|r| r["path"] == format!("/api/session/{source}/fork")).map(|r| &r["body"]).collect();
     assert_eq!(forks.len(), 2);
-    assert!(forks[0]["before"].as_str().unwrap().starts_with(&format!("msg_t3_turn_{source}:")), "cut before run 2's prompt: {}", forks[0]);
+    assert!(forks[0]["before"].as_str().unwrap().starts_with(&format!("msg_domovoi_turn_{source}:")), "cut before run 2's prompt: {}", forks[0]);
     assert_eq!(*forks[1], json!({}), "all of it");
     // The source thread's session is untouched.
     assert_eq!(opencode_prompts(&server, &source), ["one", "two"]);
@@ -3555,9 +3627,9 @@ async fn the_agent_tools_answer_and_write_as_recorded() {
         let a: Vec<String> = serde_json::from_str(line).unwrap_or_default();
         let Some(config) = a.iter().find_map(|x| x.strip_prefix("--mcp-config=")) else { continue };
         let v: Value = serde_json::from_str(config).unwrap();
-        let url = v["mcpServers"]["t3"]["url"].as_str().unwrap().to_owned();
-        let tok = v["mcpServers"]["t3"]["headers"]["Authorization"].as_str().unwrap().trim_start_matches("Bearer ").to_owned();
-        let (_, r) = mcp(&url, Some(&tok), "tools/call", json!({ "name": "t3_thread_list", "arguments": {} })).await;
+        let url = v["mcpServers"]["domovoi"]["url"].as_str().unwrap().to_owned();
+        let tok = v["mcpServers"]["domovoi"]["headers"]["Authorization"].as_str().unwrap().trim_start_matches("Bearer ").to_owned();
+        let (_, r) = mcp(&url, Some(&tok), "tools/call", json!({ "name": "thread_list", "arguments": {} })).await;
         if r["result"]["structuredContent"]["threads"].as_array().is_some_and(|t| t.len() == 1 && t[0]["threadId"] == "t2") {
             lead = Some((url, tok));
         }
@@ -3572,18 +3644,18 @@ async fn the_agent_tools_answer_and_write_as_recorded() {
     };
     let completed = |n: usize| move |all: &[Value]| all.iter().filter(|e| e["type"] == "run.updated" && e["payload"]["status"] == "completed").count() >= n;
 
-    tool("t3_thread_list", json!({})).await;
-    tool("t3_thread_list", json!({ "limit": 0 })).await;
-    tool("t3_thread_read", json!({ "threadId": "t2" })).await;
-    tool("t3_thread_read", json!({ "threadId": "t2", "limit": 1 })).await;
-    tool("t3_thread_read", json!({ "threadId": "nope" })).await;
-    tool("t3_thread_read", json!({})).await;
-    tool("t3_thread_send", json!({ "threadId": "t1", "message": "to myself" })).await;
-    tool("t3_thread_send", json!({ "threadId": "t2" })).await;
-    tool("t3_thread_send", json!({ "threadId": "t2", "message": "DONE again" })).await;
+    tool("thread_list", json!({})).await;
+    tool("thread_list", json!({ "limit": 0 })).await;
+    tool("thread_read", json!({ "threadId": "t2" })).await;
+    tool("thread_read", json!({ "threadId": "t2", "limit": 1 })).await;
+    tool("thread_read", json!({ "threadId": "nope" })).await;
+    tool("thread_read", json!({})).await;
+    tool("thread_send", json!({ "threadId": "t1", "message": "to myself" })).await;
+    tool("thread_send", json!({ "threadId": "t2" })).await;
+    tool("thread_send", json!({ "threadId": "t2", "message": "DONE again" })).await;
     until(&mut ws, "t2", "the sent message's run", completed(2)).await;
-    tool("t3_thread_wait", json!({ "threadId": "t2", "timeoutSeconds": 5 })).await;
-    tool("t3_project_info", json!({})).await;
+    tool("thread_wait", json!({ "threadId": "t2", "timeoutSeconds": 5 })).await;
+    tool("project_info", json!({})).await;
     tool("no_such_tool", json!({})).await;
 
     // A delegated task that finishes: t1 hears back, and answers.
@@ -3600,9 +3672,9 @@ async fn the_agent_tools_answer_and_write_as_recorded() {
     let long = tool("delegate_task", json!({ "task": "keep going", "title": "Long job DONE", "model": "claude-opus-5-5" })).await["taskId"].as_str().expect("a task id").to_owned();
     until(&mut ws, &long, "the task's reply", |all| all.iter().any(|e| e["type"] == "provider-turn.updated" && e["payload"]["status"] == "running")).await;
     tokio::time::sleep(Duration::from_millis(1200)).await;
-    tool("t3_thread_send", json!({ "threadId": long, "message": "DONE after that" })).await;
+    tool("thread_send", json!({ "threadId": long, "message": "DONE after that" })).await;
     tool("task_status", json!({ "taskId": long })).await;
-    tool("t3_thread_wait", json!({ "threadId": long, "timeoutSeconds": 1 })).await;
+    tool("thread_wait", json!({ "threadId": long, "timeoutSeconds": 1 })).await;
     tool("task_cancel", json!({ "taskId": long })).await;
     until(&mut ws, &long, "the cancelled task", |all| all.iter().any(|e| e["type"] == "run.updated" && e["payload"]["status"] == "interrupted")).await;
     until(&mut ws, "t1", "the report of the cancelled task", completed(3)).await;
@@ -3708,6 +3780,22 @@ async fn perf_a_long_reply_watched_by_many_clients() {
             let parts: Vec<f64> = s.split(':').map(|p| p.parse().unwrap_or(0.0)).collect();
             parts.iter().fold(0.0, |acc, p| acc * 60.0 + p)
         };
+        // The server's resident memory (`ps` reports kilobytes), at its largest while the turn runs.
+        let rss = |pid: u32| -> u64 {
+            let out = Command::new("ps").args(["-o", "rss=", "-p", &pid.to_string()]).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().parse::<u64>().unwrap_or(0) * 1024
+        };
+        let peak_rss = std::sync::atomic::AtomicU64::new(0);
+        let sampler = async {
+            let mut stop = stop_rx.clone();
+            loop {
+                peak_rss.fetch_max(rss(server.child.id()), std::sync::atomic::Ordering::Relaxed);
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                    _ = stop.changed() => return,
+                }
+            }
+        };
         let driver = async {
             tokio::time::sleep(Duration::from_millis(500)).await;
             let cpu_before = cpu(server.child.id());
@@ -3724,7 +3812,8 @@ async fn perf_a_long_reply_watched_by_many_clients() {
             stop_tx.send(true).unwrap();
             (elapsed, cpu_used)
         };
-        let (results, (elapsed, cpu_used)) = tokio::join!(watching, driver);
+        let (results, (elapsed, cpu_used), ()) = tokio::join!(watching, driver, sampler);
+        let peak_rss = peak_rss.load(std::sync::atomic::Ordering::Relaxed);
 
         let mut lat: Vec<f64> = results.iter().flat_map(|r| r.0.iter().copied()).collect();
         lat.sort_by(f64::total_cmp);
@@ -3737,7 +3826,347 @@ async fn perf_a_long_reply_watched_by_many_clients() {
             "perf clients={clients:>2}: turn {:.1}s, server CPU {cpu_used:.1}s, {values} values delivered, event latency p50 {:.0} ms p99 {:.0} ms max {:.0} ms, {snapshots} lag snapshots, events table {rows} rows {:.1} MB",
             elapsed.as_secs_f64(), pct(0.5), pct(0.99), lat.last().copied().unwrap_or(f64::NAN), bytes as f64 / 1e6,
         );
+        println!("PERF load.{clients}.server_cpu {cpu_used:.4} s");
+        println!("PERF load.{clients}.latency_p50 {:.4} ms", pct(0.5));
+        println!("PERF load.{clients}.latency_p99 {:.4} ms", pct(0.99));
+        println!("PERF load.{clients}.lag_snapshots {snapshots} count");
+        println!("PERF load.{clients}.server_peak_memory {peak_rss} bytes");
     }
+}
+
+/// A socket whose every frame, either way, is written to a file as one
+/// record (`{"kind":"ws","conn":1,"dir":"c2s"|"s2c","frame":…}`). It
+/// acknowledges each chunk, as a client does. While one is open, the calls
+/// the test drives its turns with ([`call`]: each request and its exit) are
+/// written to the same file as connection 2.
+struct Tap {
+    requests: tokio::sync::mpsc::UnboundedSender<Value>,
+    task: tokio::task::JoinHandle<()>,
+    next: std::cell::Cell<u64>,
+}
+
+/// The file of the tap that is open.
+static TAPPED: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
+
+impl Tap {
+    fn write(conn: u8, dir: &str, frame: &Value) {
+        use std::io::Write;
+        if let Some(file) = TAPPED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut() {
+            writeln!(file, "{}", json!({ "kind": "ws", "conn": conn, "dir": dir, "frame": frame })).unwrap();
+        }
+    }
+
+    fn open(mut ws: Ws, path: PathBuf) -> Tap {
+        *TAPPED.lock().unwrap() = Some(std::fs::File::create(&path).unwrap());
+        let (requests, mut rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+        let task = tokio::spawn(async move {
+            let mut open = true;
+            loop {
+                tokio::select! {
+                    request = rx.recv(), if open => match request {
+                        Some(frame) => {
+                            Tap::write(1, "c2s", &frame);
+                            ws.send(Message::Text(frame.to_string().into())).await.unwrap();
+                        }
+                        None => open = false,
+                    },
+                    frame = tokio::time::timeout(Duration::from_secs(2), ws.next()) => match frame {
+                        Ok(Some(Ok(Message::Text(text)))) => {
+                            let frame: Value = serde_json::from_str(&text).unwrap();
+                            Tap::write(1, "s2c", &frame);
+                            if frame["_tag"] == "Chunk" {
+                                let ack = json!({ "_tag": "Ack", "requestId": frame["requestId"] });
+                                Tap::write(1, "c2s", &ack);
+                                ws.send(Message::Text(ack.to_string().into())).await.unwrap();
+                            }
+                        }
+                        Ok(Some(Ok(_))) => {}
+                        Ok(_) => return,
+                        // Nothing more is asked, and nothing has come for two seconds.
+                        Err(_) if !open => return,
+                        Err(_) => {}
+                    },
+                }
+            }
+        });
+        Tap { requests, task, next: std::cell::Cell::new(1) }
+    }
+
+    /// Sends a request, numbered as the client core numbers its own.
+    fn send(&self, tag: &str, payload: Value) {
+        let id = self.next.replace(self.next.get() + 1).to_string();
+        self.requests.send(json!({ "_tag": "Request", "id": id, "tag": tag, "payload": payload, "headers": [] })).unwrap();
+    }
+
+    async fn close(self) {
+        drop(self.requests);
+        self.task.await.unwrap();
+        *TAPPED.lock().unwrap() = None;
+    }
+}
+
+/// What a client reads beside its subscriptions: the methods of
+/// `tests/cases/calls` that change nothing, each with the payload of its
+/// first case that is expected to succeed (`$WORKSPACE`, `$PROJECT`,
+/// `$THREAD` and `$HOME` filled in; a case that needs anything else is left out).
+fn reads(workspace: &std::path::Path, home: &std::path::Path) -> Vec<(String, Value)> {
+    const READS: &[&str] = &[
+        "subscribeAuthAccess", "subscribeTerminalMetadata", "domovoi.terminals.subscribe", "scheduledTasks.subscribe", "scheduledTasks.listRuns",
+        "subscribeVcsStatus", "vcs.listRefs", "vcs.refreshStatus", "review.getDiffPreview", "projects.listEntries", "projects.searchEntries",
+        "projects.searchContents", "projects.readFile", "filesystem.browse", "orchestration.getArchivedShellSnapshot", "orchestration.searchThreads",
+        "orchestration.searchThread", "orchestration.getTurnDiff", "orchestration.getFullThreadDiff", "server.getHostResources",
+        "server.getProcessDiagnostics", "server.getUsageSummary", "server.getDatabaseStorage", "server.getStorageCleanupReport", "agentSessions.scan",
+        "pullRequests.list", "pullRequests.summary", "assets.createUrl",
+    ];
+    let folder = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/cases/calls");
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&folder).unwrap().map(|entry| entry.unwrap().path()).filter(|path| path.extension().is_some_and(|e| e == "json")).collect();
+    files.sort();
+    let fill = |text: &str| text.replace("$WORKSPACE", &workspace.to_string_lossy()).replace("$PROJECT", "p1").replace("$THREAD", "t1").replace("$HOME", &home.to_string_lossy());
+    let mut out: Vec<(String, Value)> = vec![];
+    for file in files {
+        let cases: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        for case in cases {
+            let tag = case["tag"].as_str().unwrap_or_default();
+            let payload = fill(&case["payload"].to_string());
+            if READS.contains(&tag) && case["expect"] != "failure" && !payload.contains('$') && !out.iter().any(|(seen, _)| seen == tag) {
+                out.push((tag.to_owned(), serde_json::from_str(&payload).unwrap()));
+            }
+        }
+    }
+    out
+}
+
+/// Records a session of this server for `fixtures/native` (not a test: it
+/// writes `DOMOVOI_RECORD_NATIVE`, a file, and checks only that the turns end).
+/// One socket subscribes as the client core does at a start (configuration,
+/// lifecycle, the thread list, then each thread as it is opened) and is
+/// recorded whole, as connection 1. The calls that drive the turns go over a
+/// second socket, and each with its answer is recorded as connection 2:
+///
+/// - thread `t1` on the scripted Codex: every kind of item and request,
+///   each request answered;
+/// - thread `t2` on the scripted Claude: a reply with thinking, then a
+///   20,000-character reply streamed over about ten seconds;
+/// - each thread subscribed to once more at the end, for its whole snapshot;
+/// - the calls a client reads with ([`reads`]), then a setting changed and a
+///   file edited, which the configuration and the checkout's status report.
+///
+/// ```sh
+/// DOMOVOI_RECORD_NATIVE=$PWD/rec.ndjson cargo test -p domovoi-server --test provider_turns record_a_native_session -- --ignored
+/// ```
+///
+/// `fixtures/native/README.md` says how the file becomes a fixture.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "writes a recording; needs DOMOVOI_RECORD_NATIVE"]
+async fn record_a_native_session() {
+    let Ok(out) = std::env::var("DOMOVOI_RECORD_NATIVE") else {
+        println!("no recording: DOMOVOI_RECORD_NATIVE names no file");
+        return;
+    };
+    let server = start_scripted("record");
+    let token = signed_in(&server).await;
+    let tap = Tap::open(socket(&server, &token).await, PathBuf::from(out));
+    let mut ws = socket(&server, &token).await;
+    let workspace = workspace_repository(&server);
+    tap.send("subscribeServerConfig", json!({}));
+    tap.send("subscribeServerLifecycle", json!({}));
+    tap.send("orchestration.subscribeShell", json!({ "requestCompletionMarker": true }));
+
+    launched(&mut ws, &workspace, "codex", "gpt-6-luna", "ALL of it").await;
+    tap.send("orchestration.subscribeThread", json!({ "threadId": "t1", "requestCompletionMarker": true }));
+    until(&mut ws, "t1", "the first approval", |all| all.iter().any(|e| e["type"] == "runtime-request.updated" && e["payload"]["status"] == "pending")).await;
+    std::fs::write(workspace.join("b.txt"), "new\n").unwrap();
+    let answers = [
+        json!({ "decision": "accept" }),
+        json!({ "decision": "acceptForSession" }),
+        json!({ "decision": "decline" }),
+        json!({ "answers": { "db": ["Postgres"], "question-2": "free text" } }),
+        json!({ "decision": "accept" }),
+        json!({ "decision": "cancel" }),
+    ];
+    answering(&mut ws, &answers, 1, "completed").await;
+    let r = call(&mut ws, "v1", "orchestration.dispatchCommand", json!({ "type": "thread.visit", "commandId": "c-visit", "threadId": "t1", "visitedAt": "2026-11-26T12:00:00.000Z" })).await;
+    assert_eq!(r["exit"]["_tag"], "Success", "{r}");
+
+    let r = call(&mut ws, "l2", "orchestration.launchThread", json!({ "commandId": "c-t2", "creationSource": "web", "threadId": "t2", "projectId": "p1",
+        "title": "Streamed", "generateTitle": false, "modelSelection": { "instanceId": "claudeAgent", "model": "claude-haiku-5-5" },
+        "runtimeMode": "full-access", "interactionMode": "default", "workspaceStrategy": { "type": "root" },
+        "initialMessage": { "messageId": "m-t2-1", "text": "THINKING completed", "attachments": [] } })).await;
+    assert_eq!(r["exit"]["_tag"], "Success", "{r}");
+    tap.send("orchestration.subscribeThread", json!({ "threadId": "t2", "requestCompletionMarker": true }));
+    let ended = |ordinal: u64| move |all: &[Value]| all.iter().any(|e| e["type"] == "run.updated" && e["payload"]["id"] == format!("run:thread:t2:ordinal:{ordinal}") && e["payload"]["status"] == "completed");
+    until(&mut ws, "t2", "the thinking run", ended(1)).await;
+    let r = call(&mut ws, "s2", "orchestration.dispatchCommand", json!({ "type": "message.dispatch", "commandId": "c-t2-2", "threadId": "t2", "messageId": "m-t2-2",
+        "text": "LOADTEST", "attachments": [], "createdBy": "user", "creationSource": "web", "dispatchMode": { "type": "queue_after_active" } })).await;
+    assert_eq!(r["exit"]["_tag"], "Success", "{r}");
+    until_within(Duration::from_secs(60), &mut ws, "t2", "the streamed run", ended(2)).await;
+
+    for thread in ["t1", "t2"] {
+        tap.send("orchestration.subscribeThread", json!({ "threadId": thread, "requestCompletionMarker": true }));
+    }
+    // What the reads find: a file to read, a setting changed while the
+    // configuration is watched, and a change in the checkout while its status is.
+    std::fs::create_dir_all(workspace.join("notes")).unwrap();
+    std::fs::write(workspace.join("notes/todo.md"), "# To do\n\n- return the calc\n").unwrap();
+    std::fs::write(workspace.join("calc.py"), "def add(a, b):\n    return a + b\n").unwrap();
+    for (tag, payload) in reads(&workspace, &server.dir.join("home")) {
+        tap.send(&tag, payload);
+    }
+    let r = call(&mut ws, "u1", "server.updateSettings", json!({ "patch": { "defaultAutoPull": true } })).await;
+    assert_eq!(r["exit"]["_tag"], "Success", "{r}");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    std::fs::write(workspace.join("a.txt"), "one\ntwo\n").unwrap();
+    let r = call(&mut ws, "u2", "vcs.refreshStatus", json!({ "cwd": workspace })).await;
+    assert_eq!(r["exit"]["_tag"], "Success", "{r}");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    tap.close().await;
+}
+
+/// Sends a subscription and waits for its first chunk.
+async fn first_chunk(ws: &mut Ws, id: &str, tag: &str, payload: Value) {
+    let request = json!({ "_tag": "Request", "id": id, "tag": tag, "payload": payload, "headers": [] });
+    ws.send(Message::Text(request.to_string().into())).await.unwrap();
+    loop {
+        match ws.next().await {
+            Some(Ok(Message::Text(t))) => {
+                let v: Value = serde_json::from_str(&t).unwrap();
+                if v["requestId"] == id && v["_tag"] == "Chunk" {
+                    return;
+                }
+            }
+            Some(Ok(_)) => {}
+            _ => panic!("socket closed before the first {tag} item"),
+        }
+    }
+}
+
+/// What a client waits for when it connects (a measurement): a signed-in
+/// device opens its socket, gets the shell snapshot and a thread's snapshot;
+/// then one small call, there and back.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "measurement; run with --ignored --nocapture"]
+async fn perf_connecting_and_one_call() {
+    let server = start("connect");
+    let token = signed_in(&server).await;
+    let mut ws = socket(&server, &token).await;
+    let workspace = server.dir.join("w").canonicalize().unwrap();
+    let r = call(&mut ws, "1", "projects.mutate", json!({ "type": "project.create", "commandId": "c1", "projectId": "p1", "title": "w",
+        "workspaceRoot": workspace, "createWorkspaceRootIfMissing": false, "defaultModelSelection": null })).await;
+    assert_eq!(r["exit"]["_tag"], "Success", "{r}");
+    let r = call(&mut ws, "2", "orchestration.launchThread", json!({ "commandId": "c2", "creationSource": "web", "threadId": "t1", "projectId": "p1",
+        "title": "Connect", "generateTitle": false, "modelSelection": { "instanceId": "claudeAgent", "model": "claude-haiku-5-5" },
+        "runtimeMode": "full-access", "interactionMode": "default", "workspaceStrategy": { "type": "root" },
+        "initialMessage": { "messageId": "m1", "text": "DONE", "attachments": [] } })).await;
+    assert_eq!(r["exit"]["_tag"], "Success", "{r}");
+    until(&mut ws, "t1", "the first run", |all| last(all, "run.updated").is_some_and(|r| r["status"] == "completed")).await;
+
+    let median = |times: &mut Vec<Duration>| -> f64 {
+        times.sort();
+        times[times.len() / 2].as_secs_f64() * 1e6
+    };
+    let (mut opened, mut shell, mut thread) = (vec![], vec![], vec![]);
+    for _ in 0..30 {
+        let started = std::time::Instant::now();
+        let mut ws = socket(&server, &token).await;
+        opened.push(started.elapsed());
+        first_chunk(&mut ws, "shell", "orchestration.subscribeShell", json!({})).await;
+        shell.push(started.elapsed());
+        first_chunk(&mut ws, "thread", "orchestration.subscribeThread", json!({ "threadId": "t1", "requestCompletionMarker": true })).await;
+        thread.push(started.elapsed());
+    }
+    let mut calls = vec![];
+    for i in 0..300 {
+        let started = std::time::Instant::now();
+        let r = call(&mut ws, &format!("a{i}"), "orchestration.getArchivedShellSnapshot", json!({})).await;
+        calls.push(started.elapsed());
+        assert_eq!(r["exit"]["_tag"], "Success", "{r}");
+    }
+    let (opened, shell, thread, calls) = (median(&mut opened), median(&mut shell), median(&mut thread), median(&mut calls));
+    println!("perf connect (medians): socket open {:.2} ms, shell snapshot at {:.2} ms, thread snapshot at {:.2} ms; one small call {:.0} µs", opened / 1e3, shell / 1e3, thread / 1e3, calls);
+    println!("PERF connect.socket_open.p50 {opened:.4} us");
+    println!("PERF connect.shell_snapshot.p50 {shell:.4} us");
+    println!("PERF connect.thread_snapshot.p50 {thread:.4} us");
+    println!("PERF call.small_unary_round_trip.p50 {calls:.4} us");
+}
+
+/// The Mac app's core through its Swift shell, against this server: the
+/// headless `DomovoiSmoke` (built by `just mac-build`) pairs, takes the shell
+/// and a thread, runs the panels and a streamed turn, and fails if anything
+/// it waits for does not come. Once over TCP, and once over iroh, where the
+/// app asks for packed frames and its socket is a WebSocket through the
+/// tunnel. It is the check that a change to the wire still reaches a shell
+/// that is not written in Rust.
+///
+/// ```sh
+/// just mac-build
+/// DOMOVOI_MAC_SMOKE=$PWD/apps/domovoi-apple/build/Build/Products/Debug/DomovoiSmoke \
+///   cargo test -p domovoi-server --test provider_turns the_mac_apps_core -- --ignored --nocapture
+/// ```
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the Mac smoke tool: DOMOVOI_MAC_SMOKE names it"]
+async fn the_mac_apps_core_passes_its_smoke_check_over_tcp_and_over_iroh() {
+    let smoke = std::env::var("DOMOVOI_MAC_SMOKE").expect("DOMOVOI_MAC_SMOKE names the smoke tool");
+    let server = start("mac-smoke");
+    let token = signed_in(&server).await;
+    let mut ws = socket(&server, &token).await;
+    let workspace = server.dir.join("w").canonicalize().unwrap();
+    git(&workspace, &["init", "-q", "-b", "main"]);
+    std::fs::write(workspace.join("notes.txt"), "hello\n").unwrap();
+    git(&workspace, &["add", "."]);
+    git(&workspace, &["commit", "-qm", "init"]);
+    let r = call(&mut ws, "1", "projects.mutate", json!({ "type": "project.create", "commandId": "c1", "projectId": "p1", "title": "w",
+        "workspaceRoot": workspace, "createWorkspaceRootIfMissing": false, "defaultModelSelection": null })).await;
+    assert_eq!(r["exit"]["_tag"], "Success", "{r}");
+    let r = call(&mut ws, "2", "orchestration.launchThread", json!({ "commandId": "c2", "creationSource": "web", "threadId": "t1", "projectId": "p1",
+        "title": "Smoke", "generateTitle": false, "modelSelection": { "instanceId": "claudeAgent", "model": "claude-haiku-5-5" },
+        "runtimeMode": "full-access", "interactionMode": "default", "workspaceStrategy": { "type": "root" },
+        "initialMessage": { "messageId": "m1", "text": "DONE", "attachments": [] } })).await;
+    assert_eq!(r["exit"]["_tag"], "Success", "{r}");
+    until(&mut ws, "t1", "the first run", |all| last(all, "run.updated").is_some_and(|r| r["status"] == "completed")).await;
+
+    let cli = |args: &[&str]| {
+        let out = Command::new(server_bin())
+            .env("DOMOVOI_NO_SESSION_IMPORT", "1")
+            .env("DOMOVOI_NO_SHELL_ENV", "1")
+            .args(["--home-dir", server.dir.join("home").to_str().unwrap(), "--port", &server.port.to_string()])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    // A turn of 20,000 characters streamed over ten seconds, launched from the app's composer.
+    let run = |args: Vec<String>| {
+        let out = Command::new(&smoke)
+            .args(&args)
+            .env("DOMOVOI_STORE", "memory")
+            .env("DOMOVOI_LOCAL_SERVER", "off")
+            // The thread made above: the newest one is the last run's own, which it deletes as it ends.
+            .env("DOMOVOI_SMOKE_THREAD", "t1")
+            .env("DOMOVOI_SMOKE_TURN", "1")
+            .env("DOMOVOI_SMOKE_PROMPT", "LOADTEST")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout).into_owned();
+        println!("{said}{}", String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success() && said.lines().last() == Some("PASS"), "the smoke check failed over {}", if args.len() == 1 { "iroh" } else { "TCP" });
+    };
+
+    let code = cli(&["pair"]).lines().find_map(|l| l.split("#token=").nth(1)).unwrap().trim().to_owned();
+    run(vec![format!("http://127.0.0.1:{}", server.port), code]);
+
+    // Over iroh: remote access on, reachable by this machine's addresses only.
+    let on = http()
+        .post(format!("http://127.0.0.1:{}/api/domovoi/remote/configure", server.port))
+        .bearer_auth(&token)
+        .json(&json!({ "enabled": true, "relays": ["disabled"] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(on.status(), 200, "{}", on.text().await.unwrap_or_default());
+    let link = cli(&["pair", "--remote"]).split_whitespace().find(|word| word.starts_with("domovoi://connect?")).expect("a pairing link").to_owned();
+    run(vec![link]);
 }
 
 /// Whether a `caffeinate` holds the machine awake for this server.
@@ -3779,7 +4208,7 @@ async fn hook(server: &Server, path: &str, body: &str, secret: Option<&str>, del
         req = req.header("x-hub-signature-256", format!("sha256={hex}"));
     }
     let res = req.send().await.unwrap();
-    (res.status().as_u16(), res.headers().get("x-t3-hook-outcome").map(|v| v.to_str().unwrap().to_owned()).unwrap_or_default())
+    (res.status().as_u16(), res.headers().get("x-domovoi-hook-outcome").map(|v| v.to_str().unwrap().to_owned()).unwrap_or_default())
 }
 
 /// A webhook task: a wrong signature and a filtered request are turned away,
@@ -3868,9 +4297,9 @@ async fn mcp_sessions(server: &Server, count: usize) -> std::collections::HashMa
             let a: Vec<String> = serde_json::from_str(line).unwrap_or_default();
             let Some(c) = a.iter().find_map(|x| x.strip_prefix("--mcp-config=")) else { continue };
             let v: Value = serde_json::from_str(c).unwrap();
-            let url = v["mcpServers"]["t3"]["url"].as_str().unwrap().to_owned();
-            let tok = v["mcpServers"]["t3"]["headers"]["Authorization"].as_str().unwrap().trim_start_matches("Bearer ").to_owned();
-            let (_, r) = mcp(&url, Some(&tok), "tools/call", json!({ "name": "t3_project_info", "arguments": {} })).await;
+            let url = v["mcpServers"]["domovoi"]["url"].as_str().unwrap().to_owned();
+            let tok = v["mcpServers"]["domovoi"]["headers"]["Authorization"].as_str().unwrap().trim_start_matches("Bearer ").to_owned();
+            let (_, r) = mcp(&url, Some(&tok), "tools/call", json!({ "name": "project_info", "arguments": {} })).await;
             if let Some(t) = r["result"]["structuredContent"]["threadId"].as_str() {
                 found.insert(t.to_owned(), (url, tok));
             }
@@ -3915,31 +4344,31 @@ async fn agents_organize_threads_schedule_and_hand_off_to_a_worktree() {
         }
     };
     let args = std::fs::read_to_string(server.dir.join("out").join("args.log")).unwrap();
-    assert!(args.contains("--append-system-prompt=## T3 Code orchestration"), "Claude is told what the tools are for");
+    assert!(args.contains("--append-system-prompt=## Domovoi orchestration"), "Claude is told what the tools are for");
     until(&mut ws, "t1", "t1's turn", |all| run_status(all, 1).as_deref() == Some("completed")).await;
     until(&mut ws, "t2", "t2's turn", |all| last(all, "run.updated").is_some_and(|r| r["status"] == "completed")).await;
 
     let caps = tool("orchestrator_capabilities", json!({})).await;
     assert!(caps["providers"].as_array().unwrap().iter().any(|p| p["providerInstanceId"] == "claudeAgent"), "{caps}");
     assert_eq!(caps["inheritedModel"], "claude-haiku-5-5");
-    let found = tool("t3_thread_search", json!({ "query": "Finished" })).await;
+    let found = tool("thread_search", json!({ "query": "Finished" })).await;
     assert!(found["matches"].as_array().unwrap().iter().any(|m| m["threadId"] == "t2"), "{found}");
-    tool("t3_thread_update", json!({ "threadId": "t2", "action": "rename", "title": "Renamed" })).await;
-    tool("t3_thread_organize", json!({ "threadId": "t2", "action": "pin" })).await;
-    let listed = tool("t3_thread_list", json!({ "titleContains": "renamed" })).await;
+    tool("thread_update", json!({ "threadId": "t2", "action": "rename", "title": "Renamed" })).await;
+    tool("thread_organize", json!({ "threadId": "t2", "action": "pin" })).await;
+    let listed = tool("thread_list", json!({ "titleContains": "renamed" })).await;
     assert_eq!(listed["threads"][0]["threadId"], "t2", "{listed}");
-    let sent = tool("t3_thread_send", json!({ "threadId": "t2", "message": "DONE again", "clientRequestId": "k1" })).await;
-    let waited = tool("t3_thread_wait", json!({ "threadId": "t2", "runId": sent["runId"], "timeoutMs": 15000 })).await;
+    let sent = tool("thread_send", json!({ "threadId": "t2", "message": "DONE again", "clientRequestId": "k1" })).await;
+    let waited = tool("thread_wait", json!({ "threadId": "t2", "runId": sent["runId"], "timeoutMs": 15000 })).await;
     assert_eq!((waited["status"].as_str(), waited["lastReply"].as_str()), (Some("completed"), Some("Finished.")), "{waited}");
-    let again = tool("t3_thread_send", json!({ "threadId": "t2", "message": "DONE again", "clientRequestId": "k1" })).await;
+    let again = tool("thread_send", json!({ "threadId": "t2", "message": "DONE again", "clientRequestId": "k1" })).await;
     assert_eq!(again["runId"], sent["runId"], "a retry is the same message");
-    assert_eq!(tool("t3_queue", json!({ "threadId": "t2", "action": "list" })).await["items"], json!([]));
+    assert_eq!(tool("queue", json!({ "threadId": "t2", "action": "list" })).await["items"], json!([]));
 
-    let launched = tool("t3_thread_launch", json!({ "title": "Side", "message": "DONE" })).await;
+    let launched = tool("thread_launch", json!({ "title": "Side", "message": "DONE" })).await;
     let made = tool("create_threads", json!({ "threads": [{ "title": "A", "prompt": "DONE" }, { "title": "B" }] })).await;
     assert_eq!(made["threads"].as_array().unwrap().len(), 2);
-    let forked = tool("t3_thread_transfer", json!({ "threadId": "t2", "action": "fork", "title": "Fork of other" })).await;
-    let all = tool("t3_thread_list", json!({ "limit": 100 })).await;
+    let forked = tool("thread_transfer", json!({ "threadId": "t2", "action": "fork", "title": "Fork of other" })).await;
+    let all = tool("thread_list", json!({ "limit": 100 })).await;
     let ids: Vec<&str> = all["threads"].as_array().unwrap().iter().filter_map(|t| t["threadId"].as_str()).collect();
     for id in [launched["threadId"].as_str().unwrap(), made["threads"][0]["threadId"].as_str().unwrap(), forked["targetThreadId"].as_str().unwrap()] {
         assert!(ids.contains(&id), "{id} in {ids:?}");
@@ -3975,12 +4404,12 @@ async fn agents_organize_threads_schedule_and_hand_off_to_a_worktree() {
     // Hand t1 off to a worktree from inside a turn (as an agent does): the
     // continuation waits for the turn, then runs in the worktree, in a new
     // session given the conversation.
-    assert_eq!(tool("t3_worktree_status", json!({})).await["attached"], false);
-    let refs = tool("t3_worktree_list", json!({ "refKind": "local" })).await;
+    assert_eq!(tool("worktree_status", json!({})).await["attached"], false);
+    let refs = tool("worktree_list", json!({ "refKind": "local" })).await;
     assert!(refs["refs"].as_array().unwrap().iter().any(|r| r["name"] == "main"), "{refs}");
     say(&mut ws, 2, "keep working", json!({ "type": "queue_after_active" })).await;
     until(&mut ws, "t1", "the turn to run", |all| all.iter().any(|e| e["type"] == "provider-turn.updated" && e["payload"]["status"] == "running" && e["payload"]["ordinal"] == 2)).await;
-    let handed = tool("t3_worktree_handoff", json!({ "branch": "t3/handoff", "continuationPrompt": "DONE there" })).await;
+    let handed = tool("worktree_handoff", json!({ "branch": "t3/handoff", "continuationPrompt": "DONE there" })).await;
     let path = handed["worktreePath"].as_str().unwrap().to_owned();
     assert!(std::path::Path::new(&path).join("a.txt").exists(), "{handed}");
     assert_eq!(handed["continuation"]["status"], "scheduled");
@@ -3996,7 +4425,7 @@ async fn agents_organize_threads_schedule_and_hand_off_to_a_worktree() {
     if let Some(cwd) = cwd {
         assert_eq!(std::fs::canonicalize(cwd).unwrap(), std::fs::canonicalize(&path).unwrap());
     }
-    let again = mcp(&url, Some(&tok), "tools/call", json!({ "name": "t3_worktree_handoff", "arguments": { "branch": "t3/again" } })).await.1;
+    let again = mcp(&url, Some(&tok), "tools/call", json!({ "name": "worktree_handoff", "arguments": { "branch": "t3/again" } })).await.1;
     assert_eq!(again["result"]["isError"], true, "a thread in a worktree is not handed off again");
 }
 
@@ -4011,7 +4440,7 @@ async fn a_handoff_in_the_first_turn_takes_the_conversation_along() {
     launched(&mut ws, &workspace, "claudeAgent", "claude-haiku-5-5", "keep working").await;
     until(&mut ws, "t1", "the first turn", |all| all.iter().any(|e| e["type"] == "provider-turn.updated" && e["payload"]["status"] == "running")).await;
     let (url, tok) = mcp_sessions(&server, 1).await["t1"].clone();
-    let (_, r) = mcp(&url, Some(&tok), "tools/call", json!({ "name": "t3_worktree_handoff", "arguments": { "branch": "t3/first", "continuationPrompt": "DONE there" } })).await;
+    let (_, r) = mcp(&url, Some(&tok), "tools/call", json!({ "name": "worktree_handoff", "arguments": { "branch": "t3/first", "continuationPrompt": "DONE there" } })).await;
     assert_ne!(r["result"]["isError"], true, "{r}");
     let r = call(&mut ws, "stop", "orchestration.dispatchCommand", json!({ "type": "thread.stop", "commandId": "stop-1", "threadId": "t1" })).await;
     assert_eq!(r["exit"]["_tag"], "Success", "{r}");
@@ -4103,7 +4532,7 @@ async fn an_acp_agent_runs_turns() {
     let new = by("session/new").last().unwrap().clone();
     assert_eq!(new["params"]["mcpServers"][0]["type"], "http", "the tools go along: {new}");
     let prompt = by("session/prompt").last().unwrap()["params"]["prompt"][0]["text"].as_str().unwrap().to_owned();
-    assert!(prompt.starts_with("<t3_code_instructions>") && prompt.contains("TOOLS please"), "{prompt}");
+    assert!(prompt.starts_with("<domovoi_instructions>") && prompt.contains("TOOLS please"), "{prompt}");
     let answer = sent.iter().find(|m| m["id"] == 900).unwrap();
     assert_eq!(answer["result"], json!({ "outcome": { "outcome": "selected", "optionId": "yes" } }));
     let r = call(&mut ws, "p2", "server.refreshProviders", json!({})).await;
@@ -4118,7 +4547,7 @@ async fn an_acp_agent_runs_turns() {
     let r = call(&mut ws, "mode", "orchestration.dispatchCommand", json!({ "type": "thread.interaction-mode.set", "commandId": "mode-1", "threadId": "t1", "interactionMode": "default" })).await;
     assert_eq!(r["exit"]["_tag"], "Success", "{r}");
     say(&mut ws, 3, "WAIT for me", json!({ "type": "queue_after_active" })).await;
-    until(&mut ws, "t1", "the reply to start", |all| all.iter().any(|e| e["type"] == "message.updated" && e["payload"]["text"] == "Working")).await;
+    until(&mut ws, "t1", "the reply to start", |all| all.iter().any(|e| says(e, "Working"))).await;
     let r = call(&mut ws, "stop", "orchestration.dispatchCommand", json!({ "type": "thread.stop", "commandId": "stop-1", "threadId": "t1" })).await;
     assert_eq!(r["exit"]["_tag"], "Success", "{r}");
     until(&mut ws, "t1", "the stopped run", |all| run_status(all, 3).as_deref() == Some("interrupted")).await;
@@ -4186,7 +4615,7 @@ async fn launch_on(ws: &mut Ws, workspace: &std::path::Path, instance: &str, mod
 /// A message steered into run 2 (`WAIT`) is read by the agent in the same run.
 async fn steered(ws: &mut Ws, reply: &str) -> Vec<Value> {
     say(ws, 2, "WAIT for me", json!({ "type": "queue_after_active" })).await;
-    until(ws, "t1", "the reply to start", |all| all.iter().any(|e| e["type"] == "message.updated" && e["payload"]["text"] == "Working")).await;
+    until(ws, "t1", "the reply to start", |all| all.iter().any(|e| says(e, "Working"))).await;
     say(ws, 3, "use tabs", json!({ "type": "steer_active", "targetRunId": "run:thread:t1:ordinal:2" })).await;
     let all = until(ws, "t1", "the steered run", |all| run_status(all, 2).as_deref() == Some("completed")).await;
     // One reply: what the agent said before the steer, then after it.
@@ -4196,7 +4625,7 @@ async fn steered(ws: &mut Ws, reply: &str) -> Vec<Value> {
     all
 }
 
-/// xAI's Grok CLI (t3code `provider-grok`): probed with `--version`,
+/// xAI's Grok CLI: probed with `--version`,
 /// `grok models` and `initialize` (models with reasoning levels, slash
 /// commands); a turn launched in full access with the model and its level set
 /// on `session/set_model`, Grok's question answered as a form and its plan
@@ -4240,7 +4669,7 @@ async fn a_grok_agent_runs_turns() {
     assert_eq!((interject["params"]["sessionId"].as_str(), interject["params"]["text"].as_str()), (Some("grok-session"), Some("use tabs")));
 }
 
-/// Kiro's CLI (t3code `provider-kiro`): probed with `--version`, `whoami`,
+/// Kiro's CLI: probed with `--version`, `whoami`,
 /// `chat --list-models` and `_kiro/config/template` (its agents offered on
 /// every model); a turn's agent, model, effort and autopilot set as config
 /// options in that order; a read asked about since Kiro offers only a
@@ -4282,7 +4711,7 @@ async fn a_kiro_agent_runs_turns() {
     assert_eq!(steer["params"], json!({ "sessionId": "kiro-cli-session", "message": "use tabs" }));
 }
 
-/// Vercel's fx (t3code `provider-fx`): probed with `--version` and each
+/// Vercel's fx: probed with `--version` and each
 /// backend's `status --json` and `models --json`; an Auto turn writes the
 /// mode fx already reports (fx enforces its own until a client does), the
 /// model on its backend and the default effort, asks about a read (Auto asks
@@ -4464,7 +4893,7 @@ async fn an_antigravity_agent_runs_turns() {
 
     // A stop the agent ignores: the process goes after the grace period.
     say(&mut ws, 3, "STUCK", json!({ "type": "queue_after_active" })).await;
-    until(&mut ws, "t1", "the reply to start", |all| all.iter().any(|e| e["type"] == "message.updated" && e["payload"]["text"] == "Working")).await;
+    until(&mut ws, "t1", "the reply to start", |all| all.iter().any(|e| says(e, "Working"))).await;
     let r = call(&mut ws, "stop", "orchestration.dispatchCommand", json!({ "type": "thread.stop", "commandId": "stop-1", "threadId": "t1" })).await;
     assert_eq!(r["exit"]["_tag"], "Success", "{r}");
     until(&mut ws, "t1", "the stopped run", |all| run_status(all, 3).as_deref() == Some("interrupted")).await;
@@ -5331,21 +5760,21 @@ async fn agents_ask_for_secrets_link_pull_requests_and_send_attachments() {
     assert_eq!(raw("pull_request_read", json!({ "number": 42, "repository": "acme/app" })).await["isError"], true, "no gh here");
 
     // Attachments: prepared, uploaded, sent as a message; one discarded.
-    let prepared = tool("t3_attachment_prepare_upload", json!({ "upload": { "type": "file", "name": "notes.txt", "mimeType": "text/plain", "sizeBytes": 5 } })).await;
+    let prepared = tool("attachment_prepare_upload", json!({ "upload": { "type": "file", "name": "notes.txt", "mimeType": "text/plain", "sizeBytes": 5 } })).await;
     let upload_url = prepared["uploadUrl"].as_str().unwrap();
     let put = http().post(upload_url).body("hello").send().await.unwrap();
     assert!(put.status().is_success(), "{}", put.status());
-    let sent = tool("t3_thread_send_attachments", json!({ "message": "See the notes", "attachments": [{ "type": "file", "id": prepared["attachmentId"], "name": "notes.txt", "mimeType": "text/plain", "sizeBytes": 5 }] })).await;
+    let sent = tool("thread_send_attachments", json!({ "message": "See the notes", "attachments": [{ "type": "file", "id": prepared["attachmentId"], "name": "notes.txt", "mimeType": "text/plain", "sizeBytes": 5 }] })).await;
     assert_eq!(sent["status"], "queued", "{sent}");
-    let bogus = raw("t3_thread_send_attachments", json!({ "attachments": [{ "type": "file", "id": "pending-not-mine", "name": "x", "mimeType": "text/plain", "sizeBytes": 1 }] })).await;
+    let bogus = raw("thread_send_attachments", json!({ "attachments": [{ "type": "file", "id": "pending-not-mine", "name": "x", "mimeType": "text/plain", "sizeBytes": 1 }] })).await;
     assert_eq!(bogus["isError"], true);
-    let other = tool("t3_attachment_prepare_upload", json!({ "upload": { "type": "image", "name": "a.png", "mimeType": "image/png", "sizeBytes": 3 } })).await;
-    assert_eq!(tool("t3_attachment_discard", json!({ "attachmentId": other["attachmentId"] })).await, json!({}));
+    let other = tool("attachment_prepare_upload", json!({ "upload": { "type": "image", "name": "a.png", "mimeType": "image/png", "sizeBytes": 3 } })).await;
+    assert_eq!(tool("attachment_discard", json!({ "attachmentId": other["attachmentId"] })).await, json!({}));
 
     // HTML pages become artifacts; messages and tool search answer at once.
     let rendered = tool("html_render", json!({ "html": "<!doctype html><p>Chart</p>", "title": "Chart", "height": 5000 })).await;
     assert_eq!(rendered["htmlRender"]["height"], 2000, "{rendered}");
-    let artifacts = tool("t3_artifact_list", json!({})).await;
+    let artifacts = tool("artifact_list", json!({})).await;
     assert!(artifacts["artifacts"].as_array().unwrap().iter().any(|a| a["id"] == rendered["htmlRender"]["attachmentId"] && a["kind"] == "html"), "{artifacts}");
     assert_eq!(raw("html_render", json!({ "path": "/etc/hosts", "title": "x", "height": 100 })).await["isError"], true, "a supervised thread passes html");
     assert_eq!(tool("send_to_user", json!({ "message": "**Draft**" })).await["sentMessage"], "**Draft**");
@@ -5413,7 +5842,7 @@ fn snapshot_ref(snapshot: &Value, role: &str, name: &str) -> String {
     format!("aria-ref={r}")
 }
 
-/// The browser tools (`preview_*`, `t3_preview_*`, `html_preview`) as thread `t1`'s agent, on
+/// The browser tools (`preview_*`, `preview_*`, `html_preview`) as thread `t1`'s agent, on
 /// the server's headless browser. Skipped without Chrome or Chromium.
 #[tokio::test(flavor = "multi_thread")]
 async fn agents_drive_the_server_browser() {
@@ -5446,8 +5875,8 @@ async fn agents_drive_the_server_browser() {
         assert!(tokio::time::Instant::now() < deadline, "no --mcp-config");
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
-    let url = config["mcpServers"]["t3"]["url"].as_str().unwrap().to_owned();
-    let tok = config["mcpServers"]["t3"]["headers"]["Authorization"].as_str().unwrap().trim_start_matches("Bearer ").to_owned();
+    let url = config["mcpServers"]["domovoi"]["url"].as_str().unwrap().to_owned();
+    let tok = config["mcpServers"]["domovoi"]["headers"]["Authorization"].as_str().unwrap().trim_start_matches("Bearer ").to_owned();
     let tool = async |name: &str, arguments: Value| -> Value {
         let (_, r) = mcp(&url, Some(&tok), "tools/call", json!({ "name": name, "arguments": arguments })).await;
         r["result"].clone()
@@ -5523,12 +5952,12 @@ async fn agents_drive_the_server_browser() {
     assert_eq!(answered["dialog"], Value::Null);
 
     // The thread's tabs, and closing the agent's own.
-    let listed = ok(&tool("t3_preview_list", json!({})).await);
+    let listed = ok(&tool("preview_list", json!({})).await);
     let session = &listed["sessions"][0];
     assert_eq!((session["tabId"].clone(), session["runtime"].clone(), session["headless"].clone(), session["automationOwner"].clone()), (json!(tab), json!("server"), json!(true), json!("t1")), "{listed}");
     assert_eq!(listed["nextCursor"], Value::Null);
-    ok(&tool("t3_preview_close", json!({ "tabId": tab })).await);
-    assert_eq!(ok(&tool("t3_preview_list", json!({})).await)["sessions"], json!([]));
+    ok(&tool("preview_close", json!({ "tabId": tab })).await);
+    assert_eq!(ok(&tool("preview_list", json!({})).await)["sessions"], json!([]));
 
     // An HTML page checked before it is shown.
     let checked = tool("html_preview", json!({ "html": "<body style='margin:0'><div style='height:1200px'>Chart</div><script>console.warn('careful')</script></body>", "width": 400, "appearance": "light" })).await;

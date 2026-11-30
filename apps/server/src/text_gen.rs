@@ -1,4 +1,4 @@
-//! Text generation (t3code `textGeneration`): one-shot prompts answered
+//! Text generation: one-shot prompts answered
 //! as JSON by the local Claude, Codex or Pi CLI, with no tools (an
 //! investigation, such as a review guide, may read the checkout). Titles,
 //! branch names, commit messages, pull request text and review guides come
@@ -101,6 +101,12 @@ fn gate() -> &'static tokio::sync::Semaphore {
     G.get_or_init(|| tokio::sync::Semaphore::new(1))
 }
 
+/// Concurrent permit pool for parallel AI review chunks (up to 8 simultaneous workers).
+fn review_gate() -> &'static tokio::sync::Semaphore {
+    static G: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    G.get_or_init(|| tokio::sync::Semaphore::new(8))
+}
+
 /// A strict JSON schema object (every key required, nothing else), which
 /// both CLIs accept for structured output.
 pub fn object(props: &[(&str, Value)]) -> Value {
@@ -121,6 +127,8 @@ pub enum Writer {
     SourceControl,
     /// Review guides (`reviewGuideModelSelection`).
     ReviewGuide,
+    /// Evidence-checked AI pull request reviews (`aiReviewModelSelection`).
+    AiReview,
 }
 
 /// Which model writes for `writer`: its own model selection of the settings,
@@ -131,6 +139,11 @@ pub fn model_for(settings: &ServerSettings, writer: Writer) -> TextGenerationMod
     let specific = match writer {
         Writer::SourceControl => settings.source_control_writer_model_selection.clone().flatten(),
         Writer::ReviewGuide => settings.review_guide_model_selection.clone().flatten(),
+        Writer::AiReview => settings
+            .ai_review_model_selection
+            .clone()
+            .flatten()
+            .or_else(|| settings.review_guide_model_selection.clone().flatten()),
         Writer::Text => None,
     };
     match specific {
@@ -171,6 +184,9 @@ pub struct Request<'a, A> {
     pub model: TextGenerationModelSelection,
     /// Read-only tools for looking around `cwd`.
     pub investigate: bool,
+    /// A person asked for it (or it serves a run one sent): Claude writes on
+    /// a claude.ai subscription only for that, and only where settings allow.
+    pub attended: bool,
 }
 
 /// One run of a CLI: what `generate` was asked, without the answer's type.
@@ -182,6 +198,17 @@ struct Run<'a> {
     selection: Selection,
     model: String,
     investigate: bool,
+    /// Optional custom `--settings` JSON string for Claude (e.g. `PreToolUse` review-tool-guard hook).
+    claude_settings_json: Option<String>,
+    attended: bool,
+}
+
+/// Structured output returned alongside the provider instance/model that produced it.
+pub struct GenerationOutcome<A> {
+    pub value: A,
+    pub instance_id: String,
+    pub model: String,
+    pub failovers: u32,
 }
 
 /// Runs the request; the answer is the schema's object, read as `A`.
@@ -191,20 +218,120 @@ pub async fn generate<A: DeserializeOwned>(req: Request<'_, A>) -> Result<A, Tex
     let instance = selection.instance.clone().unwrap_or_else(|| "codex".into());
     let model = selection.model.clone().filter(|m| !m.is_empty()).ok_or_else(|| error(op, "No text generation model is selected."))?;
     let _permit = gate().acquire().await.map_err(|_| error(op, "Text generation is shutting down."))?;
+    let _job = crate::failover::global().acquire_job(&instance);
+    run_once(op, req.cwd, &req.prompt.text, &req.prompt.schema.to_string(), selection, &instance, model, req.investigate, None, req.attended).await
+}
+
+/// Runs a headless structured generation with automatic failover across healthy
+/// provider instances when a usage/rate limit is hit, using the concurrent review pool.
+pub async fn generate_with_failover<A: DeserializeOwned>(
+    operation: &str,
+    cwd: Option<&str>,
+    prompt_text: &str,
+    schema: &Value,
+    primary: &TextGenerationModelSelection,
+    investigate: bool,
+    claude_settings_json: Option<String>,
+    settings: &ServerSettings,
+    providers: &[domovoi_model::typed::ServerProvider],
+    attended: bool,
+) -> Result<GenerationOutcome<A>, TextGenerationError> {
+    let selection = Selection::of(primary);
+    let primary_instance = selection.instance.clone().unwrap_or_else(|| "codex".into());
+    let primary_model = selection.model.clone().filter(|m| !m.is_empty()).ok_or_else(|| error(operation, "No review model is selected."))?;
+    let mut candidates = crate::failover::global().candidates(&primary_instance, &primary_model, settings, providers);
+    if candidates.is_empty() {
+        // Fallback to primary so the caller sees the provider's own error if all pools are empty.
+        candidates.push(crate::failover::FailoverCandidate {
+            instance_id: primary_instance.clone(),
+            driver: crate::orchestration::commands::driver_for_instance(&primary_instance),
+            model: primary_model.clone(),
+        });
+    }
+    let schema_str = schema.to_string();
+    let _permit = review_gate().acquire().await.map_err(|_| error(operation, "Review runner is shutting down."))?;
+    let mut failovers = 0u32;
+    let mut last_err = None;
+    for (idx, cand) in candidates.iter().enumerate() {
+        // A Claude whose account may not pay for this is no candidate: the
+        // next one is tried, and its refusal is the answer if none is left.
+        if cand.driver == crate::providers::CLAUDE
+            && crate::claude_acp::active()
+            && let Err(refused) = crate::claude_acp::account::allows(attended).await
+        {
+            last_err = Some(error(operation, refused));
+            continue;
+        }
+        // The same for a Codex on a ChatGPT plan.
+        if cand.driver == crate::providers::CODEX
+            && let Err(refused) = crate::codex_account::allows_now(attended).await
+        {
+            last_err = Some(error(operation, refused));
+            continue;
+        }
+        let _job = crate::failover::global().acquire_job(&cand.instance_id);
+        let cand_sel = Selection { instance: Some(cand.instance_id.clone()), model: Some(cand.model.clone()), effort: selection.effort.clone() };
+        match run_once::<A>(
+            operation,
+            cwd,
+            prompt_text,
+            &schema_str,
+            cand_sel,
+            &cand.instance_id,
+            cand.model.clone(),
+            investigate,
+            claude_settings_json.clone(),
+            attended,
+        )
+        .await
+        {
+            Ok(value) => {
+                return Ok(GenerationOutcome { value, instance_id: cand.instance_id.clone(), model: cand.model.clone(), failovers });
+            }
+            Err(err) => {
+                if let Some(reset_iso) = crate::failover::classify_usage_limit_error(&err.detail) {
+                    crate::failover::global().mark_limited(&cand.instance_id, reset_iso.as_deref(), err.detail.clone());
+                    last_err = Some(err);
+                    if idx + 1 < candidates.len() {
+                        failovers += 1;
+                        continue;
+                    }
+                    break;
+                }
+                return Err(err);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| error(operation, "All candidate provider instances are currently rate-limited.")))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_once<A: DeserializeOwned>(
+    op: &str,
+    cwd: Option<&str>,
+    prompt: &str,
+    schema: &str,
+    selection: Selection,
+    instance: &str,
+    model: String,
+    investigate: bool,
+    claude_settings_json: Option<String>,
+    attended: bool,
+) -> Result<A, TextGenerationError> {
     let scratch = std::env::temp_dir().join(format!("domovoi-textgen-{}", crate::util::new_uuid()));
     std::fs::create_dir_all(&scratch).map_err(|e| error(op, format!("Could not create a working folder: {e}")))?;
-    let cwd = req.cwd.map(std::path::PathBuf::from).unwrap_or_else(|| scratch.clone());
-    let timeout = if req.investigate { INVESTIGATION_TIMEOUT } else { TIMEOUT };
-    let run = Run { operation: op, prompt: &req.prompt.text, schema: req.prompt.schema.to_string(), selection, model, investigate: req.investigate };
-    let result = match crate::orchestration::commands::driver_for_instance(&instance).as_str() {
+    let cwd = cwd.map(std::path::PathBuf::from).unwrap_or_else(|| scratch.clone());
+    let timeout = if investigate { INVESTIGATION_TIMEOUT } else { TIMEOUT };
+    let run = Run { operation: op, prompt, schema: schema.to_owned(), selection, model, investigate, claude_settings_json, attended };
+    let result = match crate::orchestration::commands::driver_for_instance(instance).as_str() {
         "claudeAgent" => run_claude(&run, &cwd, timeout).await,
         "codex" => run_codex(&run, &cwd, &scratch, timeout).await,
+        "opencode" => run_opencode(&run, &cwd, timeout).await,
         "pi" => run_pi(&run, &cwd, timeout).await,
-        "antigravity" => run_antigravity(&run, &instance, timeout).await,
+        "antigravity" => run_antigravity(&run, instance, timeout).await,
         other => Err(error(op, format!("Text generation with {other} is not supported by this server."))),
     };
     let _ = std::fs::remove_dir_all(&scratch);
-    // The model's answer is an object; each record takes from it the keys it knows.
     serde_json::from_value(result?).map_err(|e| error(op, format!("The model's answer could not be read: {e}")))
 }
 
@@ -254,13 +381,27 @@ fn parse_json_text(text: &str) -> Option<Value> {
 /// The model's answer through the Claude CLI: the object its schema asks for.
 async fn run_claude(req: &Run<'_>, cwd: &std::path::Path, timeout: Duration) -> Result<Value, TextGenerationError> {
     let op = req.operation;
-    let bin = crate::providers::executable(crate::providers::CLAUDE_TOOL).map_err(|e| error(op, e))?;
-    let mut cmd = crate::process::command(bin);
+    let mut cmd = if crate::claude_acp::active() {
+        // The adapter's own `claude`, as `--cli` runs it. The adapter's guard
+        // covers its sessions, not this: the account is asked about first.
+        crate::claude_acp::account::allows(req.attended).await.map_err(|e| error(op, e))?;
+        let launch = crate::claude_acp::launch(crate::providers::CLAUDE, crate::claude_acp::guarded(req.attended), false).map_err(|e| error(op, e))?;
+        launch.cli(&[])
+    } else {
+        let bin = crate::providers::executable(crate::providers::CLAUDE_TOOL).map_err(|e| error(op, e))?;
+        let mut cmd = crate::process::command(bin);
+        crate::claude_acp::scrub(&mut cmd);
+        cmd
+    };
     cmd.current_dir(cwd).args(["-p", "--output-format", "json", "--json-schema", &req.schema, "--model", &req.model]);
     if let Some(e) = &req.selection.effort {
         cmd.args(["--effort", e]);
     }
-    cmd.args(["--settings", r#"{"disableAllHooks":true}"#]);
+    if let Some(custom) = &req.claude_settings_json {
+        cmd.args(["--settings", custom]);
+    } else {
+        cmd.args(["--settings", r#"{"disableAllHooks":true}"#]);
+    }
     if req.investigate {
         cmd.args(["--tools", "Read,Grep,Glob,Bash", "--allowedTools", "Read,Grep,Glob,Bash(git diff:*),Bash(git log:*),Bash(git show:*)",
             "--disallowedTools", "Bash(git * --output*),Bash(git * -o *)", "--permission-mode", "dontAsk"]);
@@ -278,12 +419,16 @@ async fn run_claude(req: &Run<'_>, cwd: &std::path::Path, timeout: Duration) -> 
 /// The model's answer through the Codex CLI: the object its schema asks for.
 async fn run_codex(req: &Run<'_>, cwd: &std::path::Path, scratch: &std::path::Path, timeout: Duration) -> Result<Value, TextGenerationError> {
     let op = req.operation;
+    // `codex exec` runs on whoever is signed in: asked about first, so a
+    // ChatGPT plan pays for no more than settings let it.
+    crate::codex_account::allows_now(req.attended).await.map_err(|e| error(op, e))?;
     let bin = crate::providers::executable(crate::providers::CODEX_TOOL).map_err(|e| error(op, e))?;
     let schema_path = scratch.join("schema.json");
     let out_path = scratch.join("answer.json");
     std::fs::write(&schema_path, &req.schema).map_err(|e| error(op, e.to_string()))?;
     let effort = req.selection.effort.as_deref().unwrap_or("low");
     let mut cmd = crate::process::command(bin);
+    crate::providers::codex::scrub(&mut cmd);
     cmd.current_dir(cwd).args(["exec", "--ephemeral", "--skip-git-repo-check", "-s", "read-only", "--model", &req.model,
         "--config", &format!("model_reasoning_effort=\"{effort}\""), "--output-schema"]).arg(&schema_path).arg("--output-last-message").arg(&out_path).arg("-");
     let (code, _stdout, stderr) = run(op, cmd, req.prompt, timeout).await?;
@@ -292,6 +437,33 @@ async fn run_codex(req: &Run<'_>, cwd: &std::path::Path, scratch: &std::path::Pa
         let tail: String = stderr.lines().rev().take(5).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
         error(op, if code != 0 && !tail.trim().is_empty() { tail } else { "Codex gave no answer.".into() })
     })
+}
+
+/// The model's answer through the OpenCode CLI (`opencode run --format json`).
+async fn run_opencode(req: &Run<'_>, cwd: &std::path::Path, timeout: Duration) -> Result<Value, TextGenerationError> {
+    let op = req.operation;
+    let bin = crate::providers::executable(crate::adapters::opencode::OPENCODE_TOOL).map_err(|e| error(op, e))?;
+    let mut cmd = crate::process::command(bin);
+    cmd.current_dir(cwd).args(["run", "--format", "json", "--model", &req.model]);
+    let prompt = format!("{}\n\nRespond with ONLY a single JSON object (no prose) matching this JSON schema:\n{}", req.prompt, req.schema);
+    let (code, stdout, stderr) = run(op, cmd, &prompt, timeout).await?;
+    // OpenCode emits NDJSON events or final text; inspect last text/object line first.
+    let mut combined = String::new();
+    for line in stdout.lines() {
+        if let Ok(v) = serde_json::from_str::<Value>(line.trim()) {
+            if let Some(t) = v.pointer("/part/text").and_then(Value::as_str) {
+                combined.push_str(t);
+            } else if let Some(t) = v.get("text").and_then(Value::as_str) {
+                combined.push_str(t);
+            }
+        }
+    }
+    parse_json_text(&combined)
+        .or_else(|| parse_json_text(&stdout))
+        .ok_or_else(|| {
+            let tail: String = stderr.lines().rev().take(5).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
+            error(op, if code != 0 && !tail.trim().is_empty() { tail } else { "OpenCode gave no structured JSON answer.".into() })
+        })
 }
 
 /// pi's `errorMessage` is the provider's raw answer and can echo
@@ -396,7 +568,11 @@ pub fn commit_message_prompt(branch: Option<&str>, staged_summary: &str, staged_
 }
 
 /// `buildPrContentPrompt`: `{title, body}`.
-pub fn pr_content_prompt(base: &str, head: &str, commits: &str, diff_stat: &str, diff_patch: &str, template: Option<&str>, extra: Option<&str>) -> Prompt<PrContent> {
+///
+/// `issue` is the issue the change is the work on (`#12 Login crashes`), when
+/// its thread was started on one: the title and body may speak of it, and
+/// the line that closes it is the caller's to add.
+pub fn pr_content_prompt(base: &str, head: &str, commits: &str, diff_stat: &str, diff_patch: &str, template: Option<&str>, extra: Option<&str>, issue: Option<&str>) -> Prompt<PrContent> {
     let template = template.map(str::trim).filter(|t| !t.is_empty());
     let mut lines = vec![
         "You write source control change request content.".to_owned(),
@@ -404,6 +580,7 @@ pub fn pr_content_prompt(base: &str, head: &str, commits: &str, diff_stat: &str,
         "Return a JSON object with keys: title, body.".into(),
         "Rules:".into(),
         "- title should be concise and specific".into(),
+        "- report tests as run only if explicitly evidenced by the supplied context; otherwise say Not run".into(),
     ];
     if template.is_some() {
         lines.extend([
@@ -419,9 +596,15 @@ pub fn pr_content_prompt(base: &str, head: &str, commits: &str, diff_stat: &str,
             "- under Testing, include bullet points with concrete checks or 'Not run' where appropriate",
         ].map(String::from));
     }
+    if issue.is_some() {
+        lines.push("- include the exact ticket key in the title and refer to it in the description where appropriate. Leave issue-closing keywords (Closes, Fixes, Resolves) to the application".into());
+    }
     lines.extend(instructions(extra));
     if let Some(t) = template {
         lines.extend([String::new(), "Repository change request template:".into(), limit(t, 8_000)]);
+    }
+    if let Some(issue) = issue {
+        lines.extend([String::new(), format!("The change is the work on this issue: {}", limit(issue, 400))]);
     }
     lines.extend([String::new(), format!("Base branch: {base}"), format!("Head branch: {head}"), String::new(), "Commits:".into(), limit(commits, 12_000),
         String::new(), "Diff stat:".into(), limit(diff_stat, 12_000), String::new(), "Diff patch:".into(), limit(diff_patch, 40_000), String::new(),
@@ -465,7 +648,7 @@ pub fn thread_title_prompt(message: &str, project: Option<&str>, previous: Optio
 - Local git history is not evidence of what a linked PR or issue is about. Never title the thread after branch names, commit messages, or merged commits found in the checkout.
 - If a linked PR or issue cannot be read, fall back to the user's stated action plus its number, such as \"Take Over PR 8588\". This is the one case where a PR or issue number belongs in the title.";
     let body = match previous {
-        None => format!("Generate a title that will help the user recognize this T3 Code thread weeks later.
+        None => format!("Generate a title that will help the user recognize this Domovoi thread weeks later.
 Return JSON with keys title and needsRefinement.
 Set needsRefinement to true only if the subject is still unknown, such as an unresolved link, \"fix this\", or an unexplained attachment. Otherwise set it to false.
 
@@ -491,7 +674,7 @@ Editorial rules:
 
 User message:
 {}", avoid_rule(project, "quotes, labels, filler, and trailing punctuation"), limit(message, 8_000)),
-        Some(prev) => format!("Regenerate the title for an existing T3 Code thread so the user can recognize it weeks later.
+        Some(prev) => format!("Regenerate the title for an existing Domovoi thread so the user can recognize it weeks later.
 The previous title was {}.
 Return JSON with keys title and needsRefinement. Set needsRefinement to false.
 
@@ -573,7 +756,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_failed_generation_is_written_as_the_tagged_error_of_t3code() {
+    fn a_failed_generation_is_written_as_a_tagged_error() {
         assert_eq!(
             json!(error("generateCommitMessage", "Codex gave no answer.")),
             json!({ "_tag": "TextGenerationError", "operation": "generateCommitMessage", "detail": "Codex gave no answer." })
@@ -675,7 +858,7 @@ fn only_runtime_folders(root: &std::path::Path) -> bool {
     true
 }
 
-/// Antigravity's writer (t3code `AntigravityTextGeneration`): a fresh agent
+/// Antigravity's writer: a fresh agent
 /// in an empty folder, told to use only its input; any tool call, request
 /// or file it writes fails the answer.
 async fn run_antigravity(req: &Run<'_>, instance: &str, timeout: Duration) -> Result<Value, TextGenerationError> {

@@ -345,6 +345,7 @@ pub fn composer(core: &CoreLink, composer: &ComposerView, local: &Local<'_>, hoo
     }
 
     let mut lines: Vec<View> = Vec::new();
+    lines.extend(super::issues::issue_chip(core, composer));
     if !composer.attachments.is_empty() {
         let pictures = composer.attachments.iter().map(|attachment| {
             let (core, id) = (core.clone(), attachment.id.clone());
@@ -478,13 +479,15 @@ pub fn composer(core: &CoreLink, composer: &ComposerView, local: &Local<'_>, hoo
             "Sending…"
         } else if queues {
             "Queue it (Enter)"
+        } else if composer.issue_chip.is_some() {
+            "Start thread (Enter)"
         } else {
             "Send (Enter)"
         };
         right.push(
             Button::new()
                 .style(ButtonStyle::Accent)
-                .automation_name(if queues { "Queue" } else { "Send" })
+                .automation_name(if queues { "Queue" } else if composer.issue_chip.is_some() { "Start thread" } else { "Send" })
                 .is_enabled(composer.can_send && !composer.sending)
                 .vertical_alignment(VerticalAlignment::Bottom)
                 .content(theme::glyph(if queues { "\u{E823}" } else { "\u{E724}" }, 14.0))

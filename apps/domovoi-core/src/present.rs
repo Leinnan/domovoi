@@ -298,6 +298,10 @@ fn item_view(item: &TurnItem, message: Option<&ConversationMessage>, checkpoint:
     match item {
         TurnItem::UserMessage(i) => {
             v.kind = "user".into();
+            v.issue_card = i.issue.as_ref().map(|card| IssueCardView {
+                issue_label: format!("{} {}", card.display_key, card.title),
+                issue_url: card.url.clone(),
+            });
             // The message holds the text; the item's own copy stands in for a message not held.
             let (text, attachments) = message.map_or((&i.text, &i.attachments), |m| (&m.text, &m.attachments));
             v.text = text.clone();
@@ -381,7 +385,11 @@ fn item_view(item: &TurnItem, message: Option<&ConversationMessage>, checkpoint:
         TurnItem::DynamicTool(i)
             if matches!(
                 i.tool_name.as_deref(),
-                Some("Artifact" | "mcp__t3__t3_artifact_create" | "mcp__t3__t3_artifact_update" | "t3_artifact_create" | "t3_artifact_update")
+                // The tool as Domovoi's server names it, and as it did while its tools were `t3_…` of a server `t3`.
+                Some(
+                    "Artifact" | "mcp__domovoi__artifact_create" | "mcp__domovoi__artifact_update" | "artifact_create" | "artifact_update"
+                        | "mcp__t3__t3_artifact_create" | "mcp__t3__t3_artifact_update" | "t3_artifact_create" | "t3_artifact_update"
+                )
             ) && !matches!(
                 i.input.as_ref().and_then(|v| v.get("action")).and_then(Value::as_str),
                 Some("list" | "delete" | "read")
@@ -798,6 +806,10 @@ fn working_activity<'a>(
 
 fn thread_page(model: &Model) -> Option<(ThreadPageView, Vec<crate::artifacts::CollectedArtifact>)> {
     let (mut page, collected) = thread_page_body(model)?;
+    let shell = model.thread_shell(&page.id);
+    page.can_create_pull_request = crate::pull_request_sheet::available(model);
+    page.pull_request_sheet = crate::pull_request_sheet::view(model, &page.id);
+    page.pull_request_status = shell.and_then(crate::pull_request_sheet::status);
     page.usage = session_usage(model, &page);
     Some((page, collected))
 }
@@ -834,6 +846,8 @@ fn thread_page_body(model: &Model) -> Option<(ThreadPageView, Vec<crate::artifac
         // Nothing to wait for while it is being started: its message is shown.
         // Records held for another thread are never shown as this one's.
         loading: launching.is_none() && (model.held_thread(tid).is_none() || model.thread_loading),
+        has_earlier: model.history_before.is_some(),
+        loading_earlier: model.history_loading,
         pinned: shell.is_some_and(is_pinned),
         settled: shell.is_some_and(is_settled),
         archived: shell.is_some_and(|shell| shell.archived_at.is_some()),
@@ -876,6 +890,7 @@ fn thread_page_body(model: &Model) -> Option<(ThreadPageView, Vec<crate::artifac
         }
     }
     page.links = shell.map(work_links).unwrap_or_default();
+    page.scheduled_tasks = thread_scheduled_tasks(model, tid);
     page.parent = shell.and_then(|shell| Some((shell, shell.lineage.parent_thread_id.as_ref()?))).map(|(shell, parent)| ThreadLinkView {
         thread_id: parent.as_str().to_owned(),
         title: model.thread_shell(parent.as_str()).map(|t| t.title.clone()).filter(|t| !t.is_empty()).unwrap_or_else(|| "Earlier thread".into()),
@@ -1629,7 +1644,7 @@ fn limit_windows(now_ms: i64, limits: Option<&domovoi_model::typed::ServerProvid
         .collect()
 }
 
-/// How far through its period a window is, 0–1 (t3code's `elapsedShare`):
+/// How far through its period a window is, 0–1:
 /// known only with both its length and when it refills.
 fn elapsed_share(now_ms: i64, w: &domovoi_model::typed::ServerProviderUsageWindow) -> Option<f64> {
     let length = w.window_duration_mins.filter(|m| *m > 0)? as f64 * 60_000.0;
@@ -1640,7 +1655,7 @@ fn elapsed_share(now_ms: i64, w: &domovoi_model::typed::ServerProviderUsageWindo
     Some(((length - (resets - now_ms) as f64) / length).clamp(0.0, 1.0))
 }
 
-/// Used against time gone, within 5 points of each other `on` (t3code's `paceOfShares`).
+/// Used against time gone, within 5 points of each other `on`.
 fn pace_of(used_percent: f64, elapsed: f64) -> &'static str {
     let gap = used_percent - elapsed * 100.0;
     if gap > 5.0 {
@@ -1652,7 +1667,7 @@ fn pace_of(used_percent: f64, elapsed: f64) -> &'static str {
     }
 }
 
-/// Why a provider's limits can't be shown (t3code's `limitsNotice`); empty when they can.
+/// Why a provider's limits can't be shown; empty when they can.
 fn limits_notice(limits: &domovoi_model::typed::ServerProviderUsageLimits) -> String {
     use domovoi_model::typed::ServerProviderUsageUnavailableReason as Reason;
     let message = |fallback: &str| limits.unavailable.as_ref().and_then(|u| u.message.clone()).filter(|m| !m.is_empty()).unwrap_or_else(|| fallback.to_owned());
@@ -1975,7 +1990,9 @@ pub(crate) fn composer(model: &Model) -> ComposerView {
     let draft = model.draft();
     let is_new = model.selected_thread.is_none();
     let working = model.selected_thread.as_deref().and_then(|t| model.thread_shell(t)).is_some_and(|t| matches!(shell_status(t), ShellStatus::Working | ShellStatus::Approval));
-    let has_content = !draft.trim().is_empty() || !model.composer.attachments.is_empty();
+    let issue = crate::issues::draft(model);
+    let workspace_required = issue.is_some_and(|draft| draft.workspace.is_none());
+    let has_content = !draft.trim().is_empty() || !model.composer.attachments.is_empty() || issue.is_some();
     let slash = selected.as_ref().map(|m| slash_commands(model, &m.instance_id, &draft)).unwrap_or_default();
     let limits = selected
         .as_ref()
@@ -2039,6 +2056,7 @@ pub(crate) fn composer(model: &Model) -> ComposerView {
             && model.now_ms - stop_asked >= 8_000
             && model.selected_thread.as_deref().and_then(|t| model.thread_shell(t)).and_then(|t| t.active_run_id.as_ref()).is_some_and(|r| r.as_str() == model.composer.stop_asked_run),
         model_picker_requested: model.composer.model_picker_requested,
+        issue_reference_in_draft: is_new && issue.is_none() && crate::issues::issue_reference(&draft).is_some(),
         draft,
         draft_revision: model.composer.draft_revision,
         placeholder: if is_new { "Ask anything, @ to mention files".into() } else if working { "Queue a follow-up…".into() } else { "Reply…".into() },
@@ -2060,7 +2078,14 @@ pub(crate) fn composer(model: &Model) -> ComposerView {
         runtime_modes: runtime_modes(),
         runtime_mode: composer_runtime_mode(model),
         interaction_mode: composer_interaction_mode(model),
-        workspace_mode: if model.composer.workspace_mode.is_empty() { "local".into() } else { model.composer.workspace_mode.clone() },
+        issue_chip: issue.map(|draft| format!("{} · {}", draft.label, draft.issue.scope)),
+        issue_available: is_new && crate::issues::available(model),
+        issue_picker: is_new.then(|| crate::issues::picker_view(model)).flatten(),
+        issue_can_assign: issue.is_some_and(|draft| draft.can_assign),
+        issue_assign_to_me: issue.is_some_and(|draft| draft.assign),
+        workspace_required,
+        issue_handoff: model.composer.issue_handoff,
+        workspace_mode: if let Some(issue) = issue { issue.workspace.clone().unwrap_or_default() } else if model.composer.workspace_mode.is_empty() { "local".into() } else { model.composer.workspace_mode.clone() },
         base_branch: model.composer.base_branch.clone().or_else(|| model.panel.git.local.as_ref().and_then(|local| local.ref_name.clone())),
         branches: model.composer.branches.clone(),
         is_new_thread: is_new,
@@ -2073,6 +2098,7 @@ pub(crate) fn composer(model: &Model) -> ComposerView {
         }),
         // Not connected but on the way back: what's sent waits in the outbox.
         can_send: can_queue(model)
+            && !workspace_required
             && has_content
             && !model.composer.sending
             && (!is_new || model.selected_project.is_some())
@@ -2423,8 +2449,10 @@ pub fn palette_items(model: &Model) -> Vec<PaletteItemView> {
         ("search-project", "Search in project…", "", model.active_cwd().is_some()),
         ("pin", "Pin or unpin thread", "", thread_selected),
         ("settle", "Settle thread", "", thread_selected),
+        ("issues", "Issues", "", true),
         ("pull-requests", "Pull requests", "", true),
         ("usage", "Usage", "", true),
+        ("scheduled-tasks", "Scheduled tasks", "", true),
         ("scratch", "New thread without a project", "", true),
     ];
     for (id, title, shortcut, enabled) in actions {
@@ -2491,11 +2519,11 @@ fn setting_groups(model: &Model) -> Vec<SettingGroupView> {
             ],
         },
         SettingGroupView {
-            title: "Sidebar".into(),
+            title: "Auto-settle".into(),
             fields: vec![
                 field_text(model, "sidebarAutoSettleAfterDays", "Settle after days", "Threads with no activity move to Settled after this many days."),
-                field_bool(model, "sidebarAutoSettleOnMerge", "Settle when the pull request merges", ""),
-                field_bool(model, "sidebarAutoSettleKeepPullRequests", "Keep threads with open pull requests", ""),
+                field_bool(model, "sidebarAutoSettleOnMerge", "Settle when the pull request merges", "Automatically settle a thread once its pull request merges."),
+                field_bool(model, "sidebarAutoSettleKeepPullRequests", "Keep threads with open pull requests", "Do not auto-settle threads that still have an open pull request."),
             ],
         },
         SettingGroupView {
@@ -2513,6 +2541,20 @@ fn setting_groups(model: &Model) -> Vec<SettingGroupView> {
                 field_bool(model, "enableAgentBrowserAccess", "Agents can use the browser", ""),
                 field_bool(model, "enableProviderUpdateChecks", "Check for provider updates", ""),
                 field_bool(model, "continueThreadsAfterServerUpdate", "Continue threads after a server update", ""),
+                field_choice(
+                    model,
+                    "claudeSubscriptionUse",
+                    "Claude subscription use",
+                    "Whether a claude.ai subscription (Pro, Max, Team) may pay for Claude's work. An API key, a Console account and an Enterprise plan always may. Never unless set.",
+                    &[("never", "Never"), ("attended", "Only turns I send"), ("always", "Scheduled and background work too")],
+                ),
+                field_choice(
+                    model,
+                    "codexSubscriptionUse",
+                    "Codex subscription use",
+                    "Whether a ChatGPT plan may pay for Codex's work. An API key always may. Only turns I send unless set: scheduled and background work then needs an API key.",
+                    &[("never", "Never"), ("attended", "Only turns I send"), ("always", "Scheduled and background work too")],
+                ),
             ],
         },
         SettingGroupView {
@@ -2520,6 +2562,19 @@ fn setting_groups(model: &Model) -> Vec<SettingGroupView> {
             fields: vec![
                 field_bool(model, "removeAgentCreditsOnMerge", "Remove agent credits when merging", "Strip co-author lines added by agents from merge commits."),
                 field_bool(model, "reviewGuidesEnabled", "Review guides", "Generate a guide for reviewing pull requests."),
+                field_bool(model, "aiReviewEnabled", "AI code reviews", "Run evidence-checked AI code reviews on pull requests in a read-only snapshot."),
+                field_choice(
+                    model,
+                    "aiReviewDepthMode",
+                    "AI review depth",
+                    "auto splits large PRs by import graph; economic uses a single pass; deep always chunks.",
+                    &[("auto", "Auto"), ("economic", "Economic"), ("deep", "Deep")],
+                ),
+                field_bool(model, "aiReviewLensEnabled", "Second-pass Lens review", "Run a focused adversarial second pass over primary findings."),
+                field_bool(model, "prWatcherEnabled", "Background PR watcher", "Poll watched pull requests and wake threads when checks settle or PRs merge."),
+                field_bool(model, "prWatchWakeOnFailedChecks", "Agents fix failed checks", "When checks fail on a pull request made from a thread, wake its agent to fix them. On unless turned off."),
+                field_text(model, "prWatchMaxFixAttempts", "Fix attempts in a row", "How many times in a row an agent is woken for one pull request's failed checks (3 unless set; 0 is no limit). Writing in the thread starts the count again."),
+                field_bool(model, "failoverLimitedThreads", "Fail over rate-limited threads", "Hand off interactive threads to a healthy fallback provider instance when a usage limit hits."),
             ],
         },
     ];
@@ -2583,6 +2638,7 @@ fn settings(model: &Model) -> SettingsView {
         push_configured: remote.is_some_and(|remote| remote.push.configured),
     };
     SettingsView {
+        linear_settings: crate::issues::linear_settings(model),
         groups: setting_groups(model),
         providers: model
             .providers
@@ -2611,69 +2667,79 @@ fn settings(model: &Model) -> SettingsView {
         scheduled_tasks: pages
             .scheduled
             .iter()
-            .map(|t| ScheduledTaskView {
-                id: t.id.as_str().to_owned(),
-                name: t.title.clone(),
-                prompt: t.prompt.clone(),
-                schedule: schedule_label(&t.schedule),
-                enabled: t.enabled,
-                next_run: t.next_run_at.as_ref().map(|n| n.as_str().replace('T', " ").chars().take(16).collect()).unwrap_or_else(|| "—".into()),
-                last_run: match &t.last_run_status {
-                    ScheduledTaskRunStatus::Never => "Never run".into(),
-                    status => format!("{} {}", status.as_str(), age_label(model.shown_ms, t.last_run_at.as_ref().map_or("", Timestamp::as_str))),
-                },
-                project_title: model.project(t.project_id.as_str()).map(|p| p.title.clone()).unwrap_or_default(),
-                project_id: t.project_id.as_str().to_owned(),
-                schedule_kind: match &t.schedule {
-                    ScheduledTaskSchedule::Interval(_) => "interval",
-                    ScheduledTaskSchedule::FixedTime(_) => "fixed_time",
-                    ScheduledTaskSchedule::Once(_) => "once",
-                    ScheduledTaskSchedule::Webhook(_) => "webhook",
-                    ScheduledTaskSchedule::Other(_) => "",
+            .map(|t| {
+                let last_run_age = t.last_run_at.as_ref().map(|at| age_label(model.shown_ms, at.as_str())).unwrap_or_default();
+                let thread_mode = t.thread_mode.as_ref().map_or_else(
+                    || if t.thread_id.is_some() { "continue".into() } else { "new_thread".into() },
+                    |m| m.as_str().to_owned(),
+                );
+                let bound_shell = (thread_mode != "new_thread").then(|| t.thread_id.as_ref().and_then(|id| model.thread_shell(id.as_str()))).flatten();
+                let model_label = if let Some(shell) = bound_shell {
+                    resolve_model_label(model, shell.model_selection.instance_id.as_str(), shell.model_selection.model.as_str(), "The thread's model")
+                } else {
+                    resolve_model_label(model, t.model_selection.instance_id.as_str(), t.model_selection.model.as_str(), "Composer default")
+                };
+                ScheduledTaskView {
+                    id: t.id.as_str().to_owned(),
+                    name: t.title.clone(),
+                    prompt: t.prompt.clone(),
+                    schedule: schedule_label(&t.schedule),
+                    enabled: t.enabled,
+                    next_run: next_run_label(model.shown_ms, t.enabled, &t.schedule, t.next_run_at.as_ref()),
+                    next_run_at: t.next_run_at.as_ref().map(|n| n.as_str().to_owned()).unwrap_or_default(),
+                    last_run: last_run_label(&t.last_run_status, &last_run_age),
+                    last_run_status: t.last_run_status.as_str().to_owned(),
+                    last_run_age,
+                    run_count: narrow(t.run_count),
+                    project_title: model.project(t.project_id.as_str()).map(|p| p.title.clone()).unwrap_or_default(),
+                    project_id: t.project_id.as_str().to_owned(),
+                    schedule_kind: match &t.schedule {
+                        ScheduledTaskSchedule::Interval(_) => "interval",
+                        ScheduledTaskSchedule::FixedTime(_) => "fixed_time",
+                        ScheduledTaskSchedule::Once(_) => "once",
+                        ScheduledTaskSchedule::Webhook(_) => "webhook",
+                        ScheduledTaskSchedule::Other(_) => "",
+                    }
+                    .to_owned(),
+                    interval_minutes: match &t.schedule {
+                        ScheduledTaskSchedule::Interval(i) => u32::try_from(i.every_ms / 60_000).unwrap_or(u32::MAX),
+                        _ => 60,
+                    },
+                    time_of_day: match &t.schedule {
+                        ScheduledTaskSchedule::FixedTime(f) => f.time_of_day.clone(),
+                        _ => String::new(),
+                    },
+                    weekdays: match &t.schedule {
+                        ScheduledTaskSchedule::FixedTime(f) => f.weekdays.iter().flatten().filter_map(|d| u8::try_from(*d).ok()).collect(),
+                        _ => vec![],
+                    },
+                    run_at: match &t.schedule {
+                        ScheduledTaskSchedule::Once(o) => o.run_at.as_str().to_owned(),
+                        _ => String::new(),
+                    },
+                    thread_mode,
+                    thread_id: t.thread_id.as_ref().map(|id| id.as_str().to_owned()).unwrap_or_default(),
+                    thread_title: t.thread_id.as_ref().and_then(|id| model.thread_shell(id.as_str())).map(|shell| shell.title.clone()).unwrap_or_default(),
+                    run_state: task_run_state(pages, t.id.as_str()),
+                    last_thread_id: pages.scheduled_latest_runs.iter().find(|r| r.task_id == t.id.as_str()).and_then(|r| r.thread_id.clone()).unwrap_or_default(),
+                    workspace: if matches!(t.workspace_strategy, domovoi_model::typed::WorkspaceStrategy::Worktree { .. }) { "worktree".into() } else { "root".into() },
+                    base_branch: match &t.workspace_strategy {
+                        domovoi_model::typed::WorkspaceStrategy::Worktree { base_ref, .. } => base_ref.clone(),
+                        _ => String::new(),
+                    },
+                    model_instance: t.model_selection.instance_id.as_str().to_owned(),
+                    model: t.model_selection.model.clone(),
+                    model_label,
+                    runtime_mode: t.runtime_mode.as_str().to_owned(),
+                    interaction_mode: t.interaction_mode.as_str().to_owned(),
+                    last_error: t.last_run_error.clone().unwrap_or_default(),
+                    blocked_by_policy: t.blocked_by_policy.clone().unwrap_or_default(),
+                    webhook_url: t.webhook.as_ref().map(|w| w.url.clone().unwrap_or_else(|| w.path.clone())).unwrap_or_default(),
                 }
-                .to_owned(),
-                interval_minutes: match &t.schedule {
-                    ScheduledTaskSchedule::Interval(i) => u32::try_from(i.every_ms / 60_000).unwrap_or(u32::MAX),
-                    _ => 60,
-                },
-                time_of_day: match &t.schedule {
-                    ScheduledTaskSchedule::FixedTime(f) => f.time_of_day.clone(),
-                    _ => String::new(),
-                },
-                weekdays: match &t.schedule {
-                    ScheduledTaskSchedule::FixedTime(f) => f.weekdays.iter().flatten().filter_map(|d| u8::try_from(*d).ok()).collect(),
-                    _ => vec![],
-                },
-                run_at: match &t.schedule {
-                    ScheduledTaskSchedule::Once(o) => o.run_at.as_str().to_owned(),
-                    _ => String::new(),
-                },
-                thread_mode: t.thread_mode.as_ref().map_or_else(|| if t.thread_id.is_some() { "continue".into() } else { "new_thread".into() }, |m| m.as_str().to_owned()),
-                thread_id: t.thread_id.as_ref().map(|id| id.as_str().to_owned()).unwrap_or_default(),
-                thread_title: t.thread_id.as_ref().and_then(|id| model.thread_shell(id.as_str())).map(|shell| shell.title.clone()).unwrap_or_default(),
-                run_state: pages.scheduled_latest_runs.iter().find(|r| r.task_id == t.id.as_str()).map(|r| match r.status.as_str() {
-                    "queued" => "Waiting in its thread".to_owned(),
-                    "running" => "Running".to_owned(),
-                    "waiting" => "Needs you".to_owned(),
-                    _ => String::new(),
-                }).unwrap_or_default(),
-                last_thread_id: pages.scheduled_latest_runs.iter().find(|r| r.task_id == t.id.as_str()).and_then(|r| r.thread_id.clone()).unwrap_or_default(),
-                workspace: if matches!(t.workspace_strategy, domovoi_model::typed::WorkspaceStrategy::Worktree { .. }) { "worktree".into() } else { "root".into() },
-                base_branch: match &t.workspace_strategy {
-                    domovoi_model::typed::WorkspaceStrategy::Worktree { base_ref, .. } => base_ref.clone(),
-                    _ => String::new(),
-                },
-                model_instance: t.model_selection.instance_id.as_str().to_owned(),
-                model: t.model_selection.model.clone(),
-                runtime_mode: t.runtime_mode.as_str().to_owned(),
-                interaction_mode: t.interaction_mode.as_str().to_owned(),
-                last_error: t.last_run_error.clone().unwrap_or_default(),
-                webhook_url: t.webhook.as_ref().map(|w| w.url.clone().unwrap_or_else(|| w.path.clone())).unwrap_or_default(),
             })
             .collect(),
-        // Read through every thread: only while the scheduled tasks are open
-        // (their screen, or an editor from a thread, subscribes).
-        scheduled_thread_choices: if model.rpc.has(&crate::rpc::Route::ScheduledTasks) { scheduled_thread_choices(model) } else { vec![] },
+        // Read through every thread: only once the scheduled tasks screen or editor has loaded.
+        scheduled_thread_choices: if pages.scheduled_choices_loaded { scheduled_thread_choices(model) } else { vec![] },
         scheduled_time_zone: pages.scheduled_time_zone.clone(),
         scheduled_runs_task: pages.scheduled_runs.as_ref().map(|(id, _)| id.clone()).unwrap_or_default(),
         scheduled_runs: pages.scheduled_runs.iter().flat_map(|(_, runs)| runs).map(|r| scheduled_run_view(model, r)).collect(),
@@ -2731,14 +2797,58 @@ fn settings(model: &Model) -> SettingsView {
         projects: model
             .projects
             .iter()
-            .map(|p| ProjectSettingsView {
-                id: p.id.as_str().to_owned(),
-                title: p.title.clone(),
-                workspace_root: p.workspace_root.clone(),
-                icon: crate::project_icons::view(model, p, false),
-                automatic_icon: crate::project_icons::view(model, p, true),
-                thread_count: model.threads.iter().filter(|t| t.project_id == p.id && t.deleted_at.is_none()).count() as u32,
-                is_scratch: p.workspace_root.ends_with("/scratch"),
+            .map(|p| {
+                let idx = pages.project_indexes.get(p.id.as_str());
+                ProjectSettingsView {
+                linear_scope: model.pages.issue_trackers.bindings.get(p.id.as_str()).filter(|binding| binding.tracker == "linear").map(|binding| binding.scope.clone()),
+                    id: p.id.as_str().to_owned(),
+                    title: p.title.clone(),
+                    workspace_root: p.workspace_root.clone(),
+                    icon: crate::project_icons::view(model, p, false),
+                    automatic_icon: crate::project_icons::view(model, p, true),
+                    thread_count: model.threads.iter().filter(|t| t.project_id == p.id && t.deleted_at.is_none()).count() as u32,
+                    is_scratch: p.workspace_root.ends_with("/scratch"),
+                    index: ProjectIndexView {
+                        status: idx.map(|s| s.status.clone()).unwrap_or_else(|| "idle".into()),
+                        commit_sha: idx.and_then(|s| s.commit_sha.clone()).unwrap_or_default(),
+                        indexed_at: idx.and_then(|s| s.indexed_at.clone()).unwrap_or_default(),
+                        file_count: idx.map_or(0, |s| narrow(s.file_count)),
+                        package_count: idx.map_or(0, |s| narrow(s.package_count)),
+                        edge_count: idx.map_or(0, |s| narrow(s.edge_count)),
+                        symbol_count: idx.map_or(0, |s| narrow(s.symbol_count)),
+                        convention_paths: idx.map(|s| s.convention_paths.clone()).unwrap_or_default(),
+                        error: idx.and_then(|s| s.error.clone()),
+                    },
+                }
+            })
+            .collect(),
+        failover_pools: pages
+            .failover_status
+            .as_ref()
+            .map(|st| &st.pools)
+            .or_else(|| model.settings.as_ref().and_then(|s| s.failover_pools.as_ref()))
+            .into_iter()
+            .flatten()
+            .map(|pool| FailoverPoolView {
+                id: pool.id.clone(),
+                name: pool.name.clone(),
+                instance_ids: pool.instance_ids.iter().map(|id| id.as_str().to_owned()).collect(),
+                same_driver_first: pool.same_driver_first,
+                allow_cross_provider: pool.allow_cross_provider,
+            })
+            .collect(),
+        failover_instances: pages
+            .failover_status
+            .iter()
+            .flat_map(|st| &st.instances)
+            .map(|inst| FailoverInstanceView {
+                instance_id: inst.instance_id.clone(),
+                driver: inst.driver.clone(),
+                display_name: inst.display_name.clone(),
+                available: inst.available,
+                limited_until: inst.limited_until.clone(),
+                last_error: inst.last_error.clone(),
+                active_jobs: inst.active_jobs,
             })
             .collect(),
     }
@@ -2860,26 +2970,169 @@ fn limits_label(now_ms: i64, limits: Option<&domovoi_model::typed::ServerProvide
     line
 }
 
+fn task_run_state(pages: &crate::model::Pages, task_id: &str) -> String {
+    pages
+        .scheduled_latest_runs
+        .iter()
+        .find(|r| r.task_id == task_id)
+        .map(|r| match r.status.as_str() {
+            "queued" => "Waiting in its thread".to_owned(),
+            "running" => "Running".to_owned(),
+            "waiting" => "Needs you".to_owned(),
+            _ => String::new(),
+        })
+        .unwrap_or_default()
+}
+
+fn resolve_model_label(model: &Model, instance_id: &str, slug: &str, fallback: &str) -> String {
+    if slug.is_empty() {
+        return fallback.to_owned();
+    }
+    model
+        .providers
+        .iter()
+        .find(|p| p.instance_id.as_str() == instance_id)
+        .and_then(|p| p.models.iter().find(|m| m.slug == slug))
+        .map(|m| if m.name.is_empty() { slug.to_owned() } else { m.name.clone() })
+        .unwrap_or_else(|| slug.to_owned())
+}
+
+fn next_run_label(now_ms: i64, enabled: bool, schedule: &ScheduledTaskSchedule, next_run_at: Option<&Timestamp>) -> String {
+    if !enabled || matches!(schedule, ScheduledTaskSchedule::Webhook(_)) {
+        return "—".into();
+    }
+    let Some(next) = next_run_at else {
+        return "—".into();
+    };
+    let rel = crate::app::until_label(now_ms, next.as_str());
+    let hhmm: String = next.as_str().split('T').nth(1).map(|t| t.chars().take(5).collect()).unwrap_or_default();
+    if rel == "now" {
+        return "now".into();
+    }
+    if !rel.is_empty() && !hhmm.is_empty() {
+        return format!("{rel} · {hhmm}");
+    }
+    if !rel.is_empty() {
+        return rel;
+    }
+    next.as_str().replace('T', " ").chars().take(16).collect()
+}
+
+fn last_run_label(status: &ScheduledTaskRunStatus, age: &str) -> String {
+    match status {
+        ScheduledTaskRunStatus::Never => "Never run".into(),
+        ScheduledTaskRunStatus::Running => "Running".into(),
+        ScheduledTaskRunStatus::Succeeded => match age {
+            "" => "Succeeded".into(),
+            "now" => "Succeeded just now".into(),
+            a => format!("Succeeded {a} ago"),
+        },
+        ScheduledTaskRunStatus::Failed => match age {
+            "" => "Failed".into(),
+            "now" => "Failed just now".into(),
+            a => format!("Failed {a} ago"),
+        },
+        ScheduledTaskRunStatus::Other(other) => {
+            if age.is_empty() { other.to_string() } else { format!("{other} {age}") }
+        }
+    }
+}
+
+/// Scheduled tasks connected to `tid`: first tasks bound to post into it,
+/// then any `new_thread` task that created it (detected from message metadata
+/// or latest runs).
+fn thread_scheduled_tasks(model: &Model, tid: &str) -> Vec<ThreadScheduledTaskView> {
+    let pages = &model.pages;
+    if pages.scheduled.is_empty() {
+        return vec![];
+    }
+    let mut origin_ids: FxHashSet<&str> = FxHashSet::default();
+    if let Some(thread) = model.held_thread(tid) {
+        for msg in thread.messages.iter() {
+            if let Some(task_id) = msg.scheduled_task_id.as_ref() {
+                origin_ids.insert(task_id.as_str());
+            }
+        }
+    }
+    for run in &pages.scheduled_latest_runs {
+        if run.thread_id.as_deref() == Some(tid) {
+            origin_ids.insert(run.task_id.as_str());
+        }
+    }
+    let build = |t: &domovoi_model::typed::ScheduledTask, relation: &str| ThreadScheduledTaskView {
+        id: t.id.as_str().to_owned(),
+        name: t.title.clone(),
+        schedule: schedule_label(&t.schedule),
+        schedule_kind: match &t.schedule {
+            ScheduledTaskSchedule::Interval(_) => "interval",
+            ScheduledTaskSchedule::FixedTime(_) => "fixed_time",
+            ScheduledTaskSchedule::Once(_) => "once",
+            ScheduledTaskSchedule::Webhook(_) => "webhook",
+            ScheduledTaskSchedule::Other(_) => "",
+        }
+        .to_owned(),
+        next_run: next_run_label(model.shown_ms, t.enabled, &t.schedule, t.next_run_at.as_ref()),
+        next_run_at: t.next_run_at.as_ref().map(|n| n.as_str().to_owned()).unwrap_or_default(),
+        enabled: t.enabled,
+        thread_mode: t.thread_mode.as_ref().map_or_else(
+            || if t.thread_id.is_some() { "continue".into() } else { "new_thread".into() },
+            |m| m.as_str().to_owned(),
+        ),
+        relation: relation.to_owned(),
+        run_state: task_run_state(pages, t.id.as_str()),
+        last_run_status: t.last_run_status.as_str().to_owned(),
+        last_error: t.last_run_error.clone().unwrap_or_default(),
+        blocked_by_policy: t.blocked_by_policy.clone().unwrap_or_default(),
+    };
+    let mut bound: Vec<ThreadScheduledTaskView> = vec![];
+    let mut origin: Vec<ThreadScheduledTaskView> = vec![];
+    for t in &pages.scheduled {
+        if t.thread_id.as_ref().map(|id| id.as_str()) == Some(tid) {
+            bound.push(build(t, "bound"));
+        } else if origin_ids.contains(t.id.as_str()) {
+            origin.push(build(t, "origin"));
+        }
+    }
+    bound.sort_by_key(|t| !t.enabled);
+    bound.extend(origin);
+    bound
+}
+
 fn schedule_label(s: &ScheduledTaskSchedule) -> String {
     match s {
         ScheduledTaskSchedule::Interval(interval) => {
             let mins = interval.every_ms / 60_000;
             match mins {
-                m if m % 1440 == 0 && m > 0 => format!("Every {} day(s)", m / 1440),
-                m if m % 60 == 0 && m > 0 => format!("Every {} hour(s)", m / 60),
-                m => format!("Every {m} minute(s)"),
+                m if m % 10_080 == 0 && m > 0 => {
+                    let w = m / 10_080;
+                    if w == 1 { "Every week".into() } else { format!("Every {w} weeks") }
+                }
+                m if m % 1440 == 0 && m > 0 => {
+                    let d = m / 1440;
+                    if d == 1 { "Every day".into() } else { format!("Every {d} days") }
+                }
+                m if m % 60 == 0 && m > 0 => {
+                    let h = m / 60;
+                    if h == 1 { "Every hour".into() } else { format!("Every {h} hours") }
+                }
+                1 => "Every minute".into(),
+                m => format!("Every {m} minutes"),
             }
         }
         ScheduledTaskSchedule::FixedTime(fixed) => match fixed.weekdays.as_deref() {
             None | Some([]) => format!("Daily at {}", fixed.time_of_day),
             Some(days) if days == [1, 2, 3, 4, 5] => format!("Weekdays at {}", fixed.time_of_day),
+            Some(days) if days == [0, 6] => format!("Weekends at {}", fixed.time_of_day),
             Some(days) => {
                 const NAMES: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
                 let names: Vec<&str> = days.iter().filter_map(|d| NAMES.get(*d as usize).copied()).collect();
                 format!("{} at {}", names.join(", "), fixed.time_of_day)
             }
         },
-        ScheduledTaskSchedule::Once(once) => format!("Once at {}", once.run_at),
+        ScheduledTaskSchedule::Once(once) => {
+            let shown: String = once.run_at.as_str().replace('T', " ").chars().take(16).collect();
+            format!("Once · {shown}")
+        }
         ScheduledTaskSchedule::Webhook(_) => "On webhook".into(),
         ScheduledTaskSchedule::Other(_) => String::new(),
     }
@@ -2887,52 +3140,156 @@ fn schedule_label(s: &ScheduledTaskSchedule) -> String {
 
 fn pull_requests(model: &Model) -> PullRequestsView {
     let p = &model.pages;
-    let d = p.pr_detail.as_ref();
+    let detail = p.pr_detail.as_ref();
+    let summary = p.pr_summary.as_ref().or_else(|| detail.map(|d| &d.summary));
+    let text = |value: Option<&str>| value.unwrap_or_default().to_owned();
     PullRequestsView {
         loading: p.prs_loading,
         error: p.prs_error.clone(),
         notice: p.prs_notice.clone(),
+        project_id: p.prs_project.clone(),
+        state_filter: if p.prs_state.is_empty() { "open".into() } else { p.prs_state.clone() },
+        query: p.prs_query.clone(),
+        involvement: p.prs_involvement.clone(),
+        truncated: p.prs_truncated,
+        project_errors: p.prs_project_errors.clone(),
+        viewers: p.prs_viewers.clone(),
+        integration: p.integration.clone(),
         busy: p.pr_busy.is_some(),
-        items: p
-            .prs
-            .iter()
-            .map(|e| PullRequestRowView {
-                key: pr_key(e),
-                repository: e.repository.clone(),
-                number: narrow(e.number),
-                title: e.title.clone(),
-                author: e.author.as_ref().map(|author| author.login.clone()).unwrap_or_default(),
-                state: e.state.as_str().to_owned(),
-                draft: e.is_draft,
-                url: e.url.clone(),
-                head: e.head_branch.clone(),
-                base: e.base_branch.clone(),
-                age: age_label(model.shown_ms, e.updated_at.as_str()),
-                checks: e.checks_state.as_ref().map(|checks| checks.as_str().to_owned()).unwrap_or_default(),
-            })
-            .collect(),
-        selected: p.pr_selected.as_ref().map(|key| {
-            // What the list's row says of it, before the summary arrives.
-            let listed = p.prs.iter().find(|e| pr_key(e) == *key);
+        items: p.prs.iter().map(|e| PullRequestRowView {
+            key: pr_key(e),
+            repository: e.repository.clone(),
+            number: narrow(e.number),
+            title: e.title.clone(),
+            author: text(e.author.as_ref().map(|author| author.login.as_str())),
+            state: e.state.as_str().to_owned(),
+            draft: e.is_draft,
+            url: e.url.clone(),
+            head: e.head_branch.clone(),
+            base: e.base_branch.clone(),
+            age: age_label(model.shown_ms, e.updated_at.as_str()),
+            checks: text(e.checks_state.as_ref().map(|checks| checks.as_str())),
+            review_status: if e.viewer_review_requested { "Review requested".into() } else { text(e.review_decision.as_ref().map(|review| review.as_str())) },
+        }).collect(),
+        selected: p.pr_entry.as_ref().map(|entry| {
+            let key = pr_key(entry);
+            let activity = p.pr_conversation.as_ref();
+            let permission = detail.map(|d| &d.viewer_permissions);
+            let conversation = activity.into_iter().flat_map(|activity| {
+                activity.comments.iter().chain(activity.review_threads.iter().chain(&activity.overview_threads).flat_map(|thread| &thread.comments))
+            }).map(|comment| WorkCommentView {
+                author: text(comment.author.as_ref().map(|a| a.login.as_str())),
+                time: comment.created_at.as_str().to_owned(),
+                body: markdown::parse(&comment.body),
+                url: comment.url.clone().unwrap_or_default(),
+            }).collect();
             PullRequestDetailView {
-                key: key.clone(),
-                title: d.map(|d| d.title.clone()).unwrap_or_default(),
-                // A summary carries no description.
-                body: markdown::parse(""),
-                url: d.map(|d| d.url.clone()).unwrap_or_default(),
-                state: d.map(|d| d.state.as_str().to_owned()).unwrap_or_default(),
-                additions: d.and_then(|d| d.additions).map_or(0, narrow),
-                deletions: d.and_then(|d| d.deletions).map_or(0, narrow),
-                changed_files: d.and_then(|d| d.changed_files).map_or(0, narrow),
-                checks: p.pr_checks.iter().flat_map(|checks| &checks.checks).map(|c| CheckView { name: c.name.clone(), status: c.status.as_str().to_owned(), url: c.url.clone().unwrap_or_default() }).collect(),
-                loading: d.is_none(),
-                draft: d.is_some_and(|d| d.is_draft == Some(true)) || listed.is_some_and(|e| e.is_draft),
-                number: listed.map_or(0, |e| narrow(e.number)),
-                base: d.map(|d| d.base_branch.clone()).filter(|b| !b.is_empty()).or_else(|| listed.map(|e| e.base_branch.clone())).unwrap_or_default(),
-                head: d.map(|d| d.head_branch.clone()).filter(|b| !b.is_empty()).or_else(|| listed.map(|e| e.head_branch.clone())).unwrap_or_default(),
+                title: summary.map(|d| d.title.clone()).unwrap_or_else(|| entry.title.clone()),
+                body: markdown::parse(detail.map(|d| d.body.as_str()).unwrap_or_default()),
+                url: summary.map(|d| d.url.clone()).unwrap_or_else(|| entry.url.clone()),
+                state: summary.map_or(&entry.state, |d| &d.state).as_str().to_owned(),
+                additions: summary.and_then(|d| d.additions).map_or(0, narrow),
+                deletions: summary.and_then(|d| d.deletions).map_or(0, narrow),
+                changed_files: summary.and_then(|d| d.changed_files).map_or(0, narrow),
+                checks: detail.into_iter().flat_map(|d| &d.checks).map(|c| CheckView { name: c.name.clone(), status: c.status.as_str().to_owned(), url: c.url.clone().unwrap_or_default() }).collect(),
+                loading: detail.is_none() && p.pr_detail_error.is_none(),
+                draft: summary.and_then(|d| d.is_draft).unwrap_or(entry.is_draft),
+                number: narrow(entry.number),
+                base: summary.map(|d| &d.base_branch).unwrap_or(&entry.base_branch).clone(),
+                head: summary.map(|d| &d.head_branch).unwrap_or(&entry.head_branch).clone(),
+                ai_review: pr_review_view(p),
+                error: p.pr_detail_error.clone(),
+                repository: entry.repository.clone(),
+                provider: entry.provider.clone(),
+                author: text(entry.author.as_ref().map(|a| a.login.as_str())),
+                review_status: text(entry.review_decision.as_ref().map(|r| r.as_str())),
+                merge_status: text(detail.and_then(|d| d.merge_blocker.as_deref())
+                    .or_else(|| summary.and_then(|s| s.mergeability.as_ref()).map(|m| m.as_str()))),
+                allowed_actions: permission.into_iter().flat_map(|p| &p.actions).map(|a| a.as_str().to_owned()).collect(),
+                merge_methods: detail.map(|d| {
+                    let m = &d.merge_capabilities;
+                    [(m.merge, "merge"), (m.squash, "squash"), (m.rebase, "rebase")].into_iter()
+                        .filter(|(allowed, _)| *allowed).map(|(_, method)| method.to_owned()).collect()
+                }).unwrap_or_default(),
+                review_verdicts: permission.map(|p| p.verdicts.clone()).unwrap_or_default(),
+                can_comment: permission.is_some_and(|p| p.comment),
+                linked_thread_id: p.pr_linked_thread.as_ref().map(|t| t.id.clone()),
+                linked_thread_title: p.pr_linked_thread.as_ref().map(|t| t.title.clone()),
+                conversation,
+                conversation_loading: activity.is_none() && p.pr_conversation_error.is_none(),
+                conversation_error: p.pr_conversation_error.clone(),
+                conversation_truncated: activity.is_some_and(|a| a.comments_truncated || a.review_threads_truncated),
+                files: p.pr_files.as_ref().map(|(files, _)| files.clone()).unwrap_or_default(),
+                files_loading: p.pr_files_loading,
+                files_loaded: p.pr_files.is_some(),
+                files_truncated: p.pr_files.as_ref().is_some_and(|(_, truncated)| *truncated),
+                files_error: p.pr_files_error.clone(),
+                submission_result: p.pr_submission.as_ref().filter(|(target, _)| target == &key).map(|(_, error)| error.clone().unwrap_or_default()),
+                key,
             }
         }),
     }
+}
+
+fn pr_review_view(p: &crate::model::Pages) -> Option<PrReviewView> {
+    let res = p.pr_review.as_ref();
+    let run = res.and_then(|r| r.run.as_ref());
+    if run.is_none() && !p.pr_review_busy {
+        return None;
+    }
+    let Some(run) = run else {
+        return Some(PrReviewView {
+            status: "running".into(),
+            phase: "starting".into(),
+            phase_message: p.pr_review_phase_message.clone(),
+            busy: true,
+            ..Default::default()
+        });
+    };
+    let findings: Vec<PrReviewFindingView> = res
+        .into_iter()
+        .flat_map(|r| &r.findings)
+        .map(|f| PrReviewFindingView {
+            id: f.id.clone(),
+            kind: f.kind.clone(),
+            severity: f.severity.clone(),
+            title: f.title.clone(),
+            detail: f.detail.clone(),
+            action: f.action.clone(),
+            path: f.path.clone().unwrap_or_default(),
+            line: f.line.map_or(0, narrow),
+            side: f.side.clone().unwrap_or_default(),
+            evidence_quotes: f.evidence.iter().map(|e| format!("{}:{} — {}", e.path, e.line, e.quote)).collect(),
+            selected: f.selected,
+            source_stage: f.source_stage.clone(),
+        })
+        .collect();
+    let selected_count = findings.iter().filter(|f| f.selected).count() as u32;
+    let current_head = res.and_then(|r| r.current_head_sha.as_deref());
+    let is_stale = current_head.is_some_and(|h| !h.is_empty() && h != run.head_sha);
+    let busy = p.pr_review_busy || matches!(run.status.as_str(), "queued" | "running");
+    Some(PrReviewView {
+        run_id: run.id.clone(),
+        status: run.status.clone(),
+        phase: run.phase.clone(),
+        phase_message: p.pr_review_phase_message.clone(),
+        scope_mode: run.scope_mode.clone(),
+        head_sha: run.head_sha.clone(),
+        is_stale,
+        risk_score: run.risk_score,
+        risk_drivers: run
+            .risk_drivers
+            .iter()
+            .map(|d| PrReviewRiskDriverView { points: d.points as i32, label: d.label.clone(), detail: d.detail.clone() })
+            .collect(),
+        summary: run.summary_markdown.clone().unwrap_or_default(),
+        findings,
+        selected_count,
+        published_review_id: run.published_review_id.clone(),
+        error: run.error_detail.clone(),
+        can_publish: run.status == "validated" && !is_stale && !busy,
+        busy,
+    })
 }
 
 fn usage_provider_label(key: &str) -> String {
@@ -3401,6 +3758,7 @@ pub fn view(model: &Model) -> ViewModel {
         }),
         settings: settings(model),
         pull_requests: pull_requests(model),
+        issues: crate::issues::view(model),
         usage: usage(model),
         agent_sessions: agent_sessions(model),
         folder_browser: folder_browser(model),
@@ -3562,8 +3920,18 @@ mod tests {
         assert_eq!(monogram("my cool app"), "MA");
         assert_eq!(bytes_label(1536.0), "1.5 KB");
         assert_eq!(count_label(1234567), "1,234,567");
-        let every_two_hours: ScheduledTaskSchedule = serde_json::from_value(serde_json::json!({ "type": "interval", "everyMs": 7_200_000 })).unwrap();
-        assert_eq!(schedule_label(&every_two_hours), "Every 2 hour(s)");
+        let sched = |v: serde_json::Value| schedule_label(&serde_json::from_value(v).unwrap());
+        assert_eq!(sched(serde_json::json!({ "type": "interval", "everyMs": 60_000 })), "Every minute");
+        assert_eq!(sched(serde_json::json!({ "type": "interval", "everyMs": 300_000 })), "Every 5 minutes");
+        assert_eq!(sched(serde_json::json!({ "type": "interval", "everyMs": 3_600_000 })), "Every hour");
+        assert_eq!(sched(serde_json::json!({ "type": "interval", "everyMs": 7_200_000 })), "Every 2 hours");
+        assert_eq!(sched(serde_json::json!({ "type": "interval", "everyMs": 86_400_000 })), "Every day");
+        assert_eq!(sched(serde_json::json!({ "type": "interval", "everyMs": 604_800_000 })), "Every week");
+        assert_eq!(sched(serde_json::json!({ "type": "fixed_time", "timeOfDay": "09:00" })), "Daily at 09:00");
+        assert_eq!(sched(serde_json::json!({ "type": "fixed_time", "timeOfDay": "09:00", "weekdays": [1, 2, 3, 4, 5] })), "Weekdays at 09:00");
+        assert_eq!(sched(serde_json::json!({ "type": "fixed_time", "timeOfDay": "10:30", "weekdays": [0, 6] })), "Weekends at 10:30");
+        assert_eq!(sched(serde_json::json!({ "type": "once", "runAt": "2026-11-28T09:00:00+01:00" })), "Once · 2026-11-28 09:00");
+        assert_eq!(sched(serde_json::json!({ "type": "webhook" })), "On webhook");
     }
 
     #[test]

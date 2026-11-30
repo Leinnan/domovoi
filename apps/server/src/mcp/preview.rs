@@ -1,4 +1,4 @@
-//! Browser tools (t3code `mcp/toolkits/preview` and `previewControls`): the
+//! Browser tools: the
 //! agent shares the server's headless browser with the user
 //! (`crate::preview::host`), opening, reading and driving server tabs of its
 //! own thread. `preview_snapshot` results are bounded as t3code's
@@ -154,17 +154,17 @@ pub fn tools() -> Vec<Value> {
                 "urlIncludes": s("A URL part to wait for."),
                 "timeoutMs": timeout_ms(),
             }), &[], true, false),
-        browser_tool("t3_preview_list",
+        browser_tool("preview_list",
             "List this thread's preview tabs. Only `runtime:'server'` entries can be automated here. Others are in the user's local desktop app. Never pass a non-server `tabId` to a `preview_*` tool. Tell the user that tab is on their local desktop and this environment cannot reach it.",
             json!({ "cursor": n("Index to start at (nextCursor of the last page)."), "limit": n("At most this many (1 to 50, default 20).") }), &[], true, false),
-        browser_tool("t3_preview_close",
+        browser_tool("preview_close",
             "Close one preview tab this thread owns. Use it on a tab you opened for your own check when you finish.",
             json!({ "tabId": s("The tab to close.") }), &["tabId"], false, true),
     ]
 }
 
 pub async fn call(c: &Call<'_>, name: &str) -> Option<Result<Value, String>> {
-    if !(name.starts_with("preview_") || name.starts_with("t3_preview_")) {
+    if !(name.starts_with("preview_") || name.starts_with("preview_")) {
         return None;
     }
     if !tools().iter().any(|t| t["name"] == name) {
@@ -174,8 +174,8 @@ pub async fn call(c: &Call<'_>, name: &str) -> Option<Result<Value, String>> {
         return Some(Err(e));
     }
     Some(match name {
-        "t3_preview_list" => Ok(list(c)),
-        "t3_preview_close" => close(c).await,
+        "preview_list" => Ok(list(c)),
+        "preview_close" => close(c).await,
         "preview_snapshot" => snapshot(c).await,
         "preview_open" => open(c).await,
         "preview_evaluate" => invoke(c, "evaluate", without_tab(c.args), DEFAULT_TIMEOUT).await.map(|value| json!({ "value": value })),
@@ -269,7 +269,7 @@ fn request(c: &Call<'_>, operation: &'static str, input: Value, timeout: Duratio
     Request { thread_id: c.caller.thread_id.clone(), agent: c.caller.thread_id.clone(), tab_id: c.str("tabId"), operation, input, timeout }
 }
 
-/// Runs an operation; an action's result gains the page's `toolIcon` (t3code `invoke`).
+/// Runs an operation; an action's result gains the page's `toolIcon`.
 async fn invoke(c: &Call<'_>, operation: &'static str, input: Value, timeout: Duration) -> Result<Value, String> {
     let result = host::invoke(c.state, request(c, operation, input, timeout + GRACE)).await.map_err(failed)?;
     if ["status", "open", "navigate", "snapshot"].contains(&operation) {
@@ -349,7 +349,7 @@ async fn close(c: &Call<'_>) -> Result<Value, String> {
     Ok(json!({}))
 }
 
-// ---- preview_snapshot (t3code `registerPreviewSnapshot`) ----
+// ---- preview_snapshot ----
 
 fn cut(text: &str, max: usize) -> String {
     if text.chars().count() <= max { text.to_owned() } else { format!("{}…", text.chars().take(max).collect::<String>()) }
@@ -375,7 +375,7 @@ fn screenshot_path(c: &Call<'_>, url: &str) -> std::path::PathBuf {
     }
     let slug: String = slug.trim_matches('-').chars().take(40).collect::<String>().trim_end_matches('-').to_owned();
     let slug = if slug.is_empty() { "site".to_owned() } else { slug };
-    let millis = domovoi_contracts::time_fmt::now_millis().max(0) as u64;
+    let millis = crate::time_fmt::now_millis().max(0) as u64;
     let mut base36 = String::new();
     let mut v = millis;
     while v > 0 {
@@ -537,7 +537,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn act_inputs_are_checked_like_t3code_schemas() {
+    fn act_inputs_are_checked() {
         assert!(check("click", &json!({ "locator": "aria-ref=e1" })).is_ok());
         assert!(check("click", &json!({ "x": 1 })).is_err());
         assert!(check("click", &json!({ "x": 1, "y": 2, "locator": "a" })).is_err());

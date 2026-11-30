@@ -292,7 +292,18 @@ fn workspace(core: &CoreLink, composer: &ComposerView) -> View {
     const LOCAL: &str = "Local folder";
     const WORKTREE: &str = "New worktree";
     let worktree = composer.workspace_mode == "worktree";
-    let modes = {
+    let workspace_required = composer.workspace_required;
+    let modes: View = if workspace_required {
+        let button = |label: &str, mode: &'static str| {
+            let core = core.clone();
+            Button::new().content(TextBlock::new().text(label))
+                .on_click(move || core.send(Event::SetWorkspaceMode { mode: mode.into() }))
+        };
+        StackPanel::new().orientation(Orientation::Horizontal).spacing(8.0).children(vec![
+            button(LOCAL, "local").into(),
+            button(WORKTREE, "worktree").into(),
+        ]).into()
+    } else {
         let core = core.clone();
         SelectorBar::new().items(vec![SelectorBarItem::new().text(LOCAL).is_selected(!worktree).into(), SelectorBarItem::new().text(WORKTREE).is_selected(worktree).into()]).on_selected_text_changed(
             move |text: Option<Rc<str>>| {
@@ -302,9 +313,10 @@ fn workspace(core: &CoreLink, composer: &ComposerView) -> View {
                     core.send(Event::SetWorkspaceMode { mode: if picked { "worktree" } else { "local" }.into() });
                 }
             },
-        )
+        ).into()
     };
-    let mut lines: Vec<View> = vec![TextBlock::new().text("Workspace").font_weight(FontWeight::SEMI_BOLD).into(), modes.into()];
+    let title = if workspace_required { "Choose a workspace to start this issue" } else { "Workspace" };
+    let mut lines: Vec<View> = vec![TextBlock::new().text(title).font_weight(FontWeight::SEMI_BOLD).into(), modes];
     if worktree && !composer.branches.is_empty() {
         let chosen = composer.base_branch.as_ref().and_then(|base| composer.branches.iter().position(|b| b == base));
         let (core, branches) = (core.clone(), composer.branches.clone());

@@ -1,6 +1,9 @@
 package com.crayen.domovoi.ui.tools
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -63,6 +66,7 @@ import androidx.compose.material.icons.outlined.Warning
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -441,7 +445,7 @@ fun GitScreen(core: Core, onBack: (() -> Unit)?, openTerminal: () -> Unit = {}) 
                                     Button(onClick = { run("commit") }, enabled = !git.busy && hasMessage) { Text("Commit") }
                                     if (git.hasRemote) FilledTonalButton(onClick = { confirming = "commit_push" }, enabled = !git.busy && hasMessage) { Text("Commit & push") }
                                 }
-                                if (git.hasRemote && git.pullRequest == null) OutlinedButton(onClick = { confirming = "commit_push_pr" }, enabled = !git.busy && hasMessage) { Text("Commit, push & open PR") }
+                                if (git.hasRemote && git.pullRequest == null) OutlinedButton(onClick = { core.update(Event.GitAction("commit_push_pr", message)) }, enabled = !git.busy && hasMessage) { Text("Commit, push & open PR") }
                             }
                         }
                         if (git.hasRemote) {
@@ -451,7 +455,7 @@ fun GitScreen(core: Core, onBack: (() -> Unit)?, openTerminal: () -> Unit = {}) 
                                     Text(if (git.hasUpstream) "Push ${git.ahead} commit${if (git.ahead == 1u) "" else "s"}" else "Publish branch")
                                 }
                                 OutlinedButton(onClick = { core.update(Event.GitPull) }, enabled = !git.busy && git.hasUpstream && git.behind > 0u) { Text("Pull") }
-                                if (git.pullRequest == null) OutlinedButton(onClick = { run("create_pr") }, enabled = !git.busy && git.branch != null) { Text("Create PR") }
+                                if (git.pullRequest == null) OutlinedButton(onClick = { core.update(Event.PreparePullRequest) }, enabled = !git.busy && git.branch != null) { Text("Create PR") }
                             }
                         }
                         if (git.scripts.isNotEmpty()) {
@@ -499,7 +503,7 @@ fun GitScreen(core: Core, onBack: (() -> Unit)?, openTerminal: () -> Unit = {}) 
             },
             confirmButton = {
                 TextButton(onClick = { confirming = null; run(action) }) {
-                    Text(when (action) { "commit_push_pr" -> "Commit, push & open PR"; "push" -> if (git.hasUpstream) "Push" else "Publish"; else -> "Commit & push" })
+                    Text(when (action) { "push" -> if (git.hasUpstream) "Push" else "Publish"; else -> "Commit & push" })
                 }
             },
             dismissButton = { TextButton(onClick = { confirming = null }) { Text("Cancel") } },
@@ -633,129 +637,533 @@ private fun NewWorktreeDialog(branches: List<String>, current: String?, onDismis
 
 /** Open pull requests in the server's repositories; a tap shows one. */
 @Composable
-fun PullRequestsScreen(core: Core, nav: Navigator) {
-    val prs by core.view.pullRequests.watch()
-    val composer by core.view.composer.watch()
-    var showing by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(Unit) { core.update(Event.LoadPullRequests) }
-    // A thread started from a PR: its new-thread screen takes over.
-    LaunchedEffect(composer.prWorktree) { if (composer.prWorktree.isNotEmpty()) nav.open(Screen.NewThread) }
-    ToolScaffold("Pull requests", onBack = null, actions = { IconButton(onClick = { core.update(Event.LoadPullRequests) }) { Icon(Icons.Outlined.Refresh, "Refresh") } }) { padding ->
-        PullToRefreshBox(isRefreshing = prs.loading && prs.items.isNotEmpty(), onRefresh = { core.update(Event.LoadPullRequests) }, modifier = Modifier.padding(top = padding.calculateTopPadding())) {
-            LazyColumn(Modifier.fillMaxSize()) {
-                prs.notice?.let { n -> item("notice") { Text(n, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(Space.l)) } }
-                when {
-                    prs.loading && prs.items.isEmpty() -> item("loading") { Box(Modifier.fillMaxWidth().padding(Space.xxl), contentAlignment = Alignment.Center) { CircularProgressIndicator() } }
-                    prs.error != null -> item("error") { EmptyState(Icons.Outlined.Warning, "Couldn't load pull requests", prs.error) }
-                    prs.items.isEmpty() -> item("none") { EmptyState(Icons.AutoMirrored.Outlined.CallSplit, "No open pull requests") }
-                }
-                items(prs.items, key = { it.key }) { pr ->
-                    ListItem(
-                        overlineContent = { Text("${pr.repository} #${pr.number}") },
-                        headlineContent = { Text(pr.title, maxLines = 2, overflow = TextOverflow.Ellipsis) },
-                        supportingContent = { Text(listOf(pr.author, "${pr.head} → ${pr.base}", pr.age).filter { it.isNotEmpty() }.joinToString(" · "), maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                        trailingContent = {
-                            Column(horizontalAlignment = Alignment.End) {
-                                if (pr.draft) Text("Draft", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                if (pr.checks.isNotEmpty()) Text(pr.checks, style = MaterialTheme.typography.labelSmall)
-                            }
-                        },
-                        modifier = Modifier.clickable { showing = pr.key; core.update(Event.SelectPullRequest(pr.key)) },
-                    )
-                }
-            }
+fun ProjectWorkScreen(core: Core, nav: Navigator, openIntegrations: () -> Unit, openRelated: (String) -> Unit) {
+    var pullRequests by rememberSaveable { mutableStateOf(true) }
+    val tabs: @Composable () -> Unit = {
+        Row(Modifier.padding(horizontal = Space.l), horizontalArrangement = Arrangement.spacedBy(Space.s)) {
+            FilterChip(!pullRequests, { pullRequests = false }, { Text("Issues") })
+            FilterChip(pullRequests, { pullRequests = true }, { Text("Pull Requests") })
         }
     }
-    prs.selected?.takeIf { it.key == showing }?.let { PullRequestDetailSheet(core, it, prs.busy) { showing = null } }
+    val stateHolder = androidx.compose.runtime.saveable.rememberSaveableStateHolder()
+    stateHolder.SaveableStateProvider(pullRequests) {
+        if (pullRequests) PullRequestsScreen(core, nav, tabs, openIntegrations)
+        else IssuesScreen(core, nav, tabs = tabs, openIntegrations = openIntegrations, openRelated = openRelated)
+    }
 }
 
 @Composable
-private fun PullRequestDetailSheet(core: Core, pr: com.crayen.domovoi.app.PullRequestDetailView, busy: Boolean, onDismiss: () -> Unit) {
-    val uri = LocalUriHandler.current
-    var merge by remember { mutableStateOf<String?>(null) }
-    var mergeMenu by remember { mutableStateOf(false) }
-    var reviewing by remember { mutableStateOf(false) }
-    var commenting by remember { mutableStateOf(false) }
-    val tints = LocalTints.current
-    ModalBottomSheet(onDismissRequest = onDismiss) {
-        Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = Space.xl), verticalArrangement = Arrangement.spacedBy(Space.m)) {
-            Text("#${pr.number} · ${pr.state}${if (pr.draft) " · draft" else ""}", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Text(pr.title, style = MaterialTheme.typography.titleLarge)
-            Text("+${pr.additions} −${pr.deletions} · ${pr.changedFiles} files", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            if (busy || pr.loading) LinearProgressIndicator(Modifier.fillMaxWidth())
-            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(Space.s)) {
-                Button(onClick = { core.update(Event.StartPullRequestThread(pr.key)); onDismiss() }, enabled = !busy) { Text("Start thread") }
-                if (pr.state.equals("open", true)) {
-                    Box {
-                        FilledTonalButton(onClick = { mergeMenu = true }, enabled = !busy && !pr.draft) { Text("Merge") }
-                        DropdownMenu(expanded = mergeMenu, onDismissRequest = { mergeMenu = false }) {
-                            listOf("merge" to "Create a merge commit", "squash" to "Squash and merge", "rebase" to "Rebase and merge").forEach { (m, label) ->
-                                DropdownMenuItem(text = { Text(label) }, onClick = { mergeMenu = false; merge = m })
-                            }
+fun PullRequestsScreen(
+    core: Core, nav: Navigator, tabs: @Composable () -> Unit, openIntegrations: () -> Unit,
+    initialKey: String? = null, onBack: (() -> Unit)? = null,
+) {
+    val prs by core.view.pullRequests.watch()
+    val sidebar by core.view.sidebar.watch()
+    val composer by core.view.composer.watch()
+    var query by rememberSaveable(prs.query) { mutableStateOf(prs.query) }
+    var showing by rememberSaveable { mutableStateOf(initialKey) }
+    val listState = rememberLazyListState()
+    val selected = prs.selected?.takeIf { it.key == showing }
+    var seenWorktree by rememberSaveable { mutableStateOf(composer.prWorktree) }
+    val detailState = androidx.compose.runtime.saveable.rememberSaveableStateHolder()
+    fun filter(project: String = prs.projectId.orEmpty(), state: String = prs.stateFilter, involvement: String = prs.involvement) {
+        core.update(Event.FilterPullRequests(project, state, query, involvement))
+    }
+    LaunchedEffect(initialKey) {
+        core.update(Event.LoadPullRequests)
+        initialKey?.let { core.update(Event.SelectPullRequest(it)) }
+    }
+    LaunchedEffect(composer.prWorktree) {
+        if (composer.prWorktree != seenWorktree) {
+            seenWorktree = composer.prWorktree
+            if (composer.prWorktree.isNotEmpty() && selected != null) nav.open(Screen.NewThread)
+        }
+    }
+    ToolScaffold("Pull Requests", onBack = onBack ?: if (selected == null) null else ({ showing = null }), actions = {
+        TextButton(onClick = openIntegrations) { Text("Integrations") }
+        IconButton(onClick = { core.update(Event.LoadPullRequests) }) { Icon(Icons.Outlined.Refresh, "Refresh") }
+    }) { padding ->
+        WorkPanes(Modifier.padding(padding), selected != null, { if (onBack != null) onBack() else showing = null }, list = {
+            Column {
+                tabs()
+                Column(Modifier.padding(horizontal = Space.l), verticalArrangement = Arrangement.spacedBy(Space.xs)) {
+                    WorkChoice("Project", prs.projectId.orEmpty(), listOf("" to "All Projects") + sidebar.projects.map { it.id to it.title }) { filter(project = it) }
+                    Row(horizontalArrangement = Arrangement.spacedBy(Space.s)) {
+                        WorkChoice("State", prs.stateFilter, listOf("open" to "Open", "closed" to "Closed", "merged" to "Merged", "all" to "All")) { filter(state = it) }
+                        WorkChoice("Involvement", prs.involvement, listOf("" to "Everyone", "reviewing" to "Review Requested", "authored" to "My PRs")) { filter(involvement = it) }
+                    }
+                    WorkSearch(query, { query = it }, "Search pull requests") { filter() }
+                }
+                PullToRefreshBox(isRefreshing = prs.loading, onRefresh = { core.update(Event.LoadPullRequests) }) {
+                    LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
+                        prs.error?.let { item { Text(it, Modifier.padding(Space.l)) } }
+                        prs.notice?.let { item { Text(it, Modifier.padding(Space.l)) } }
+                        items(prs.projectErrors) { Text(it, Modifier.padding(horizontal = Space.l)) }
+                        if (prs.truncated) item { Text("Only part of the list is available. Narrow your search or choose a project.", Modifier.padding(Space.l)) }
+                        if (!prs.loading && prs.items.isEmpty() && prs.error == null && prs.notice == null && prs.projectErrors.isEmpty()) {
+                            item { Text("No pull requests match this view.", Modifier.padding(Space.l)) }
+                        }
+                        items(prs.items, key = { it.key }) { pr ->
+                            ListItem(
+                                overlineContent = { Text("${pr.repository} #${pr.number}") },
+                                headlineContent = { Text(pr.title, maxLines = 2, overflow = TextOverflow.Ellipsis) },
+                                supportingContent = {
+                                    Text(listOf(if (pr.draft) "Draft" else pr.state, pr.checks, pr.reviewStatus, pr.author, pr.age)
+                                        .filter { it.isNotEmpty() }.joinToString(" · "))
+                                },
+                                modifier = Modifier.clickable { showing = pr.key; core.update(Event.SelectPullRequest(pr.key)) },
+                            )
                         }
                     }
-                    OutlinedButton(onClick = { reviewing = true }, enabled = !busy) { Text("Review") }
                 }
-                OutlinedButton(onClick = { commenting = true }, enabled = !busy) { Text("Comment") }
-                if (pr.draft) OutlinedButton(onClick = { core.update(Event.PullRequestAction(pr.key, "ready", "")) }, enabled = !busy) { Text("Ready for review") }
-                if (pr.url.isNotEmpty()) TextButton(onClick = { uri.openUri(pr.url) }) { Text("Open in browser") }
             }
-            if (pr.checks.isNotEmpty()) {
-                Text("Checks", style = MaterialTheme.typography.titleSmall)
-                pr.checks.forEach { c ->
-                    Row(horizontalArrangement = Arrangement.spacedBy(Space.s), verticalAlignment = Alignment.CenterVertically) {
-                        val color = when (c.status) { "success", "pass" -> tints.success; "failure", "fail", "error" -> MaterialTheme.colorScheme.error; else -> tints.caution }
-                        Box(Modifier.size(8.dp).padding(0.dp)) { Surface(color = color, shape = androidx.compose.foundation.shape.CircleShape, modifier = Modifier.fillMaxSize()) {} }
-                        Text(c.name, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
-                        Text(c.status, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }, detail = {
+            if (selected != null) detailState.SaveableStateProvider(selected.key) { PullRequestDetail(core, selected, prs.busy, nav) }
+            else Text("Select a pull request", Modifier.padding(Space.l))
+        })
+    }
+}
+
+@Composable
+private fun WorkPanes(
+    modifier: Modifier,
+    selected: Boolean,
+    back: () -> Unit,
+    list: @Composable () -> Unit,
+    detail: @Composable () -> Unit,
+) {
+    BoxWithConstraints(modifier.fillMaxSize()) {
+        val wide = maxWidth >= 720.dp
+        BackHandler(enabled = selected && !wide, onBack = back)
+        if (wide) {
+            Row(Modifier.fillMaxSize()) {
+                Box(Modifier.weight(0.42f)) { list() }
+                Box(Modifier.weight(0.58f)) { detail() }
+            }
+        } else if (selected) detail() else list()
+    }
+}
+
+@Composable
+private fun WorkChoice(label: String, value: String, options: List<Pair<String, String>>, select: (String) -> Unit) {
+    var expanded by remember { mutableStateOf(false) }
+    Box {
+        OutlinedButton(onClick = { expanded = true }) {
+            Text(options.firstOrNull { it.first == value }?.second ?: label, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            options.forEach { (key, title) ->
+                DropdownMenuItem(text = { Text(title) }, onClick = { expanded = false; select(key) })
+            }
+        }
+    }
+}
+
+@Composable
+private fun WorkSearch(query: String, change: (String) -> Unit, label: String, search: () -> Unit) {
+    OutlinedTextField(
+        query, change, singleLine = true, label = { Text(label) }, modifier = Modifier.fillMaxWidth(),
+        trailingIcon = { IconButton(onClick = search) { Icon(Icons.Outlined.Search, "Search") } },
+        keyboardOptions = KeyboardOptions(imeAction = androidx.compose.ui.text.input.ImeAction.Search),
+        keyboardActions = androidx.compose.foundation.text.KeyboardActions(onSearch = { search() }),
+    )
+}
+
+@Composable
+fun ProjectIntegrationsScreen(core: Core, onBack: () -> Unit) {
+    val sidebar by core.view.sidebar.watch()
+    val connection by core.view.connection.watch()
+    val prs by core.view.pullRequests.watch()
+    var project by rememberSaveable { mutableStateOf(sidebar.selectedProjectId.orEmpty()) }
+    val status = prs.integration?.takeIf { it.projectId == project }
+    val check = { if (project.isNotEmpty()) core.update(Event.CheckProjectIntegration(project)) }
+    LaunchedEffect(project) { check() }
+    ToolScaffold("Integrations", onBack = onBack) { padding ->
+        Column(Modifier.padding(padding).padding(Space.l), verticalArrangement = Arrangement.spacedBy(Space.m)) {
+            Text("Domovoi Server · ${connection.environmentLabel}", style = MaterialTheme.typography.titleMedium)
+            WorkChoice("Project", project, sidebar.projects.map { it.id to it.title }) { project = it }
+            if (project.isEmpty()) prs.viewers.forEach { Text(it) }
+            if (status?.status == "checking") CircularProgressIndicator()
+            status?.let {
+                if (it.provider.isNotEmpty()) Text(if (it.provider == "github") "GitHub" else "GitLab")
+                if (it.repository.isNotEmpty()) Text("${it.host} · ${it.repository}")
+                if (it.account.isNotEmpty()) Text("Server account · @${it.account}")
+                if (it.message.isNotEmpty()) Text(it.message)
+            }
+            Button(onClick = check, enabled = project.isNotEmpty() && status?.status != "checking") { Text("Check Connection Again") }
+        }
+    }
+}
+
+@Composable
+private fun PullRequestDetail(core: Core, pr: com.crayen.domovoi.app.PullRequestDetailView, busy: Boolean, nav: Navigator) {
+    val uri = LocalUriHandler.current
+    var merge by remember(pr.key) { mutableStateOf<String?>(null) }
+    var mergeMenu by remember { mutableStateOf(false) }
+    var moreMenu by remember { mutableStateOf(false) }
+    var writing by rememberSaveable(pr.key) { mutableStateOf<String?>(null) }
+    var draft by rememberSaveable(pr.key) { mutableStateOf("") }
+    var sending by rememberSaveable(pr.key) { mutableStateOf(false) }
+    var failure by rememberSaveable(pr.key) { mutableStateOf<String?>(null) }
+    var section by rememberSaveable(pr.key) { mutableStateOf("Overview") }
+    val open = pr.state == "open"
+    val blocked = pr.mergeStatus in listOf("conflicting", "blocked", "dirty")
+    val methods = listOf("merge" to "Create a merge commit", "squash" to "Squash and merge", "rebase" to "Rebase and merge")
+    val verdicts = listOf("approve" to "Approve", "request-changes" to "Request Changes", "comment" to "Comment as Review")
+    LaunchedEffect(section, pr.filesLoaded, pr.key) {
+        if (section == "Files" && !pr.filesLoaded && !pr.filesLoading && pr.filesError == null) {
+            core.update(Event.LoadPullRequestFiles(pr.key))
+        }
+    }
+    LaunchedEffect(pr.submissionResult) {
+        val result = pr.submissionResult
+        if (sending && result != null) {
+            sending = false
+            if (result.isEmpty()) { writing = null; draft = ""; failure = null }
+            else failure = result
+        }
+    }
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(Space.l), verticalArrangement = Arrangement.spacedBy(Space.m)) {
+        Text("${pr.repository} #${pr.number}", style = MaterialTheme.typography.labelLarge)
+        Text(pr.title, style = MaterialTheme.typography.titleLarge)
+        Text(listOf(if (pr.draft) "Draft" else pr.state, pr.author, if (pr.head.isNotEmpty() && pr.base.isNotEmpty()) "${pr.head} → ${pr.base}" else "", pr.reviewStatus).filter { it.isNotEmpty() }.joinToString(" · "))
+        if (blocked) Text(if (pr.mergeStatus == "blocked") "A repository rule is blocking the merge." else "Resolve conflicts before merging.")
+        if (busy || pr.loading) LinearProgressIndicator(Modifier.fillMaxWidth())
+        pr.error?.let {
+            Text(it)
+            TextButton(onClick = { core.update(Event.SelectPullRequest(pr.key)) }) { Text("Retry") }
+        }
+        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(Space.s)) {
+            val linked = pr.linkedThreadId
+            if (linked != null) Button(onClick = { core.update(Event.SelectThread(linked)); nav.open(Screen.Thread(linked)) }) { Text("Open Thread") }
+            else Button(onClick = { core.update(Event.StartPullRequestThread(pr.key)) }, enabled = !busy) { Text("Start Thread in Worktree") }
+            if (open && !pr.draft && !blocked && "merge" in pr.allowedActions && pr.mergeMethods.isNotEmpty()) {
+                Box {
+                    FilledTonalButton(onClick = { mergeMenu = true }, enabled = !busy) { Text("Merge") }
+                    DropdownMenu(expanded = mergeMenu, onDismissRequest = { mergeMenu = false }) {
+                        methods.filter { it.first in pr.mergeMethods }.forEach { (method, label) ->
+                            DropdownMenuItem(text = { Text(label) }, onClick = { mergeMenu = false; merge = method })
+                        }
                     }
                 }
             }
-            if (pr.body.isNotEmpty()) MarkdownBlocks(pr.body)
-            Spacer(Modifier.height(Space.xl))
+            if (linked != null || pr.allowedActions.any { it in listOf("ready", "draft", "close", "reopen") }) {
+                Box {
+                    TextButton(onClick = { moreMenu = true }, enabled = !busy) { Text("More") }
+                    DropdownMenu(expanded = moreMenu, onDismissRequest = { moreMenu = false }) {
+                        if (linked != null) DropdownMenuItem(
+                            text = { Text("Start New Thread in Worktree") },
+                            onClick = { moreMenu = false; core.update(Event.StartPullRequestThread(pr.key)) },
+                        )
+                        val actions = listOf(
+                            Triple("ready", "Ready for Review", open && pr.draft),
+                            Triple("draft", "Convert to Draft", open && !pr.draft),
+                            Triple("close", "Close Pull Request…", open),
+                            Triple("reopen", "Reopen", pr.state == "closed"),
+                        )
+                        actions.filter { (action, _, eligible) -> eligible && action in pr.allowedActions }.forEach { (action, label) ->
+                            DropdownMenuItem(text = { Text(label) }, onClick = {
+                                moreMenu = false
+                                if (action == "close") merge = action
+                                else core.update(Event.PullRequestAction(pr.key, action, ""))
+                            })
+                        }
+                    }
+                }
+            }
+            if (pr.url.isNotEmpty()) TextButton(onClick = { uri.openUri(pr.url) }) { Text(providerLink(pr.provider, pr.url)) }
+        }
+        if (!pr.loading && pr.error == null) {
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(Space.xs)) {
+                listOf("Overview", "Conversation", "Checks", "Files", "AI Review").forEach {
+                    FilterChip(section == it, { section = it }, { Text(it) })
+                }
+            }
+            when (section) {
+                "Conversation" -> {
+                    if (pr.conversationLoading) LinearProgressIndicator(Modifier.fillMaxWidth())
+                    pr.conversationError?.let {
+                        Text(it)
+                        TextButton(onClick = { core.update(Event.SelectPullRequest(pr.key)) }) { Text("Retry") }
+                    }
+                    if (pr.conversationTruncated) Text("Some comments are available on the provider.")
+                    WorkComments(pr.conversation)
+                    if (pr.canComment) OutlinedButton(onClick = { writing = "discussion" }, enabled = !busy) { Text("Comment") }
+                    if (open) verdicts.filter { it.first in pr.reviewVerdicts }.forEach { (verdict, label) ->
+                        OutlinedButton(onClick = { writing = verdict }, enabled = !busy) { Text(label) }
+                    }
+                }
+                "Checks" -> {
+                    if (pr.checks.isEmpty()) Text("No checks reported")
+                    pr.checks.forEach { check ->
+                        Text("${check.name} · ${check.status}")
+                        if (check.url.isNotEmpty()) TextButton(onClick = { uri.openUri(check.url) }) { Text("Details") }
+                    }
+                }
+                "Files" -> {
+                    if (pr.filesLoading) LinearProgressIndicator(Modifier.fillMaxWidth())
+                    pr.filesError?.let {
+                        Text(it)
+                        TextButton(onClick = { core.update(Event.LoadPullRequestFiles(pr.key)) }) { Text("Retry") }
+                    }
+                    if (pr.filesTruncated) Text("More files are available on the provider.")
+                    if (pr.filesLoaded && pr.files.isEmpty()) Text("No changed files")
+                    pr.files.forEach { file ->
+                        var expanded by rememberSaveable(pr.key, file.path) { mutableStateOf(false) }
+                        TextButton(onClick = { expanded = !expanded }) {
+                            Text(file.path, modifier = Modifier.fillMaxWidth())
+                        }
+                        if (expanded) {
+                            if (file.hunks.isEmpty()) Text("No text diff available")
+                            else com.crayen.domovoi.ui.thread.DiffFileBody(file)
+                        }
+                    }
+                }
+                "AI Review" -> AiCodeReviewSection(core, pr, busy)
+                else -> {
+                    Text("+${pr.additions} −${pr.deletions} · ${pr.changedFiles} files", style = MaterialTheme.typography.labelMedium)
+                    if (pr.body.isEmpty()) Text("No description") else MarkdownBlocks(pr.body)
+                    if (pr.url.isNotEmpty()) TextButton(onClick = { uri.openUri(pr.url + if (pr.provider == "gitlab") "/diffs" else "/files") }) { Text("View Changed Files") }
+                }
+            }
         }
     }
     merge?.let { method ->
+        val closing = method == "close"
+        val label = if (closing) "Close Pull Request" else methods.first { it.first == method }.second
         AlertDialog(
             onDismissRequest = { merge = null },
-            title = { Text("Merge #${pr.number}?") },
-            text = { Text(when (method) { "squash" -> "Squashes its commits into one on the base branch."; "rebase" -> "Rebases its commits onto the base branch."; else -> "Adds a merge commit to the base branch." }) },
-            confirmButton = { TextButton(onClick = { merge = null; core.update(Event.PullRequestAction(pr.key, "merge", method)) }) { Text("Merge") } },
+            title = { Text("${if (closing) "Close" else "Merge"} ${pr.repository} #${pr.number}?") },
+            text = { Text(if (closing) "Close this pull request without merging." else "$label into ${pr.base}.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    merge = null
+                    core.update(Event.PullRequestAction(pr.key, if (closing) "close" else "merge", if (closing) "" else method))
+                }) { Text(label) }
+            },
             dismissButton = { TextButton(onClick = { merge = null }) { Text("Cancel") } },
         )
     }
-    if (reviewing) ReviewDialog(onDismiss = { reviewing = false }) { verdict, body -> reviewing = false; core.update(Event.ReviewPullRequest(pr.key, verdict, body)) }
-    if (commenting) {
-        var body by remember { mutableStateOf("") }
+    writing?.let { kind ->
+        val label = verdicts.firstOrNull { it.first == kind }?.second ?: "Comment"
         AlertDialog(
-            onDismissRequest = { commenting = false },
-            title = { Text("Comment") },
-            text = { OutlinedTextField(body, { body = it }, minLines = 3, modifier = Modifier.fillMaxWidth()) },
-            confirmButton = { TextButton(onClick = { commenting = false; core.update(Event.CommentOnPullRequest(pr.key, body)) }, enabled = body.isNotBlank()) { Text("Comment") } },
-            dismissButton = { TextButton(onClick = { commenting = false }) { Text("Cancel") } },
+            onDismissRequest = { if (!sending) { writing = null; draft = ""; failure = null } },
+            title = { Text("$label · #${pr.number}") },
+            text = {
+                Column {
+                    OutlinedTextField(draft, { draft = it }, minLines = 3, enabled = !sending, modifier = Modifier.fillMaxWidth())
+                    failure?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                    if (sending) LinearProgressIndicator(Modifier.fillMaxWidth())
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    sending = true
+                    failure = null
+                    if (kind == "discussion") core.update(Event.CommentOnPullRequest(pr.key, draft))
+                    else core.update(Event.ReviewPullRequest(pr.key, kind, draft))
+                }, enabled = !busy && !sending && (kind == "approve" || draft.isNotBlank())) { Text("Submit") }
+            },
+            dismissButton = { TextButton(onClick = { writing = null; draft = ""; failure = null }, enabled = !sending) { Text("Cancel") } },
         )
     }
 }
 
+private fun providerLink(provider: String, url: String): String = when {
+    provider == "github" || url.startsWith("https://github.com/") -> "Open on GitHub"
+    provider == "gitlab" || url.startsWith("https://gitlab.com/") -> "Open on GitLab"
+    url.startsWith("https://linear.app/") -> "Open in Linear"
+    else -> "Open in Browser"
+}
+
 @Composable
-private fun ReviewDialog(onDismiss: () -> Unit, submit: (String, String) -> Unit) {
-    var verdict by remember { mutableStateOf("approve") }
-    var body by remember { mutableStateOf("") }
-    val verdicts = listOf("approve" to "Approve", "request-changes" to "Changes", "comment" to "Comment")
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Review") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(Space.m)) {
-                SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
-                    verdicts.forEachIndexed { i, (v, label) ->
-                        SegmentedButton(selected = verdict == v, onClick = { verdict = v }, shape = SegmentedButtonDefaults.itemShape(i, verdicts.size)) { Text(label, maxLines = 1) }
+private fun WorkComments(comments: List<com.crayen.domovoi.app.WorkCommentView>) {
+    val uri = LocalUriHandler.current
+    comments.forEach { comment ->
+        HorizontalDivider()
+        Text(listOf(comment.author.ifEmpty { "Unknown author" }, comment.time).filter { it.isNotEmpty() }.joinToString(" · "), style = MaterialTheme.typography.labelMedium)
+        MarkdownBlocks(comment.body)
+        if (comment.url.isNotEmpty()) TextButton(onClick = { uri.openUri(comment.url) }) { Text("Open Comment") }
+    }
+}
+
+@Composable
+private fun AiCodeReviewSection(core: Core, pr: com.crayen.domovoi.app.PullRequestDetailView, prBusy: Boolean) {
+    val tints = LocalTints.current
+    val rev = pr.aiReview
+    val isBusy = prBusy || (rev?.busy == true)
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        shape = MaterialTheme.shapes.medium,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(Space.m), verticalArrangement = Arrangement.spacedBy(Space.s)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.s)) {
+                Text("AI Code Review", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+                if (rev != null && rev.busy && rev.runId.isNotEmpty()) {
+                    OutlinedButton(onClick = { core.update(Event.CancelPrReview(rev.runId)) }) { Text("Cancel") }
+                } else {
+                    FilledTonalButton(onClick = { core.update(Event.StartPrReview(pr.key, false)) }, enabled = !isBusy) { Text("Run") }
+                    OutlinedButton(onClick = { core.update(Event.StartPrReview(pr.key, true)) }, enabled = !isBusy) { Text("Full") }
+                }
+            }
+            if (rev == null) {
+                Text(
+                    "Evidence-checked review in a read-only snapshot. Findings stay local until you publish selected items; never auto-approves.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            } else {
+                val meta = buildList {
+                    add(rev.status)
+                    if (rev.phase.isNotEmpty()) add(rev.phase)
+                    if (rev.scopeMode.isNotEmpty()) add(rev.scopeMode)
+                    if (rev.headSha.isNotEmpty()) add(rev.headSha.take(8))
+                    if (rev.riskScore > 0u) add("Risk ${rev.riskScore}/100")
+                }.joinToString(" · ")
+                Text(meta, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                rev.phaseMessage?.takeIf { it.isNotEmpty() }?.let { msg ->
+                    Text(msg, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                if (rev.isStale) {
+                    Text("PR head changed since this review; re-run before publishing.", style = MaterialTheme.typography.bodySmall, color = tints.caution)
+                }
+                rev.error?.takeIf { it.isNotEmpty() }?.let { err ->
+                    Text(err, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                }
+                rev.publishedReviewId?.takeIf { it.isNotEmpty() }?.let { id ->
+                    Text("Published to remote review ($id)", style = MaterialTheme.typography.bodySmall, color = tints.success)
+                }
+                rev.riskDrivers.forEach { drv ->
+                    Text("+${drv.points} ${drv.label} — ${drv.detail}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                if (rev.summary.isNotEmpty()) {
+                    Text(rev.summary, style = MaterialTheme.typography.bodyMedium)
+                }
+                rev.findings.forEach { f ->
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        shape = MaterialTheme.shapes.small,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(Modifier.padding(Space.s), verticalArrangement = Arrangement.spacedBy(Space.xs)) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.xs)) {
+                                Checkbox(
+                                    checked = f.selected,
+                                    enabled = !rev.busy,
+                                    onCheckedChange = { checked -> core.update(Event.TogglePrFinding(rev.runId, f.id, checked)) },
+                                )
+                                Column(Modifier.weight(1f)) {
+                                    Text("[${f.severity}/${f.kind}] ${f.title}", style = MaterialTheme.typography.titleSmall)
+                                    if (f.path.isNotEmpty()) {
+                                        Text("${f.path}:${f.line} (${f.side})", fontFamily = Mono, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                }
+                                if (f.sourceStage.isNotEmpty()) {
+                                    Text(f.sourceStage, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                            }
+                            if (f.detail.isNotEmpty()) Text(f.detail, style = MaterialTheme.typography.bodySmall)
+                            if (f.action.isNotEmpty()) Text("Suggested fix: ${f.action}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            f.evidenceQuotes.forEach { q ->
+                                Text(q, fontFamily = Mono, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
                     }
                 }
-                OutlinedTextField(body, { body = it }, placeholder = { Text("Optional note") }, minLines = 3, modifier = Modifier.fillMaxWidth())
+                if (rev.findings.isNotEmpty() || rev.canPublish) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.s)) {
+                        Text("${rev.selectedCount} of ${rev.findings.size} selected", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
+                        Button(
+                            onClick = { core.update(Event.PublishPrReview(pr.key, rev.runId)) },
+                            enabled = rev.canPublish && !rev.busy,
+                        ) { Text("Publish Selected") }
+                    }
+                }
             }
-        },
-        confirmButton = { TextButton(onClick = { submit(verdict, body) }, enabled = verdict == "approve" || body.isNotBlank()) { Text("Submit") } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
-    )
+        }
+    }
+}
+
+@Composable
+fun IssuesScreen(
+    core: Core,
+    nav: Navigator,
+    onBack: (() -> Unit)? = null,
+    tabs: @Composable () -> Unit = {},
+    openIntegrations: () -> Unit = {},
+    openRelated: (String) -> Unit = {},
+) {
+    val page by core.view.issues.watch()
+    val sidebar by core.view.sidebar.watch()
+    var query by rememberSaveable(page.issueQuery) { mutableStateOf(page.issueQuery) }
+    var showing by rememberSaveable { mutableStateOf(false) }
+    val listState = rememberLazyListState()
+    val selected = page.issueSelected?.takeIf { showing }
+    val uri = LocalUriHandler.current
+    val prs by core.view.pullRequests.watch()
+    LaunchedEffect(Unit) {
+        val project = prs.projectId?.takeIf { it.isNotEmpty() } ?: page.issueProject ?: sidebar.selectedProjectId
+        if (project != null && project != page.issueProject) core.update(Event.LoadIssues(project))
+    }
+    ToolScaffold("Issues", onBack = if (selected != null) ({ showing = false }) else onBack, actions = {
+        TextButton(onClick = openIntegrations) { Text("Integrations") }
+        IconButton(onClick = { page.issueProject?.let { core.update(Event.LoadIssues(it)) } }, enabled = page.issueProject != null && !page.issuesLoading) {
+            Icon(Icons.Outlined.Refresh, "Refresh")
+        }
+    }) { padding ->
+        WorkPanes(Modifier.padding(padding), selected != null, { showing = false }, list = {
+            Column {
+                tabs()
+                Column(Modifier.padding(horizontal = Space.l), verticalArrangement = Arrangement.spacedBy(Space.xs)) {
+                    WorkChoice("Choose a project", page.issueProject.orEmpty(), sidebar.projects.map { it.id to it.title }) { core.update(Event.LoadIssues(it)) }
+                    if (page.issueProject != null) {
+                        WorkChoice("State", page.issueFilter, listOf("open" to "Open", "closed" to "Closed", "all" to "All")) { core.update(Event.SetIssueFilter(it)) }
+                        WorkSearch(query, { query = it }, "Search issues, #123, or a URL") { core.update(Event.SearchIssues(query)) }
+                    }
+                }
+                LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
+                    if (page.issuesLoading) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
+                    page.issuesNotice?.let { item { Text(it, Modifier.padding(Space.l)) } }
+                    items(page.issueRows, key = { it.issueId }) { issue ->
+                        ListItem(
+                            headlineContent = { Text(issue.issueLabel) },
+                            supportingContent = { Text(listOf(issue.issueSource, issue.issueState, issue.issueAssignees, if (issue.linkedThreadId != null) "Linked thread" else "").filter { it.isNotEmpty() }.joinToString(" · ")) },
+                            modifier = Modifier.clickable { showing = true; core.update(Event.SelectIssue(issue.issueId)) },
+                        )
+                    }
+                    if (page.moreIssues) item { TextButton(onClick = { core.update(Event.LoadMoreIssues) }, enabled = !page.issuesLoading) { Text("Load More") } }
+                }
+            }
+        }, detail = {
+            if (selected == null) Text("Select an issue", Modifier.padding(Space.l))
+            else Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(Space.l), verticalArrangement = Arrangement.spacedBy(Space.m)) {
+                Text(selected.issueLabel, style = MaterialTheme.typography.titleLarge)
+                Text(listOf(selected.issueSource, selected.issueState, selected.issueAssignees).filter { it.isNotEmpty() }.joinToString(" · "))
+                val thread = selected.linkedThreadId
+                Button(onClick = {
+                    if (thread == null) core.update(Event.StartIssueThread(selected.issueId))
+                    else { core.update(Event.SelectThread(thread)); nav.open(Screen.Thread(thread)) }
+                }) { Text(if (thread == null) "Start Thread" else "Open Thread") }
+                if (selected.issueUrl.isNotEmpty()) TextButton(onClick = { uri.openUri(selected.issueUrl) }) { Text(providerLink("", selected.issueUrl)) }
+                if (page.issueDetailLoading) LinearProgressIndicator(Modifier.fillMaxWidth())
+                page.issueDetailError?.let {
+                    Text(it)
+                    TextButton(onClick = { core.update(Event.SelectIssue(selected.issueId)) }) { Text("Retry") }
+                }
+                page.issueDetail?.let { detail ->
+                    if (detail.description.isEmpty()) Text("No description") else MarkdownBlocks(detail.description)
+                    if (detail.related.isNotEmpty()) Text("Related Pull Requests", style = MaterialTheme.typography.titleMedium)
+                    detail.related.forEach { pr ->
+                        TextButton(onClick = { val key = pr.key; if (key == null) uri.openUri(pr.url) else openRelated(key) }) { Text("${pr.title} · ${pr.state}") }
+                    }
+                    Text("Conversation", style = MaterialTheme.typography.titleMedium)
+                    if (detail.olderComments) TextButton(onClick = { core.update(Event.LoadOlderIssueComments) }, enabled = !detail.loadingComments) { Text("Load Older Comments") }
+                    detail.commentsError?.let { Text(it) }
+                    if (detail.comments.isEmpty()) Text("No comments")
+                    WorkComments(detail.comments)
+                }
+            }
+        })
+    }
 }

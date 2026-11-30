@@ -33,7 +33,31 @@ struct Transcript: View {
     /// million points for a 50,000-point thread) and each move corrects the
     /// guess by a little. The rest comes back with "Show Earlier".
     @State private var shownLines = Transcript.window
+    @State private var earlierAnchor: String?
     static let window = 80
+
+    #if os(macOS)
+    private static let macInitialLines = 12
+    private static let macViewportExpansion = 24
+    @State private var macWindowCenter: String?
+    @State private var macWindowEnd: String?
+    @State private var macWindowStart: String?
+    @State private var rememberedAnchor: String?
+    #endif
+
+    init(core: Core, thread: ThreadPageView, artifactJump: String? = nil) {
+        self.core = core
+        self.thread = thread
+        self.artifactJump = artifactJump
+        #if os(macOS)
+        let anchor = ScrollMemory.shared.anchors[thread.id]
+        _rememberedAnchor = State(initialValue: anchor)
+        _macWindowCenter = State(initialValue: anchor)
+        _shownLines = State(initialValue: Self.macInitialLines)
+        _following = State(initialValue: anchor == nil)
+        if anchor != nil { _position = State(initialValue: ScrollPosition(edge: .top)) }
+        #endif
+    }
 
     private struct ActivityJump {
         let lineID: String
@@ -42,7 +66,7 @@ struct Transcript: View {
 
     /// What the scroll geometry tells: where the view is, how tall the
     /// content, whether the end is in view.
-    private struct Geometry: Equatable {
+    fileprivate struct Geometry: Equatable {
         var offset: CGFloat
         var height: CGFloat
         /// The visible height: the keyboard, a taller composer or an
@@ -59,6 +83,10 @@ struct Transcript: View {
         /// blank space where rows were estimated taller than they measured.
         /// A stale offset, never the reader (outside a drag's rubber band).
         var pastEnd: Bool
+        #if os(macOS)
+        var layoutTarget: String? = nil
+        var layoutThreadID: String? = nil
+        #endif
     }
 
     var body: some View {
@@ -66,14 +94,20 @@ struct Transcript: View {
         let _ = DebugViews.printChanges ? Self._printChanges() : ()
         #endif
         let actions = TranscriptActions(send: { [weak core] in core?.update($0) })
+        let all = core.view.lines
+        let lines = visibleLines(all)
+        let includesLatest = lines.endIndex == all.endIndex
+        let revealID = thread.find?.activeItemId ?? artifactJump
+        let revealLine = revealID.flatMap { id in all.first(where: { $0.contains(id) })?.id }
+        #if os(macOS)
+        let revealOpeningAnchor = rememberedAnchor.flatMap { anchor in lines.first(where: { $0.id == anchor })?.id }
+        let layoutTarget = thread.loading && all.isEmpty ? nil : revealOpeningAnchor ?? "bottom"
+        #else
+        let revealOpeningAnchor: String? = nil
+        #endif
         ScrollViewReader { proxy in
             ScrollView {
-                // Not lazy: the lines drawn are bounded (`shownLines`), and a
-                // lazy stack guesses the height of rows it hasn't measured,
-                // which left the end in blank space it still counted.
-                // `Space.m` between rows; a user message adds as much again
-                // above it, so each turn reads as a block.
-                VStack(alignment: .leading, spacing: Space.m) {
+                transcriptStack {
                     if let parent = thread.parent {
                         ParentBanner(parent: parent, canMergeBack: thread.canMergeBack, actions: actions).id("parent")
                     }
@@ -83,17 +117,30 @@ struct Transcript: View {
                         EmptyThreadHint(thread: thread)
                     }
                     let retryBlocked = core.view.retryBlocked
-                    // Built with the page, off the main thread.
-                    let all = core.view.lines
-                    let lines = all.suffix(shownLines)
-                    let lastId = lines.last?.id
-                    if lines.count < all.count {
-                        let earlier = min(Transcript.window, all.count - lines.count)
+                    let lastId = all.last?.id
+                    if lines.startIndex > all.startIndex {
+                        let earlier = min(Transcript.window, lines.startIndex)
                         Button { showEarlier(proxy, keeping: lines.first?.id) } label: {
                             Text("Show \(earlier) Earlier").frame(maxWidth: .infinity).tapTarget()
                         }
                         .buttonStyle(.borderless)
                         .font(TypeRole.meta)
+                        .id("earlier")
+                    } else if thread.hasEarlier {
+                        Button {
+                            earlierAnchor = lines.first.flatMap { line in
+                                switch line {
+                                case .item(let item): return item.id
+                                case .group(_, _, let items): return items.first?.id
+                                }
+                            }
+                            book.pinning = false
+                            core.update(.loadEarlier)
+                        } label: {
+                            Text(thread.loadingEarlier ? "Loading earlier messages…" : "Show Earlier").frame(maxWidth: .infinity).tapTarget()
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(thread.loadingEarlier)
                         .id("earlier")
                     }
                     ForEach(lines) { line in
@@ -101,42 +148,32 @@ struct Transcript: View {
                         case .item(let item):
                             // Equatable: a row whose item didn't change isn't
                             // drawn again while another one streams.
-                            ItemRow(item: item, retryBlocked: retryBlocked, actions: actions)
-                                .equatable()
-                                .id(item.id)
-                        case .group(let id, let summary, let items):
+                            let row = ItemRow(item: item, retryBlocked: retryBlocked, actions: actions).equatable()
+                            identifiedRow(row, id: item.id, layoutTarget: revealOpeningAnchor, proxy: proxy, lines: lines, total: all.count)
+                        case .group(_, let summary, let items):
                             // The last group of a turn under way stays open: it's
                             // what the agent is doing now.
-                            StepGroup(summary: summary, items: items, live: thread.working && line.id == lastId,
-                                      revealing: thread.find?.activeItemId ?? artifactJump,
-                                      activityJump: activityJump?.lineID == line.id ? activityJump?.token : nil,
-                                      actions: actions)
-                                .equatable()
-                                .id("group-\(id)")
+                            let row = StepGroup(summary: summary, items: items, live: thread.working && line.id == lastId,
+                                                revealing: thread.find?.activeItemId ?? artifactJump,
+                                                activityJump: activityJump?.lineID == line.id ? activityJump?.token : nil,
+                                                actions: actions).equatable()
+                            identifiedRow(row, id: line.id, layoutTarget: revealOpeningAnchor, proxy: proxy, lines: lines, total: all.count)
                         }
                     }
-                    ForEach(thread.pendingSends, id: \.id) { pending in
-                        PendingSendRow(core: core, pending: pending).id("pending-\(pending.id)")
-                    }
-                    if !thread.queued.isEmpty {
-                        QueuedSection(queued: thread.queued, held: thread.queueHeld, actions: actions).id("queued")
-                    }
-                    if thread.working || !thread.backgroundTasks.isEmpty {
-                        VStack(alignment: .leading, spacing: Space.s) {
-                            if thread.working {
-                                WorkingRow(status: thread.status, since: thread.workingSinceMs, hasBackgroundWork: !thread.backgroundTasks.isEmpty,
-                                           activity: thread.workingActivity, openActivity: { jumpToActivity($0, proxy) })
-                            }
-                            if !thread.backgroundTasks.isEmpty {
-                                BackgroundActivity(tasks: thread.backgroundTasks, actions: actions).id(thread.id)
-                            }
+                    #if os(macOS)
+                    if !includesLatest {
+                        let newer = min(Transcript.window, all.endIndex - lines.endIndex)
+                        Button {
+                            showNewer(all: all, lines: lines, count: newer)
+                        } label: {
+                            Text("Show \(newer) Newer").frame(maxWidth: .infinity).tapTarget()
                         }
+                        .buttonStyle(.borderless)
+                        .font(TypeRole.meta)
                     }
-                    if !thread.working, thread.status == "interrupted", thread.pendingSends.isEmpty, !thread.items.isEmpty {
-                        StoppedRow(retryBlocked: retryBlocked, actions: actions).id("stopped")
-                    }
-                    if !thread.limitResets.isEmpty {
-                        UsageLimitBanner(resets: thread.limitResets, plan: thread.limitPlan, actions: actions).id("limit")
+                    #endif
+                    if includesLatest {
+                        liveRows(actions, proxy, retryBlocked: retryBlocked)
                     }
                     // The bottom padding is the marker itself: a scroll to the
                     // marker and one to the edge land on the same spot.
@@ -148,19 +185,34 @@ struct Transcript: View {
                 .frame(maxWidth: Space.column)
                 .frame(maxWidth: .infinity)
             }
-            // Scrolled up, the top row on screen is remembered: coming back
-            // to the thread (back from a subagent, another thread picked and
-            // this one again) shows it there, not at the end.
+            // Scrolled up, the top row on screen is remembered.
             .onScrollTargetVisibilityChange(idType: String.self, threshold: 0.1) { ids in
-                guard !following, !book.pinning, let top = ids.first else { return }
+                #if os(macOS)
+                guard book.openingFinished, canScroll, Date() > book.selfUntil else { return }
+                #endif
+                guard !following, !book.pinning else { return }
+                #if os(macOS)
+                let top = ids.first(where: { id in lines.contains { $0.id == id } })
+                #else
+                let top = ids.first
+                #endif
+                guard let top else { return }
                 ScrollMemory.shared.anchors[thread.id] = top
             }
             // Opens at the end; scrolled up, what's on screen stays put while
             // the reply grows below it.
             .scrollPosition($position)
+            #if os(macOS)
+            .defaultScrollAnchor(layoutTarget == "bottom" ? .bottom : .top, for: .initialOffset)
+            .defaultScrollAnchor(following ? .bottom : nil, for: .sizeChanges)
+            .onAppear { book.active = true }
+            .onDisappear { book.active = false }
+            #else
             .defaultScrollAnchor(.bottom, for: .initialOffset)
+            #endif
             .defaultScrollAnchor(thread.items.isEmpty ? .top : .bottom, for: .alignment)
             .scrollDismissesKeyboard(.interactively)
+            #if !os(macOS)
             .task(id: "\(thread.id)|\(thread.loading)") {
                 // Back to a thread read scrolled up: to the row it was at,
                 // once the page is here.
@@ -171,24 +223,41 @@ struct Transcript: View {
                     guard !thread.loading else { return }
                     for delay in [0.0, 0.25] {
                         try? await Task.sleep(for: .seconds(delay))
+                        guard !Task.isCancelled else { return }
                         book.selfUntil = Date().addingTimeInterval(0.3)
                         proxy.scrollTo(anchor, anchor: .top)
                     }
                     return
                 }
-                // Opened, or the page finished loading: back to pinning the
-                // end, unless the reader has scrolled away from it.
                 guard following else { return }
                 book.startPinning(loaded: !thread.loading)
                 for delay in [0.0, 0.25, 0.8] {
                     try? await Task.sleep(for: .seconds(delay))
+                    guard !Task.isCancelled else { return }
                     if following { toEnd(proxy) }
                 }
+            }
+            #endif
+            .onChange(of: thread.loadingEarlier) { _, loading in
+                guard !loading, let anchor = earlierAnchor else { return }
+                earlierAnchor = nil
+                let line = core.view.lines.first { line in
+                    switch line {
+                    case .item(let item): return item.id == anchor
+                    case .group(_, _, let items): return items.contains { $0.id == anchor }
+                    }
+                }
+                showEarlier(proxy, keeping: line?.id)
             }
             .onScrollPhaseChange { _, phase in
                 userScrolling = phase == .tracking || phase == .interacting || phase == .decelerating
                 // The reader took over: pinning stops.
-                if userScrolling { book.pinning = false }
+                if userScrolling {
+                    book.pinning = false
+                    #if os(macOS)
+                    book.readerTookOver = true
+                    #endif
+                }
             }
             .onScrollGeometryChange(for: Geometry.self) { g in
                 // `containerSize` is already what is visible, inside the insets
@@ -196,7 +265,7 @@ struct Transcript: View {
                 // counts from under the top inset (the navigation bar), so the
                 // end is at `height - container - insetTop` (measured on iOS).
                 let seenTo = g.contentOffset.y + g.contentInsets.top + g.containerSize.height
-                return Geometry(
+                var result = Geometry(
                     offset: g.contentOffset.y,
                     height: g.contentSize.height,
                     container: g.containerSize.height,
@@ -207,15 +276,26 @@ struct Transcript: View {
                     pastEnd: g.contentSize.height > g.containerSize.height
                         && seenTo > g.contentSize.height + g.containerSize.height / 2
                 )
+                #if os(macOS)
+                result.layoutTarget = layoutTarget
+                result.layoutThreadID = thread.id
+                #endif
+                return result
             } action: { old, new in
                 let sameHeight = abs(new.height - old.height) < 0.5
                 #if os(macOS)
-                // Moved up with nothing resized, once loaded: the reader with a
-                // mouse wheel, which reports no scroll phase. (On iOS lazy rows
-                // being measured move the view like this too; a touch always
-                // has a phase.)
-                if book.pinning, sameHeight, new.offset < old.offset - 1, !thread.loading { book.pinning = false }
-                #endif
+                guard canScroll else { return }
+                book.geometry = new
+                if !book.openingFinished {
+                    // A wheel can move the Mac scroll view without a scroll phase.
+                    if book.openingMoves == 0, old.layoutThreadID == new.layoutThreadID, old.layoutTarget == new.layoutTarget,
+                       sameHeight, new.offset < old.offset - 1 {
+                        book.readerTookOver = true
+                    }
+                    placeMacTranscript(proxy, geometry: new, lineCount: lines.count, canGrow: lines.count < all.count)
+                    return
+                }
+                #else
                 // Blank space past the end: back to the real end, whatever
                 // else is going on (unless the reader is dragging).
                 if new.pastEnd, !userScrolling, Date() > book.holdUntil { pinToEnd(proxy) }
@@ -245,6 +325,7 @@ struct Transcript: View {
                 // Rows measured smaller than estimated (or a group folding):
                 // the end the reader follows moved, though nothing is new.
                 if !userScrolling, following, new.height < old.height - 0.5 { grew(proxy) }
+                #endif
                 // The reader's own scroll: during a gesture, or (a mouse
                 // wheel reports no scroll phase on the Mac) the view moving
                 // up without new content, which following never does, or
@@ -258,34 +339,49 @@ struct Transcript: View {
                 let wentUp = sameFrame && new.offset < old.offset - 1 && sameHeight && Date() > book.selfUntil
                 let wentDown = sameFrame && new.offset > old.offset + 1 && sameHeight && Date() > book.selfUntil
                 guard userScrolling || wentUp || wentDown else { return }
-                following = new.atBottom
-                if new.atBottom {
+                let atLatest = includesLatest && new.atBottom
+                #if os(macOS)
+                if following, !atLatest { macWindowStart = lines.first?.id }
+                if !following, atLatest, macWindowStart != nil {
+                    shownLines = max(shownLines, lines.count)
+                    macWindowStart = nil
+                }
+                #endif
+                following = atLatest
+                if following {
                     unseen = false
                     ScrollMemory.shared.anchors[thread.id] = nil
                 }
             }
+            #if os(macOS)
+            .onChange(of: core.view.rowsVersion) {
+                // The Mac anchors size changes natively. Only actual output,
+                // including edits to an existing row, marks the jump button.
+                if !following, thread.working, Date() > book.holdUntil { unseen = true }
+            }
+            #endif
             .onChange(of: thread.working) { grew(proxy) }
             .onChange(of: thread.pendingSends.count) { old, new in
                 // Sending: back to the end, where the message is.
                 if new > old { jumpToEnd(proxy) }
             }
-            .onChange(of: thread.find?.activeItemId ?? artifactJump) { _, id in
-                guard let id else { return }
+            .onChange(of: RevealTarget(item: revealID, line: revealLine), initial: true) { _, target in
+                guard let id = target.item, let line = target.line else { return }
                 activityJump = nil
                 book.pinning = false
+                #if os(macOS)
+                book.readerTookOver = true
+                following = false
+                #endif
                 reveal(id)
-                // A match folded inside a step group: bring the group on
-                // screen (it opens for the match), then the row once it's
-                // laid out.
-                let group = core.view.lines.first { line in
-                    if case .group(_, _, let items) = line { return items.contains { $0.id == id } }
-                    return false
-                }
-                if let group {
-                    proxy.scrollTo(group.id, anchor: .center)
-                    DispatchQueue.main.async { withAnimation { proxy.scrollTo(id, anchor: .center) } }
-                } else {
-                    withAnimation { proxy.scrollTo(id, anchor: .center) }
+                // Let the newly mounted row and its disclosed group lay out.
+                DispatchQueue.main.async {
+                    guard canScroll, (core.view.thread?.find?.activeItemId ?? artifactJump) == id else { return }
+                    if line != id { proxy.scrollTo(line, anchor: .center) }
+                    DispatchQueue.main.async {
+                        guard canScroll, (core.view.thread?.find?.activeItemId ?? artifactJump) == id else { return }
+                        withAnimation(reduceMotion ? nil : .snappy) { proxy.scrollTo(id, anchor: .center) }
+                    }
                 }
             }
             .onChange(of: thread.working) { was, now in
@@ -329,42 +425,188 @@ struct Transcript: View {
         }
     }
 
+    @ViewBuilder
+    private func transcriptStack<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        #if os(macOS)
+        // The first window is short, and rows outside the viewport need no
+        // text or code layout during a switch.
+        LazyVStack(alignment: .leading, spacing: Space.m, content: content)
+        #else
+        // On iOS estimated heights previously left the end in blank space.
+        VStack(alignment: .leading, spacing: Space.m, content: content)
+        #endif
+    }
+
+    @ViewBuilder
+    private func identifiedRow<Row: View>(
+        _ row: Row, id: String, layoutTarget: String?, proxy: ScrollViewProxy, lines: ArraySlice<TranscriptLine>, total: Int
+    ) -> some View {
+        #if os(macOS)
+        if id == layoutTarget {
+            row.onScrollVisibilityChange(threshold: 0.01) { visible in
+                book.openingAnchorVisible = visible
+                if visible, let geometry = book.geometry, geometry.layoutTarget == id {
+                    placeMacTranscript(proxy, geometry: geometry, lineCount: lines.count, canGrow: lines.count < total)
+                }
+            }
+        } else {
+            row
+        }
+        #else
+        row.id(id)
+        #endif
+    }
+
+    private struct RevealTarget: Equatable {
+        let item: String?
+        let line: String?
+    }
+
+    private var canScroll: Bool {
+        #if os(macOS)
+        book.active && core.isPresentingThread(thread.id)
+        #else
+        core.view.threadId == thread.id
+        #endif
+    }
+
+    private func visibleLines(_ all: [TranscriptLine]) -> ArraySlice<TranscriptLine> {
+        #if os(macOS)
+        let end: Int
+        if let macWindowEnd, let index = all.firstIndex(where: { $0.id == macWindowEnd }) {
+            end = index + 1
+        } else if let macWindowCenter, let index = all.firstIndex(where: { $0.id == macWindowCenter }) {
+            end = min(all.count, index + Self.macInitialLines)
+        } else {
+            end = all.count
+        }
+        let start = max(0, end - shownLines)
+        let heldStart = macWindowStart.flatMap { id in all.firstIndex(where: { $0.id == id }) }
+        return all[min(start, heldStart ?? start)..<end]
+        #else
+        return all.suffix(shownLines)
+        #endif
+    }
+
+    #if os(macOS)
+    private func placeMacTranscript(_ proxy: ScrollViewProxy, geometry: Geometry, lineCount: Int, canGrow: Bool) {
+        guard !book.openingFinished, canScroll, geometry.layoutThreadID == thread.id,
+              geometry.container > 0, let target = geometry.layoutTarget else { return }
+        let atTarget = target == "bottom" ? geometry.atBottom && !geometry.pastEnd : book.openingAnchorVisible
+        if !book.readerTookOver, !atTarget, book.openingMoves == 0 {
+            guard !book.openingCorrectionQueued else { return }
+            book.openingCorrectionQueued = true
+            DispatchQueue.main.async {
+                book.openingCorrectionQueued = false
+                guard canScroll, !book.openingFinished, let latest = book.geometry, latest.layoutTarget == target else { return }
+                let placed = target == "bottom" ? latest.atBottom && !latest.pastEnd : book.openingAnchorVisible
+                if !book.readerTookOver, !placed {
+                    book.openingMoves = 1
+                    book.selfUntil = Date().addingTimeInterval(0.3)
+                    proxy.scrollTo(target, anchor: target == "bottom" ? .bottom : .top)
+                }
+                DispatchQueue.main.async {
+                    guard let next = book.geometry, next.layoutTarget == target else { return }
+                    placeMacTranscript(proxy, geometry: next, lineCount: lineCount, canGrow: canGrow)
+                }
+            }
+            return
+        }
+        book.openingFinished = true
+        if target == "bottom", !book.readerTookOver { following = true }
+        if book.readerTookOver { following = geometry.atBottom && macWindowCenter == nil }
+        core.transcriptDidLayout(threadID: thread.id, visibleLines: lineCount, scrollMoves: book.openingMoves, atTarget: atTarget)
+        // A tall window can fit more than the first batch of short lines.
+        if canGrow, geometry.height < geometry.container, !book.readerTookOver {
+            DispatchQueue.main.async {
+                guard canScroll, !book.readerTookOver else { return }
+                shownLines += Self.macViewportExpansion
+            }
+        }
+    }
+
+    private func showNewer(all: [TranscriptLine], lines: ArraySlice<TranscriptLine>, count: Int) {
+        let end = lines.endIndex + count
+        macWindowCenter = nil
+        macWindowEnd = end < all.endIndex ? all[end - 1].id : nil
+        shownLines = lines.count + count
+        book.hold()
+    }
+    #endif
+
+    @ViewBuilder
+    private func liveRows(_ actions: TranscriptActions, _ proxy: ScrollViewProxy, retryBlocked: Bool) -> some View {
+        ForEach(thread.pendingSends, id: \.id) { pending in
+            PendingSendRow(core: core, pending: pending).id("pending-\(pending.id)")
+        }
+        if !thread.queued.isEmpty {
+            QueuedSection(queued: thread.queued, held: thread.queueHeld, actions: actions).id("queued")
+        }
+        if thread.working || !thread.backgroundTasks.isEmpty {
+            VStack(alignment: .leading, spacing: Space.s) {
+                if thread.working {
+                    WorkingRow(status: thread.status, since: thread.workingSinceMs, hasBackgroundWork: !thread.backgroundTasks.isEmpty,
+                               activity: thread.workingActivity, openActivity: { jumpToActivity($0, proxy) })
+                }
+                if !thread.backgroundTasks.isEmpty {
+                    BackgroundActivity(tasks: thread.backgroundTasks, actions: actions).id(thread.id)
+                }
+            }
+        }
+        if !thread.working, thread.status == "interrupted", thread.pendingSends.isEmpty, !thread.items.isEmpty {
+            StoppedRow(retryBlocked: retryBlocked, actions: actions).id("stopped")
+        }
+        if !thread.limitResets.isEmpty {
+            UsageLimitBanner(resets: thread.limitResets, plan: thread.limitPlan, actions: actions).id("limit")
+        }
+    }
+
     /// What the agent is on now: the summary of the open group at the end.
     /// Draws earlier lines too, keeping the line that was first on screen.
     private func showEarlier(_ proxy: ScrollViewProxy, keeping first: String?) {
         book.pinning = false
         book.hold()
+        #if os(macOS)
+        following = false
+        shownLines = max(shownLines, visibleLines(core.view.lines).count) + Transcript.window
+        #else
         shownLines += Transcript.window
+        #endif
         guard let first else { return }
-        DispatchQueue.main.async { proxy.scrollTo(first, anchor: .top) }
+        DispatchQueue.main.async {
+            guard canScroll else { return }
+            book.selfUntil = Date().addingTimeInterval(0.3)
+            proxy.scrollTo(first, anchor: .top)
+        }
     }
 
     /// Widens the drawn lines to hold the row or line `id` (a find match, a
     /// remembered place), so a scroll to it has something to land on.
     private func reveal(_ id: String) {
         let all = core.view.lines
-        let index = all.lastIndex { line in
-            switch line {
-            case .item(let item): return item.id == id
-            case .group(let group, _, let items): return "group-\(group)" == id || items.contains { $0.id == id }
-            }
-        }
-        guard let index else { return }
+        guard let index = all.lastIndex(where: { $0.contains(id) }) else { return }
         book.hold()
+        #if os(macOS)
+        if !visibleLines(all).indices.contains(index) {
+            macWindowCenter = all[index].id
+            macWindowEnd = nil
+            macWindowStart = nil
+            shownLines = Self.macInitialLines
+        }
+        #else
         let needed = all.count - index + 10
         if needed > shownLines { shownLines = needed }
+        #endif
     }
 
     private func jumpToActivity(_ itemID: String, _ proxy: ScrollViewProxy) {
-        guard let line = core.view.lines.last(where: { line in
-            switch line {
-            case .item(let item): return item.id == itemID
-            case .group(_, _, let items): return items.contains { $0.id == itemID }
-            }
-        }) else { return }
+        guard let line = core.view.lines.last(where: { $0.contains(itemID) }) else { return }
         let jump = ActivityJump(lineID: line.id)
         book.pinning = false
         book.selfUntil = Date().addingTimeInterval(0.8)
+        #if os(macOS)
+        book.readerTookOver = true
+        #endif
         following = false
         unseen = false
         reveal(line.id)
@@ -372,7 +614,7 @@ struct Transcript: View {
         ScrollMemory.shared.anchors[thread.id] = line.id
         // Resolve the scroll after the target has been revealed in the stack.
         DispatchQueue.main.async {
-            guard activityJump?.token == jump.token, !following, core.view.thread?.id == thread.id else { return }
+            guard activityJump?.token == jump.token, !following, canScroll else { return }
             withAnimation(reduceMotion ? nil : .snappy) {
                 proxy.scrollTo(jump.lineID, anchor: .top)
             }
@@ -386,7 +628,7 @@ struct Transcript: View {
             book.queued = true
             DispatchQueue.main.async {
                 book.queued = false
-                if following { toEnd(proxy) }
+                if following, canScroll { toEnd(proxy) }
             }
         } else if thread.working {
             unseen = true
@@ -400,8 +642,15 @@ struct Transcript: View {
     /// heuristics ignore the moves this makes (`selfUntil`).
     private func toEnd(_ proxy: ScrollViewProxy) {
         book.selfUntil = Date().addingTimeInterval(0.5)
+        #if os(macOS)
+        proxy.scrollTo("bottom", anchor: .bottom)
+        #else
         position.scrollTo(edge: .bottom)
-        DispatchQueue.main.async { proxy.scrollTo("bottom", anchor: .bottom) }
+        DispatchQueue.main.async {
+            guard canScroll else { return }
+            proxy.scrollTo("bottom", anchor: .bottom)
+        }
+        #endif
     }
 
     /// While opening, or out of blank space: to the end by edge (the content
@@ -412,7 +661,7 @@ struct Transcript: View {
         book.queued = true
         DispatchQueue.main.async {
             book.queued = false
-            toEnd(proxy)
+            if canScroll { toEnd(proxy) }
         }
     }
 
@@ -422,8 +671,21 @@ struct Transcript: View {
         following = true
         ScrollMemory.shared.anchors[thread.id] = nil
         book.selfUntil = Date().addingTimeInterval(0.8)
+        #if os(macOS)
+        book.readerTookOver = true
+        macWindowStart = nil
+        if macWindowCenter != nil || macWindowEnd != nil {
+            macWindowCenter = nil
+            macWindowEnd = nil
+            shownLines = Self.macInitialLines
+        }
+        #else
         withAnimation { position.scrollTo(edge: .bottom) }
-        DispatchQueue.main.async { withAnimation { proxy.scrollTo("bottom", anchor: .bottom) } }
+        #endif
+        DispatchQueue.main.async {
+            guard canScroll else { return }
+            withAnimation(reduceMotion ? nil : .snappy) { proxy.scrollTo("bottom", anchor: .bottom) }
+        }
     }
 }
 
@@ -437,7 +699,18 @@ final class ScrollBook {
     /// scrolls, or the limits below). A thread opens on a spinner and its
     /// history lands later: a few tries in the first second left it at the
     /// top, or in blank space past the measured rows.
+    #if os(macOS)
+    var active = true
+    var readerTookOver = false
+    var openingFinished = false
+    var openingMoves = 0
+    var openingCorrectionQueued = false
+    var openingAnchorVisible = false
+    fileprivate var geometry: Transcript.Geometry?
+    var pinning = false
+    #else
     var pinning = true
+    #endif
     /// Scroll reports in a row at the end with the height unchanged.
     var settled = 0
     /// Scroll reports while pinning.
@@ -1116,6 +1389,9 @@ struct ItemRow: View, @MainActor Equatable {
                 hoverActions.opacity(hovering ? 1 : 0).allowsHitTesting(hovering)
                 #endif
                 VStack(alignment: .trailing, spacing: Space.s) {
+                    if let issue = item.issueCard, let url = URL(string: issue.issueUrl) {
+                        Link(issue.issueLabel, destination: url).font(TypeRole.meta)
+                    }
                     if !item.images.isEmpty { MessageImages(images: item.images) }
                     if !item.text.isEmpty { Text(item.text).selectableText() }
                     ForEach(item.attachments.filter { name in !item.images.contains { $0.name == name } }, id: \.self) { name in

@@ -33,7 +33,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
-use domovoi_contracts::time_fmt::iso_from_millis;
+use crate::time_fmt::iso_from_millis;
 use domovoi_model::typed::command::MessageDispatch;
 use domovoi_model::typed::{
     Actor, CreationSource, FixedTimeSchedule, InitialMessage, InteractionMode, ModelSelection, OnceSchedule, Run, RunStatus, RuntimeMode, ScheduledTask,
@@ -164,8 +164,8 @@ pub fn time_zone_name() -> Option<String> {
 
 // ---- failures ----
 
-/// Why a call of the scheduled-task group failed, as the client is told
-/// (t3code's `ScheduledTaskError`): what to show, the task it was about when
+/// Why a call of the scheduled-task group failed, as the client is told:
+/// what to show, the task it was about when
 /// there was one, and what the storage said when it was the storage that failed.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Serialize)]
 #[error("{message}")]
@@ -623,6 +623,7 @@ fn occurrence_launch(task: &ScheduledTask, command_id: &str, message_id: &str) -
         interaction_mode: task.interaction_mode.clone(),
         workspace_strategy: task.workspace_strategy.clone(),
         initial_message: Some(InitialMessage { message_id: Some(message_id.into()), text: task.prompt.clone(), context: None, attachments: vec![] }),
+        issue: None,
         created_by: Some(task.created_by.clone()),
         delegated_from: None,
     }
@@ -1698,7 +1699,7 @@ mod tests {
     }
 
     #[test]
-    fn failures_are_written_as_the_tagged_error_of_t3code() {
+    fn failures_are_written_as_a_tagged_error() {
         assert_eq!(json!(task_error("Could not list.", None)), json!({ "_tag": "ScheduledTaskError", "message": "Could not list." }));
         assert_eq!(
             json!(task_error("Schedule task not found.", Some("task-1"))),

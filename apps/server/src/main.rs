@@ -12,6 +12,8 @@ mod agent_sync;
 mod auth;
 mod autostart;
 mod checkpoint;
+mod claude_acp;
+mod codex_account;
 mod claude_cli;
 mod claude_limits;
 mod cli;
@@ -20,14 +22,18 @@ mod command_differential;
 mod config_failure;
 mod connections;
 mod control;
+mod data_format;
 mod db;
+mod defaults;
 mod diagrams;
 mod doctor;
 mod document_text;
+mod failover;
 mod folder_access;
 mod gh;
 mod glab;
 mod http;
+mod indexer;
 mod file_images;
 mod jsonrpc;
 mod keep_awake;
@@ -46,6 +52,7 @@ mod permissions;
 mod pi_rpc;
 mod policy;
 mod preview;
+mod pr_watcher;
 mod project_icons;
 mod project_scripts;
 mod process;
@@ -56,6 +63,7 @@ mod push_web;
 #[cfg(test)]
 mod record_dumps;
 mod remote;
+mod review;
 mod rpc;
 mod service;
 mod settings;
@@ -68,6 +76,7 @@ mod sent_tests;
 mod state;
 mod store;
 mod terminal;
+mod time_fmt;
 #[cfg(test)]
 mod test_records;
 mod text_gen;
@@ -77,6 +86,7 @@ mod trace_diagnostics;
 mod trace_writer;
 #[cfg(feature = "tray")]
 mod tray;
+mod untrusted;
 mod usage;
 mod usage_pricing;
 mod usage_limits;
@@ -85,6 +95,7 @@ mod util;
 mod vcs;
 mod vcs_ops;
 mod webhooks;
+mod wire;
 #[cfg(windows)]
 mod win;
 mod worktree_setup;
@@ -93,7 +104,7 @@ mod workspace;
 use clap::Parser;
 use std::path::PathBuf;
 use std::sync::Arc;
-use domovoi_contracts::environment::{
+use crate::wire::environment::{
     DATABASE_MIGRATION, EnvironmentDescriptor, ORCHESTRATION_PROTOCOL_VERSION, Platform, SERVER_VERSION,
 };
 
@@ -107,8 +118,9 @@ struct Args {
     host: String,
     #[arg(long, global = true, default_value_t = 13773)]
     port: u16,
-    /// Origin of the web client, used to print the pairing URL.
-    #[arg(long, global = true)]
+    /// Does nothing: it named the web client's origin, and there is no web
+    /// client. Still read, so that a service installed with it starts.
+    #[arg(long, global = true, hide = true)]
     web_url: Option<String>,
     /// Another name this server answers to over plain HTTP (repeatable): a
     /// reverse proxy's or a DNS name of your own. `.example.com` allows every
@@ -210,6 +222,13 @@ enum Cmd {
         /// Print the checks as JSON.
         #[arg(long)]
         json: bool,
+        /// Also read every stored thread, record and project, and say which
+        /// this version cannot decode (a large database takes a while).
+        #[arg(long)]
+        records: bool,
+        /// With `--records`: read the logged events as well.
+        #[arg(long, requires = "records")]
+        events: bool,
     },
     /// Domovoi's agent tools over stdio, for an ACP agent that starts MCP
     /// servers only as commands (started by the server, not by hand).
@@ -219,6 +238,13 @@ enum Cmd {
     /// the server, in a child of its own: `document_text.rs`).
     #[command(hide = true, name = "__document-text")]
     DocumentText { path: PathBuf, extension: String },
+    /// Fail-closed read-only tool guard invoked via Claude's `PreToolUse` hook
+    /// during isolated AI code review runs (`review/tool_guard.rs`).
+    #[command(hide = true, name = "review-tool-guard")]
+    ReviewToolGuard {
+        #[arg(long)]
+        root: PathBuf,
+    },
     /// `BROWSER` for Antigravity's agent: hands the Google sign-in link to
     /// the server instead of opening a browser (started by the agent).
     #[command(hide = true, name = "antigravity-browser-url")]
@@ -241,15 +267,6 @@ enum Cmd {
         #[command(subcommand)]
         action: service::ServiceCmd,
     },
-    /// Reach a remote Domovoi server over iroh: serve it on a loopback port, so the
-    /// t3code web app (or any HTTP client) can use it.
-    Connect {
-        /// A `domovoi://connect?…` link, an iroh ticket or an endpoint id.
-        link: String,
-        /// Loopback port for the bridge (0 picks a free one).
-        #[arg(long, default_value_t = 0)]
-        bridge_port: u16,
-    },
 }
 
 /// The flags of this run that a server started at login (the login item, the
@@ -259,9 +276,6 @@ fn carried_flags(args: &Args) -> Vec<String> {
     let mut flags = Vec::new();
     for host in &args.allowed_hosts {
         flags.extend(["--allowed-host".to_owned(), host.clone()]);
-    }
-    if let Some(url) = &args.web_url {
-        flags.extend(["--web-url".to_owned(), url.clone()]);
     }
     if args.no_local_sign_in {
         flags.push("--no-local-sign-in".to_owned());
@@ -315,7 +329,8 @@ struct Base {
     db: db::Db,
     environment: EnvironmentDescriptor,
     auth: auth::Auth,
-    /// Origin the pairing URL points at.
+    /// This server as a pairing link names it: the link is pasted into an
+    /// app on this machine.
     web: String,
 }
 
@@ -326,6 +341,7 @@ fn base(args: &Args, paths: &state::Paths) -> Fallible<Base> {
     std::thread::spawn(|| drop(managed::scratch_root()));
     let _ = vcs_ops::WORKTREES_DIR.set(paths.home.join("worktrees"));
     let db = db::Db::open(&paths.userdata.join("domovoi.sqlite"))?;
+    data_format::refuse_newer(&db)?;
     let environment_id = match db.meta_get("environment_id")? {
         Some(id) => id,
         None => {
@@ -341,10 +357,10 @@ fn base(args: &Args, paths: &state::Paths) -> Fallible<Base> {
         server_version: SERVER_VERSION.into(),
         orchestration_protocol_version: ORCHESTRATION_PROTOCOL_VERSION,
         database_migration: DATABASE_MIGRATION,
-        capabilities: domovoi_contracts::defaults::capabilities(),
+        capabilities: crate::defaults::capabilities(),
     };
-    let auth = auth::Auth::new(db.clone(), args.port, &paths.home.to_string_lossy());
-    let web = args.web_url.clone().unwrap_or_else(|| format!("http://localhost:{}", args.port));
+    let auth = auth::Auth::new(db.clone());
+    let web = format!("http://localhost:{}", args.port);
     Ok(Base { remote, db, environment, auth, web })
 }
 
@@ -381,6 +397,9 @@ fn run() -> Fallible {
     if let Some(Cmd::DocumentText { path, extension }) = &args.command {
         std::process::exit(document_text::worker_main(path, extension));
     }
+    if let Some(Cmd::ReviewToolGuard { root }) = &args.command {
+        std::process::exit(review::tool_guard::run_cli_guard(root));
+    }
     if let Some(Cmd::AntigravityBrowserUrl { url, to }) = &args.command {
         use std::io::Write;
         let line = antigravity::browser_url_line(url);
@@ -392,17 +411,14 @@ fn run() -> Fallible {
         return Ok(());
     }
     // Before the home directory is touched: doctor changes nothing.
-    if let Some(Cmd::Doctor { json }) = &args.command {
+    if let Some(Cmd::Doctor { json, records, events }) = &args.command {
         let _log = logging::init(None);
         shell_env::hydrate();
-        return runtime()?.block_on(doctor::run(&args.home_dir, &args.host, args.port, &args.relays, *json));
+        let records = records.then_some(doctor::Records { events: *events });
+        return runtime()?.block_on(doctor::run(&args.home_dir, &args.host, args.port, &args.relays, *json, records));
     }
     let paths = state::Paths::new(args.home_dir.clone())?;
     match &args.command {
-        Some(Cmd::Connect { link, bridge_port }) => {
-            let _log = logging::init(None);
-            runtime()?.block_on(connect(&paths, link, *bridge_port, &args.relays, args.web_url.as_deref()))
-        }
         Some(Cmd::Pair { ttl_minutes, permissions, remote, light, json }) => {
             let _log = logging::init(None);
             let policy = policy::install_from_system()?;
@@ -420,7 +436,7 @@ fn run() -> Fallible {
             runtime()?.block_on(cli::remote(&base, &args.host, args.port, action))
         }
         // Run before the home directory is touched (above).
-        Some(Cmd::AcpMcpBridge | Cmd::AntigravityBrowserUrl { .. } | Cmd::Doctor { .. } | Cmd::DocumentText { .. }) => Ok(()),
+        Some(Cmd::AcpMcpBridge | Cmd::AntigravityBrowserUrl { .. } | Cmd::Doctor { .. } | Cmd::DocumentText { .. } | Cmd::ReviewToolGuard { .. }) => Ok(()),
         Some(Cmd::Stop) => {
             let _log = logging::init(None);
             let base = base(&args, &paths)?;
@@ -513,7 +529,7 @@ async fn pair(base: &Base, ttl_minutes: u64, permissions: &[String], output: Pai
     let ttl_minutes = ttl_minutes.clamp(1, auth::MAX_PAIRING_TTL.as_secs() / 60);
     let grant = if permissions.is_empty() { auth::Grant::full() } else { auth::Grant::limited(permissions.to_vec()) };
     let code = base.auth.issue_pairing_code_with(std::time::Duration::from_secs(ttl_minutes * 60), &grant)?;
-    let expires_at = domovoi_contracts::time_fmt::iso_from_millis(domovoi_contracts::time_fmt::now_millis() + (ttl_minutes * 60_000) as i64);
+    let expires_at = crate::time_fmt::iso_from_millis(crate::time_fmt::now_millis() + (ttl_minutes * 60_000) as i64);
     let pairing_url = format!("{}/pair#token={code}", base.web.trim_end_matches('/'));
     let remote_enabled = base.remote.settings().enabled;
     match output {
@@ -575,10 +591,18 @@ async fn serve(args: &Args, paths: state::Paths, base: Base, shutdown: tokio_uti
     );
     let apns = push::Apns::new(&push_config)?;
     let (provider_updates, _) = tokio::sync::broadcast::channel(16);
+    // Before anything reads a record: they are brought to this build's format.
+    if let Some(upgraded) = data_format::upgrade(&db, &paths.userdata.join("backups"))? {
+        tracing::info!("{upgraded}");
+    }
     let store = store::Store::new(db);
+    review::publish::log_dangling_locks(store.db());
     let (orchestrator, effects) = orchestration::commands::Orchestrator::new(store.clone());
     let orchestrator = Arc::new(orchestrator);
     providers::init_claude_commands(&paths.userdata);
+    if !claude_acp::active() {
+        tracing::warn!("DOMOVOI_CLAUDE_DRIVER=stream-json: Claude Code runs through the driver its adapter replaced, which has no billing guard");
+    }
     usage_limits::init(&paths.userdata);
     skills::init(&paths.userdata);
     let host = adapters::Host::new(orchestrator.clone(), paths.userdata.clone(), paths.logs.join("provider"));
@@ -626,8 +650,8 @@ async fn serve(args: &Args, paths: state::Paths, base: Base, shutdown: tokio_uti
     let pulse = Arc::new(tokio::sync::Notify::new());
     let hosts = {
         let machine = http::machine_names();
-        let names = [Some(args.host.as_str()), args.web_url.as_deref(), args.hooks_url.as_deref()].into_iter().flatten().chain(machine.iter().map(String::as_str));
-        http::HostRules::new(names, &args.allowed_hosts, args.web_url.as_deref())
+        let names = [Some(args.host.as_str()), args.hooks_url.as_deref()].into_iter().flatten().chain(machine.iter().map(String::as_str));
+        http::HostRules::new(names, &args.allowed_hosts)
     };
     let home = paths.home.clone();
     let state = Arc::new(state::AppState {
@@ -701,7 +725,7 @@ async fn serve(args: &Args, paths: state::Paths, base: Base, shutdown: tokio_uti
         let state = state.clone();
         tokio::spawn(async move {
             // A failure is logged by `start` and shown in the status.
-            let _ = state.remote.start(http::router(state.clone())).await;
+            let _ = state.remote.start(http::router(state.clone()), http::remote_rpc(state.clone())).await;
         });
     }
     {
@@ -780,6 +804,7 @@ async fn serve(args: &Args, paths: state::Paths, base: Base, shutdown: tokio_uti
     scheduled_tasks::service(&state);
     // Threads a usage limit stopped resume (or wake) when it resets.
     usage_recovery::start(state.clone());
+    pr_watcher::start(state.clone());
     if let Some(addr) = &args.hooks_listen {
         let hooks = tokio::net::TcpListener::bind(addr.as_str()).await?;
         tracing::info!("Serving webhook URLs on http://{}", hooks.local_addr()?);
@@ -814,7 +839,7 @@ async fn serve(args: &Args, paths: state::Paths, base: Base, shutdown: tokio_uti
         }
     }
     if let Some(pairing) = &pairing {
-        tracing::info!("Authentication required. Open T3 Code using the pairing URL.");
+        tracing::info!("Authentication required. Open Domovoi using the pairing URL.");
         // stdout, not the log: the code grants full access for a day.
         println!("pairingUrl: {}/pair#token={pairing}", web.trim_end_matches('/'));
     }
@@ -861,36 +886,6 @@ async fn serve(args: &Args, paths: state::Paths, base: Base, shutdown: tokio_uti
 const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// `domovoi-server connect`: a loopback bridge to a remote server.
-async fn connect(paths: &state::Paths, link: &str, port: u16, relays: &[String], web_url: Option<&str>) -> Fallible {
-    let (ticket, code) = remote::parse_link(link);
-    let ticket = domovoi_remote::parse_ticket(&ticket)?;
-    let key = remote::load_or_create_key(&paths.home.join("remote").join("client.key"))?;
-    println!("device: {}", key.public());
-    println!("dialing {}…", ticket.endpoint_addr().id);
-    let bridge = domovoi_remote::Bridge::start(key, remote::network(relays)?, ticket, port).await?;
-    let base = format!("http://127.0.0.1:{}", bridge.port());
-    println!("bridge: {base}");
-    if let Some(code) = code {
-        println!("pairingUrl: {}/pair#token={code}", web_url.unwrap_or(&base).trim_end_matches('/'));
-    }
-    let mut last = String::new();
-    loop {
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => break,
-            () = tokio::time::sleep(std::time::Duration::from_secs(2)) => {
-                let s = bridge.status();
-                let line = format!("connected: {}, path: {:?}, rtt: {:?} ms, error: {:?}", s.connected, s.path, s.rtt_ms, s.error);
-                if line != last {
-                    println!("{line}");
-                    last = line;
-                }
-            }
-        }
-    }
-    bridge.stop().await;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     #[test]

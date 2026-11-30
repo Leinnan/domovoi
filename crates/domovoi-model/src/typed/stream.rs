@@ -1,11 +1,6 @@
 //! What a subscription to one thread delivers: the thread as it is, then each
 //! event as it happens.
 //!
-//! A snapshot may arrive in t3code's compact form, where every id of its
-//! projection is a number indexing an `ids` table sent alongside. Decoding
-//! expands that form, exactly as t3code's own decoder does, so a
-//! [`ThreadSnapshot`] always holds real ids and is written back without the table.
-//!
 //! An item that is already parsed JSON is best decoded with
 //! [`ThreadStreamItem::from_value`], which takes the JSON apart. `Deserialize`
 //! on a `serde_json::Value` gives the same item but rebuilds the JSON first.
@@ -18,16 +13,18 @@ use super::message::ConversationMessage;
 use super::plan::PlanArtifact;
 use super::provider::{ProviderSession, ProviderThread, ProviderTurn, RuntimeRequest};
 use super::run::{ExecutionNode, Run, RunAttempt, Subagent};
+use super::ids::{ThreadId, TurnItemId};
 use super::thread::AppThread;
-use super::turn_item::{ProjectedTurnItem, TurnItem};
-use super::wire::{nullable, optional, required};
+use super::turn_item::TurnItem;
+use super::wire::required;
 use serde::de::Error;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use std::sync::Arc;
 
-/// Everything a thread consists of (`OrchestrationV2ThreadProjection`): its
-/// record, each kind of its records, and its timeline as shown.
+/// Everything a thread consists of: its record and each kind of its
+/// records. The timeline as shown is derived from them
+/// ([`super::Thread::visible_turn_items`]).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadProjection {
@@ -42,96 +39,63 @@ pub struct ThreadProjection {
     pub runtime_requests: Vec<Arc<RuntimeRequest>>,
     pub messages: Vec<Arc<ConversationMessage>>,
     pub plans: Vec<Arc<PlanArtifact>>,
-    /// In a snapshot that says `turnItemsOmitLocalVisible`, only the items
-    /// `visible_turn_items` does not already carry.
     pub turn_items: Vec<Arc<TurnItem>>,
     pub checkpoint_scopes: Vec<Arc<CheckpointScope>>,
     pub checkpoints: Vec<Arc<Checkpoint>>,
     pub context_handoffs: Vec<Arc<ContextHandoff>>,
     pub context_transfers: Vec<Arc<ContextTransfer>>,
-    pub visible_turn_items: Vec<ProjectedTurnItem>,
     pub updated_at: Timestamp,
 }
 
+impl ThreadProjection {
+    /// The projection as a client is sent it: without the records only the
+    /// server works with (attempts, execution nodes, provider sessions and
+    /// turns, checkpoint scopes, context handoffs and transfers). A client
+    /// shows none of them, and for a long thread they are thousands of records.
+    pub fn for_client(mut self) -> Self {
+        self.attempts = Vec::new();
+        self.nodes = Vec::new();
+        self.provider_sessions = Vec::new();
+        self.provider_turns = Vec::new();
+        self.checkpoint_scopes = Vec::new();
+        self.context_handoffs = Vec::new();
+        self.context_transfers = Vec::new();
+        self
+    }
+}
+
 /// A thread as of one point in the server's log, which a subscription starts
-/// from. With a `history_cursor` it is a window on a longer timeline.
+/// from.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadSnapshot {
     /// The last event the projection includes; events after it follow on the stream.
     pub snapshot_sequence: u64,
     pub projection: ThreadProjection,
-    /// Where to ask for the timeline before this window. Opaque.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub history_cursor: Option<Option<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub has_more_history: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub latest_local_turn_ordinal: Option<Option<u64>>,
-    /// `projection.turn_items` leaves out the items its visible rows carry.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub turn_items_omit_local_visible: Option<bool>,
+    pub history_before: Option<String>,
 }
 
 impl ThreadSnapshot {
-    /// The snapshot in `fields`, whose compact ids, if it has an `ids` table, are expanded first.
+    /// The snapshot in `fields`.
     fn decode<E: Error>(mut fields: Map<String, Value>) -> Result<Self, E> {
-        if let Some(Value::Array(ids)) = fields.remove("ids")
-            && let Some(Value::Object(projection)) = fields.get_mut("projection")
-        {
-            expand_record_ids(projection, &ids);
-        }
         Ok(Self {
             snapshot_sequence: required(&mut fields, "snapshotSequence")?,
             projection: required(&mut fields, "projection")?,
-            history_cursor: nullable(&mut fields, "historyCursor")?,
-            has_more_history: optional(&mut fields, "hasMoreHistory")?,
-            latest_local_turn_ordinal: nullable(&mut fields, "latestLocalTurnOrdinal")?,
-            turn_items_omit_local_visible: optional(&mut fields, "turnItemsOmitLocalVisible")?,
+            history_before: fields.remove("historyBefore").and_then(|value| value.as_str().map(str::to_owned)),
         })
     }
 }
 
-/// Expands t3code's opt-in compact id table in place (`orchestrationV2IdTable`):
-/// on each record (array element or object directly under `container`, and its
-/// `item`), numbers under `id` / `*Id` index `ids`, as do numbers in `*Ids` lists.
-fn expand_record_ids(container: &mut Map<String, Value>, ids: &[Value]) {
-    fn is_id_key(k: &str) -> bool {
-        k == "id" || k.ends_with("Id")
-    }
-    fn expand_record(record: &mut Map<String, Value>, ids: &[Value]) {
-        for (k, v) in record.iter_mut() {
-            match v {
-                Value::Number(n) if is_id_key(k) => {
-                    if let Some(x) = n.as_u64().and_then(|i| ids.get(i as usize)) {
-                        *v = x.clone();
-                    }
-                }
-                Value::Array(list) if k.ends_with("Ids") => {
-                    for e in list.iter_mut() {
-                        if let Some(x) = e.as_u64().and_then(|i| ids.get(i as usize)) {
-                            *e = x.clone();
-                        }
-                    }
-                }
-                Value::Object(item) if k == "item" => expand_record(item, ids),
-                _ => {}
-            }
-        }
-    }
-    for v in container.values_mut() {
-        match v {
-            Value::Array(records) => {
-                for r in records.iter_mut() {
-                    if let Value::Object(m) = r {
-                        expand_record(m, ids);
-                    }
-                }
-            }
-            Value::Object(m) => expand_record(m, ids),
-            _ => {}
-        }
-    }
+/// An older slice of the transcript, read at a single event watermark.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadHistory {
+    pub snapshot_sequence: u64,
+    pub history_before: Option<String>,
+    pub items: Vec<Arc<TurnItem>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subagents: Vec<Arc<Subagent>>,
 }
 
 impl<'de> Deserialize<'de> for ThreadSnapshot {
@@ -149,6 +113,14 @@ pub enum ThreadStreamItem {
     Snapshot(Box<ThreadSnapshot>),
     /// An event, with its place in the server's log.
     Event { sequence: u64, event: Box<DomainEvent> },
+    /// The event at `sequence` gave the turn item `item_id` a new version
+    /// that is its last one with more text, and this is the text added: the
+    /// item's growing text ([`TurnItem::growing_text`]) was `at` bytes long.
+    /// A reply that streams is sent as its first version and then these, so
+    /// each flush costs what it adds, not the whole reply so far. A replay of
+    /// the log sends the events themselves.
+    #[serde(rename_all = "camelCase")]
+    Append { sequence: u64, thread_id: ThreadId, item_id: TurnItemId, at: u64, text: String, updated_at: Timestamp },
 }
 
 impl ThreadStreamItem {
@@ -179,6 +151,14 @@ impl ThreadStreamItem {
                     None => Err(E::missing_field("event")),
                 }
             }
+            "append" => Ok(Self::Append {
+                sequence: required(&mut fields, "sequence")?,
+                thread_id: required(&mut fields, "threadId")?,
+                item_id: required(&mut fields, "itemId")?,
+                at: required(&mut fields, "at")?,
+                text: required(&mut fields, "text")?,
+                updated_at: required(&mut fields, "updatedAt")?,
+            }),
             other => Err(E::custom(format_args!("unknown thread stream item kind `{other}`"))),
         }
     }
@@ -187,29 +167,5 @@ impl ThreadStreamItem {
 impl<'de> Deserialize<'de> for ThreadStreamItem {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         Self::from_fields(Map::deserialize(deserializer)?)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn expands_compact_ids_like_t3code() {
-        let mut projection = json!({
-            "thread": { "id": 0, "projectId": 1, "title": "t", "updatedAt": "u" },
-            "runs": [{ "id": 2, "ordinal": 1, "status": "completed", "handoffIds": [3, 0] }],
-            "visibleTurnItems": [{ "position": 0, "visibility": "local", "sourceThreadId": 0, "sourceItemId": 3,
-                                   "item": { "id": 3, "runId": 2, "type": "user_message", "ordinal": 1000001 } }],
-            "updatedAt": "u",
-        });
-        let ids = [json!("thread-a"), json!("project-b"), json!("run-c"), json!("item-d")];
-        expand_record_ids(projection.as_object_mut().unwrap(), &ids);
-        assert_eq!(projection["thread"], json!({ "id": "thread-a", "projectId": "project-b", "title": "t", "updatedAt": "u" }));
-        assert_eq!(projection["runs"][0], json!({ "id": "run-c", "ordinal": 1, "status": "completed", "handoffIds": ["item-d", "thread-a"] }), "non-id numbers untouched");
-        let row = &projection["visibleTurnItems"][0];
-        assert_eq!((&row["position"], &row["sourceThreadId"], &row["sourceItemId"]), (&json!(0), &json!("thread-a"), &json!("item-d")));
-        assert_eq!(row["item"], json!({ "id": "item-d", "runId": "run-c", "type": "user_message", "ordinal": 1000001 }), "a row's item is expanded too");
     }
 }

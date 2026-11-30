@@ -26,7 +26,7 @@ struct ScheduledTaskEditor: View {
     }
 
     /// A new task in `projectId`: daily at 9:00 in a new thread, with the
-    /// composer's model, in full access (as t3code): nobody is there to
+    /// composer's model, in full access: nobody is there to
     /// answer an unattended run's questions.
     static func new(projectId: String) -> ScheduledTaskEdit {
         ScheduledTaskEdit(id: "", name: "", prompt: "", projectId: projectId, scheduleKind: "fixed_time", intervalMinutes: 60, timeOfDay: "09:00",
@@ -36,7 +36,6 @@ struct ScheduledTaskEditor: View {
 
     /// Said under a permissions picker set to "Ask first".
     static let asksWarning = "Each run stops at the first tool that needs your approval, and waits until you answer."
-
 
     /// A new task that continues `thread`, with its model and modes (kept
     /// should the task later go back to new threads): the thread's "Schedule…".
@@ -63,6 +62,14 @@ struct ScheduledTaskEditor: View {
                           intervalMinutes: t.intervalMinutes, timeOfDay: t.timeOfDay.isEmpty ? "09:00" : t.timeOfDay, weekdays: t.weekdays, runAt: t.runAt,
                           threadMode: t.threadMode, threadId: t.threadId, workspace: t.workspace, baseBranch: t.baseBranch, modelInstance: t.modelInstance,
                           model: t.model, runtimeMode: t.runtimeMode, interactionMode: t.interactionMode, enabled: t.enabled)
+    }
+
+    /// A new draft copied from an existing task (ready to save as a separate task).
+    static func duplicate(_ t: ScheduledTaskView) -> ScheduledTaskEdit {
+        var copy = from(t)
+        copy.id = ""
+        copy.name = t.name.isEmpty ? "" : "\(t.name) Copy"
+        return copy
     }
 
     private static func time(of text: String) -> Date {
@@ -101,12 +108,64 @@ struct ScheduledTaskEditor: View {
         core.view.settings.projects.first { $0.id == draft.projectId }?.isScratch ?? false
     }
 
+    private var serverTimeZone: String {
+        core.view.settings.scheduledTimeZone
+    }
+
     private var modeFooter: String {
         switch draft.threadMode {
         case "continue": return "Each run is a new message in one thread, which remembers the earlier runs."
         case "fresh_session": return "Each run is a new message in one thread, answered by an agent that starts without the earlier conversation."
         default: return scratchProject ? "Each run starts its own thread, listed under No project." : "Each run starts its own thread."
         }
+    }
+
+    /// Natural-language preview of when and where this draft will run.
+    private var liveSummary: String {
+        let when: String = switch draft.scheduleKind {
+        case "fixed_time": {
+            let hhmm = formattedTime
+            let sorted = draft.weekdays.sorted()
+            let days: String
+            if sorted.isEmpty || sorted.count == 7 {
+                days = "every day"
+            } else if sorted == [1, 2, 3, 4, 5] {
+                days = "on weekdays"
+            } else if sorted == [0, 6] {
+                days = "on weekends"
+            } else {
+                let names = Calendar.current.shortWeekdaySymbols
+                days = "on " + sorted.compactMap { Int($0) < names.count ? names[Int($0)] : nil }.joined(separator: ", ")
+            }
+            let tz = serverTimeZone.isEmpty ? "" : " (\(serverTimeZone))"
+            return "Runs \(days) at \(hhmm)\(tz)"
+        }()
+        case "once":
+            "Runs once on \(runAt.formatted(date: .abbreviated, time: .shortened))"
+        case "interval": {
+            let label = ScheduleIntervals.all.first { $0.minutes == Int(draft.intervalMinutes) }?.label ?? "\(draft.intervalMinutes) minutes"
+            return "Runs every \(label)"
+        }()
+        default:
+            "Runs whenever its webhook URL receives a request"
+        }
+
+        let target: String = if draft.threadMode == "new_thread" {
+            "in a new thread"
+        } else if let chosen = chosenThread {
+            draft.threadMode == "fresh_session" ? "in “\(chosen.title)” (fresh session)" : "in “\(chosen.title)”"
+        } else if draft.threadId.isEmpty {
+            "in the thread its first run starts"
+        } else {
+            "in its bound thread"
+        }
+
+        return draft.enabled ? "\(when) \(target)." : "Paused — \(when.lowercased()) \(target) once enabled."
+    }
+
+    private var formattedTime: String {
+        let parts = Calendar.current.dateComponents([.hour, .minute], from: time)
+        return String(format: "%02d:%02d", parts.hour ?? 9, parts.minute ?? 0)
     }
 
     private var modelKey: Binding<String> {
@@ -120,20 +179,28 @@ struct ScheduledTaskEditor: View {
 
     var body: some View {
         Form {
-            Section {
+            Section("Task") {
                 TextField("Name", text: $draft.name)
-                TextField("Prompt", text: $draft.prompt, axis: .vertical).lineLimit(3...8)
+            }
+            Section {
+                TextField("What should the agent do?", text: $draft.prompt, axis: .vertical)
+                    .lineLimit(4...10)
                 if draft.scheduleKind == "webhook" {
-                    Text("The prompt can use {{body.path}}, {{headers.name}} and {{query.name}} from each request.")
-                        .font(TypeRole.meta).foregroundStyle(.secondary)
+                    webhookVariableChips
+                }
+            } header: {
+                Text("Prompt")
+            } footer: {
+                if draft.scheduleKind == "webhook" {
+                    Text("Tap a token above to insert request fields into the prompt.")
                 }
             }
-            Section("When") {
+            Section {
                 Picker("Runs", selection: $draft.scheduleKind) {
-                    Text("At a time").tag("fixed_time")
+                    Text("Schedule").tag("fixed_time")
                     Text("Once").tag("once")
-                    Text("Every").tag("interval")
-                    Text("On webhook").tag("webhook")
+                    Text("Repeat").tag("interval")
+                    Text("Webhook").tag("webhook")
                 }
                 .pickerStyle(.segmented)
                 switch draft.scheduleKind {
@@ -147,7 +214,15 @@ struct ScheduledTaskEditor: View {
                         ForEach(ScheduleIntervals.all, id: \.minutes) { Text($0.label).tag($0.minutes) }
                     }
                 default:
-                    Text("Runs on each request to the task's URL, shown once it is saved.").foregroundStyle(.secondary)
+                    Text("Runs on each request to the task's URL, shown once it is saved.")
+                        .font(TypeRole.meta)
+                        .foregroundStyle(.secondary)
+                }
+            } header: {
+                Text("When")
+            } footer: {
+                if draft.scheduleKind == "fixed_time" && !serverTimeZone.isEmpty {
+                    Text("Times use \(serverTimeZone), the server's time zone.")
                 }
             }
             Section {
@@ -197,16 +272,51 @@ struct ScheduledTaskEditor: View {
             } else {
                 agentSection
             }
+            Section {
+                Label(liveSummary, systemImage: draft.enabled ? (draft.scheduleKind == "webhook" ? "link" : "calendar.badge.clock") : "pause.circle")
+                    .font(TypeRole.meta)
+                    .foregroundStyle(.secondary)
+            } header: {
+                Text("Summary")
+            }
         }
         .formStyle(.grouped)
         // A thread belongs to its project.
         .onChange(of: draft.projectId) { draft.threadId = "" }
         .onChange(of: draft.threadId) { threadRuntimeMode = nil }
+        .onAppear {
+            if core.view.settings.scheduledThreadChoices.isEmpty {
+                core.update(.loadSettings(section: "scheduled"))
+            }
+        }
         .toolbar {
             ToolbarItem(placement: .cancellationAction) { Button("Cancel") { onDone() } }
             ToolbarItem(placement: .confirmationAction) {
                 Button(draft.id.isEmpty ? "Create" : "Save") { save() }.disabled(!complete)
             }
+        }
+    }
+
+    private var webhookVariableChips: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: Space.xs) {
+                ForEach(["{{body.path}}", "{{headers.name}}", "{{query.name}}"], id: \.self) { token in
+                    Button {
+                        if !draft.prompt.isEmpty && !draft.prompt.hasSuffix(" ") && !draft.prompt.hasSuffix("\n") {
+                            draft.prompt += " "
+                        }
+                        draft.prompt += token
+                    } label: {
+                        Text(token)
+                            .font(TypeRole.monoSmall)
+                            .padding(.horizontal, Space.s)
+                            .padding(.vertical, Space.xs)
+                            .background(.fill.tertiary, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.vertical, Space.xxs)
         }
     }
 
@@ -319,8 +429,20 @@ struct WeekdayChips: View {
     @Binding var selected: [UInt8]
     private let names = Calendar.current.veryShortWeekdaySymbols
 
+    private var sorted: [UInt8] { selected.sorted() }
+    private var isEveryDay: Bool { sorted.isEmpty || sorted.count == 7 }
+    private var isWeekdays: Bool { sorted == [1, 2, 3, 4, 5] }
+    private var isWeekends: Bool { sorted == [0, 6] }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: Space.xs) {
+        VStack(alignment: .leading, spacing: Space.s) {
+            // Quick presets: 1-tap selection for the 3 most common cadences.
+            HStack(spacing: Space.xs) {
+                presetButton("Every day", active: isEveryDay) { selected = [] }
+                presetButton("Weekdays", active: isWeekdays) { selected = [1, 2, 3, 4, 5] }
+                presetButton("Weekends", active: isWeekends) { selected = [0, 6] }
+                Spacer(minLength: 0)
+            }
             // Seven equal chips across the row, whatever the day's letter.
             HStack(spacing: Space.xs) {
                 ForEach(0..<7, id: \.self) { day in
@@ -329,10 +451,11 @@ struct WeekdayChips: View {
                         if on { selected.removeAll { $0 == UInt8(day) } } else { selected.append(UInt8(day)) }
                     } label: {
                         Text(names[day])
-                            .fontWeight(on ? .bold : .regular)
-                            .foregroundStyle(.primary)
+                            .font(.subheadline.weight(on ? .semibold : .regular))
+                            .foregroundStyle(on ? Color.accentColor : .primary)
                             .frame(maxWidth: .infinity, minHeight: Size.chip)
-                            .glassChip(selected: on)
+                            .background(on ? Color.accentColor.opacity(0.18) : Color.primary.opacity(0.06), in: Capsule())
+                            .overlay(Capsule().strokeBorder(on ? Color.accentColor.opacity(0.6) : Color.primary.opacity(0.1), lineWidth: on ? 1 : 0.5))
                             .contentShape(Capsule())
                     }
                     // Plain: in a form row each chip takes its own tap, not the row's.
@@ -341,10 +464,21 @@ struct WeekdayChips: View {
                     .accessibilityAddTraits(on ? .isSelected : [])
                 }
             }
-            if selected.isEmpty {
-                Text("Every day").font(TypeRole.meta).foregroundStyle(.secondary)
-            }
         }
+        .padding(.vertical, Space.xxs)
+    }
+
+    private func presetButton(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(TypeRole.meta.weight(active ? .semibold : .regular))
+                .foregroundStyle(active ? Color.accentColor : .secondary)
+                .padding(.horizontal, Space.s)
+                .padding(.vertical, Space.xs)
+                .background(active ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.05), in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(active ? .isSelected : [])
     }
 }
 
@@ -352,29 +486,61 @@ struct WeekdayChips: View {
 struct WebhookTaskDetails: View {
     @ObservedObject var core: Core
     let task: ScheduledTaskView
+    var showDeliveriesInline = true
     @State private var confirmRotate = false
+    @State private var copied = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: Space.xs) {
-            HStack {
-                Text(task.webhookUrl).font(TypeRole.monoSmall).textSelection(.enabled).lineLimit(1).truncationMode(.middle)
-                Spacer()
-                // Borderless: in a list row a bordered button fired on any tap on the row.
-                Button { Platform.copy(task.webhookUrl) } label: { Image(systemName: "doc.on.doc").tapTarget(width: true) }
-                    .buttonStyle(.borderless).help("Copy the URL").accessibilityLabel("Copy webhook URL")
-                Button { confirmRotate = true } label: { Text("New URL").tapTarget() }
-                    .buttonStyle(.borderless).controlSize(.small)
-                Button { core.update(.loadWebhookDeliveries(id: task.id)) } label: { Text("Deliveries").tapTarget() }
-                    .buttonStyle(.borderless).controlSize(.small)
+        VStack(alignment: .leading, spacing: Space.s) {
+            if !task.webhookUrl.isEmpty {
+                Text(task.webhookUrl)
+                    .font(TypeRole.monoSmall)
+                    .textSelection(.enabled)
+                    .lineLimit(2)
+                    .truncationMode(.middle)
+                    .padding(Space.s)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(.fill.quaternary, in: RoundedRectangle(cornerRadius: Radius.chip, style: .continuous))
+                HStack(spacing: Space.s) {
+                    Button {
+                        Platform.copy(task.webhookUrl)
+                        copied = true
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .seconds(1.8))
+                            copied = false
+                        }
+                    } label: {
+                        Label(copied ? "Copied" : "Copy URL", systemImage: copied ? "checkmark" : "doc.on.doc")
+                    }
+                    .buttonStyle(.bordered)
+                    .cardControlSize()
+
+                    Button { confirmRotate = true } label: {
+                        Label("New URL…", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                    .buttonStyle(.bordered)
+                    .cardControlSize()
+
+                    if showDeliveriesInline {
+                        Spacer(minLength: 0)
+                        Button { core.update(.loadWebhookDeliveries(id: task.id)) } label: {
+                            Label(core.view.settings.webhookDeliveriesTask == task.id ? "Refresh" : "Deliveries", systemImage: "tray.and.arrow.down")
+                        }
+                        .buttonStyle(.borderless)
+                        .cardControlSize()
+                    }
+                }
             }
-            if core.view.settings.webhookDeliveriesTask == task.id {
+            if showDeliveriesInline && core.view.settings.webhookDeliveriesTask == task.id {
                 if core.view.settings.webhookDeliveries.isEmpty {
                     Text("No requests yet.").font(TypeRole.meta).foregroundStyle(.secondary)
                 }
                 ForEach(core.view.settings.webhookDeliveries, id: \.id) { d in
-                    HStack {
-                        Text(d.outcome).font(TypeRole.meta.weight(.medium))
-                        Text(d.method).font(TypeRole.meta).foregroundStyle(.secondary)
+                    HStack(spacing: Space.s) {
+                        Text(d.outcome)
+                            .foregroundStyle(d.outcome.lowercased().contains("accept") || d.outcome.lowercased().contains("run") ? Tint.success : Tint.caution)
+                            .badgeCapsule(tint: d.outcome.lowercased().contains("accept") || d.outcome.lowercased().contains("run") ? Tint.success : Tint.caution)
+                        Text(d.method).font(TypeRole.monoSmall).foregroundStyle(.secondary)
                         Text(d.detail).font(TypeRole.meta).foregroundStyle(.secondary).lineLimit(1)
                         Spacer()
                         Text(d.received).font(TypeRole.metaSmall).foregroundStyle(.tertiary)
@@ -404,9 +570,9 @@ extension ScheduledTaskView {
 
     /// Where its runs go, for the task's row.
     var destination: String {
-        if threadMode == "new_thread" { return "new thread each run" }
-        if threadId.isEmpty { return "the thread its first run starts" }
+        if threadMode == "new_thread" { return "New thread each run" }
+        if threadId.isEmpty { return "Thread started on first run" }
         let title = threadTitle.isEmpty ? "a thread not on this device" : "“\(threadTitle)”"
-        return threadMode == "fresh_session" ? "in \(title), fresh session" : "in \(title)"
+        return threadMode == "fresh_session" ? "In \(title) (fresh)" : "In \(title)"
     }
 }

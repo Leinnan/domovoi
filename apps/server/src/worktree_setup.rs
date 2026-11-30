@@ -1,4 +1,4 @@
-//! Worktree setup progress per thread (t3code `WorktreeSetupTracker`): the
+//! Worktree setup progress per thread: the
 //! stages of provisioning a thread's worktree, streamed to
 //! `subscribeWorktreeSetup`, and cancellation while it runs.
 
@@ -90,7 +90,7 @@ pub fn tracker() -> &'static Tracker {
 }
 
 fn now() -> Timestamp {
-    domovoi_contracts::iso_now().into()
+    crate::time_fmt::iso_now().into()
 }
 
 impl Tracker {

@@ -68,7 +68,7 @@ pub fn settle_dead_run(store: &Store, tid: &str, run_id: &str, message: &str) ->
 }
 
 fn interrupt(store: &Store, tid: &str, run: &Run, outline: &Outline, items: &[std::sync::Arc<TurnItem>], messages: &[std::sync::Arc<ConversationMessage>]) {
-    let ts = Timestamp::from(domovoi_contracts::iso_now());
+    let ts = Timestamp::from(crate::time_fmt::iso_now());
     let o = Origin { provider_instance_id: Some(run.provider_instance_id.as_str().to_owned()), ..Default::default() };
     fn emit<R: Kept>(store: &Store, tid: &str, o: &Origin, record: R) {
         let event = record.updated();
@@ -84,7 +84,18 @@ fn interrupt(store: &Store, tid: &str, run: &Run, outline: &Outline, items: &[st
         item.set_completed_at(Some(ts.clone()));
         item.set_updated_at(ts.clone());
         item.stop_streaming();
+        // A reply cut off while it streamed has no message yet: it gets the
+        // one its turn would have written at its end, with what was said.
+        let unfinished_reply = match &item {
+            TurnItem::AssistantMessage(shown) if !messages.iter().any(|message| message.id == shown.message_id) => {
+                Some(crate::adapters::turn::message_of_reply(shown, &ts))
+            }
+            _ => None,
+        };
         emit(store, tid, &o, item);
+        if let Some(message) = unfinished_reply {
+            emit(store, tid, &o, message);
+        }
     }
     for message in messages.iter().filter(|message| message.run_id.as_ref() == Some(&run.id) && message.streaming) {
         let mut message = ConversationMessage::clone(message);
@@ -119,7 +130,7 @@ fn interrupt(store: &Store, tid: &str, run: &Run, outline: &Outline, items: &[st
 /// What belongs to the thread rather than one run: requests no process will
 /// answer, and provider threads still marked active.
 fn settle_thread(store: &Store, tid: &str, outline: &Outline) {
-    let ts = Timestamp::from(domovoi_contracts::iso_now());
+    let ts = Timestamp::from(crate::time_fmt::iso_now());
     let o = Origin::default();
     for request in outline.runtime_requests.iter().filter(|request| request.status == RuntimeRequestStatus::Pending
         && !(request.kind == domovoi_model::typed::RuntimeRequestKind::UserInput
@@ -169,7 +180,7 @@ pub fn recovered() -> bool {
 const RESTART_CONTINUATION: &str = "restart_continuation";
 
 /// What the agent is told when its turn was cut off by a server restart.
-pub const CONTINUE_PROMPT: &str = "The T3 Code server restarted while you were working, which stopped your last turn. Continue where you left off.";
+pub const CONTINUE_PROMPT: &str = "The Domovoi server restarted while you were working, which stopped your last turn. Continue where you left off.";
 
 /// On a deliberate stop: remembers the turns it cuts off (thread, run).
 pub fn record_restart_continuation(store: &Store, live: &[(String, String)]) {
@@ -205,6 +216,8 @@ pub fn continue_after_restart(orch: std::sync::Arc<Orchestrator>, cut_off: Vec<(
             let mut resume =
                 MessageDispatch::new(format!("restart-continuation:{rid}"), tid.as_str(), message_id, CONTINUE_PROMPT, Actor::System, CreationSource::Server);
             resume.restart_continuation_of_run_id = Some(rid.as_str().into());
+            // Attended as the run it continues was.
+            resume.attended = orch.store().record::<Run>(&tid, &rid).ok().flatten().and_then(|run| run.attended);
             match orch.dispatch(resume.into()).await {
                 Ok(_) => tracing::info!(%tid, %rid, "continuing a turn the restart cut off"),
                 Err(e) => tracing::warn!(%tid, %rid, "could not continue after the restart: {e}"),

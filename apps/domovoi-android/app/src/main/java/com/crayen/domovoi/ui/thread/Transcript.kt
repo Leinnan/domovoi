@@ -288,6 +288,15 @@ fun Transcript(thread: ThreadPageView, retryBlocked: Boolean, actions: Transcrip
                     }
                 }
             }
+            if (thread.hasEarlier) {
+                item("earlier") {
+                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                        TextButton(onClick = { actions.send(Event.LoadEarlier) }, enabled = !thread.loadingEarlier) {
+                            Text(if (thread.loadingEarlier) "Loading earlier messages…" else "Show earlier messages")
+                        }
+                    }
+                }
+            }
             if (thread.loading && thread.items.isEmpty()) {
                 item("loading") { Box(Modifier.fillMaxWidth().padding(Space.xxl), contentAlignment = Alignment.Center) { CircularProgressIndicator() } }
             } else if (thread.items.isEmpty() && thread.pendingSends.isEmpty() && thread.queued.isEmpty() && !thread.working && thread.backgroundTasks.isEmpty()) {
@@ -418,6 +427,10 @@ private fun ItemContent(item: ItemView, retryBlocked: Boolean, actions: Transcri
             Spacer(Modifier.width(48.dp))
             Surface(color = MaterialTheme.colorScheme.primaryContainer, shape = RoundedCornerShape(20.dp, 20.dp, 6.dp, 20.dp)) {
                 Column(Modifier.padding(horizontal = Space.l, vertical = Space.m), horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(Space.s)) {
+                    item.issueCard?.let { issue ->
+                        val uri = androidx.compose.ui.platform.LocalUriHandler.current
+                        androidx.compose.material3.TextButton(onClick = { uri.openUri(issue.issueUrl) }) { Text(issue.issueLabel) }
+                    }
                     if (item.images.isNotEmpty()) MessageImages(item.images)
                     if (item.text.isNotEmpty()) Text(item.text, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onPrimaryContainer)
                     item.attachments.filter { name -> item.images.none { it.name == name } }.forEach { name ->

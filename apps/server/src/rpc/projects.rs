@@ -8,11 +8,11 @@ use super::shell::{RecordOrNot, text_or_empty, those_that_fit};
 use crate::attachments::{self, PersistRequest, UploadRequest};
 use crate::state::ConnCtx;
 use crate::workspace::{self, ContentQuery, EntriesError, EntryMetadata, FileFailure};
-use effect_rpc::Router;
+use domovoi_rpc::Router;
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use domovoi_contracts::shell::ProjectShell;
+use crate::wire::shell::ProjectShell;
 use domovoi_model::typed::command::ThreadProjectAdoptFolder;
 use domovoi_model::typed::{
     AppThread, ProjectCreateFromThreadResult, ProjectCreateNewResult, ProjectEnsureScratchResult, ProjectEntryKind,
@@ -125,7 +125,7 @@ fn dispatch_error(message: impl Into<String>) -> Failure {
 /// A project as it is when made: nothing chosen yet. `repository_identity` is
 /// what `vcs::repository_identity` answered for the folder.
 pub(crate) fn new_project_shell(id: String, title: String, workspace_root: String, repository_identity: Option<RepositoryIdentity>) -> ProjectShell {
-    let now = domovoi_contracts::iso_now();
+    let now = crate::time_fmt::iso_now();
     ProjectShell {
         id,
         title,
@@ -164,7 +164,7 @@ pub(crate) fn bootstrap_in(store: &crate::store::Store, command_id: &str, title:
 
 async fn ensure_scratch(ctx: Arc<ConnCtx>, _input: IgnoredAny) -> Result<ProjectEnsureScratchResult, Failure> {
     let root = crate::managed::scratch_root().ok_or_else(|| {
-        dispatch_error("Threads without a project are off because the T3 home is inside a Git repository. Point --home-dir at a folder outside it, then restart.")
+        dispatch_error("Threads without a project are off because Domovoi's home is inside a Git repository. Point --home-dir at a folder outside it, then restart.")
     })?;
     std::fs::create_dir_all(&root).map_err(|e| dispatch_error(format!("Could not create {}: {e}", root.display())))?;
     let root_s = root.to_string_lossy().into_owned();
@@ -378,6 +378,42 @@ pub fn register(r: Router<ConnCtx>) -> Router<ConnCtx> {
     .unary("projects.ensureScratch", ensure_scratch)
     .unary("projects.createNew", create_new)
     .unary("projects.createFromThread", create_from_thread)
+    .unary("projects.indexStatus", |ctx: Arc<ConnCtx>, RecordOrNot(input): RecordOrNot<IndexProjectInput>| async move {
+        let db = ctx.state.store.db().clone();
+        let pid = input.project_id;
+        Ok::<_, Never>(blocking(move || crate::indexer::status(&db, &pid)).await)
+    })
+    .unary("projects.reindex", |ctx: Arc<ConnCtx>, RecordOrNot(input): RecordOrNot<IndexProjectInput>| async move {
+        let project = ctx
+            .state
+            .store
+            .get_project(&input.project_id)
+            .ok()
+            .flatten()
+            .ok_or_else(|| dispatch_error("Project not found."))?;
+        let db = ctx.state.store.db().clone();
+        let pid = input.project_id;
+        let root = std::path::PathBuf::from(project.workspace_root);
+        let force = input.force.unwrap_or(true);
+        let base_ref = input.base_ref;
+        blocking(move || {
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            crate::indexer::index_project(&db, &pid, &root, base_ref.as_deref(), force, &cancel)
+        })
+        .await
+        .map_err(|e| dispatch_error(&e))
+    })
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct IndexProjectInput {
+    #[serde(default, deserialize_with = "text_or_empty")]
+    project_id: String,
+    #[serde(default)]
+    base_ref: Option<String>,
+    #[serde(default)]
+    force: Option<bool>,
 }
 
 #[cfg(test)]

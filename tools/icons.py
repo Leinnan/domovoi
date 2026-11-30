@@ -611,9 +611,30 @@ def export():
     )
 
 
+def web():
+    """Exports standalone composite SVGs for the website (site/src/assets/brand & favicon)."""
+    brand_dir = ROOT / "site/src/assets/brand"
+    public_dir = ROOT / "site/public"
+    brand_dir.mkdir(parents=True, exist_ok=True)
+    public_dir.mkdir(parents=True, exist_ok=True)
+
+    lantern_dark = flat_composite(client_layers(), CLIENT_BG)
+    cottage_dark = flat_composite(server_layers(), SERVER_BG)
+    mono = mono_glyph_svg().replace('fill="#000"', 'fill="currentColor"')
+
+    (brand_dir / "lantern.svg").write_text(lantern_dark)
+    (brand_dir / "cottage.svg").write_text(cottage_dark)
+    (brand_dir / "lantern-mono.svg").write_text(mono)
+    (public_dir / "favicon.svg").write_text(lantern_dark)
+    print(f"{brand_dir.relative_to(ROOT)}/{{lantern,cottage,lantern-mono}}.svg; {(public_dir / 'favicon.svg').relative_to(ROOT)}")
+
+
 def main():
     if sys.argv[1:] == ["preview"]:
         preview()
+        return
+    if sys.argv[1:] == ["web"]:
+        web()
         return
     write_document(CLIENT, build_icon_document(CLIENT_BG, CLIENT_BG_DARK, frame_shadow=0.50), client_layers())
     write_document(SERVER, build_icon_document(SERVER_BG, SERVER_BG_DARK, frame_shadow=0.52), server_layers())

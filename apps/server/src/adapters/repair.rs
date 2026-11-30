@@ -101,7 +101,7 @@ fn notices(dir: &Path, wanted: &[String]) -> HashMap<String, Notice> {
             if summary.trim().is_empty() || !wanted.iter().any(|w| w == tool) {
                 continue;
             }
-            let at = v["t"].as_str().map_or_else(domovoi_contracts::iso_now, str::to_owned);
+            let at = v["t"].as_str().map_or_else(crate::time_fmt::iso_now, str::to_owned);
             out.insert(tool.to_owned(), Notice { status: task_status(msg["status"].as_str()), summary: summary.trim().to_owned(), at });
         }
     }
@@ -673,6 +673,7 @@ fn repair_antigravity_subagents_in_thread(store: &Store, userdata: &Path, thread
                             role,
                             text: body.to_owned(),
                             context: None,
+                            issue: None,
                             attachments: Vec::new(),
                             streaming: false,
                             created_at: ts.clone(),
@@ -716,6 +717,7 @@ fn repair_antigravity_subagents_in_thread(store: &Store, userdata: &Path, thread
                             text: body.to_owned(),
                             text_omitted: None,
                             context: None,
+                            issue: None,
                             attachments: Vec::new(),
                             model_switch: None,
                         }))

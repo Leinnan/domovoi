@@ -1,6 +1,6 @@
 [package]
 name = "domovoi-server"
-description = "Rust execution server, wire-compatible with t3code's apps/server"
+description = "The Domovoi execution server: runs coding agents and serves them to the Domovoi apps"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -26,7 +26,7 @@ axum.workspace = true
 base64 = "0.23.1"
 clap = { version = "4.6.7", features = ["derive"] }
 dirs = "7.0.0"
-effect-rpc.workspace = true
+domovoi-rpc.workspace = true
 futures.workspace = true
 getrandom = "0.4.3"
 hex = "0.4.3"
@@ -41,7 +41,7 @@ serde_json.workspace = true
 # Says where in a settings file a value did not fit (already built for axum).
 serde_path_to_error = "0.1.20"
 sha2 = "0.11.1"
-domovoi-contracts = { path = "../../crates/domovoi-contracts" }
+domovoi-api = { path = "../../crates/domovoi-api" }
 domovoi-model = { path = "../../crates/domovoi-model" }
 thiserror.workspace = true
 tokio.workspace = true

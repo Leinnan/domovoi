@@ -1072,6 +1072,11 @@ pub async fn detail(p: &Supported, number: u64) -> Result<PullRequestDetail, GhE
         state,
         is_draft: raw.is_draft(),
         mergeability: raw.mergeability(),
+        merge_blocker: match raw.detailed_merge_status.as_deref() {
+            Some("not_approved" | "ci_must_pass" | "ci_still_running" | "discussions_not_resolved") => Some("blocked"),
+            Some("conflict") => Some("conflicting"),
+            _ => None,
+        },
         additions: counts.map_or(0, |c| c.0),
         deletions: counts.map_or(0, |c| c.1),
         changed_files: raw.changed_files(),
@@ -1199,6 +1204,28 @@ async fn file_at(p: &Supported, path: &str, revision: &str) -> Result<String, Gh
         return Err(GhError::failed(format!("The diff file '{path}' is binary.")));
     }
     Ok(contents)
+}
+
+#[derive(Deserialize)]
+struct GlChangedFile {
+    old_path: String,
+    new_path: String,
+    new_file: bool,
+    renamed_file: bool,
+    deleted_file: bool,
+    diff: Option<String>,
+}
+
+pub(super) async fn changed_files(p: &Supported, number: u64) -> Result<super::pull_requests::ChangedFiles, GhError> {
+    let files: Vec<GlChangedFile> = get(p, &format!("{}/diffs?per_page=100", merge_request(p, number))).await?;
+    let truncated = files.len() >= 100;
+    let files = files.into_iter().map(|file| {
+        let change = if file.new_file { "added" } else if file.deleted_file { "deleted" } else if file.renamed_file { "renamed" } else { "modified" };
+        super::pull_requests::ChangedFile {
+            old_path: (file.old_path != file.new_path).then_some(file.old_path), path: file.new_path, change, patch: file.diff,
+        }
+    }).collect();
+    Ok(super::pull_requests::ChangedFiles { files, truncated })
 }
 
 /// A changed file before and after.
@@ -1680,6 +1707,59 @@ pub async fn activity(p: &Supported, number: u64) -> Result<Option<PullRequestAc
         commits: commits_of(&commits),
         reactions: awards.reactions,
     }))
+}
+
+// ---------------------------------------------------------------------------
+// A merge request made from a branch (`git_workflow`)
+// ---------------------------------------------------------------------------
+
+/// A merge request as making or finding one names it.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct MadeMergeRequest {
+    #[serde(rename = "iid")]
+    pub number: u64,
+    #[serde(rename = "web_url")]
+    pub url: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default, rename = "target_branch")]
+    pub base_branch: Option<String>,
+    #[serde(default, rename = "source_branch")]
+    pub head_branch: Option<String>,
+}
+
+#[derive(Serialize)]
+struct NewMergeRequest<'a> {
+    source_branch: &'a str,
+    target_branch: &'a str,
+    title: String,
+    description: &'a str,
+}
+
+/// What a new merge request is made of.
+pub struct MergeRequestDraft<'a> {
+    pub source_branch: &'a str,
+    pub target_branch: &'a str,
+    pub title: &'a str,
+    pub description: &'a str,
+    /// GitLab marks a draft in the title.
+    pub draft: bool,
+}
+
+/// The open merge request of `branch` in `repository`, if it has one.
+pub async fn find_open_merge_request(cwd: Option<&str>, host: &str, repository: &str, branch: &str) -> Result<Option<MadeMergeRequest>, GhError> {
+    let path = format!("projects/{}/merge_requests?{}", glab::project_path(repository), glab::query(&[("state", "opened"), ("source_branch", branch), ("per_page", "1")]));
+    let found: Vec<MadeMergeRequest> = glab::api_json(cwd, host, &Api::get(&path)).await?;
+    Ok(found.into_iter().next())
+}
+
+/// Opens a merge request from a pushed branch.
+pub async fn create_merge_request(cwd: Option<&str>, host: &str, repository: &str, new: &MergeRequestDraft<'_>) -> Result<MadeMergeRequest, GhError> {
+    let path = format!("projects/{}/merge_requests", glab::project_path(repository));
+    let already = new.title.trim_start().to_lowercase().starts_with("draft:");
+    let title = if new.draft && !already { format!("Draft: {}", new.title) } else { new.title.to_owned() };
+    let body = NewMergeRequest { source_branch: new.source_branch, target_branch: new.target_branch, title, description: new.description };
+    glab::api_json(cwd, host, &Api::send("POST", &path, &body)?.slow()).await
 }
 
 // ---------------------------------------------------------------------------

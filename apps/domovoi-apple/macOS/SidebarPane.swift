@@ -32,12 +32,16 @@ struct SidebarPane: View {
             set: { tag in
                 // Search hits are tagged apart from the rows, so one thread
                 // is never selected twice in the list.
-                guard let tag else { return }
+                guard let tag, tag != (picked ?? sidebar.selectedThreadId) else { return }
                 picked = tag
                 let id = tag.hasPrefix(Self.hitTag) ? String(tag.dropFirst(Self.hitTag.count)) : tag
-                if id != sidebar.selectedThreadId { core.update(.selectThread(threadId: id)) }
+                core.update(.selectThread(threadId: id))
             }
         )) {
+            Section("Project Work") {
+                workDestination("Issues", icon: "number", route: "issues")
+                workDestination("Pull Requests", icon: "arrow.triangle.pull", route: "pull-requests")
+            }
             if !sidebar.searchQuery.isEmpty, !sidebar.searchResults.isEmpty {
                 Section("Messages") {
                     ForEach(sidebar.searchResults, id: \.self) { hit in
@@ -244,6 +248,20 @@ struct SidebarPane: View {
         .background(.bar)
     }
 
+    private func workDestination(_ title: String, icon: String, route: String) -> some View {
+        let active = core.view.route == route
+        return Button {
+            core.update(.showRoute(route: route))
+        } label: {
+            Label(title, systemImage: icon)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .listRowBackground(active ? Color.accentColor.opacity(0.15) : nil)
+        .accessibilityAddTraits(active ? [.isSelected] : [])
+    }
+
     private func attentionBadge(_ label: some View) -> some View {
         label
             .font(TypeRole.meta.weight(.semibold))
@@ -380,6 +398,13 @@ struct ProjectHeader: View {
         .contextMenu {
             Button("Change Icon…") { pickingIcon = true }
             Button("New Thread") { core.update(.newThread(projectId: project.id)) }
+            Button("Browse Issues") { core.update(.loadIssues(projectId: project.id)) }
+            Button("Browse Pull Requests") {
+                let prs = core.view.pullRequests
+                core.update(.filterPullRequests(projectId: project.id, state: prs.stateFilter, query: "", involvement: ""))
+                core.update(.showRoute(route: "pull-requests"))
+            }
+            Button("Start from Issue…") { core.update(.openIssuePicker(projectId: project.id, fromDraft: false)) }
             Button("Rename…") {
                 title = project.title
                 renaming = true

@@ -59,11 +59,13 @@ pub fn thread_mode(interaction_mode: &str, runtime_mode: &str) -> &'static str {
     if interaction_mode == "plan" { "plan" } else { permission_mode(runtime_mode) }
 }
 
+/// Claude's permission mode for a runtime mode. A mode this build does not
+/// know asks before it acts: only full access itself skips permissions.
 pub fn permission_mode(runtime_mode: &str) -> &'static str {
     match runtime_mode {
-        "approval-required" => "default",
         "auto-accept-edits" | "auto" => "acceptEdits",
-        _ => "bypassPermissions",
+        "full-access" => "bypassPermissions",
+        _ => "default",
     }
 }
 
@@ -112,7 +114,7 @@ pub fn claude_token_usage(usage: &Value, max_tokens: Option<u64>) -> Option<Wind
 const PLAN_NOT_CAPTURED: &str = "The client could not capture the proposed plan. Submit it again with the full plan text, or share it in your reply.";
 const MAX_PLAN_BYTES: u64 = 256 * 1024;
 
-async fn plans_directory(cwd: &Path) -> PathBuf {
+pub(super) async fn plans_directory(cwd: &Path) -> PathBuf {
     let config = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|path| !path.is_empty())
         .map(|path| cwd.join(path))
         .unwrap_or_else(|| crate::util::home_dir().join(".claude"));
@@ -125,7 +127,7 @@ async fn plans_directory(cwd: &Path) -> PathBuf {
 }
 
 /// Read only a confirmed plan write under Claude's plan directory.
-async fn plan_snapshot(directory: &Path, path: &Path) -> Option<(PathBuf, String)> {
+pub(super) async fn plan_snapshot(directory: &Path, path: &Path) -> Option<(PathBuf, String)> {
     if !path.is_absolute() || path.extension().and_then(|s| s.to_str()) != Some("md") {
         return None;
     }
@@ -281,7 +283,7 @@ pub fn cli_answers(answers: &Answers) -> Value {
 
 const ASK_IN_REPLY: &str = "This app can't show a question form. Ask the user in your reply instead: write each question with its options as text, then end your turn; they will answer in their next message.";
 
-fn request_kind(tool: &str) -> ProviderRequestKind {
+pub(super) fn request_kind(tool: &str) -> ProviderRequestKind {
     match tool {
         "Bash" => ProviderRequestKind::Command,
         "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => ProviderRequestKind::FileChange,
@@ -474,7 +476,7 @@ impl ClaudeSession {
         let mut plan_submitted = false;
         let tasks_key = format!("claude-checklist:{}", turn.run.id);
         let mut tool_inputs: HashMap<String, (String, Value)> = HashMap::new();
-        // Streaming artifact tool calls (`Artifact`, `mcp__t3__t3_artifact_*`): tool_use id -> (name, partial json)
+        // Streaming artifact tool calls (`Artifact`, `mcp__domovoi__artifact_*`): tool_use id -> (name, partial json)
         let mut streaming_artifact_tools: HashMap<String, (String, String)> = HashMap::new();
         let mut last_assistant_uuid: Option<String> = None;
         // Streamed blocks already completed by an `assistant` message.
@@ -1082,7 +1084,8 @@ impl ClaudeSession {
 /// Whether `name` is an artifact-publishing tool whose streaming JSON should
 /// update the transcript live while Claude generates it.
 fn is_artifact_tool(name: &str) -> bool {
-    matches!(name, "Artifact" | "mcp__t3__t3_artifact_create" | "mcp__t3__t3_artifact_update")
+    // A session from before the tools were renamed still calls them `t3_…` of a server `t3`.
+    matches!(name, "Artifact" | "mcp__domovoi__artifact_create" | "mcp__domovoi__artifact_update" | "mcp__t3__t3_artifact_create" | "mcp__t3__t3_artifact_update")
 }
 
 /// Extracts best-effort title/kind/id/content hints from a partial JSON tool
@@ -1132,7 +1135,7 @@ fn extract_partial_json_string(src: &str, key: &str) -> Option<String> {
 /// Mirrors a completed Claude Code native `Artifact` publish/update call into
 /// Domovoi's durable artifact store so it gets version history and instant
 /// local preview alongside its hosted `claude.ai` link.
-fn capture_claude_artifact(thread_id: &str, turn_item_id: &str, tool_input: &Value, output: &str) {
+pub(super) fn capture_claude_artifact(thread_id: &str, turn_item_id: &str, tool_input: &Value, output: &str) {
     let action = tool_input["action"].as_str().unwrap_or("publish");
     if !matches!(action, "publish" | "create" | "update") {
         return;
@@ -1373,6 +1376,18 @@ mod tests {
         let given = json!({ "Which database?": "Postgres", "Which features?": ["Auth", "Billing"], "Other?": null });
         let a = cli_answers(given.as_object().unwrap());
         assert_eq!(a, json!({ "Which database?": "Postgres", "Which features?": "Auth, Billing", "Other?": "" }));
+    }
+
+    #[test]
+    fn only_full_access_skips_permissions() {
+        use super::{permission_mode, thread_mode};
+        assert_eq!(permission_mode("approval-required"), "default");
+        assert_eq!(permission_mode("auto-accept-edits"), "acceptEdits");
+        assert_eq!(permission_mode("auto"), "acceptEdits");
+        assert_eq!(permission_mode("full-access"), "bypassPermissions");
+        assert_eq!(permission_mode("supervised"), "default", "a mode this build does not know asks");
+        assert_eq!(permission_mode(""), "default");
+        assert_eq!(thread_mode("plan", "full-access"), "plan", "plan mode wins");
     }
 
     #[test]

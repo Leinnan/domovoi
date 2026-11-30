@@ -96,6 +96,30 @@ pub fn remember_claude_commands(init: &Value) {
     CLAUDE_COMMANDS_CHANGED.notify_one();
 }
 
+/// Remembers the commands Claude's adapter lists (`available_commands_update`).
+pub fn remember_claude_commands_listed(listed: Vec<(String, Option<String>)>) {
+    let mut seen = std::collections::HashSet::new();
+    let list: Vec<ServerProviderSlashCommand> = listed
+        .into_iter()
+        .filter(|(name, _)| !name.trim().is_empty() && seen.insert(name.clone()))
+        .map(|(name, description)| ServerProviderSlashCommand { description: description.filter(|d| !d.trim().is_empty()).or_else(|| crate::skills::description(&name)), name, input: None })
+        .collect();
+    if list.is_empty() {
+        return;
+    }
+    {
+        let mut current = CLAUDE_COMMANDS.write().unwrap_or_else(|e| e.into_inner());
+        if *current == list {
+            return;
+        }
+        *current = list.clone();
+    }
+    if let Some(file) = CLAUDE_COMMANDS_FILE.get() {
+        let _ = std::fs::write(file, serde_json::to_string(&list).unwrap_or_default());
+    }
+    CLAUDE_COMMANDS_CHANGED.notify_one();
+}
+
 fn claude_commands() -> Vec<ServerProviderSlashCommand> {
     CLAUDE_COMMANDS.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
@@ -240,8 +264,14 @@ pub(crate) fn executable_in(tool: Tool, overridden: Option<String>, dirs: &[Path
 }
 
 async fn run(exe: &Path, args: &[&str]) -> Option<String> {
+    run_with(exe, args, |_| {}).await
+}
+
+/// [`run`], after `prepare` had its say on the command (what it must not inherit).
+async fn run_with(exe: &Path, args: &[&str], prepare: impl FnOnce(&mut tokio::process::Command)) -> Option<String> {
     let mut cmd = crate::process::command(exe);
     cmd.args(args);
+    prepare(&mut cmd);
     let out = crate::process::output(cmd, crate::process::QUICK).await.ok()?;
     let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
     out.status.success().then_some(text)
@@ -298,7 +328,7 @@ pub(crate) fn entry(instance_id: &str, driver: &str, display_name: &str) -> Serv
         installed_version: None,
         status: ServerProviderState::Error,
         auth: auth(ServerProviderAuthStatus::Unknown, None, None),
-        checked_at: domovoi_contracts::iso_now().into(),
+        checked_at: crate::time_fmt::iso_now().into(),
         message: None,
         availability: None,
         unavailable_reason: None,
@@ -317,8 +347,8 @@ pub(crate) fn entry(instance_id: &str, driver: &str, display_name: &str) -> Serv
 }
 
 /// The entry of a built-in provider (Codex, Claude) with what no probe decides.
-fn base_entry(instance_id: &str) -> ServerProvider {
-    let defaults = domovoi_contracts::defaults::providers().remove(instance_id).expect("a built-in provider has bundled defaults");
+pub(crate) fn base_entry(instance_id: &str) -> ServerProvider {
+    let defaults = crate::defaults::providers().remove(instance_id).expect("a built-in provider has bundled defaults");
     let mut v = entry(instance_id, defaults.driver.as_str(), &defaults.display_name);
     v.continuation = Some(ServerProviderContinuation { group_key: expand_home(&defaults.continuation.group_key) });
     v.show_interaction_mode_toggle = Some(defaults.show_interaction_mode_toggle);
@@ -346,21 +376,43 @@ fn finish(mut v: ServerProvider, version: Option<String>, auth: ServerProviderAu
     v
 }
 
+/// Who is signed in to Codex, as `codex login status` prints it (it reads the
+/// sign-in Codex keeps; nothing is asked of OpenAI). Kept as who pays
+/// (`crate::codex_account`), until an app-server says it itself.
+async fn codex_sign_in(exe: &Path, installed: bool) -> ServerProviderAuth {
+    let auth = match run_with(exe, &["login", "status"], codex::scrub).await {
+        Some(s) if s.contains("ChatGPT") => signed_in("chatgpt", "ChatGPT"),
+        Some(s) if s.to_lowercase().contains("api key") => signed_in("apiKey", "API key"),
+        Some(_) => auth(ServerProviderAuthStatus::Unauthenticated, None, None),
+        None if installed => auth(ServerProviderAuthStatus::Unauthenticated, None, None),
+        None => auth(ServerProviderAuthStatus::Unknown, None, None),
+    };
+    match auth.status {
+        ServerProviderAuthStatus::Unknown => crate::codex_account::forget(),
+        _ => crate::codex_account::remember_status(auth.r#type.as_deref()),
+    }
+    auth
+}
+
+/// Looks again at who is signed in to Codex, for work whose paying depends
+/// on it and that no app-server stands behind (`codex exec`).
+pub(crate) async fn codex_sign_in_now() {
+    match executable(CODEX_TOOL) {
+        Ok(exe) => {
+            codex_sign_in(&exe, true).await;
+        }
+        Err(_) => crate::codex_account::forget(),
+    }
+}
+
 pub async fn probe_codex() -> ServerProvider {
     let unknown = || auth(ServerProviderAuthStatus::Unknown, None, None);
-    let signed_out = || auth(ServerProviderAuthStatus::Unauthenticated, None, None);
     let exe = match executable(CODEX_TOOL) {
         Ok(exe) => exe,
         Err(e) => return finish(base_entry(CODEX), None, unknown(), "", &e),
     };
     let version = run(&exe, &["--version"]).await.and_then(|s| first_version(&s));
-    let auth = match run(&exe, &["login", "status"]).await {
-        Some(s) if s.contains("ChatGPT") => signed_in("chatgpt", "ChatGPT"),
-        Some(s) if s.to_lowercase().contains("api key") => signed_in("apiKey", "API key"),
-        Some(_) => signed_out(),
-        None if version.is_some() => signed_out(),
-        None => unknown(),
-    };
+    let auth = codex_sign_in(&exe, version.is_some()).await;
     if auth.status == ServerProviderAuthStatus::Unauthenticated {
         // Signed out: another account may sign in.
         crate::usage_limits::clear(CODEX);
@@ -414,21 +466,22 @@ pub async fn refresh_stale_limits(providers: &[ServerProvider]) {
             continue;
         }
         match id {
-            CLAUDE => crate::claude_limits::refresh(),
+            // Claude's limits come only from the turns it runs: no process is
+            // started, and no account read made, to ask for them.
+            //
+            // Codex's are read from the app-server its turns run in, and
+            // only while that runs: none is started to ask. A read that
+            // fails or names no window is not asked again before the limits
+            // would be stale anew, so nothing here repeats faster than that.
             CODEX => {
                 let live = match crate::adapters::HOST.get() {
                     Some(h) => h.live_codex().await,
                     None => None,
                 };
-                match live {
-                    Some(server) => {
-                        tokio::spawn(async move { server.read_limits().await });
-                    }
-                    None => {
-                        if let Ok(exe) = executable(CODEX_TOOL) {
-                            tokio::spawn(async move { codex::refresh_limits(&exe).await });
-                        }
-                    }
+                if let Some(server) = live
+                    && crate::usage_limits::claim_attempt(id, LIMITS_FRESH)
+                {
+                    tokio::spawn(async move { server.read_limits().await });
                 }
             }
             OPENCODE => {
@@ -442,7 +495,12 @@ pub async fn refresh_stale_limits(providers: &[ServerProvider]) {
     }
 }
 
-pub async fn probe_claude() -> ServerProvider {
+/// Claude's entry; `force` asks the adapter who is signed in again, when
+/// Claude runs through it.
+pub async fn probe_claude(force: bool) -> ServerProvider {
+    if crate::claude_acp::active() {
+        return crate::claude_acp::account::provider_entry(force).await;
+    }
     let unknown = || auth(ServerProviderAuthStatus::Unknown, None, None);
     let exe = match executable(CLAUDE_TOOL) {
         Ok(exe) => exe,
@@ -459,10 +517,6 @@ pub async fn probe_claude() -> ServerProvider {
                 Some(other) => format!("Claude {other} subscription"),
                 None => "Claude".to_owned(),
             };
-            // The account's limits, read in the background when not fresh.
-            if crate::usage_limits::stale(CLAUDE, LIMITS_FRESH) {
-                crate::claude_limits::refresh();
-            }
             signed_in(s.auth_method.as_deref().unwrap_or("claude.ai"), &label)
         }
         Some(_) => {
@@ -877,7 +931,7 @@ fn acp_model(slug: &str, name: &str) -> ServerProviderModel {
         is_default: None, is_legacy: None, supports_text_generation: None, capabilities: None }
 }
 
-/// An ACP instance (t3code `acpRegistry` probe): its agent started in a
+/// An ACP instance: its agent started in a
 /// scratch folder, `initialize`, then `session/new` for its models; then
 /// stopped. `force` probes again within the 15 minutes.
 pub async fn probe_acp(id: &str, config: &domovoi_model::typed::ProviderInstanceConfig, force: bool) -> ServerProvider {
@@ -962,7 +1016,7 @@ impl ProviderRegistry {
             fresh.push(probe_codex().await);
         }
         if wanted(CLAUDE) {
-            fresh.push(probe_claude().await);
+            fresh.push(probe_claude(only == Some(CLAUDE)).await);
         }
         if wanted(OPENCODE) {
             if let Some(o) = probe_opencode().await {
@@ -1047,10 +1101,10 @@ mod tests {
 
     /// The entries as clients are sent them: the keys of each state, no more.
     #[test]
-    fn entries_are_written_as_t3code_provider_statuses() {
+    fn entries_are_written_as_provider_statuses() {
         let missing = finish(base_entry(CODEX), None, auth(ServerProviderAuthStatus::Unknown, None, None), "", "Codex CLI is not installed.");
         let sent = json!(missing);
-        let bundled: Value = serde_json::from_str(include_str!("../../../crates/domovoi-contracts/defaults/providers.json")).unwrap();
+        let bundled: Value = serde_json::from_str(include_str!("../defaults/providers.json")).unwrap();
         let mut expected = bundled["codex"].clone();
         expected["continuation"]["groupKey"] = json!(expand_home("codex:home:/HOME/.codex"));
         for (key, value) in [

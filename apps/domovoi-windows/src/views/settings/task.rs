@@ -52,6 +52,8 @@ pub enum TaskEdit {
     Time(Rc<str>),
     /// A weekday (0 is Sunday) ticked or unticked.
     Day(u8),
+    /// Replace all chosen weekdays with a preset (empty: every day).
+    Days(Vec<u8>),
     RunAt(Rc<str>),
     Project(String),
     ThreadMode(String),
@@ -155,6 +157,16 @@ impl TaskDraft {
         })
     }
 
+    pub fn duplicate(task: &ScheduledTaskView) -> Self {
+        let mut copy = Self::from_task(task);
+        copy.edit.id.clear();
+        if !task.name.is_empty() {
+            copy.edit.name = format!("{} Copy", task.name);
+        }
+        copy.opened_thread_id.clear();
+        copy
+    }
+
     pub fn is_new(&self) -> bool {
         self.edit.id.is_empty()
     }
@@ -209,6 +221,10 @@ impl TaskDraft {
                     edit.weekdays.push(day);
                     edit.weekdays.sort_unstable();
                 }
+            }
+            TaskEdit::Days(mut days) => {
+                days.sort_unstable();
+                edit.weekdays = days;
             }
             TaskEdit::RunAt(text) => self.run_at_input = text.to_string(),
             TaskEdit::Project(project_id) => {
@@ -340,6 +356,28 @@ pub fn form(draft: &TaskDraft, settings: &SettingsView, composer: &ComposerView,
         }
         "fixed_time" => {
             rows.push(labelled("Time", typed("Time of day", "09:00", &edit.time_of_day, TaskEdit::Time).width(110.0).horizontal_alignment(HorizontalAlignment::Left).into()));
+            let mut sorted = edit.weekdays.clone();
+            sorted.sort_unstable();
+            let preset = |label: &str, active: bool, target: Vec<u8>| -> View {
+                let on_edit = on_edit.clone();
+                Button::new()
+                    .style(if active { ButtonStyle::Accent } else { ButtonStyle::Default })
+                    .content(TextBlock::new().text(label).font_size(theme::CAPTION))
+                    .on_click(move || on_edit.call(TaskEdit::Days(target.clone())))
+                    .into()
+            };
+            rows.push(labelled(
+                "Presets",
+                StackPanel::new()
+                    .orientation(Orientation::Horizontal)
+                    .spacing(4.0)
+                    .children(vec![
+                        preset("Every day", sorted.is_empty() || sorted.len() == 7, vec![]),
+                        preset("Weekdays", sorted == [1, 2, 3, 4, 5], vec![1, 2, 3, 4, 5]),
+                        preset("Weekends", sorted == [0, 6], vec![0, 6]),
+                    ])
+                    .into(),
+            ));
             let days = WEEKDAYS.iter().enumerate().map(|(day, name)| {
                 let on_edit = on_edit.clone();
                 Button::new()
@@ -349,7 +387,6 @@ pub fn form(draft: &TaskDraft, settings: &SettingsView, composer: &ComposerView,
                     .into()
             });
             rows.push(labelled("Days", StackPanel::new().orientation(Orientation::Horizontal).spacing(2.0).children(days.collect::<Vec<View>>()).into()));
-            rows.push(caption(if edit.weekdays.is_empty() { "Every day." } else { "On the days chosen." }).into());
         }
         "once" => rows.push(labelled("At", typed("Date and time", "YYYY-MM-DD HH:MM", &draft.run_at_input, TaskEdit::RunAt).width(200.0).horizontal_alignment(HorizontalAlignment::Left).into())),
         _ => rows.push(caption("Runs on each request to the task's address, which is shown once the task is saved.").into()),

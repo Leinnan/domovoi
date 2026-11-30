@@ -51,6 +51,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.navigation3.runtime.entryProvider
+import androidx.navigation3.runtime.rememberSaveableStateHolderNavEntryDecorator
 import androidx.navigation3.ui.NavDisplay
 import androidx.window.core.layout.WindowSizeClass
 import com.crayen.domovoi.app.Event
@@ -65,9 +66,12 @@ import com.crayen.domovoi.ui.thread.ThreadScreen
 import com.crayen.domovoi.ui.projects.FolderBrowserScreen
 import com.crayen.domovoi.ui.projects.ImportSessionsScreen
 import com.crayen.domovoi.ui.settings.AccessScreen
+import com.crayen.domovoi.ui.settings.ArchivedThreadsScreen
 import com.crayen.domovoi.ui.settings.MaintenanceScreen
 import com.crayen.domovoi.ui.settings.ProvidersScreen
 import com.crayen.domovoi.ui.settings.ScheduledTasksScreen
+import com.crayen.domovoi.ui.settings.ServerHubScreen
+import com.crayen.domovoi.ui.settings.ServerProjectsScreen
 import com.crayen.domovoi.ui.settings.ServerSettingsScreen
 import com.crayen.domovoi.ui.settings.SettingsScreen
 import com.crayen.domovoi.ui.terminal.TerminalScreen
@@ -75,13 +79,16 @@ import com.crayen.domovoi.ui.threads.ThreadListPane
 import com.crayen.domovoi.ui.tools.DiffScreen
 import com.crayen.domovoi.ui.tools.FilesScreen
 import com.crayen.domovoi.ui.tools.GitScreen
+import com.crayen.domovoi.ui.tools.IssuesScreen
+import com.crayen.domovoi.ui.tools.ProjectWorkScreen
 import com.crayen.domovoi.ui.tools.PullRequestsScreen
+import com.crayen.domovoi.ui.tools.ProjectIntegrationsScreen
 import com.crayen.domovoi.ui.tools.UsageScreen
 
 /** The app's top-level places, in the navigation bar (phone) or rail (tablet). */
 enum class Tab(val label: String, val icon: ImageVector, val selectedIcon: ImageVector, val root: Screen) {
     Threads("Threads", Icons.Outlined.ChatBubbleOutline, Icons.AutoMirrored.Filled.Chat, Screen.Threads),
-    PullRequests("Pull requests", Icons.Outlined.MergeType, Icons.Filled.MergeType, Screen.PullRequests),
+    PullRequests("Project Work", Icons.Outlined.MergeType, Icons.Filled.MergeType, Screen.PullRequests),
     Usage("Usage", Icons.Outlined.BarChart, Icons.Filled.BarChart, Screen.Usage),
     Settings("Settings", Icons.Outlined.Settings, Icons.Filled.Settings, Screen.Settings),
 }
@@ -95,6 +102,9 @@ private val toolScreens = setOf(Screen.Diff, Screen.Artifacts, Screen.Terminal, 
  * the thread's changes, terminal, files and git on wide screens), stacked on
  * a phone.
  */
+private fun Screen.isProjectWork(): Boolean =
+    this == Screen.Issues || this == Screen.PullRequests || this is Screen.RelatedPullRequest
+
 @Composable
 fun MainScaffold(core: Core) {
     var tab by rememberSaveable { mutableStateOf(Tab.Threads) }
@@ -108,6 +118,8 @@ fun MainScaffold(core: Core) {
     val expanded = windowInfo.windowSizeClass.isWidthAtLeastBreakpoint(WindowSizeClass.WIDTH_DP_MEDIUM_LOWER_BOUND)
 
     ToastEffect(core, snackbars)
+    com.crayen.domovoi.ui.thread.IssuePickerDialog(core)
+    com.crayen.domovoi.ui.thread.PullRequestReviewDialog(core)
 
     val nav = remember(stack) {
         object : Navigator {
@@ -159,15 +171,37 @@ fun MainScaffold(core: Core) {
             }
         }
     }
-    // Another server: start over (not on the first value, the one at launch).
+    // Another server: reset thread/PR/usage stacks, but stay inside the
+    // server hub when the user switched servers from Settings.
     var lastEnvironment by remember { mutableStateOf(connection.activeEnvironmentId) }
     LaunchedEffect(connection.activeEnvironmentId) {
         if (connection.activeEnvironmentId == lastEnvironment) return@LaunchedEffect
-        lastEnvironment = connection.activeEnvironmentId
-        stacks.values.forEach { s -> while (s.size > 1) s.removeAt(s.lastIndex) }
+        val newId = connection.activeEnvironmentId
+        lastEnvironment = newId
+        stacks.forEach { (stackTab, s) ->
+            if (stackTab == Tab.Settings) {
+                if (s.size > 1) {
+                    while (s.size > 1) s.removeAt(s.lastIndex)
+                    if (newId.isNotEmpty()) s.add(Screen.ServerHub(newId))
+                }
+            } else {
+                while (s.size > 1) s.removeAt(s.lastIndex)
+            }
+        }
     }
+    val composer by core.view.composer.watch()
+    var seenIssueHandoff by remember { mutableStateOf(composer.issueHandoff) }
+    LaunchedEffect(composer.issueHandoff) {
+        val changed = composer.issueHandoff != seenIssueHandoff
+        seenIssueHandoff = composer.issueHandoff
+        if (changed && composer.issueHandoff != 0u && core.view.route.value == "new-thread") {
+            if (stack.any { it.isProjectWork() }) nav.open(Screen.NewThread) else threadsNav.show(Screen.NewThread)
+        }
+    }
+
     // The core picked a thread elsewhere (a fork, a PR thread).
     LaunchedEffect(sidebar.selectedThreadId) {
+        if (tab != Tab.Threads || stack.any { it.isProjectWork() }) return@LaunchedEffect
         val id = sidebar.selectedThreadId ?: return@LaunchedEffect
         val threads = stacks.getValue(Tab.Threads)
         val showing = threads.any { it == Screen.Thread(id) }
@@ -201,8 +235,10 @@ fun MainScaffold(core: Core) {
                 "action:find" -> sidebar.selectedThreadId?.let { open ->
                     if (tab != Tab.Threads || threads.lastOrNull() != Screen.Thread(open)) threadsNav.show(Screen.Thread(open))
                 }
+                "action:issues" -> threadsNav.open(Screen.Issues)
                 "action:pull-requests" -> tab = Tab.PullRequests
                 "action:usage" -> tab = Tab.Usage
+                "action:scheduled-tasks" -> nav.open(Screen.ScheduledTasks)
                 else -> Unit // pin, settle; go-to-file and search-project keep the palette open
             }
         }
@@ -267,34 +303,58 @@ val LocalSearchRequests = staticCompositionLocalOf<SharedFlow<Unit>> { MutableSh
 @Composable
 private fun Content(core: Core, tab: Tab, stack: SnapshotStateList<Screen>, nav: Navigator, threadsNav: Navigator, snackbars: SnackbarHostState, expanded: Boolean) {
     val strategy = rememberListDetailSceneStrategy<Screen>()
+    val fromProjectWork = stack.any { it.isProjectWork() }
+    val workNav = remember(stack, nav) {
+        object : Navigator {
+            override fun open(screen: Screen) = nav.open(screen)
+            override fun back() = nav.back()
+            override fun show(screen: Screen) {
+                if (stack.lastOrNull() is Screen.Thread || stack.lastOrNull() == Screen.NewThread) {
+                    stack[stack.lastIndex] = screen
+                } else {
+                    nav.open(screen)
+                }
+            }
+        }
+    }
+    val threadNav = if (fromProjectWork) workNav else threadsNav
     val selected = (stack.lastOrNull { it is Screen.Thread } as? Screen.Thread)?.id
     NavDisplay(
         backStack = stack,
         onBack = { nav.back() },
         sceneStrategies = listOf(strategy),
+        entryDecorators = listOf(rememberSaveableStateHolderNavEntryDecorator()),
         entryProvider = entryProvider {
             entry<Screen.Threads>(metadata = ListDetailSceneStrategy.listPane(detailPlaceholder = { NoThreadOpen(core, threadsNav) })) {
                 ThreadListPane(core, threadsNav, snackbars, selected)
             }
             entry<Screen.Thread>(metadata = ListDetailSceneStrategy.detailPane()) { key ->
-                ThreadScreen(core, key.id, threadsNav, snackbars, showBack = !expanded)
+                ThreadScreen(core, key.id, threadNav, snackbars, showBack = !expanded || fromProjectWork)
             }
             entry<Screen.NewThread>(metadata = ListDetailSceneStrategy.detailPane()) {
-                NewThreadScreen(core, threadsNav, snackbars, showBack = !expanded)
+                NewThreadScreen(core, threadNav, snackbars, showBack = !expanded || fromProjectWork)
             }
             entry<Screen.AddServer> { PairingScreen(core, onboarding = false, onBack = nav::back) }
             val tool = ListDetailSceneStrategy.extraPane()
-            entry<Screen.Diff>(metadata = tool) { DiffScreen(core, threadsNav, onBack = threadsNav::back) }
-            entry<Screen.Artifacts>(metadata = tool) { ArtifactsScreen(core, onBack = threadsNav::back) }
-            entry<Screen.Files>(metadata = tool) { FilesScreen(core, onBack = threadsNav::back) }
-            entry<Screen.Git>(metadata = tool) { GitScreen(core, onBack = threadsNav::back, openTerminal = { threadsNav.open(Screen.Terminal) }) }
-            entry<Screen.Terminal>(metadata = tool) { TerminalScreen(core, onBack = threadsNav::back) }
+            entry<Screen.Diff>(metadata = tool) { DiffScreen(core, threadNav, onBack = threadNav::back) }
+            entry<Screen.Artifacts>(metadata = tool) { ArtifactsScreen(core, onBack = threadNav::back) }
+            entry<Screen.Files>(metadata = tool) { FilesScreen(core, onBack = threadNav::back) }
+            entry<Screen.Git>(metadata = tool) { GitScreen(core, onBack = threadNav::back, openTerminal = { threadNav.open(Screen.Terminal) }) }
+            entry<Screen.Terminal>(metadata = tool) { TerminalScreen(core, onBack = threadNav::back) }
             entry<Screen.ImportSessions> { ImportSessionsScreen(core, onBack = nav::back) }
             entry<Screen.BrowseFolders> { FolderBrowserScreen(core, threadsNav, onBack = nav::back) }
-            entry<Screen.PullRequests> { PullRequestsScreen(core, threadsNav) }
+            entry<Screen.Issues> { IssuesScreen(core, workNav, onBack = nav::back, openIntegrations = { nav.open(Screen.Integrations) }, openRelated = { nav.open(Screen.RelatedPullRequest(it)) }) }
+            entry<Screen.PullRequests> { ProjectWorkScreen(core, workNav, openIntegrations = { nav.open(Screen.Integrations) }, openRelated = { nav.open(Screen.RelatedPullRequest(it)) }) }
+            entry<Screen.RelatedPullRequest> { key ->
+                PullRequestsScreen(core, workNav, {}, { nav.open(Screen.Integrations) }, initialKey = key.key, onBack = nav::back)
+            }
+            entry<Screen.Integrations> { ProjectIntegrationsScreen(core, onBack = nav::back) }
             entry<Screen.Usage> { UsageScreen(core) }
             entry<Screen.Settings> { SettingsScreen(core, nav) }
+            entry<Screen.ServerHub> { key -> ServerHubScreen(core, key.environmentId, nav) }
             entry<Screen.ServerSettings> { ServerSettingsScreen(core, onBack = nav::back) }
+            entry<Screen.ServerProjects> { ServerProjectsScreen(core, nav, onBack = nav::back) }
+            entry<Screen.ArchivedThreads> { ArchivedThreadsScreen(core, onBack = nav::back) }
             entry<Screen.Providers> { ProvidersScreen(core, onBack = nav::back) }
             entry<Screen.ScheduledTasks> { ScheduledTasksScreen(core, onBack = nav::back, openThread = { threadsNav.show(Screen.Thread(it)) }) }
             entry<Screen.Maintenance> { MaintenanceScreen(core, onBack = nav::back) }

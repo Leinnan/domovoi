@@ -10,7 +10,7 @@
         "path": "/api/auth/websocket-ticket/rpc"
       },
       {
-        "body": "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange&subject_token=CODE&subject_token_type=urn%3At3%3Aparams%3Aoauth%3Atoken-type%3Aenvironment-bootstrap&requested_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token&client_device_type=mobile&client_label=A+phone&client_os=iOS+19",
+        "body": "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange&subject_token=CODE&subject_token_type=urn%3Adomovoi%3Aparams%3Aoauth%3Atoken-type%3Aenvironment-bootstrap&requested_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token&client_device_type=mobile&client_label=A+phone&client_os=iOS+19",
         "http": "POST",
         "path": "/oauth/token"
       }
@@ -35,6 +35,10 @@
       {
         "payload": {},
         "rpc": "orchestration.getArchivedShellSnapshot"
+      },
+      {
+        "payload": {},
+        "rpc": "scheduledTasks.subscribe"
       },
       {
         "payload": {},
@@ -86,6 +90,15 @@
           "type": "message.dispatch"
         },
         "rpc": "orchestration.dispatchCommand"
+      }
+    ]
+  },
+  {
+    "step": "orchestration.subscribeShell sent",
+    "sent": [
+      {
+        "payload": {},
+        "rpc": "issueTrackers.list"
       }
     ]
   },
@@ -1667,7 +1680,10 @@
     "sent": [
       {
         "payload": {
+          "involvement": null,
           "limit": 50,
+          "projectId": "p1",
+          "query": null,
           "state": "open"
         },
         "rpc": "pullRequests.list"
@@ -1679,19 +1695,45 @@
     "sent": [
       {
         "payload": {
+          "host": "github.com",
           "number": 12,
           "projectId": "p1",
           "repository": "o/calc"
         },
-        "rpc": "pullRequests.checks"
+        "rpc": "pullRequests.activity"
       },
       {
         "payload": {
+          "host": "github.com",
           "number": 12,
           "projectId": "p1",
           "repository": "o/calc"
         },
-        "rpc": "pullRequests.summary"
+        "rpc": "pullRequests.detail"
+      },
+      {
+        "payload": {
+          "host": "github.com",
+          "number": 12,
+          "projectId": "p1",
+          "repository": "o/calc"
+        },
+        "rpc": "pullRequests.linkedThreads"
+      },
+      {
+        "payload": {
+          "host": "github.com",
+          "number": 12,
+          "projectId": "p1",
+          "repository": "o/calc"
+        },
+        "rpc": "pullRequests.reviews.get"
+      },
+      {
+        "payload": {
+          "prKey": "github.com__o_calc__12"
+        },
+        "rpc": "pullRequests.reviews.subscribe"
       }
     ]
   },
@@ -1701,6 +1743,7 @@
       {
         "payload": {
           "action": "merge",
+          "host": "github.com",
           "mergeMethod": "squash",
           "number": 12,
           "projectId": "p1",
@@ -1711,11 +1754,63 @@
     ]
   },
   {
+    "step": "pullRequests.runAction answered",
+    "sent": [
+      {
+        "payload": {
+          "host": "github.com",
+          "number": 12,
+          "projectId": "p1",
+          "repository": "o/calc"
+        },
+        "rpc": "pullRequests.activity"
+      },
+      {
+        "payload": {
+          "host": "github.com",
+          "number": 12,
+          "projectId": "p1",
+          "repository": "o/calc"
+        },
+        "rpc": "pullRequests.detail"
+      },
+      {
+        "payload": {
+          "host": "github.com",
+          "number": 12,
+          "projectId": "p1",
+          "repository": "o/calc"
+        },
+        "rpc": "pullRequests.linkedThreads"
+      },
+      {
+        "payload": {
+          "host": "github.com",
+          "number": 12,
+          "projectId": "p1",
+          "repository": "o/calc"
+        },
+        "rpc": "pullRequests.reviews.get"
+      },
+      {
+        "payload": {
+          "involvement": null,
+          "limit": 50,
+          "projectId": "p1",
+          "query": null,
+          "state": "open"
+        },
+        "rpc": "pullRequests.list"
+      }
+    ]
+  },
+  {
     "step": "merge a pull request the default way",
     "sent": [
       {
         "payload": {
           "action": "merge",
+          "host": "github.com",
           "mergeMethod": "merge",
           "number": 12,
           "projectId": "p1",
@@ -1726,16 +1821,119 @@
     ]
   },
   {
+    "step": "pullRequests.runAction answered",
+    "sent": [
+      {
+        "payload": {
+          "host": "github.com",
+          "number": 12,
+          "projectId": "p1",
+          "repository": "o/calc"
+        },
+        "rpc": "pullRequests.activity"
+      },
+      {
+        "payload": {
+          "host": "github.com",
+          "number": 12,
+          "projectId": "p1",
+          "repository": "o/calc"
+        },
+        "rpc": "pullRequests.detail"
+      },
+      {
+        "payload": {
+          "host": "github.com",
+          "number": 12,
+          "projectId": "p1",
+          "repository": "o/calc"
+        },
+        "rpc": "pullRequests.linkedThreads"
+      },
+      {
+        "payload": {
+          "host": "github.com",
+          "number": 12,
+          "projectId": "p1",
+          "repository": "o/calc"
+        },
+        "rpc": "pullRequests.reviews.get"
+      },
+      {
+        "payload": {
+          "involvement": null,
+          "limit": 50,
+          "projectId": "p1",
+          "query": null,
+          "state": "open"
+        },
+        "rpc": "pullRequests.list"
+      }
+    ]
+  },
+  {
     "step": "close a pull request",
     "sent": [
       {
         "payload": {
           "action": "close",
+          "host": "github.com",
           "number": 12,
           "projectId": "p1",
           "repository": "o/calc"
         },
         "rpc": "pullRequests.runAction"
+      }
+    ]
+  },
+  {
+    "step": "pullRequests.runAction answered",
+    "sent": [
+      {
+        "payload": {
+          "host": "github.com",
+          "number": 12,
+          "projectId": "p1",
+          "repository": "o/calc"
+        },
+        "rpc": "pullRequests.activity"
+      },
+      {
+        "payload": {
+          "host": "github.com",
+          "number": 12,
+          "projectId": "p1",
+          "repository": "o/calc"
+        },
+        "rpc": "pullRequests.detail"
+      },
+      {
+        "payload": {
+          "host": "github.com",
+          "number": 12,
+          "projectId": "p1",
+          "repository": "o/calc"
+        },
+        "rpc": "pullRequests.linkedThreads"
+      },
+      {
+        "payload": {
+          "host": "github.com",
+          "number": 12,
+          "projectId": "p1",
+          "repository": "o/calc"
+        },
+        "rpc": "pullRequests.reviews.get"
+      },
+      {
+        "payload": {
+          "involvement": null,
+          "limit": 50,
+          "projectId": "p1",
+          "query": null,
+          "state": "open"
+        },
+        "rpc": "pullRequests.list"
       }
     ]
   },
@@ -1746,6 +1944,7 @@
         "payload": {
           "body": "fine",
           "comments": [],
+          "host": "github.com",
           "number": 12,
           "projectId": "p1",
           "repository": "o/calc",
@@ -1756,16 +1955,119 @@
     ]
   },
   {
+    "step": "pullRequests.submitReview answered",
+    "sent": [
+      {
+        "payload": {
+          "host": "github.com",
+          "number": 12,
+          "projectId": "p1",
+          "repository": "o/calc"
+        },
+        "rpc": "pullRequests.activity"
+      },
+      {
+        "payload": {
+          "host": "github.com",
+          "number": 12,
+          "projectId": "p1",
+          "repository": "o/calc"
+        },
+        "rpc": "pullRequests.detail"
+      },
+      {
+        "payload": {
+          "host": "github.com",
+          "number": 12,
+          "projectId": "p1",
+          "repository": "o/calc"
+        },
+        "rpc": "pullRequests.linkedThreads"
+      },
+      {
+        "payload": {
+          "host": "github.com",
+          "number": 12,
+          "projectId": "p1",
+          "repository": "o/calc"
+        },
+        "rpc": "pullRequests.reviews.get"
+      },
+      {
+        "payload": {
+          "involvement": null,
+          "limit": 50,
+          "projectId": "p1",
+          "query": null,
+          "state": "open"
+        },
+        "rpc": "pullRequests.list"
+      }
+    ]
+  },
+  {
     "step": "comment on a pull request",
     "sent": [
       {
         "payload": {
           "body": "note",
+          "host": "github.com",
           "number": 12,
           "projectId": "p1",
           "repository": "o/calc"
         },
         "rpc": "pullRequests.comment"
+      }
+    ]
+  },
+  {
+    "step": "pullRequests.comment answered",
+    "sent": [
+      {
+        "payload": {
+          "host": "github.com",
+          "number": 12,
+          "projectId": "p1",
+          "repository": "o/calc"
+        },
+        "rpc": "pullRequests.activity"
+      },
+      {
+        "payload": {
+          "host": "github.com",
+          "number": 12,
+          "projectId": "p1",
+          "repository": "o/calc"
+        },
+        "rpc": "pullRequests.detail"
+      },
+      {
+        "payload": {
+          "host": "github.com",
+          "number": 12,
+          "projectId": "p1",
+          "repository": "o/calc"
+        },
+        "rpc": "pullRequests.linkedThreads"
+      },
+      {
+        "payload": {
+          "host": "github.com",
+          "number": 12,
+          "projectId": "p1",
+          "repository": "o/calc"
+        },
+        "rpc": "pullRequests.reviews.get"
+      },
+      {
+        "payload": {
+          "involvement": null,
+          "limit": 50,
+          "projectId": "p1",
+          "query": null,
+          "state": "open"
+        },
+        "rpc": "pullRequests.list"
       }
     ]
   },
@@ -1994,6 +2296,10 @@
     "sent": [
       {
         "payload": {},
+        "rpc": "providers.failoverStatus"
+      },
+      {
+        "payload": {},
         "rpc": "server.refreshProviders"
       }
     ]
@@ -2003,7 +2309,7 @@
     "sent": [
       {
         "payload": {},
-        "rpc": "scheduledTasks.subscribe"
+        "rpc": "scheduledTasks.listRuns"
       }
     ]
   },
@@ -2867,11 +3173,119 @@
       },
       {
         "payload": {},
+        "rpc": "scheduledTasks.subscribe"
+      },
+      {
+        "payload": {},
         "rpc": "subscribeServerLifecycle"
       },
       {
         "payload": {},
         "rpc": "subscribeTerminalMetadata"
+      }
+    ]
+  },
+  {
+    "step": "the project's issues",
+    "sent": [
+      {
+        "payload": {
+          "cursors": null,
+          "limit": 40,
+          "projectId": "p1",
+          "query": null,
+          "state": "open"
+        },
+        "rpc": "issues.list"
+      }
+    ]
+  },
+  {
+    "step": "read an issue",
+    "sent": [
+      {
+        "payload": {
+          "host": "github.com",
+          "key": "12",
+          "projectId": "p1",
+          "scope": "owner/repo",
+          "tracker": "github"
+        },
+        "rpc": "issues.detail"
+      }
+    ]
+  },
+  {
+    "step": "the issue composer",
+    "sent": [
+      {
+        "rpc": "Interrupt"
+      },
+      {
+        "rpc": "Interrupt"
+      }
+    ]
+  },
+  {
+    "step": "launch on the issue",
+    "sent": [
+      {
+        "payload": {
+          "commandId": "made-87",
+          "creationSource": "web",
+          "generateTitle": true,
+          "initialMessage": {
+            "attachments": [],
+            "messageId": "made-88",
+            "text": ""
+          },
+          "interactionMode": "plan",
+          "issue": {
+            "assignToMe": false,
+            "issue": {
+              "host": "github.com",
+              "key": "12",
+              "projectId": "p1",
+              "scope": "owner/repo",
+              "tracker": "github"
+            }
+          },
+          "modelSelection": {
+            "instanceId": "codex",
+            "model": "gpt-6"
+          },
+          "projectId": "p1",
+          "runtimeMode": "full-access",
+          "threadId": "made-89",
+          "title": "New thread",
+          "workspaceStrategy": {
+            "baseRef": "main",
+            "type": "worktree"
+          }
+        },
+        "rpc": "orchestration.launchThread"
+      }
+    ]
+  },
+  {
+    "step": "orchestration.launchThread answered",
+    "sent": [
+      {
+        "payload": {
+          "commandId": "made-90",
+          "opened": true,
+          "threadId": "made-89",
+          "type": "thread.visit",
+          "visitedAt": "2026-11-18T11:06:40.000Z"
+        },
+        "rpc": "orchestration.dispatchCommand"
+      },
+      {
+        "payload": {
+          "requestCompletionMarker": true,
+          "threadId": "made-89"
+        },
+        "rpc": "orchestration.subscribeThread"
       }
     ]
   },

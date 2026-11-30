@@ -1,6 +1,406 @@
 import App
 import SwiftUI
 
+/// Subtle context header at the top of every server-specific settings screen,
+/// making it unmistakable which server is being configured.
+private struct ServerContextSection: View {
+    @ObservedObject var core: Core
+
+    private var connection: ConnectionView { core.view.connection }
+    private var serverName: String {
+        connection.environmentLabel.isEmpty ? "This server" : connection.environmentLabel
+    }
+
+    var body: some View {
+        Section {
+            HStack(spacing: Space.m) {
+                CompanionStill(
+                    look: connection.companion.look,
+                    size: 26,
+                    mood: connection.state == "connected" ? .idle : .offline
+                )
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(serverName)
+                        .font(.subheadline.weight(.semibold))
+                    Text("Server setting · Shared across all devices")
+                        .font(TypeRole.metaSmall)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Circle()
+                    .fill(connection.state == "connected" ? Tint.success : Tint.caution)
+                    .frame(width: 8, height: 8)
+            }
+            .padding(.vertical, 2)
+        }
+    }
+}
+
+/// Level-2 hub for configuring one specific server: live connection status,
+/// server-stored configuration sections, and device-local customizations.
+struct ServerHubScreen: View {
+    @ObservedObject var core: Core
+    let environmentId: String
+    let open: (Screen) -> Void
+    @EnvironmentObject private var companion: CompanionBrain
+    @State private var renaming = false
+    @State private var newName = ""
+    @State private var forgetting = false
+
+    private var connection: ConnectionView { core.view.connection }
+    private var settings: SettingsView { core.view.settings }
+    private var server: EnvironmentView? {
+        connection.environments.first(where: { $0.id == environmentId })
+    }
+    private var isActive: Bool { connection.activeEnvironmentId == environmentId }
+    private var isConnected: Bool { isActive && connection.state == "connected" }
+    private var isConnecting: Bool {
+        !isActive || ["connecting", "reconnecting", "pairing"].contains(connection.state)
+    }
+    private var serverLabel: String {
+        server?.label ?? (connection.environmentLabel.isEmpty ? "Server" : connection.environmentLabel)
+    }
+
+    private var readyProviderCount: Int {
+        settings.providers.filter { $0.status == "ready" }.count
+    }
+
+    var body: some View {
+        Form {
+            if let server {
+                Section {
+                    HStack(spacing: Space.m) {
+                        if isActive {
+                            CompanionView(look: server.companion.look, brain: companion, size: 40)
+                        } else {
+                            CompanionStill(look: server.companion.look, size: 40, mood: .offline)
+                        }
+                        VStack(alignment: .leading, spacing: Space.xxs) {
+                            Text(server.label)
+                                .font(.headline)
+                            statusLine
+                        }
+                    }
+                    .padding(.vertical, 4)
+
+                    if isConnected {
+                        if connection.remote {
+                            LabeledContent("Route", value: connection.path.isEmpty ? "Remote" : "\(connection.path.capitalized), \(connection.rttMs) ms")
+                        } else if !connection.serverUrl.isEmpty {
+                            LabeledContent("Address", value: connection.serverUrl)
+                        }
+                        if !connection.serverVersion.isEmpty {
+                            LabeledContent("Server", value: "domovoi-server \(connection.serverVersion)")
+                        }
+                        if !connection.platform.isEmpty {
+                            LabeledContent("Platform", value: connection.platform)
+                        }
+                        Button("Refresh from Server", systemImage: "arrow.clockwise") { core.update(.resync) }
+                        Button("Disconnect", role: .destructive) { core.update(.disconnect) }
+                    } else if isConnecting {
+                        HStack(spacing: Space.s) {
+                            ProgressView().controlSize(.small)
+                            Text(connection.state == "reconnecting" ? "Reconnecting to \(server.label)…" : "Connecting to \(server.label)…")
+                                .foregroundStyle(.secondary)
+                        }
+                    } else {
+                        if let error = connection.error, !error.isEmpty {
+                            Text(error).font(TypeRole.meta).foregroundStyle(Tint.danger)
+                        }
+                        Button("Reconnect", systemImage: "arrow.clockwise") { core.update(.reconnect) }
+                    }
+                } header: {
+                    Text("Connection")
+                }
+
+                Section {
+                    NavigationLink(value: Screen.serverSettings) {
+                        Label("General Settings", systemImage: "gearshape.2")
+                    }
+                    NavigationLink(value: Screen.providers) {
+                        LabeledContent {
+                            if isConnected && !settings.providers.isEmpty {
+                                Text("\(readyProviderCount)/\(settings.providers.count)")
+                                    .foregroundStyle(.secondary)
+                            }
+                        } label: {
+                            Label("Providers", systemImage: "cpu")
+                        }
+                    }
+                    NavigationLink(value: Screen.serverProjects) {
+                        LabeledContent {
+                            if isConnected {
+                                Text("\(settings.projects.count)")
+                                    .foregroundStyle(.secondary)
+                            }
+                        } label: {
+                            Label("Projects", systemImage: "folder")
+                        }
+                    }
+                    NavigationLink(value: Screen.scheduledTasks) {
+                        LabeledContent {
+                            if isConnected && !settings.scheduledTasks.isEmpty {
+                                let active = settings.scheduledTasks.filter(\.enabled).count
+                                Text(active == settings.scheduledTasks.count ? "\(active)" : "\(active)/\(settings.scheduledTasks.count)")
+                                    .foregroundStyle(.secondary)
+                            }
+                        } label: {
+                            Label("Scheduled Tasks", systemImage: "calendar.badge.clock")
+                        }
+                    }
+                    NavigationLink(value: Screen.access) {
+                        Label("Access & Devices", systemImage: "person.badge.key")
+                    }
+                    NavigationLink(value: Screen.archivedThreads) {
+                        LabeledContent {
+                            if isConnected && !settings.archived.isEmpty {
+                                Text("\(settings.archived.count)")
+                                    .foregroundStyle(.secondary)
+                            }
+                        } label: {
+                            Label("Archived Threads", systemImage: "archivebox")
+                        }
+                    }
+                    NavigationLink(value: Screen.maintenance) {
+                        Label("Maintenance", systemImage: "wrench.and.screwdriver")
+                    }
+                } header: {
+                    Text("Server Configuration")
+                } footer: {
+                    Text(isConnected
+                         ? "Stored on \(server.label) and shared across all your devices."
+                         : "Connect to \(server.label) to view and change server configuration.")
+                }
+                .disabled(!isConnected)
+
+                Section {
+                    NavigationLink(value: Screen.companion(server.id)) {
+                        SettingsRow(
+                            title: "Companion",
+                            subtitle: server.companion.custom ? "Custom look on this device" : "Drawn from the server's key"
+                        ) {
+                            CompanionStill(look: server.companion.look, size: 26)
+                        }
+                    }
+                    Button {
+                        newName = server.label
+                        renaming = true
+                    } label: {
+                        Label("Rename on This Device…", systemImage: "pencil")
+                    }
+                    Button(role: .destructive) {
+                        forgetting = true
+                    } label: {
+                        Label("Forget Server…", systemImage: "trash")
+                    }
+                } header: {
+                    Text("On This Device")
+                } footer: {
+                    Text("Saved locally on this device for \(server.label). Forgetting the active server also signs this device out there.")
+                }
+            } else {
+                ContentUnavailableView("Server Removed", systemImage: "server.rack", description: Text("This server is no longer saved on this device."))
+            }
+        }
+        .navigationTitle(serverLabel)
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            if connection.activeEnvironmentId != environmentId {
+                core.update(.selectEnvironment(id: environmentId))
+            } else if connection.state == "connected" {
+                loadHubData()
+            }
+        }
+        .onChange(of: connection.state) { _, state in
+            if state == "connected" && isActive {
+                loadHubData()
+            }
+        }
+        .alert("Rename Server", isPresented: $renaming) {
+            TextField("Name", text: $newName)
+            Button("Rename") { core.update(.renameEnvironment(id: environmentId, label: newName)) }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Changes how this server is named on this device only.")
+        }
+        .confirmationDialog("Forget \(serverLabel)?", isPresented: $forgetting, titleVisibility: .visible) {
+            Button("Forget", role: .destructive) { core.update(.forgetEnvironment(id: environmentId)) }
+        } message: {
+            Text(isActive
+                 ? "This device signs out there and stops getting its notifications. Pairing again needs a new code."
+                 : "It's only removed from this device.")
+        }
+    }
+
+    private func loadHubData() {
+        core.update(.loadRemoteAccess)
+        core.update(.loadSettings(section: "archived"))
+        core.update(.loadSettings(section: "providers"))
+    }
+
+    @ViewBuilder
+    private var statusLine: some View {
+        HStack(spacing: 5) {
+            Circle()
+                .fill(isConnected ? Tint.success : isConnecting ? Tint.caution : .secondary)
+                .frame(width: 7, height: 7)
+            Text(isConnected ? "Connected" : isConnecting ? (connection.state == "reconnecting" ? "Reconnecting…" : "Connecting…") : "Offline")
+                .font(TypeRole.meta)
+                .foregroundStyle(.secondary)
+        }
+    }
+}
+
+/// Projects registered on the active server.
+struct ServerProjectsScreen: View {
+    @ObservedObject var core: Core
+    @State private var pickingProjectIcon: ProjectSettingsView?
+    @State private var renamingProject: ProjectSettingsView?
+    @State private var projectName = ""
+    @State private var removing: ProjectSettingsView?
+
+    var body: some View {
+        Form {
+            LinearProjectSettings(core: core)
+            ServerContextSection(core: core)
+            Section {
+                if core.view.settings.projects.isEmpty {
+                    Text("No projects on this server yet.")
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(core.view.settings.projects, id: \.id) { project in
+                    VStack(alignment: .leading, spacing: Space.xs) {
+                        HStack(spacing: Space.m) {
+                            Button { pickingProjectIcon = project } label: {
+                                ProjectIconTile(icon: project.icon, size: Size.listIcon, core: core)
+                                    .tapTarget()
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(project.icon.saving)
+                            .accessibilityLabel("Change icon for \(project.title)")
+                            .iconColumn(Size.listIcon)
+                            VStack(alignment: .leading, spacing: Space.xxs) {
+                                Text(project.title)
+                                Text("\(project.workspaceRoot) · \(project.threadCount) threads")
+                                    .font(TypeRole.meta)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.head)
+                            }
+                        }
+                        if !project.isScratch {
+                            ProjectIndexRow(core: core, project: project)
+                        }
+                    }
+                    .swipeActions {
+                        Button("Remove", role: .destructive) { removing = project }
+                        Button("Rename") {
+                            projectName = project.title
+                            renamingProject = project
+                        }
+                        .tint(.blue)
+                    }
+                    .contextMenu {
+                        Button("Change Icon…") { pickingProjectIcon = project }.disabled(project.icon.saving)
+                        Button("Rename…") {
+                            projectName = project.title
+                            renamingProject = project
+                        }
+                        Button("Remove", role: .destructive) { removing = project }
+                    }
+                }
+            } header: {
+                Text("Projects")
+            } footer: {
+                Text("Removing a project keeps its folder on the server. A removed project is not imported again on its own.")
+            }
+
+            Section("Add to Server") {
+                NavigationLink(value: Screen.importSessions) { Label("Import from Claude Code", systemImage: "square.and.arrow.down") }
+                NavigationLink(value: Screen.browseFolders) { Label("Add Folder on Server", systemImage: "folder.badge.plus") }
+            }
+        }
+        .navigationTitle("Projects")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear { core.update(.loadSettings(section: "projects")) }
+        .sheet(isPresented: Binding(get: { pickingProjectIcon != nil }, set: { if !$0 { pickingProjectIcon = nil } })) {
+            if let project = pickingProjectIcon { ProjectIconPicker(project: project, core: core) }
+        }
+        .confirmationDialog(
+            "Remove \(removing?.title ?? "this project")?",
+            isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
+            titleVisibility: .visible,
+            presenting: removing
+        ) { project in
+            Button("Remove", role: .destructive) { core.update(.removeProject(projectId: project.id)) }
+        } message: { _ in
+            Text("Its folder stays on the server. Its threads go with it.")
+        }
+        .alert("Rename Project", isPresented: Binding(get: { renamingProject != nil }, set: { if !$0 { renamingProject = nil } })) {
+            TextField("Name", text: $projectName)
+            Button("Rename") {
+                if let project = renamingProject { core.update(.renameProject(projectId: project.id, title: projectName)) }
+            }
+            Button("Cancel", role: .cancel) {}
+        }
+    }
+}
+
+/// Archived threads stored on the active server.
+struct ArchivedThreadsScreen: View {
+    @ObservedObject var core: Core
+    @State private var deleting: ThreadRowView?
+
+    var body: some View {
+        Form {
+            ServerContextSection(core: core)
+            if !core.view.settings.archived.isEmpty {
+                Section("Archived Threads") {
+                    ForEach(core.view.settings.archived, id: \.id) { thread in
+                        HStack {
+                            VStack(alignment: .leading, spacing: Space.xxs) {
+                                Text(thread.title).lineLimit(2)
+                                Text(thread.age).font(TypeRole.meta).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("Unarchive") { core.update(.archiveThread(threadId: thread.id, archived: false)) }
+                                .buttonStyle(.borderless)
+                        }
+                        .swipeActions {
+                            Button("Delete", role: .destructive) { deleting = thread }
+                        }
+                    }
+                }
+            }
+        }
+        .overlay {
+            if core.view.settings.archived.isEmpty {
+                ContentUnavailableView(
+                    "No Archived Threads",
+                    systemImage: "archivebox",
+                    description: Text("Threads you archive on \(core.view.connection.environmentLabel.isEmpty ? "this server" : core.view.connection.environmentLabel) appear here.")
+                )
+            }
+        }
+        .navigationTitle("Archived Threads")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear { core.update(.loadSettings(section: "archived")) }
+        .onChange(of: core.view.connection.state) { _, state in
+            if state == "connected" { core.update(.loadSettings(section: "archived")) }
+        }
+        .confirmationDialog(
+            "Delete \(deleting?.title ?? "this thread")?",
+            isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
+            titleVisibility: .visible,
+            presenting: deleting
+        ) { thread in
+            Button("Delete", role: .destructive) { core.update(.deleteThread(threadId: thread.id)) }
+        } message: { _ in
+            Text("The thread and its messages are deleted for good. This can't be undone.")
+        }
+    }
+}
+
 /// The connected server's own settings, grouped as the server describes them.
 struct ServerSettingsScreen: View {
     @ObservedObject var core: Core
@@ -11,6 +411,7 @@ struct ServerSettingsScreen: View {
 
     var body: some View {
         Form {
+            ServerContextSection(core: core)
             ForEach(groups, id: \.title) { group in
                 Section(group.title) {
                     ForEach(group.fields, id: \.key) { field in
@@ -33,9 +434,12 @@ struct ServerSettingsScreen: View {
                 }
             }
         }
-        .navigationTitle("Server Settings")
+        .navigationTitle("General Settings")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear { core.update(.loadSettings(section: "general")) }
+        .onChange(of: core.view.connection.state) { _, state in
+            if state == "connected" { core.update(.loadSettings(section: "general")) }
+        }
     }
 }
 
@@ -46,6 +450,7 @@ struct ProvidersScreen: View {
 
     var body: some View {
         Form {
+            ServerContextSection(core: core)
             ForEach(core.view.settings.providers, id: \.instanceId) { p in
                 Section {
                     LabeledContent("Status") {
@@ -73,6 +478,9 @@ struct ProvidersScreen: View {
             } footer: {
                 Text("Other agents sign in and install on the server itself, in their command-line tools. Antigravity signs in here: Google returns to the server's machine, so from this device paste the address the browser ended on.")
             }
+            Section("Failover Pools & Availability") {
+                FailoverPoolsBody(core: core)
+            }
         }
         .navigationTitle("Providers")
         .navigationBarTitleDisplayMode(.inline)
@@ -84,64 +492,240 @@ struct ProvidersScreen: View {
             }
         }
         .onAppear { core.update(.loadSettings(section: "providers")) }
+        .onChange(of: core.view.connection.state) { _, state in
+            if state == "connected" { core.update(.loadSettings(section: "providers")) }
+        }
         .refreshable { await core.refresh(.refreshProviders) }
     }
 }
 
-/// One scheduled task: what it does, its last runs (each opens its thread),
-/// and Run Now, Open Thread and Edit.
+/// One scheduled task: status, actions, full prompt, schedule/target details,
+/// agent configuration, webhook controls (when applicable), and run history.
 struct ScheduledTaskDetail: View {
     @ObservedObject var core: Core
     let taskId: String
     let open: (Screen) -> Void
+    @Environment(\.dismiss) private var dismiss
     @State private var editing: ScheduledTaskEdit?
+    @State private var confirmDelete = false
+    @State private var promptExpanded = false
+    @State private var copiedPrompt = false
 
     private var task: ScheduledTaskView? { core.view.settings.scheduledTasks.first { $0.id == taskId } }
     private var runs: [ScheduledRunView] { core.view.settings.scheduledRunsTask == taskId ? core.view.settings.scheduledRuns : [] }
+    private var timeZone: String { core.view.settings.scheduledTimeZone }
 
     var body: some View {
         List {
             if let task {
                 Section {
-                    Toggle("Enabled", isOn: Binding(get: { task.enabled }, set: { core.update(.setScheduledEnabled(id: task.id, enabled: $0)) }))
-                    LabeledContent("Runs", value: task.schedule)
-                    LabeledContent("Project", value: task.projectTitle)
-                    LabeledContent("Where", value: task.destination)
-                    if task.enabled && task.scheduleKind != "webhook" { LabeledContent("Next", value: task.nextRun) }
-                    if !task.runState.isEmpty { LabeledContent("Now", value: task.runState) }
-                } footer: {
-                    Text(task.prompt).lineLimit(6)
+                    HStack(spacing: Space.s) {
+                        ScheduledStatusPill(
+                            text: task.statusLabel,
+                            icon: task.statusIcon,
+                            tint: task.statusTint,
+                            pulsing: task.runState == "Running"
+                        )
+                        Spacer()
+                        Toggle("Enabled", isOn: Binding(get: { task.enabled }, set: { core.update(.setScheduledEnabled(id: task.id, enabled: $0)) }))
+                            .labelsHidden()
+                            .accessibilityLabel("Enabled")
+                    }
+                    if !task.blockedByPolicy.isEmpty {
+                        Label(task.blockedByPolicy, systemImage: "exclamationmark.shield.fill")
+                            .font(TypeRole.meta)
+                            .foregroundStyle(Tint.danger)
+                    }
+                    if !task.lastError.isEmpty {
+                        VStack(alignment: .leading, spacing: Space.xs) {
+                            Label("Last run failed", systemImage: "exclamationmark.triangle.fill")
+                                .font(TypeRole.meta.weight(.semibold))
+                                .foregroundStyle(Tint.danger)
+                            Text(task.lastError)
+                                .font(TypeRole.meta)
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                        }
+                        .padding(.vertical, Space.xxs)
+                    }
+                    HStack(spacing: Space.s) {
+                        if task.scheduleKind != "webhook" {
+                            Button {
+                                core.update(.runScheduledNow(id: task.id))
+                            } label: {
+                                Label("Run Now", systemImage: "play.fill")
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(!task.blockedByPolicy.isEmpty)
+                        }
+                        if let thread = task.openableThread {
+                            Button {
+                                open(.thread(thread))
+                            } label: {
+                                Label(task.openThreadLabel, systemImage: "bubble.left.and.text.bubble.right")
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    }
+                    .controlSize(.regular)
+                    .padding(.vertical, Space.xxs)
                 }
+
                 Section {
-                    if task.scheduleKind != "webhook" {
-                        Button("Run Now", systemImage: "play") { core.update(.runScheduledNow(id: task.id)) }
+                    VStack(alignment: .leading, spacing: Space.s) {
+                        Text(task.prompt)
+                            .font(.callout)
+                            .lineLimit(promptExpanded ? nil : 8)
+                            .textSelection(.enabled)
+                        HStack(spacing: Space.m) {
+                            if task.prompt.count > 260 || task.prompt.components(separatedBy: .newlines).count > 7 {
+                                Button(promptExpanded ? "Show Less" : "Show Full Prompt") {
+                                    withAnimation(.snappy) { promptExpanded.toggle() }
+                                }
+                                .font(TypeRole.meta.weight(.medium))
+                                .buttonStyle(.borderless)
+                            }
+                            Spacer()
+                            Button {
+                                Platform.copy(task.prompt)
+                                copiedPrompt = true
+                                Task { @MainActor in
+                                    try? await Task.sleep(for: .seconds(1.8))
+                                    copiedPrompt = false
+                                }
+                            } label: {
+                                Label(copiedPrompt ? "Copied" : "Copy", systemImage: copiedPrompt ? "checkmark" : "doc.on.doc")
+                                    .font(TypeRole.meta)
+                            }
+                            .buttonStyle(.borderless)
+                        }
                     }
-                    if let thread = task.openableThread {
-                        Button(task.openThreadLabel, systemImage: "bubble.left.and.text.bubble.right") { open(.thread(thread)) }
-                    }
-                    Button("Edit", systemImage: "pencil") { editing = ScheduledTaskEditor.from(task) }
+                    .padding(.vertical, Space.xxs)
+                } header: {
+                    Text("Prompt")
                 }
-                Section("Last runs") {
+
+                Section {
+                    LabeledContent("Schedule", value: task.schedule)
+                    if let next = task.formattedNextRun {
+                        LabeledContent("Next run", value: next)
+                    }
+                    if !task.projectTitle.isEmpty {
+                        LabeledContent("Project", value: task.projectTitle)
+                    }
+                    if !task.threadId.isEmpty {
+                        Button {
+                            open(.thread(task.threadId))
+                        } label: {
+                            LabeledContent("Destination") {
+                                HStack(spacing: Space.xs) {
+                                    Text(task.destination)
+                                        .foregroundStyle(.tint)
+                                        .lineLimit(1)
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.tertiary)
+                                }
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    } else {
+                        LabeledContent("Destination", value: task.destination)
+                    }
+                    if task.runCount > 0 {
+                        LabeledContent("Total runs", value: "\(task.runCount)")
+                    }
+                } header: {
+                    Text("Schedule & Target")
+                } footer: {
+                    if task.scheduleKind == "fixed_time" && !timeZone.isEmpty {
+                        Text("Times use \(timeZone), the server's time zone.")
+                    }
+                }
+
+                Section("Agent") {
+                    if !task.modelLabel.isEmpty {
+                        LabeledContent("Model", value: task.modelLabel)
+                    }
+                    LabeledContent("Permissions", value: task.permissionsLabel)
+                    if task.threadMode == "new_thread" || task.threadId.isEmpty {
+                        let folder = task.workspace == "worktree"
+                            ? (task.baseBranch.isEmpty ? "New worktree" : "New worktree (\(task.baseBranch))")
+                            : "Project folder"
+                        LabeledContent("Folder", value: folder)
+                    }
+                    if task.interactionMode == "plan" {
+                        LabeledContent("Mode", value: "Plan first")
+                    }
+                }
+
+                if task.scheduleKind == "webhook" {
+                    Section("Webhook") {
+                        WebhookTaskDetails(core: core, task: task)
+                    }
+                }
+
+                Section {
                     if runs.isEmpty {
-                        Text(task.lastRun).foregroundStyle(.secondary)
+                        HStack(spacing: Space.s) {
+                            Image(systemName: "clock")
+                                .foregroundStyle(.tertiary)
+                            Text(task.lastRun)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                     ForEach(Array(runs.enumerated()), id: \.offset) { _, run in
                         Button {
                             if !run.threadId.isEmpty { open(.thread(run.threadId)) }
                         } label: {
-                            VStack(alignment: .leading, spacing: Space.xxs) {
-                                HStack {
-                                    Text(run.status).foregroundStyle(run.failed ? Tint.danger : .primary)
-                                    Spacer()
-                                    Text(run.trigger).font(TypeRole.meta).foregroundStyle(.secondary)
+                            HStack(alignment: .top, spacing: Space.s) {
+                                Image(systemName: ScheduledTaskStyle.runIcon(status: run.status, failed: run.failed))
+                                    .foregroundStyle(ScheduledTaskStyle.runTint(status: run.status, failed: run.failed))
+                                    .padding(.top, 2)
+                                VStack(alignment: .leading, spacing: Space.xxs) {
+                                    HStack(spacing: Space.xs) {
+                                        Text(run.status)
+                                            .font(.subheadline.weight(.medium))
+                                            .foregroundStyle(run.failed ? Tint.danger : .primary)
+                                        Text(run.trigger)
+                                            .foregroundStyle(.secondary)
+                                            .badgeCapsule()
+                                        Spacer()
+                                    }
+                                    Text([run.started, run.threadTitle].filter { !$0.isEmpty }.joined(separator: " · "))
+                                        .font(TypeRole.meta)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(2)
+                                    if !run.error.isEmpty {
+                                        Text(run.error)
+                                            .font(TypeRole.meta)
+                                            .foregroundStyle(Tint.danger)
+                                            .lineLimit(4)
+                                    }
                                 }
-                                Text([run.started, run.threadTitle].filter { !$0.isEmpty }.joined(separator: " · "))
-                                    .font(TypeRole.meta).foregroundStyle(.secondary)
-                                if !run.error.isEmpty { Text(run.error).font(TypeRole.meta).foregroundStyle(Tint.danger).lineLimit(3) }
+                                if !run.threadId.isEmpty {
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.tertiary)
+                                        .padding(.top, 4)
+                                }
                             }
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .disabled(run.threadId.isEmpty)
+                    }
+                } header: {
+                    Text("Run History")
+                }
+
+                Section {
+                    Button(role: .destructive) {
+                        confirmDelete = true
+                    } label: {
+                        Label("Delete Task", systemImage: "trash")
                     }
                 }
             }
@@ -153,16 +737,62 @@ struct ScheduledTaskDetail: View {
         }
         .navigationTitle(task?.name ?? "Task")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if let task {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button("Edit") {
+                        core.update(.loadSettings(section: "scheduled"))
+                        editing = ScheduledTaskEditor.from(task)
+                    }
+                    Menu {
+                        Button("Duplicate Task", systemImage: "plus.square.on.square") {
+                            core.update(.loadSettings(section: "scheduled"))
+                            editing = ScheduledTaskEditor.duplicate(task)
+                        }
+                        Divider()
+                        Button("Delete Task…", systemImage: "trash", role: .destructive) {
+                            confirmDelete = true
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                    }
+                    .accessibilityLabel("More task actions")
+                }
+            }
+        }
         .onAppear { core.update(.loadScheduledRuns(id: taskId)) }
         .refreshable { core.update(.loadScheduledRuns(id: taskId)) }
+        .confirmationDialog(
+            "Delete \(task?.name ?? "this task")?",
+            isPresented: $confirmDelete,
+            titleVisibility: .visible
+        ) {
+            Button("Delete", role: .destructive) {
+                core.update(.deleteScheduled(id: taskId))
+                dismiss()
+            }
+        } message: {
+            Text("It stops running. Threads it already started stay.")
+        }
         .sheet(item: $editing) { draft in
             NavigationStack {
                 ScheduledTaskEditor(core: core, draft: draft) { editing = nil }
-                    .navigationTitle("Edit Task")
+                    .navigationTitle(draft.id.isEmpty ? "New Scheduled Task" : "Edit Task")
                     .navigationBarTitleDisplayMode(.inline)
             }
+            .presentationDetents([.large])
         }
     }
+}
+
+private enum ScheduledFilter: String, CaseIterable, Identifiable {
+    case all = "All"
+    case active = "Active"
+    case paused = "Paused"
+    case webhooks = "Webhooks"
+    case attention = "Attention"
+
+    var id: String { rawValue }
 }
 
 /// Prompts the server runs on a schedule (or on webhook requests).
@@ -171,86 +801,149 @@ struct ScheduledTasksScreen: View {
     let open: (Screen) -> Void
     @State private var editing: ScheduledTaskEdit?
     @State private var deleting: ScheduledTaskView?
-    /// The task whose runs and details are pushed.
-    @State private var detail: String?
+    @State private var query = ""
+    @State private var filter: ScheduledFilter = .all
 
     private var settings: SettingsView { core.view.settings }
+    private var allTasks: [ScheduledTaskView] { settings.scheduledTasks }
+    private var hasAttention: Bool { allTasks.contains(where: \.needsAttention) }
+    private var hasWebhooks: Bool { allTasks.contains { $0.scheduleKind == "webhook" } }
+
+    private var availableFilters: [ScheduledFilter] {
+        var list: [ScheduledFilter] = [.all, .active, .paused]
+        if hasWebhooks { list.append(.webhooks) }
+        if hasAttention { list.append(.attention) }
+        return list
+    }
+
+    private var filteredTasks: [ScheduledTaskView] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return allTasks.filter { task in
+            let matchesFilter: Bool = switch filter {
+            case .all: true
+            case .active: task.enabled
+            case .paused: !task.enabled
+            case .webhooks: task.scheduleKind == "webhook"
+            case .attention: task.needsAttention
+            }
+            guard matchesFilter else { return false }
+            if q.isEmpty { return true }
+            return task.name.localizedCaseInsensitiveContains(q)
+                || task.prompt.localizedCaseInsensitiveContains(q)
+                || task.projectTitle.localizedCaseInsensitiveContains(q)
+                || task.threadTitle.localizedCaseInsensitiveContains(q)
+        }
+    }
+
+    private var attentionTasks: [ScheduledTaskView] {
+        filter == .all && query.isEmpty ? filteredTasks.filter(\.needsAttention) : []
+    }
+
+    private var activeTasks: [ScheduledTaskView] {
+        let attentionIds = Set(attentionTasks.map(\.id))
+        return filteredTasks.filter { $0.enabled && !attentionIds.contains($0.id) }
+    }
+
+    private var pausedTasks: [ScheduledTaskView] {
+        let attentionIds = Set(attentionTasks.map(\.id))
+        return filteredTasks.filter { !$0.enabled && !attentionIds.contains($0.id) }
+    }
 
     var body: some View {
         List {
-            Section {
-                ForEach(settings.scheduledTasks, id: \.id) { task in
-                    VStack(alignment: .leading, spacing: Space.xs) {
-                        Toggle(isOn: Binding(get: { task.enabled }, set: { core.update(.setScheduledEnabled(id: task.id, enabled: $0)) })) {
-                            Text(task.name)
-                        }
-                        Text(task.prompt).font(TypeRole.meta).foregroundStyle(.secondary).lineLimit(2)
-                        Text([task.schedule, task.projectTitle, task.destination, task.enabled && task.scheduleKind != "webhook" ? "next \(task.nextRun)" : "", task.lastRun].filter { !$0.isEmpty }.joined(separator: " · "))
-                            .font(TypeRole.metaSmall).foregroundStyle(.tertiary)
-                        if !task.runState.isEmpty {
-                            Label(task.runState, systemImage: task.runState == "Needs you" ? "hand.raised.fill" : task.runState == "Running" ? "play.circle" : "hourglass")
-                                .font(TypeRole.metaSmall).foregroundStyle(task.runState == "Needs you" ? AnyShapeStyle(Tint.caution) : AnyShapeStyle(.tint))
-                        } else if !task.lastError.isEmpty {
-                            Text(task.lastError).font(TypeRole.metaSmall).foregroundStyle(Tint.danger).lineLimit(2)
-                        }
-                        if task.scheduleKind == "webhook" {
-                            WebhookTaskDetails(core: core, task: task)
-                        }
-                        // A button, not a link nested in the row: a link took
-                        // the row's tap, so a tap meant to edit opened details.
-                        Button { detail = task.id } label: {
-                            HStack(spacing: Space.xs) {
-                                Text("Runs and details")
-                                Image(systemName: "chevron.right").imageScale(.small)
+            if allTasks.count > 3 {
+                Section {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: Space.xs) {
+                            ForEach(availableFilters) { item in
+                                let selected = filter == item
+                                Button {
+                                    withAnimation(.snappy) { filter = item }
+                                } label: {
+                                    Text(filterLabel(item))
+                                        .font(TypeRole.meta.weight(selected ? .semibold : .regular))
+                                        .foregroundStyle(selected ? (item == .attention ? Tint.caution : Color.accentColor) : .secondary)
+                                        .padding(.horizontal, Space.m)
+                                        .padding(.vertical, Space.tight)
+                                        .background(
+                                            selected
+                                                ? (item == .attention ? Tint.caution : Color.accentColor).opacity(0.14)
+                                                : Color.primary.opacity(0.06),
+                                            in: Capsule()
+                                        )
+                                }
+                                .buttonStyle(.plain)
                             }
-                            .font(TypeRole.meta)
-                            .tapTarget()
                         }
-                        .buttonStyle(.borderless)
-                    }
-                    .contentShape(Rectangle())
-                    // The rest of the row edits.
-                    .onTapGesture { editing = ScheduledTaskEditor.from(task) }
-                    .swipeActions {
-                        Button("Delete", role: .destructive) { deleting = task }
-                        if task.scheduleKind != "webhook" {
-                            Button("Run Now") { core.update(.runScheduledNow(id: task.id)) }.tint(.blue)
-                        }
-                    }
-                    .swipeActions(edge: .leading) {
-                        if let thread = task.openableThread {
-                            Button(task.openThreadLabel) { open(.thread(thread)) }.tint(.indigo)
-                        }
-                    }
-                    .contextMenu {
-                        Button("Edit", systemImage: "pencil") { editing = ScheduledTaskEditor.from(task) }
-                        if let thread = task.openableThread {
-                            Button(task.openThreadLabel, systemImage: "bubble.left.and.text.bubble.right") { open(.thread(thread)) }
-                        }
-                        if task.scheduleKind != "webhook" {
-                            Button("Run Now", systemImage: "play") { core.update(.runScheduledNow(id: task.id)) }
-                        }
-                        Button("Delete…", systemImage: "trash", role: .destructive) { deleting = task }
+                        .padding(.vertical, Space.xxs)
                     }
                 }
-            } footer: {
-                if !settings.scheduledTimeZone.isEmpty { Text("Times are in \(settings.scheduledTimeZone), the server's time zone.") }
+                .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
+                .listRowBackground(Color.clear)
+            }
+
+            if !attentionTasks.isEmpty {
+                Section("Needs Attention") {
+                    ForEach(attentionTasks, id: \.id) { taskRow($0) }
+                }
+            }
+
+            if !activeTasks.isEmpty {
+                Section {
+                    ForEach(activeTasks, id: \.id) { taskRow($0) }
+                } header: {
+                    if !attentionTasks.isEmpty || !pausedTasks.isEmpty { Text("Active") }
+                } footer: {
+                    if pausedTasks.isEmpty, !settings.scheduledTimeZone.isEmpty {
+                        Text("Times use \(settings.scheduledTimeZone), the server's time zone.")
+                    }
+                }
+            }
+
+            if !pausedTasks.isEmpty {
+                Section {
+                    ForEach(pausedTasks, id: \.id) { taskRow($0) }
+                } header: {
+                    Text("Paused")
+                } footer: {
+                    if !settings.scheduledTimeZone.isEmpty {
+                        Text("Times use \(settings.scheduledTimeZone), the server's time zone.")
+                    }
+                }
             }
         }
         .overlay {
-            if settings.scheduledTasks.isEmpty {
-                ContentUnavailableView("No Scheduled Tasks", systemImage: "calendar.badge.clock", description: Text("A scheduled task sends its prompt on its own: at a time, every so often, or when its URL gets a request."))
+            if allTasks.isEmpty {
+                ContentUnavailableView {
+                    Label("No Scheduled Tasks", systemImage: "calendar.badge.clock")
+                } description: {
+                    Text("A scheduled task sends its prompt automatically on a schedule or when its webhook URL is called.")
+                } actions: {
+                    if !settings.projects.isEmpty {
+                        Button("New Scheduled Task", systemImage: "plus") {
+                            editing = ScheduledTaskEditor.new(projectId: defaultProjectId)
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                }
+            } else if filteredTasks.isEmpty {
+                ContentUnavailableView.search(text: query.isEmpty ? filter.rawValue : query)
             }
         }
+        .searchable(text: $query, prompt: "Search tasks")
         .navigationTitle("Scheduled Tasks")
         .navigationBarTitleDisplayMode(.inline)
-        .navigationDestination(item: $detail) { id in
-            ScheduledTaskDetail(core: core, taskId: id, open: open)
-        }
         .toolbar {
-            Button { editing = ScheduledTaskEditor.new(projectId: settings.projects.first?.id ?? "") } label: { Image(systemName: "plus") }
-                .accessibilityLabel("New Scheduled Task")
-                .disabled(settings.projects.isEmpty)
+            Button {
+                editing = ScheduledTaskEditor.new(projectId: defaultProjectId)
+            } label: {
+                Image(systemName: "plus")
+            }
+            .accessibilityLabel("New Scheduled Task")
+            .disabled(settings.projects.isEmpty)
+        }
+        .refreshable {
+            await core.refresh(.loadSettings(section: "scheduled"))
         }
         .confirmationDialog(
             "Delete \(deleting?.name ?? "this task")?",
@@ -268,8 +961,12 @@ struct ScheduledTasksScreen: View {
                     .navigationTitle(draft.id.isEmpty ? "New Scheduled Task" : "Edit Task")
                     .navigationBarTitleDisplayMode(.inline)
             }
+            .presentationDetents([.large])
         }
         .onAppear { core.update(.loadSettings(section: "scheduled")) }
+        .onChange(of: core.view.connection.state) { _, state in
+            if state == "connected" { core.update(.loadSettings(section: "scheduled")) }
+        }
         .onReceive(IOSSnapshots.openScheduledEditor) { draft in
             // Closed first: an open sheet keeps its draft for the same (empty) id.
             editing = nil
@@ -277,6 +974,127 @@ struct ScheduledTasksScreen: View {
                 try? await Task.sleep(for: .milliseconds(600))
                 editing = draft
             }
+        }
+    }
+
+    private var defaultProjectId: String {
+        (settings.projects.first { !$0.isScratch } ?? settings.projects.first)?.id ?? ""
+    }
+
+    private func filterLabel(_ item: ScheduledFilter) -> String {
+        switch item {
+        case .all: return "All (\(allTasks.count))"
+        case .active: return "Active (\(allTasks.filter(\.enabled).count))"
+        case .paused: return "Paused (\(allTasks.filter { !$0.enabled }.count))"
+        case .webhooks: return "Webhooks (\(allTasks.filter { $0.scheduleKind == "webhook" }.count))"
+        case .attention: return "Attention (\(allTasks.filter(\.needsAttention).count))"
+        }
+    }
+
+    @ViewBuilder
+    private func taskRow(_ task: ScheduledTaskView) -> some View {
+        NavigationLink(value: Screen.scheduledTask(task.id)) {
+            VStack(alignment: .leading, spacing: Space.xs) {
+                HStack(alignment: .center, spacing: Space.s) {
+                    Image(systemName: task.statusIcon)
+                        .font(.subheadline)
+                        .foregroundStyle(task.statusTint)
+                        .frame(width: Size.rowIcon)
+                    Text(task.name)
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(task.enabled ? .primary : .secondary)
+                        .lineLimit(1)
+                    Spacer(minLength: Space.xs)
+                    Toggle(isOn: Binding(
+                        get: { task.enabled },
+                        set: { core.update(.setScheduledEnabled(id: task.id, enabled: $0)) }
+                    )) {
+                        Text(task.name)
+                    }
+                    .labelsHidden()
+                    .accessibilityLabel("Enable \(task.name)")
+                }
+
+                Text(task.prompt)
+                    .font(TypeRole.meta)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+
+                HStack(spacing: Space.xs) {
+                    Text(task.schedule)
+                        .font(TypeRole.metaSmall.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .padding(.horizontal, Space.tight)
+                        .padding(.vertical, 2)
+                        .background(.fill.tertiary, in: Capsule())
+                    Text([task.projectTitle, task.destination].filter { !$0.isEmpty }.joined(separator: " · "))
+                        .font(TypeRole.metaSmall)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+
+                if !task.blockedByPolicy.isEmpty {
+                    Label(task.blockedByPolicy, systemImage: "exclamationmark.shield.fill")
+                        .font(TypeRole.metaSmall)
+                        .foregroundStyle(Tint.danger)
+                        .lineLimit(2)
+                } else if !task.runState.isEmpty {
+                    ScheduledStatusPill(
+                        text: task.runState,
+                        icon: task.statusIcon,
+                        tint: task.statusTint,
+                        pulsing: task.runState == "Running"
+                    )
+                } else if !task.lastError.isEmpty {
+                    Label(task.lastError, systemImage: "exclamationmark.triangle.fill")
+                        .font(TypeRole.metaSmall)
+                        .foregroundStyle(Tint.danger)
+                        .lineLimit(2)
+                } else {
+                    let metaLine = [
+                        task.formattedNextRun.map { "Next \($0)" },
+                        task.lastRun.isEmpty ? nil : task.lastRun,
+                    ].compactMap { $0 }.joined(separator: " · ")
+                    if !metaLine.isEmpty {
+                        Text(metaLine)
+                            .font(TypeRole.metaSmall)
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                    }
+                }
+            }
+            .padding(.vertical, Space.xxs)
+        }
+        .swipeActions(edge: .trailing) {
+            Button("Delete", role: .destructive) { deleting = task }
+            Button("Edit") { editing = ScheduledTaskEditor.from(task) }.tint(.orange)
+        }
+        .swipeActions(edge: .leading) {
+            if task.scheduleKind != "webhook" {
+                Button("Run Now") { core.update(.runScheduledNow(id: task.id)) }.tint(.blue)
+            }
+            if let thread = task.openableThread {
+                Button(task.openThreadLabel) { open(.thread(thread)) }.tint(.indigo)
+            }
+        }
+        .contextMenu {
+            Button("View Details", systemImage: "calendar.badge.clock") { open(.scheduledTask(task.id)) }
+            Button("Edit", systemImage: "pencil") { editing = ScheduledTaskEditor.from(task) }
+            Button("Duplicate", systemImage: "plus.square.on.square") { editing = ScheduledTaskEditor.duplicate(task) }
+            if let thread = task.openableThread {
+                Button(task.openThreadLabel, systemImage: "bubble.left.and.text.bubble.right") { open(.thread(thread)) }
+            }
+            if task.scheduleKind != "webhook" {
+                Button("Run Now", systemImage: "play") { core.update(.runScheduledNow(id: task.id)) }
+            }
+            if task.scheduleKind == "webhook", !task.webhookUrl.isEmpty {
+                Button("Copy Webhook URL", systemImage: "doc.on.doc") { Platform.copy(task.webhookUrl) }
+            }
+            Button(task.enabled ? "Pause" : "Resume", systemImage: task.enabled ? "pause.circle" : "play.circle") {
+                core.update(.setScheduledEnabled(id: task.id, enabled: !task.enabled))
+            }
+            Divider()
+            Button("Delete…", systemImage: "trash", role: .destructive) { deleting = task }
         }
     }
 }
@@ -291,6 +1109,7 @@ struct MaintenanceScreen: View {
 
     var body: some View {
         Form {
+            ServerContextSection(core: core)
             Section {
                 LabeledContent("Database", value: storage.databaseSize)
                 LabeledContent("Reclaimable", value: storage.reclaimable)
@@ -324,6 +1143,12 @@ struct MaintenanceScreen: View {
             core.update(.loadSettings(section: "storage"))
             core.update(.loadSettings(section: "diagnostics"))
         }
+        .onChange(of: core.view.connection.state) { _, state in
+            if state == "connected" {
+                core.update(.loadSettings(section: "storage"))
+                core.update(.loadSettings(section: "diagnostics"))
+            }
+        }
         .refreshable { await core.refresh(.loadSettings(section: "diagnostics")) }
         .confirmationDialog("Reclaim database space?", isPresented: $reclaiming, titleVisibility: .visible) {
             Button("Reclaim \(storage.reclaimable)") { core.update(.reclaimDatabase) }
@@ -333,7 +1158,7 @@ struct MaintenanceScreen: View {
     }
 }
 
-/// Remote access (iroh) and the devices signed in to the server.
+/// Remote access (iroh), server push status, and the devices signed in to the server.
 struct AccessScreen: View {
     @ObservedObject var core: Core
     @State private var signingOut: AccessEntryView?
@@ -343,6 +1168,7 @@ struct AccessScreen: View {
 
     var body: some View {
         Form {
+            ServerContextSection(core: core)
             if remote.available {
                 Section {
                     Toggle("Reach this server from other devices", isOn: Binding(
@@ -374,6 +1200,13 @@ struct AccessScreen: View {
                         ? "This device is connected remotely, so remote access can only be turned off on the server's Mac."
                         : "Devices connect over iroh: end-to-end encrypted, direct when possible, through a relay otherwise. Each paired device signs in with its own key.")
                 }
+                Section {
+                    LabeledContent("Push notifications", value: remote.pushConfigured ? "Configured" : "Off (no APNs key on server)")
+                } header: {
+                    Text("Notifications from this server")
+                } footer: {
+                    Text("Allows this server to wake your iPhone or iPad for approvals and finished turns.")
+                }
             }
             Section("Signed-in devices") {
                 ForEach(core.view.settings.access, id: \.id) { entry in
@@ -394,7 +1227,7 @@ struct AccessScreen: View {
                 }
             }
         }
-        .navigationTitle("Access")
+        .navigationTitle("Access & Devices")
         .confirmationDialog("Turn off remote access?", isPresented: $turningOff, titleVisibility: .visible) {
             Button("Turn Off", role: .destructive) { core.update(.setRemoteAccess(enabled: false)) }
         } message: {
@@ -412,6 +1245,9 @@ struct AccessScreen: View {
             Text("It needs a new pairing code to connect again.")
         }
         .onAppear { core.update(.loadSettings(section: "access")) }
+        .onChange(of: core.view.connection.state) { _, state in
+            if state == "connected" { core.update(.loadSettings(section: "access")) }
+        }
     }
 
     private var pairing: some View {

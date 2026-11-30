@@ -1,4 +1,4 @@
-//! The server's headless browser (t3code `ServerBrowser.ts`): it runs every
+//! The server's headless browser: it runs every
 //! preview tab opened with `runtime: "server"` in a Chrome page it drives
 //! over the DevTools protocol, reports the page's status to the manager
 //! (`serverControlled`), streams it to viewers (`stream.rs`) and runs the
@@ -11,7 +11,7 @@
 //!   clearing and hard reload. A page that closes itself closes its tab.
 //! - Pages are drawn at device scale 2 (zoom multiplies it); a `fill` tab
 //!   takes the latest viewer's size, else 1280x800.
-//! - Control (t3code `SessionControl`): a tab an agent opened is that agent's;
+//! - Control: a tab an agent opened is that agent's;
 //!   one a client opened is unclaimed. A viewer with `preview:operate` takes
 //!   control of an unclaimed tab on attach, and with `takeControl` of any tab
 //!   nobody else controls; while a human controls a tab agents may only read
@@ -72,8 +72,8 @@ const WAIT_POLL: Duration = Duration::from_millis(100);
 const TITLE_LIMIT: usize = 512;
 /// How long `preview_open` with `open: true` waits for a client to show the tab.
 const REVEAL_VIEWER_WAIT: Duration = Duration::from_secs(1);
-const HTML_PAGE_URL: &str = "http://t3-page.localhost/page.html";
-const HTML_FAVICON_URL: &str = "http://t3-page.localhost/favicon.ico";
+const HTML_PAGE_URL: &str = "http://domovoi-page.localhost/page.html";
+const HTML_FAVICON_URL: &str = "http://domovoi-page.localhost/favicon.ico";
 const HTML_VIEWPORT_HEIGHT: u64 = 800;
 const HTML_MAX_CAPTURE_HEIGHT: u64 = 4_000;
 const HTML_TIMEOUT: Duration = Duration::from_secs(20);
@@ -237,7 +237,7 @@ impl ViewerLink {
     }
 }
 
-/// A viewer of one tab (t3code `ServerBrowserViewer`).
+/// A viewer of one tab.
 pub struct Viewer {
     pub output: mpsc::Receiver<Output>,
     link: Arc<ViewerLink>,
@@ -347,7 +347,7 @@ fn color_value(scheme: &Option<ColorScheme>) -> String {
 }
 
 fn now() -> String {
-    domovoi_contracts::iso_now()
+    crate::time_fmt::iso_now()
 }
 
 fn push_bounded<T>(list: &mut VecDeque<T>, item: T, limit: usize) {
@@ -624,7 +624,7 @@ impl ServerBrowser {
         }
     }
 
-    /// Follows the manager (t3code `mirrorManagerEvent`).
+    /// Follows the manager.
     async fn mirror(self: Arc<Self>, event: crate::rpc::preview::Event) {
         match event.change {
             Change::Opened { snapshot } if snapshot.runtime == Some(Runtime::Server) && snapshot.automation_owner.is_none() => {
@@ -877,7 +877,7 @@ impl ServerBrowser {
         self.report(tab, NavStatus::Success { url: clip_url(&url), title }).await;
     }
 
-    /// Reports the tab's status to the manager (t3code `report`), once per change.
+    /// Reports the tab's status to the manager, once per change.
     async fn report(&self, tab: &Tab, nav_status: NavStatus) {
         let (can_go_back, can_go_forward, _) = self.history(tab).await;
         let input = ReportStatusInput { thread_id: tab.thread_id.clone(), tab_id: tab.tab_id.clone(), nav_status, can_go_back, can_go_forward };
@@ -1126,7 +1126,7 @@ impl ServerBrowser {
         }
     }
 
-    /// Runs one agent operation (t3code `runOperation`), within its timeout.
+    /// Runs one agent operation, within its timeout.
     pub async fn invoke(self: &Arc<Self>, request: Request) -> Result<Value, OpError> {
         let deadline = tokio::time::Instant::now() + request.timeout;
         let ms = request.timeout.as_millis();
@@ -1280,7 +1280,7 @@ impl ServerBrowser {
                 if tabs >= SERVER_TAB_LIMIT || owned.len() >= AGENT_TAB_LIMIT {
                     return Err(OpError::new(
                         "PreviewAutomationControlInterruptedError",
-                        format!("Too many server browser tabs are open ({AGENT_TAB_LIMIT} per agent session, {SERVER_TAB_LIMIT} per server). Close one with t3_preview_close or reuse one from preview_status tabs."),
+                        format!("Too many server browser tabs are open ({AGENT_TAB_LIMIT} per agent session, {SERVER_TAB_LIMIT} per server). Close one with preview_close or reuse one from preview_status tabs."),
                     ));
                 }
                 // The browser must be running before the tab is announced, so a missing one fails the call, not a tab.
@@ -2280,7 +2280,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn viewports_resolve_like_t3code() {
+    fn viewports_resolve() {
         assert_eq!(resize_setting(&json!({ "mode": "fill" })).unwrap(), Viewport::Fill);
         let preset = resize_setting(&json!({ "mode": "preset", "preset": "iphone-se", "orientation": "landscape" })).unwrap();
         assert_eq!(json!(preset), json!({ "_tag": "preset", "width": 667, "height": 375, "presetId": "iphone-se" }));

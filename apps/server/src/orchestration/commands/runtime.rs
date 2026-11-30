@@ -146,6 +146,8 @@ impl Orchestrator {
                     }
                     self.settle_message_question(thread_id, request, &origin, Some(normalized))?;
                     let mut reply = MessageDispatch::new(command_id.clone(), thread_id.clone(), format!("async-answer:{request_id}"), text, Actor::User, CreationSource::Server);
+                    // Someone answered the question: the run their answer starts is theirs.
+                    reply.attended = Some(true);
                     if let Some(attachments) = response.and_then(|response| response.attachments_by_question_id.as_ref()) {
                         reply.attachments.extend(attachments.values().flatten().cloned());
                     }

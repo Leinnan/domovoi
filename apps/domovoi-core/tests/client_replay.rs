@@ -18,7 +18,7 @@ use domovoi_core::{Effect, Event, Model, DomovoiApp};
 
 mod common;
 
-const THREAD: &str = "6421f1e6-14f6-4d7a-89b3-6e82dac38210";
+const THREAD: &str = "t1";
 
 /// Records as a server sends them, for the threads these tests make up: a
 /// test writes the fields it is about, and the rest of what the schema
@@ -256,7 +256,7 @@ mod records {
         }
         complete("thread", parts.entry("thread").or_insert_with(|| json!({})));
         let updated_at = parts["thread"]["updatedAt"].clone();
-        fill(&mut projection, json!({ "visibleTurnItems": [], "updatedAt": updated_at }));
+        fill(&mut projection, json!({ "updatedAt": updated_at }));
         json!({ "kind": "snapshot", "snapshotSequence": sequence, "projection": projection })
     }
 
@@ -307,13 +307,26 @@ mod records {
     }
 }
 
+/// What a server of this app's protocol version answers a request for a socket ticket.
+fn ticket_answer(ticket: &str) -> Value {
+    json!({ "ticket": ticket, "expiresAt": "2026-11-13T00:00:00.000Z", "protocol": domovoi_model::PROTOCOL_VERSION })
+}
+
 fn fixture() -> Vec<Value> {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/golden/ts-session1/wire.ndjson");
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/native/session1/wire.ndjson");
     std::fs::read_to_string(path).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
 }
 
-/// (shell stream items, this thread's snapshot + events, final TS shell)
+/// The recorded thread `t1` (a scripted Codex turn with every kind of item).
 fn recorded() -> (Vec<Value>, Vec<Value>, Value) {
+    recorded_of(THREAD)
+}
+
+/// The recorded thread whose second reply streams 20,000 characters.
+const STREAMED_THREAD: &str = "t2";
+
+/// (shell stream items, `thread`'s snapshot + events and appended text, the thread's last shell as the server sent it)
+fn recorded_of(thread: &str) -> (Vec<Value>, Vec<Value>, Value) {
     let mut reqs: BTreeMap<(i64, String), Value> = BTreeMap::new();
     let (mut shell, mut thread_items, mut last_shell) = (vec![], BTreeMap::new(), Value::Null);
     let mut snapshot = None;
@@ -334,15 +347,15 @@ fn recorded() -> (Vec<Value>, Vec<Value>, Value) {
         for v in f["values"].as_array().unwrap() {
             match req["tag"].as_str() {
                 Some("orchestration.subscribeShell") => {
-                    if v["kind"] == "thread.updated" && v["thread"]["id"] == THREAD {
+                    if v["kind"] == "thread.updated" && v["thread"]["id"] == thread {
                         last_shell = v["thread"].clone();
                     }
                     shell.push(v.clone());
                 }
-                Some("orchestration.subscribeThread") if req["payload"]["threadId"] == THREAD => {
+                Some("orchestration.subscribeThread") if req["payload"]["threadId"] == thread => {
                     if v["kind"] == "snapshot" {
                         snapshot.get_or_insert_with(|| v.clone());
-                    } else if v["kind"] == "event" {
+                    } else if v["kind"] == "event" || v["kind"] == "append" {
                         thread_items.insert(v["sequence"].as_u64().unwrap(), v.clone());
                     }
                 }
@@ -432,7 +445,7 @@ impl Shell {
     fn paired() -> Self {
         let mut shell = Shell::default();
         shell.routes.insert("/oauth/token".into(), (200, json!({ "access_token": "tok-1", "issued_token_type": "urn:ietf:params:oauth:token-type:access_token", "token_type": "Bearer", "expires_in": 100, "scope": "orchestration:read" })));
-        shell.routes.insert("/api/auth/websocket-ticket/rpc".into(), (200, json!({ "ticket": "tick-1", "expiresAt": "2026-11-13T00:00:00.000Z" })));
+        shell.routes.insert("/api/auth/websocket-ticket/rpc".into(), (200, ticket_answer("tick-1")));
         shell
     }
 
@@ -534,7 +547,7 @@ fn connected() -> (Model, Vec<Value>) {
 }
 
 #[test]
-fn core_reaches_t3code_state_from_recorded_frames() {
+fn core_reaches_the_servers_state_from_recorded_frames() {
     let (mut model, sent) = connected();
     let shell_id = sent.iter().find(|r| r["tag"] == "orchestration.subscribeShell").expect("shell subscription")["id"].as_str().unwrap().to_owned();
     assert!(sent.iter().any(|r| r["tag"] == "subscribeServerConfig"));
@@ -547,7 +560,7 @@ fn core_reaches_t3code_state_from_recorded_frames() {
     }
     model.sidebar_layout.grouping = Grouping::Project;
     let view = DomovoiApp.view(&model);
-    assert!(view.sidebar.projects.iter().any(|p| p.title == "playground"));
+    assert!(view.sidebar.projects.iter().any(|p| p.title == "w"));
 
     // Select the thread: the core subscribes and records the visit.
     let sent = sent_requests(&run(&mut model, Event::SelectThread { thread_id: THREAD.into() }));
@@ -561,20 +574,60 @@ fn core_reaches_t3code_state_from_recorded_frames() {
 
     let view = DomovoiApp.view(&model);
     let listed = view.sidebar.projects.iter().flat_map(|p| p.threads.iter()).chain(view.sidebar.settled.iter()).find(|t| t.id == THREAD).expect("thread listed");
-    let ts_status = domovoi_core::replies::shell_status(&serde_json::from_value(ts_shell.clone()).expect("t3code's shell fits the schema"));
-    assert_eq!(listed.status, ts_status.as_str(), "thread list status matches t3code's shell ({})", ts_shell["status"]);
+    let ts_status = domovoi_core::replies::shell_status(&serde_json::from_value(ts_shell.clone()).expect("the server's shell decodes"));
+    assert_eq!(listed.status, ts_status.as_str(), "thread list status matches the server's shell ({})", ts_shell["status"]);
     let detail = view.thread.expect("thread page");
     assert_eq!(view.route, "thread");
-    assert_eq!(detail.items.len() as u64, ts_shell["visibleItemCount"].as_u64().unwrap(), "visible items match t3code's count");
+    assert_eq!(detail.items.len() as u64, ts_shell["visibleItemCount"].as_u64().unwrap(), "visible items match the server's count");
     assert_eq!(detail.items.first().map(|i| i.kind.as_str()), Some("user"));
     assert!(detail.items.iter().any(|i| i.kind == "approval"), "approval cards are shown");
     let cp = detail.items.iter().find(|i| i.kind == "checkpoint").expect("checkpoint row");
     assert!(cp.checkpoint.is_some(), "checkpoint rows link their checkpoint");
     assert!(!detail.checkpoints.is_empty());
-    assert!(detail.items[0].text.starts_with("Add a function sub(a, b)"), "user text comes from the message entity");
+    assert!(detail.items[0].text.starts_with("ALL of it"), "user text comes from the message entity");
     assert!(detail.items.iter().any(|i| i.kind == "assistant" && !i.blocks.is_empty()), "assistant markdown is split into blocks");
     assert!(detail.pending_requests.is_empty(), "approvals were all answered");
     assert!(!detail.working);
+}
+
+/// A server of another protocol version is not connected to: the app says
+/// which side to update and asks again later. One that names no version is
+/// from before the versions were compared.
+#[test]
+fn a_server_of_another_protocol_version_is_named_not_connected_to() {
+    let mine = domovoi_model::PROTOCOL_VERSION;
+    for (theirs, advice) in [
+        (json!(mine + 1), "This app is too old for this server. Update Domovoi on this device."),
+        (json!(mine - 1), "This server is older than this app. Update domovoi-server on the machine it runs on."),
+        (Value::Null, "This server is older than this app. Update domovoi-server on the machine it runs on."),
+    ] {
+        let mut shell = Shell::paired();
+        let mut answer = json!({ "ticket": "tick-1", "expiresAt": "2026-11-13T00:00:00.000Z" });
+        if !theirs.is_null() {
+            answer["protocol"] = theirs.clone();
+        }
+        shell.routes.insert("/api/auth/websocket-ticket/rpc".into(), (200, answer));
+        let mut model = Model::default();
+        let _ = shell.drive(&mut model, Event::Launch { surface: "mobile".into(), device_label: "Test Phone".into(), device_os: "iOS".into() });
+        let effects = shell.drive(&mut model, Event::Connect { server_url: "http://h:1/".into(), pairing_code: "CODE".into() });
+        assert_eq!(socket_url(&effects), None, "protocol {theirs}: no socket is opened");
+        let connection = DomovoiApp.view(&model).connection;
+        assert_eq!(connection.error.as_deref(), Some(advice), "protocol {theirs}");
+        assert_eq!(connection.state, "reconnecting", "protocol {theirs}: the app asks again, the server may be updated meanwhile");
+        assert!(connection.reconnect_in_seconds > 0, "protocol {theirs}");
+        assert!(!connection.server_changed && !connection.needs_pairing, "protocol {theirs}: the device stays paired");
+    }
+}
+
+/// A server on this machine is not asked to pack its frames: nothing is
+/// between the two but memory.
+#[test]
+fn a_server_on_this_machine_is_not_asked_for_packed_frames() {
+    let mut shell = Shell::paired();
+    let mut model = Model::default();
+    let _ = shell.drive(&mut model, Event::Launch { surface: "desktop".into(), device_label: "Test Mac".into(), device_os: "macOS".into() });
+    let effects = shell.drive(&mut model, Event::Connect { server_url: "http://127.0.0.1:13773/".into(), pairing_code: "CODE".into() });
+    assert!(socket_url(&effects).unwrap().starts_with(&format!("ws://127.0.0.1:13773/ws?protocol={}&wsTicket=tick-1", domovoi_model::PROTOCOL_VERSION)));
 }
 
 #[test]
@@ -592,7 +645,8 @@ fn pairing_exchanges_the_code_for_a_saved_token() {
     // The ticket request carries the token; the socket URL the ticket.
     let ticket = &shell.requests[1];
     assert!(ticket.headers.iter().any(|h| h.name.eq_ignore_ascii_case("authorization") && h.value == "Bearer tok-1"));
-    assert!(socket_url(&effects).unwrap().starts_with("ws://h:1/ws?clientSurface=mobile&orchestrationProtocol=2&wsTicket=tick-1"));
+    // A server across a network is asked for packed frames.
+    assert!(socket_url(&effects).unwrap().starts_with(&format!("ws://h:1/ws?protocol={}&pack=1&wsTicket=tick-1", domovoi_model::PROTOCOL_VERSION)));
     // Saved: the environment, which one is active, and its token.
     let env_id = model.active_env.clone().unwrap();
     assert_eq!(shell.store.get(&format!("token:{env_id}")).map(String::as_str), Some("tok-1"));
@@ -762,6 +816,267 @@ fn composing_and_launching_a_thread() {
     assert_eq!(model.selected_thread.as_deref(), Some(tid.as_str()));
     let page = DomovoiApp.view(&model).thread.expect("page");
     assert!(!page.loading && page.pending_sends.len() == 1, "its message stays shown until the thread's own copy comes");
+}
+
+fn issue_summary() -> Value {
+    json!({
+        "tracker": "github", "host": "github.com", "scope": "owner/repo", "key": "12", "displayKey": "#12",
+        "title": "Fix the parser", "url": "https://github.com/owner/repo/issues/12",
+        "author": null, "state": {"category": "open", "name": "Open"}, "createdAt": "1", "updatedAt": "2",
+        "closedAt": null, "assignees": [], "labels": [], "commentCount": 0,
+    })
+}
+
+fn issue_list() -> Value {
+    let mut summary = issue_summary();
+    summary["projectId"] = json!("p1");
+    summary["projectTitle"] = json!("Project");
+    json!({ "viewers": {}, "trackers": [], "errors": [], "entries": [summary], "nextCursors": {} })
+}
+
+#[test]
+fn an_issue_thread_requires_a_workspace_and_keeps_the_issue_if_launch_fails() {
+    let (mut model, sent) = connected();
+    providers_snapshot(&mut model, &sent);
+    model.projects.push(records::project(json!({ "id": "p1" })));
+
+    let _ = run(&mut model, Event::SetWorkspaceMode { mode: "worktree".into() });
+    let sent = sent_requests(&run(&mut model, Event::LoadIssues { project_id: "p1".into() }));
+    let list = sent.iter().find(|r| r["tag"] == "issues.list").unwrap();
+    let _ = sock(&mut model, exit_ok(list["id"].as_str().unwrap(), issue_list()));
+    assert_eq!(DomovoiApp.view(&model).issues.issue_rows[0].issue_label, "#12 Fix the parser");
+
+    let issue_id = DomovoiApp.view(&model).issues.issue_rows[0].issue_id.clone();
+    let _ = run(&mut model, Event::StartIssueThread { issue_id });
+    let composer = DomovoiApp.view(&model).composer;
+    assert!(composer.workspace_required && !composer.can_send && composer.workspace_mode.is_empty());
+    assert_eq!(composer.issue_chip.as_deref(), Some("#12 Fix the parser · owner/repo"));
+    assert!(sent_requests(&run(&mut model, Event::Send)).is_empty());
+
+    let _ = run(&mut model, Event::SetWorkspaceMode { mode: "local".into() });
+    let _ = run(&mut model, Event::SetAssignIssueToMe { assign: true });
+    assert!(DomovoiApp.view(&model).composer.can_send);
+    let sent = sent_requests(&run(&mut model, Event::Send));
+    let launch = sent.iter().find(|r| r["tag"] == "orchestration.launchThread").unwrap();
+    assert_eq!(launch["payload"]["initialMessage"]["text"], "");
+    assert_eq!(launch["payload"]["workspaceStrategy"]["type"], "root");
+    assert_eq!(launch["payload"]["issue"]["issue"]["key"], "12");
+    assert_eq!(launch["payload"]["issue"]["assignToMe"], true);
+
+    let _ = sock(&mut model, exit_fail(launch["id"].as_str().unwrap(), json!({"message": "Tracker unavailable"})));
+    let composer = DomovoiApp.view(&model).composer;
+    assert_eq!(composer.issue_chip.as_deref(), Some("#12 Fix the parser · owner/repo"));
+    assert!(composer.issue_assign_to_me && composer.can_send);
+}
+
+fn picker_request(model: &mut Model, event: Event, method: &str) -> Value {
+    sent_requests(&run(model, event)).into_iter().find(|r| r["tag"] == method)
+        .unwrap_or_else(|| panic!("expected {method} request"))
+}
+
+#[test]
+fn an_issue_picker_opens_without_repository_metadata_and_keeps_requests_scoped() {
+    let (mut model, _) = connected();
+    model.projects.extend([records::project(json!({ "id": "p1" })), records::project(json!({ "id": "p2" }))]);
+    let load = picker_request(&mut model, Event::OpenIssuePicker { project_id: Some("p1".into()), from_draft: false }, "issues.list");
+    assert_eq!(load["payload"]["projectId"], "p1");
+    let shown = DomovoiApp.view(&model).composer;
+    assert!(shown.issue_available && shown.issue_picker.unwrap().issue_picker_loading);
+
+    let unsupported = json!({ "viewers": {}, "trackers": [], "errors": [], "entries": [], "nextCursors": {}, "scopes": [] });
+    let _ = sock(&mut model, exit_ok(load["id"].as_str().unwrap(), unsupported));
+    let shown = DomovoiApp.view(&model).composer.issue_picker.unwrap();
+    assert!(shown.issue_picker_retry);
+    assert!(shown.issue_picker_notice.unwrap().contains("no supported issue tracker"));
+
+    let retry = picker_request(&mut model, Event::SearchIssuePicker, "issues.list");
+    let _ = sock(&mut model, exit_fail(retry["id"].as_str().unwrap(), json!({"message": "Sign in to GitHub"})));
+    let shown = DomovoiApp.view(&model).composer.issue_picker.unwrap();
+    assert!(shown.issue_picker_retry);
+    assert!(shown.issue_picker_notice.unwrap().contains("Sign in to GitHub"));
+
+    let retry = picker_request(&mut model, Event::SearchIssuePicker, "issues.list");
+    let mut page = issue_list();
+    page["nextCursors"] = json!({"github.com owner/repo": "page-two"});
+    let _ = sock(&mut model, exit_ok(retry["id"].as_str().unwrap(), page));
+    let view = DomovoiApp.view(&model).composer.issue_picker.unwrap();
+    assert!(view.issue_picker_more);
+    let stale_row = view.issue_picker_rows[0].issue_id.clone();
+    let more = picker_request(&mut model, Event::LoadMoreIssuePicker, "issues.list");
+    assert_eq!(more["payload"]["cursors"]["github.com owner/repo"], "page-two");
+    let _ = run(&mut model, Event::SetIssuePickerQuery { query: "different bug".into() });
+    let search = picker_request(&mut model, Event::SearchIssuePicker, "issues.list");
+    assert_eq!(search["payload"]["query"], "different bug");
+    let _ = sock(&mut model, exit_ok(more["id"].as_str().unwrap(), issue_list()));
+    assert!(DomovoiApp.view(&model).composer.issue_picker.unwrap().issue_picker_rows.is_empty());
+
+    let new_picker = picker_request(&mut model, Event::OpenIssuePicker { project_id: Some("p2".into()), from_draft: false }, "issues.list");
+    assert_eq!(new_picker["payload"]["projectId"], "p2");
+    let _ = sock(&mut model, exit_ok(search["id"].as_str().unwrap(), issue_list()));
+    let mut new_page = issue_list();
+    new_page["entries"][0]["projectId"] = json!("p2");
+    let _ = sock(&mut model, exit_ok(new_picker["id"].as_str().unwrap(), new_page));
+    let _ = run(&mut model, Event::SelectIssuePickerResult { issue_id: stale_row });
+    assert!(DomovoiApp.view(&model).composer.issue_chip.is_none());
+}
+
+#[test]
+fn issue_reference_can_be_sent_as_text_or_attached_with_cross_project_confirmation() {
+    let (mut model, sent) = connected();
+    providers_snapshot(&mut model, &sent);
+    model.projects.extend([records::project(json!({ "id": "p1", "title": "First project" })), records::project(json!({ "id": "p2", "title": "Other project" }))]);
+    let _ = run(&mut model, Event::NewThread { project_id: Some("p1".into()) });
+    let url = "https://github.com/owner/repo/issues/12";
+    let _ = run(&mut model, Event::SetDraft { text: url.into() });
+    assert!(DomovoiApp.view(&model).composer.issue_reference_in_draft);
+    let req = picker_request(&mut model, Event::OpenIssuePicker { project_id: None, from_draft: true }, "issues.resolve");
+    assert_eq!(req["payload"]["reference"], url);
+
+    let _ = run(&mut model, Event::CloseIssuePicker);
+    let resolved = json!({
+        "issue": { "projectId": "p2", "tracker": "github", "host": "github.com", "scope": "owner/repo", "key": "12" },
+        "summary": issue_summary(),
+        "writable": true,
+    });
+    let _ = sock(&mut model, exit_ok(req["id"].as_str().unwrap(), resolved.clone()));
+    assert_eq!(DomovoiApp.view(&model).composer.draft, url);
+    assert!(DomovoiApp.view(&model).composer.issue_picker.is_none());
+
+    let req = picker_request(&mut model, Event::OpenIssuePicker { project_id: None, from_draft: true }, "issues.resolve");
+    let _ = sock(&mut model, exit_ok(req["id"].as_str().unwrap(), resolved));
+    let selected = DomovoiApp.view(&model).composer.issue_picker.unwrap().issue_picker_rows[0].issue_id.clone();
+    let _ = run(&mut model, Event::SelectIssuePickerResult { issue_id: selected });
+    let shown = DomovoiApp.view(&model).composer;
+    let confirmation = shown.issue_picker.unwrap().issue_picker_confirmation.unwrap();
+    assert!(confirmation.contains("owner/repo") && confirmation.contains("First project"));
+    assert!(shown.issue_chip.is_none());
+    let _ = run(&mut model, Event::ConfirmOutsideIssue);
+    let shown = DomovoiApp.view(&model).composer;
+    assert!(shown.draft.is_empty() && !shown.issue_can_assign && shown.workspace_required);
+    let _ = run(&mut model, Event::SetAssignIssueToMe { assign: true });
+    let _ = run(&mut model, Event::SetWorkspaceMode { mode: "local".into() });
+    let launch = picker_request(&mut model, Event::Send, "orchestration.launchThread");
+    assert_eq!(launch["payload"]["projectId"], "p1");
+    assert_eq!(launch["payload"]["issue"]["issue"]["projectId"], "p2");
+    assert_eq!(launch["payload"]["issue"]["assignToMe"], false);
+}
+
+#[test]
+fn the_issue_picker_offers_the_existing_thread_instead_of_attaching_a_duplicate() {
+    let (mut model, _) = connected();
+    model.projects.push(records::project(json!({ "id": "p1" })));
+    let load = picker_request(&mut model, Event::OpenIssuePicker { project_id: Some("p1".into()), from_draft: false }, "issues.list");
+    let _ = sock(&mut model, exit_ok(load["id"].as_str().unwrap(), issue_list()));
+    let issue_id = DomovoiApp.view(&model).composer.issue_picker.unwrap().issue_picker_rows[0].issue_id.clone();
+    model.threads.push(records::shell(json!({
+        "id": "thread-for-12", "projectId": "p1", "title": "Fix the parser",
+        "issues": [{
+            "tracker": "github", "host": "github.com", "scope": "owner/repo", "key": "12",
+            "projectId": "p1", "role": "focus", "source": "manual", "linkedAt": "1",
+            "displayKey": "#12", "title": "Fix the parser", "url": "https://github.com/owner/repo/issues/12"
+        }]
+    })));
+    let _ = run(&mut model, Event::SelectIssuePickerResult { issue_id });
+    let composer = DomovoiApp.view(&model).composer;
+    assert!(composer.issue_chip.is_none());
+    assert_eq!(composer.issue_picker.unwrap().issue_picker_rows[0].linked_thread_id.as_deref(), Some("thread-for-12"));
+    let _ = run(&mut model, Event::SelectThread { thread_id: "thread-for-12".into() });
+    assert_eq!(model.selected_thread.as_deref(), Some("thread-for-12"));
+    assert!(DomovoiApp.view(&model).composer.issue_picker.is_none());
+}
+
+#[test]
+fn send_keeps_an_unattached_issue_reference_as_prompt_text() {
+    let (mut model, sent) = connected();
+    providers_snapshot(&mut model, &sent);
+    model.projects.push(records::project(json!({ "id": "p1" })));
+    let _ = run(&mut model, Event::NewThread { project_id: Some("p1".into()) });
+    let _ = run(&mut model, Event::SetDraft { text: "#123".into() });
+    let launch = picker_request(&mut model, Event::Send, "orchestration.launchThread");
+    assert_eq!(launch["payload"]["initialMessage"]["text"], "#123");
+    assert!(launch["payload"]["issue"].is_null());
+}
+
+#[test]
+fn a_pull_request_drafts_on_demand_and_submits_the_reviewed_fields_and_files() {
+    let (mut model, _) = connected();
+    model.projects.push(records::project(json!({ "id": "p1" })));
+    model.threads.push(records::shell(json!({ "id": "t1", "projectId": "p1", "title": "Fix the parser" })));
+    model.selected_thread = Some("t1".into());
+    model.route = "thread".into();
+
+    let prepare = |model: &mut Model, event| picker_request(model, event, "git.preparePullRequest");
+    let field = |field: &str, value: &str| Event::SetPullRequestSheetField { field: field.into(), value: value.into() };
+    let toggle = |path: &str| Event::TogglePullRequestFile { path: path.into() };
+    let view = |model: &Model| DomovoiApp.view(model).thread.unwrap().pull_request_sheet.unwrap();
+    let request = prepare(&mut model, Event::PreparePullRequest);
+    assert_eq!(request["payload"]["generate"], false);
+    let pr = domovoi_model::typed::PullRequestPrepareResult {
+        branch: Some("parser".into()), commits_ahead_of_base: 1, base_branch: "main".into(),
+        base_branches: vec!["main".into(), "next".into()], supports_draft: true,
+        dirty_files: vec![
+            domovoi_model::typed::PullRequestDirtyFile { path: "parser.rs".into(), insertions: 1, deletions: 0 },
+            domovoi_model::typed::PullRequestDirtyFile { path: "personal.txt".into(), insertions: 2, deletions: 0 },
+        ],
+        title: Some("Seed title".into()),
+        template_paths: vec!["default".into(), "bug".into()],
+        ..Default::default()
+    };
+    let reply = |model: &mut Model, request: &Value, pr: &domovoi_model::typed::PullRequestPrepareResult| {
+        sent_requests(&sock(model, exit_ok(request["id"].as_str().unwrap(), json!(pr))))
+    };
+    let sent = reply(&mut model, &request, &pr);
+    assert!(sent.iter().all(|request| request["tag"] != "git.preparePullRequest"));
+    assert!(view(&model).pr_sheet_files.iter().all(|file| !file.pr_file_selected));
+    assert!(view(&model).pr_sheet_can_create);
+    assert!(!view(&model).pr_sheet_can_generate, "a choice is required when there is no default");
+
+    let request = prepare(&mut model, field("template", "bug"));
+    assert_eq!(request["payload"]["generate"], false);
+    assert_eq!(request["payload"]["templatePath"], "bug");
+    let pr = domovoi_model::typed::PullRequestPrepareResult {
+        body: Some("## Bug report".into()), template_path: Some("bug".into()), ..pr
+    };
+    reply(&mut model, &request, &pr);
+    assert_eq!(view(&model).pr_sheet_body, "## Bug report");
+    let _ = run(&mut model, field("ticket", " ENG-12 "));
+    let _ = run(&mut model, field("title", "Before generation"));
+    let _ = run(&mut model, field("draft", "true"));
+    let first = prepare(&mut model, Event::GeneratePullRequestDraft);
+    assert_eq!(first["payload"]["generate"], true);
+    assert_eq!(first["payload"]["filePaths"], json!([]));
+    assert_eq!(first["payload"]["ticketReference"], "ENG-12");
+    assert!(view(&model).pr_sheet_generating);
+    let _ = run(&mut model, toggle("parser.rs"));
+    let generated = domovoi_model::typed::PullRequestPrepareResult {
+        title: Some("Generated title".into()), body: Some("Generated body".into()), ..pr.clone()
+    };
+    reply(&mut model, &first, &generated);
+    assert_eq!(view(&model).pr_sheet_title, "Before generation");
+
+    let second = prepare(&mut model, Event::GeneratePullRequestDraft);
+    assert_eq!(second["payload"]["filePaths"], json!(["parser.rs"]));
+    reply(&mut model, &second, &domovoi_model::typed::PullRequestPrepareResult {
+        generation_error: Some("Text generation failed".into()), ..pr.clone()
+    });
+    assert_eq!(view(&model).pr_sheet_notice.as_deref(), Some("Text generation failed"));
+    assert_eq!(view(&model).pr_sheet_title, "Before generation");
+    assert!(view(&model).pr_sheet_can_create);
+
+    let third = prepare(&mut model, Event::GeneratePullRequestDraft);
+    let _ = run(&mut model, field("body", "Edited while generating"));
+    reply(&mut model, &third, &generated);
+    assert_eq!(view(&model).pr_sheet_title, "Generated title");
+    assert_eq!(view(&model).pr_sheet_body, "Edited while generating");
+    let base = prepare(&mut model, field("base", "next"));
+    assert_eq!(base["payload"]["generate"], false);
+    reply(&mut model, &base, &domovoi_model::typed::PullRequestPrepareResult { base_branch: "next".into(), ..pr });
+
+    let sent = sent_requests(&run(&mut model, Event::CreatePullRequest));
+    let action = sent.iter().find(|r| r["tag"] == "git.runStackedAction").unwrap();
+    assert_eq!(action["payload"]["threadId"], "t1");
+    assert_eq!(action["payload"]["filePaths"], json!(["parser.rs"]));
+    assert_eq!(action["payload"]["pullRequest"], json!({ "title": "Generated title", "body": "Edited while generating", "draft": true, "baseBranch": "next" }));
 }
 
 /// Two providers whose models offer different efforts.
@@ -1328,7 +1643,7 @@ fn retries_back_off_and_reset_only_once_the_server_answers() {
         assert!((low..=high).contains(delay), "{delays:?}");
     }
     // A server that takes the socket and drops it at once keeps backing off.
-    shell.routes.insert("/api/auth/websocket-ticket/rpc".into(), (200, json!({ "ticket": "t", "expiresAt": "2026-11-13T00:00:00.000Z" })));
+    shell.routes.insert("/api/auth/websocket-ticket/rpc".into(), (200, ticket_answer("t")));
     let retry_gen = model.retry_gen;
     let _ = shell.drive(&mut model, Event::RetryTimer { retry_gen });
     let _ = sock(&mut model, SocketEvent::Opened);
@@ -1359,7 +1674,7 @@ fn a_server_that_refuses_this_device_for_good_is_not_retried() {
     assert_eq!(view.connection.reconnect_in_seconds, 0);
     assert!(run(&mut model, Event::Reconnect).is_empty(), "no retry loop");
     // Pairing again clears it.
-    shell.routes.insert("/api/auth/websocket-ticket/rpc".into(), (200, json!({ "ticket": "t", "expiresAt": "2026-11-13T00:00:00.000Z" })));
+    shell.routes.insert("/api/auth/websocket-ticket/rpc".into(), (200, ticket_answer("t")));
     connected_to(&mut shell, &mut model, "http://a:1", "NEWCODE");
     assert!(!DomovoiApp.view(&model).connection.server_changed);
 }
@@ -1858,6 +2173,73 @@ fn a_thread_opened_again_shows_at_once_and_resumes_its_stream() {
     // Starting a new thread keeps the one left too.
     let _ = run(&mut model, Event::NewThread { project_id: None });
     assert!(model.recent_threads.iter().any(|r| r.id == "t1"));
+}
+
+#[test]
+fn earlier_pages_merge_without_replacing_live_rows_or_leaking_across_switches() {
+    let (mut model, _) = connected();
+    model.supports_thread_windows = true;
+    let requests = sent_requests(&run(&mut model, Event::SelectThread { thread_id: "t1".into() }));
+    let subscription = requests.iter().find(|r| r["tag"] == "orchestration.subscribeThreadWindow").unwrap();
+    let sub = subscription["id"].as_str().unwrap();
+    let full = thread_with("t1", 3, 41);
+    let mut latest = full.clone();
+    latest["historyBefore"] = json!("41:i-t1-3");
+    latest["projection"]["turnItems"] = json!([full["projection"]["turnItems"][2]]);
+    let _ = sock(&mut model, chunk(sub, &[latest]));
+    assert!(DomovoiApp.view(&model).thread.unwrap().has_earlier);
+    assert_eq!(rows_of(&model, "t1"), ["t1 says 3"]);
+
+    let older = sent_requests(&run(&mut model, Event::LoadEarlier));
+    let request = older.iter().find(|r| r["tag"] == "orchestration.getThreadHistory").unwrap();
+    assert_eq!(request["payload"]["before"], "41:i-t1-3");
+    let details = |request: &Value, items: &[Value], before: Value| {
+        exit_ok(request["id"].as_str().unwrap(), json!({ "snapshotSequence": 41, "historyBefore": before, "items": items }))
+    };
+    let _ = sock(&mut model, chunk(sub, &said("t1", 4, 42)));
+    let items = full["projection"]["turnItems"].as_array().unwrap();
+    let _ = sock(&mut model, details(request, &items[1..], json!("40:i-t1-2")));
+    assert_eq!(rows_of(&model, "t1"), ["t1 says 2", "t1 says 3", "t1 says 4"]);
+    assert_eq!(model.thread_sequence, 43, "history cannot rewind the live cursor");
+
+    let next = sent_requests(&run(&mut model, Event::LoadEarlier));
+    let request = next.iter().find(|r| r["tag"] == "orchestration.getThreadHistory").unwrap();
+    let _ = run(&mut model, Event::SelectThread { thread_id: "t2".into() });
+    let _ = run(&mut model, Event::SelectThread { thread_id: "t1".into() });
+    let _ = sock(&mut model, details(request, &items[..1], Value::Null));
+    assert_eq!(rows_of(&model, "t1"), ["t1 says 2", "t1 says 3", "t1 says 4"]);
+    assert!(DomovoiApp.view(&model).thread.unwrap().has_earlier);
+}
+
+#[test]
+fn a_split_view_switch_with_artifacts_open_loads_history_after_presentation() {
+    let (mut model, _) = connected();
+    model.supports_thread_windows = true;
+    let _ = run(&mut model, Event::ShowPanel { tab: "artifacts".into() });
+    let present = |id: &str| Event::ThreadTranscriptPresented { thread_id: id.into() };
+    let select = |id: &str| Event::SelectThreadForPresentation { thread_id: id.into() };
+
+    let sent = sent_requests(&run(&mut model, select("t1")));
+    let window = sent.iter().find(|r| r["tag"] == "orchestration.subscribeThreadWindow").unwrap();
+    let mut snapshot = thread_with("t1", 1, 41);
+    snapshot["historyBefore"] = json!("40:i-t1-1");
+    let sent = sent_requests(&sock(&mut model, chunk(window["id"].as_str().unwrap(), &[snapshot])));
+    assert!(!sent.iter().any(|r| r["tag"] == "orchestration.subscribeThread"));
+    assert_eq!(rows_of(&model, "t1"), ["t1 says 1"]);
+    assert!(sent_requests(&run(&mut model, present("t2"))).is_empty());
+
+    let sent = sent_requests(&run(&mut model, present("t1")));
+    assert!(sent.iter().any(|r| r["tag"] == "orchestration.subscribeThread" && r["payload"]["threadId"] == "t1"));
+    assert!(sent_requests(&run(&mut model, present("t1"))).is_empty());
+
+    let sent = sent_requests(&run(&mut model, select("t2")));
+    let window = sent.iter().find(|r| r["tag"] == "orchestration.subscribeThreadWindow").unwrap();
+    let _ = run(&mut model, Event::ShowPanel { tab: "files".into() });
+    let mut snapshot = thread_with("t2", 1, 42);
+    snapshot["historyBefore"] = json!("41:i-t2-1");
+    let _ = sock(&mut model, chunk(window["id"].as_str().unwrap(), &[snapshot]));
+    assert!(sent_requests(&run(&mut model, present("t2"))).is_empty());
+    assert!(DomovoiApp.view(&model).thread.unwrap().has_earlier);
 }
 
 /// A stream item of thread `tid`'s: `item` with its event's envelope naming `tid`.
@@ -2426,15 +2808,53 @@ fn resumed_after(model: &mut Model) -> Value {
     sent.iter().find(|r| r["tag"] == "orchestration.subscribeThread").expect("thread subscription")["payload"]["afterSequence"].clone()
 }
 
+/// A reply as it streams: its turn item first, then the text each flush
+/// added. The row grows, and nothing else of the page is built again. Text
+/// the thread already holds (a snapshot taken after it was written) is not
+/// added twice; text that does not follow what is held starts the stream over.
 #[test]
-fn a_codex_patch_written_as_diff_shows_as_the_change_an_approval_would_make() {
+fn a_streamed_reply_grows_by_the_text_it_is_sent() {
+    let (mut model, _) = connected();
+    let stream = open_stream(&mut model);
+    let reply = |text: &str| json!({ "id": "reply", "type": "assistant_message", "messageId": "m-reply", "text": text, "streaming": true, "status": "running", "ordinal": 2 });
+    let snapshot = records::snapshot(1, json!({ "turnItems": [{ "id": "ask", "type": "user_message", "messageId": "m-ask", "text": "hello", "ordinal": 1 }] }));
+    let _ = sock(&mut model, chunk(&stream, &[snapshot, records::stream_event(2, "turn-item.updated", "2", reply("Hel"))]));
+    let text = |model: &Model| DomovoiApp.view(model).thread.unwrap().items.iter().find(|i| i.id == "reply").map(|i| (i.text.clone(), i.streaming));
+    assert_eq!(text(&model), Some(("Hel".into(), true)));
+
+    let append = |sequence: u64, at: usize, text: &str| json!({ "kind": "append", "sequence": sequence, "threadId": "t1", "itemId": "reply", "at": at, "text": text, "updatedAt": "3" });
+    let sent = sent_requests(&sock(&mut model, chunk(&stream, &[append(3, 3, "lo, wör"), append(4, "Hello, wör".len(), "ld")])));
+    assert!(sent.iter().any(|r| r["_tag"] == "Ack"), "the chunk is acknowledged");
+    assert_eq!(text(&model), Some(("Hello, wörld".into(), true)));
+    assert_eq!(model.thread_sequence, 4, "the stream resumes after the last text added");
+
+    // Sent again (the snapshot already held it): nothing changes.
+    let _ = sock(&mut model, chunk(&stream, &[append(4, "Hello, wör".len(), "ld")]));
+    assert_eq!(text(&model), Some(("Hello, wörld".into(), true)));
+
+    // The whole reply ends it, like any other item's new version.
+    let mut whole = reply("Hello, wörld.");
+    whole["streaming"] = json!(false);
+    whole["status"] = json!("completed");
+    let _ = sock(&mut model, chunk(&stream, &[records::stream_event(5, "turn-item.updated", "4", whole)]));
+    assert_eq!(text(&model), Some(("Hello, wörld.".into(), false)));
+
+    // Text that does not follow what is held: the thread is asked for again, from a snapshot.
+    let sent = sent_requests(&sock(&mut model, chunk(&stream, &[append(6, 99, "lost")])));
+    assert!(sent.iter().any(|r| r["_tag"] == "Interrupt" && r["requestId"] == json!(stream)), "{sent:?}");
+    let again = sent.iter().find(|r| r["tag"] == "orchestration.subscribeThread").expect("the thread is subscribed to again");
+    assert!(again["payload"].get("afterSequence").is_none(), "from a snapshot: {again}");
+}
+
+#[test]
+fn a_codex_patch_shows_as_the_change_an_approval_would_make() {
     let (mut model, _) = connected();
     let stream = open_stream(&mut model);
     let native = json!({ "driver": "codex", "nativeId": "call_1" });
     let patch = "--- a/src/main.rs\n+++ b/src/main.rs\n@@ -1 +1 @@\n-let a = 1;\n+let a = 2;\n";
-    // domovoi-server's record of a Codex edit: the patch under `diff`.
+    // The server's record of a Codex edit: the whole patch.
     let edit = |id: &str, ordinal: u64| json!({ "id": id, "type": "file_change", "nativeItemRef": native, "status": "waiting", "ordinal": ordinal,
-        "fileName": "main.rs", "changes": [{ "path": "src/main.rs" }], "diff": patch });
+        "fileName": "main.rs", "changes": [{ "path": "src/main.rs" }], "diffStr": patch });
     let snapshot = records::snapshot(1, json!({
         "turnItems": [
             edit("edit", 1),
@@ -2578,9 +2998,8 @@ fn the_open_thread_comes_back_from_the_offline_copy_if_it_can_be_read() {
     let parts: Vec<&str> = copy["thread"].as_object().expect("the open thread is in the copy").keys().map(String::as_str).collect();
     assert_eq!(parts, [
         "thread", "runs", "attempts", "nodes", "subagents", "providerSessions", "providerThreads", "providerTurns", "runtimeRequests", "messages",
-        "plans", "turnItems", "checkpointScopes", "checkpoints", "contextHandoffs", "contextTransfers", "visibleTurnItems", "updatedAt",
+        "plans", "turnItems", "checkpointScopes", "checkpoints", "contextHandoffs", "contextTransfers", "updatedAt",
     ]);
-    assert_eq!(copy["thread"]["visibleTurnItems"][1], json!({ "position": 1, "visibility": "local", "sourceThreadId": "t1", "sourceItemId": "ic", "item": copy["thread"]["turnItems"][1] }));
 
     // A launch without the server, with the thread selected as the saved drafts say.
     let restore = |saved: String| {
@@ -2595,17 +3014,6 @@ fn the_open_thread_comes_back_from_the_offline_copy_if_it_can_be_read() {
     let page = DomovoiApp.view(&fresh).thread.unwrap();
     assert_eq!(page.items.iter().map(|i| (i.kind.as_str(), i.text.as_str(), i.title.as_str())).collect::<Vec<_>>(), [("user", "hello", ""), ("command", "", "make")]);
     assert!(!page.loading);
-
-    // As an earlier version wrote it.
-    let mut edit = json!({ "id": "ie", "type": "file_change", "ordinal": 3, "fileName": "a.rs", "diff": "--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-x\n+y\n" });
-    records::complete("turnItems", &mut edit);
-    let mut earlier = copy.clone();
-    earlier["thread"]["turnItems"].as_array_mut().unwrap().push(edit.clone());
-    earlier["thread"]["visibleTurnItems"].as_array_mut().unwrap().push(json!({ "position": 2, "visibility": "local", "sourceThreadId": "t1", "sourceItemId": "ie", "item": edit }));
-    let fresh = restore(earlier.to_string());
-    let page = DomovoiApp.view(&fresh).thread.unwrap();
-    assert_eq!(page.items.len(), 3);
-    assert_eq!(page.items[2].diff.as_ref().map(|d| (d.path.as_str(), d.additions, d.deletions)), Some(("a.rs", 1, 1)));
 
     // A thread that is not one this app can read, and one that is another thread's.
     let mut unreadable = copy.clone();
@@ -2827,15 +3235,15 @@ fn scheduled_task_json(id: &str, thread: Option<&str>) -> Value {
 
 #[test]
 fn a_scheduled_task_shows_its_runs_and_a_run_by_hand_offers_its_thread() {
-    let (mut model, _) = connected();
+    let (mut model, open_effects) = connected();
     model.now_ms = domovoi_core::millis_from_iso("2026-11-15T12:00:00.000Z");
     model.shown_ms = model.now_ms;
     model.projects = vec![records::project(json!({ "id": "p1", "title": "calc", "workspaceRoot": "/w/calc" }))];
     model.threads = vec![records::shell(json!({ "id": "t1", "projectId": "p1", "title": "Nightly thread", "updatedAt": "2026-11-15T11:00:00.000Z", "status": "completed" }))];
     let request = |effects: &[Effect], tag: &str| sent_requests(effects).into_iter().find(|r| r["tag"] == tag).unwrap_or_else(|| panic!("no {tag}"));
 
-    // The list, then every task's latest run with it.
-    let subscribe = request(&run(&mut model, Event::LoadSettings { section: "scheduled".into() }), "scheduledTasks.subscribe");
+    // The scheduled-task subscription opens on connect; its snapshot fetches every task's latest run.
+    let subscribe = open_effects.into_iter().find(|r| r["tag"] == "scheduledTasks.subscribe").expect("no scheduledTasks.subscribe");
     let list = json!({ "tasks": [scheduled_task_json("bound", Some("t1"))], "timeZone": "Europe/Warsaw" });
     let latest = request(&sock(&mut model, chunk(subscribe["id"].as_str().unwrap(), &[list])), "scheduledTasks.listRuns");
     assert_eq!(latest["payload"], json!({}));
@@ -2844,6 +3252,14 @@ fn a_scheduled_task_shows_its_runs_and_a_run_by_hand_offers_its_thread() {
     let view = DomovoiApp.view(&model);
     let row = &view.settings.scheduled_tasks[0];
     assert_eq!((row.run_state.as_str(), row.last_thread_id.as_str()), ("Waiting in its thread", "t1"));
+
+    // Thread rows and the open thread immediately see the bound task without visiting Settings.
+    let thread_row = view.sidebar.sections.iter().flat_map(|s| &s.rows).find(|r| r.id == "t1").expect("t1 listed");
+    assert_eq!((thread_row.scheduled_task_count, thread_row.scheduled_active), (1, true));
+    model.selected_thread = Some("t1".into());
+    let page = DomovoiApp.view(&model).thread.expect("open thread");
+    assert_eq!(page.scheduled_tasks.len(), 1);
+    assert_eq!((page.scheduled_tasks[0].id.as_str(), page.scheduled_tasks[0].relation.as_str(), page.scheduled_tasks[0].run_state.as_str()), ("bound", "bound", "Waiting in its thread"));
 
     // One task's runs.
     let runs = request(&run(&mut model, Event::LoadScheduledRuns { id: "bound".into() }), "scheduledTasks.listRuns");
@@ -3156,7 +3572,7 @@ fn pull_requests_merge_review_and_start_a_thread_in_their_worktree() {
 
     let sent = sent_requests(&run(&mut model, Event::PullRequestAction { key: key.clone(), action: "merge".into(), merge_method: "squash".into() }));
     let call = sent.iter().find(|r| r["tag"] == "pullRequests.runAction").expect("runAction");
-    assert_eq!(call["payload"], json!({ "action": "merge", "mergeMethod": "squash", "projectId": "p1", "repository": "o/calc", "number": 12 }));
+    assert_eq!(call["payload"], json!({ "action": "merge", "mergeMethod": "squash", "projectId": "p1", "host": "github.com", "repository": "o/calc", "number": 12 }));
     assert!(DomovoiApp.view(&model).pull_requests.busy);
     let sent = sent_requests(&sock(&mut model, exit_ok(call["id"].as_str().unwrap(), json!({}))));
     assert!(!DomovoiApp.view(&model).pull_requests.busy);
@@ -3166,8 +3582,12 @@ fn pull_requests_merge_review_and_start_a_thread_in_their_worktree() {
     let sent = sent_requests(&run(&mut model, Event::ReviewPullRequest { key: key.clone(), verdict: "approve".into(), body: " ok ".into() }));
     assert_eq!(sent[0]["payload"]["verdict"], "approve");
     assert_eq!(sent[0]["payload"]["body"], "ok");
+    assert!(sent_requests(&run(&mut model, Event::ReviewPullRequest { key: key.clone(), verdict: "approve".into(), body: "duplicate".into() })).is_empty());
+    let _ = sock(&mut model, exit_ok(sent[0]["id"].as_str().unwrap(), Value::Null));
     let sent = sent_requests(&run(&mut model, Event::CommentOnPullRequest { key: key.clone(), body: "nice".into() }));
     assert_eq!((sent[0]["tag"].as_str(), sent[0]["payload"]["body"].as_str()), (Some("pullRequests.comment"), Some("nice")));
+
+    let _ = sock(&mut model, exit_ok(sent[0]["id"].as_str().unwrap(), Value::Null));
 
     // A thread from the pull request goes into the worktree it was checked out in.
     let sent = sent_requests(&run(&mut model, Event::StartPullRequestThread { key: key.clone() }));
@@ -3178,6 +3598,38 @@ fn pull_requests_merge_review_and_start_a_thread_in_their_worktree() {
     let view = DomovoiApp.view(&model);
     assert_eq!(view.route, "new-thread");
     assert_eq!(view.composer.pr_worktree, "PR #12 · fix-parser");
+}
+
+#[test]
+fn a_late_pull_request_detail_failure_does_not_replace_the_current_selection() {
+    let (mut model, _) = connected();
+    model.pages.prs = [12, 13].into_iter().map(|number| records::pull_request(json!({
+        "projectId": "p1", "repository": "o/calc", "number": number, "title": format!("PR {number}")
+    }))).collect();
+    let select = |number| Event::SelectPullRequest { key: format!("p1#o/calc#{number}") };
+    let sent = sent_requests(&run(&mut model, select(12)));
+    let old_id = sent.iter().find(|req| req["tag"] == "pullRequests.detail").unwrap()["id"].as_str().unwrap();
+    let sent = sent_requests(&run(&mut model, select(13)));
+    let new_id = sent.iter().find(|req| req["tag"] == "pullRequests.detail").unwrap()["id"].as_str().unwrap();
+    let _ = sock(&mut model, exit_fail(old_id, json!({ "_tag": "Refused", "message": "previous pull request failed" })));
+    let selected = DomovoiApp.view(&model).pull_requests.selected.unwrap();
+    assert_eq!(selected.title, "PR 13");
+    assert!(selected.loading && selected.error.is_none());
+    let _ = sock(&mut model, exit_fail(new_id, json!({ "_tag": "Refused", "message": "current pull request failed" })));
+    let selected = DomovoiApp.view(&model).pull_requests.selected.unwrap();
+    assert!(!selected.loading);
+    assert_eq!(selected.error.as_deref(), Some("current pull request failed"));
+
+    let sent = sent_requests(&run(&mut model, Event::LoadPullRequestFiles { key: selected.key }));
+    let id = sent.iter().find(|req| req["tag"] == "pullRequests.changedFiles").unwrap()["id"].as_str().unwrap();
+    let _ = sock(&mut model, exit_ok(id, json!({
+        "files": [{"path": "src/new.rs", "oldPath": "src/old.rs", "change": "renamed", "patch": "@@ -1 +1 @@\n-old\n+new"}],
+        "truncated": false
+    })));
+    let selected = DomovoiApp.view(&model).pull_requests.selected.unwrap();
+    assert!(selected.files_loaded && !selected.files_loading);
+    let file = &selected.files[0];
+    assert_eq!((file.path.as_str(), file.old_path.as_deref(), file.additions, file.deletions), ("src/new.rs", Some("src/old.rs"), 1, 1));
 }
 
 #[test]
@@ -3941,6 +4393,18 @@ fn turning_a_setting_on_still_patches_that_key() {
 /// every snapshot and event of it, scrolling the panel away and closing it).
 #[test]
 fn deltas_applied_in_order_reproduce_the_view_after_every_frame() {
+    // A thread of many rows, and one whose reply streams.
+    let (_, rows, whole) = deltas_reproduce_the_view(THREAD);
+    assert!(rows * 4 < whole, "rows sent ({rows} B) are a fraction of every row every time ({whole} B)");
+    let (from_rows, _, _) = deltas_reproduce_the_view(STREAMED_THREAD);
+    assert!(from_rows > 0, "the recorded reply streamed: some views were made from their rows alone");
+}
+
+/// Replays `thread` of the recorded session, checking after every frame that
+/// the deltas applied so far make the view. Returns how many views were made
+/// from the rows that changed alone, the bytes of the rows sent, and the
+/// bytes sending every row every time would have taken.
+fn deltas_reproduce_the_view(thread: &str) -> (usize, usize, usize) {
     use domovoi_core::delta::{FfiApp, ThreadChange, ViewDelta};
     // Checked: a view made from the rows that changed must equal the view built whole.
     let ffi = FfiApp::checked();
@@ -3962,12 +4426,12 @@ fn deltas_applied_in_order_reproduce_the_view_after_every_frame() {
     };
     check(&model, "connecting");
     let shell_id = sent.iter().find(|r| r["tag"] == "orchestration.subscribeShell").expect("shell subscription")["id"].as_str().unwrap().to_owned();
-    let (shell, thread_items, _) = recorded();
+    let (shell, thread_items, _) = recorded_of(thread);
     for (i, v) in shell.iter().enumerate() {
         let _ = sock(&mut model, chunk(&shell_id, std::slice::from_ref(v)));
         check(&model, &format!("shell item {i}"));
     }
-    let sent = sent_requests(&run(&mut model, Event::SelectThread { thread_id: THREAD.into() }));
+    let sent = sent_requests(&run(&mut model, Event::SelectThread { thread_id: thread.into() }));
     check(&model, "selecting the thread");
     let thread_id = sent.iter().find(|r| r["tag"] == "orchestration.subscribeThread").expect("thread subscription")["id"].as_str().unwrap().to_owned();
     for (i, v) in thread_items.iter().enumerate() {
@@ -3977,12 +4441,11 @@ fn deltas_applied_in_order_reproduce_the_view_after_every_frame() {
     // Another thread, then none.
     let _ = run(&mut model, Event::NewThread { project_id: None });
     check(&model, "a new thread");
-    let _ = run(&mut model, Event::SelectThread { thread_id: THREAD.into() });
+    let _ = run(&mut model, Event::SelectThread { thread_id: thread.into() });
     check(&model, "the thread again");
     assert!(renders > thread_items.len());
-    assert!(ffi.views_from_rows() > 0, "the recorded replies streamed: some views were made from their rows alone");
-    println!("{renders} views, {} of them from the rows that changed", ffi.views_from_rows());
-    assert!(row_bytes * 4 < full_bytes, "rows sent ({row_bytes} B) are a fraction of every row every time ({full_bytes} B)");
+    println!("{thread}: {renders} views, {} of them from the rows that changed", ffi.views_from_rows());
+    (ffi.views_from_rows() as usize, row_bytes, full_bytes)
 }
 
 fn bincode_len<T: serde::Serialize>(v: &T) -> usize {
@@ -4412,7 +4875,7 @@ impl Sends {
                                 self.commands.push(id.clone());
                             }
                             self.open.insert(method, id);
-                            assert_eq!(frame["headers"], json!([]), "a request carries no headers");
+                            assert_eq!(frame.as_object().map(|fields| fields.len()), Some(4), "a request is its id, its method and its payload: {frame}");
                             sent.push(json!({ "rpc": frame["tag"], "payload": frame["payload"] }));
                         }
                         Some("Ack") => {}
@@ -4725,10 +5188,15 @@ fn every_request_the_core_sends_is_as_recorded() {
     let key = "p1#o/calc#12".to_owned();
     s.go("a pull request", Event::SelectPullRequest { key: key.clone() });
     s.go("merge a pull request", Event::PullRequestAction { key: key.clone(), action: "merge".into(), merge_method: "squash".into() });
+    s.answer("pullRequests.runAction", Value::Null);
     s.go("merge a pull request the default way", Event::PullRequestAction { key: key.clone(), action: "merge".into(), merge_method: String::new() });
+    s.answer("pullRequests.runAction", Value::Null);
     s.go("close a pull request", Event::PullRequestAction { key: key.clone(), action: "close".into(), merge_method: "squash".into() });
+    s.answer("pullRequests.runAction", Value::Null);
     s.go("review a pull request", Event::ReviewPullRequest { key: key.clone(), verdict: "approve".into(), body: " fine ".into() });
+    s.answer("pullRequests.submitReview", Value::Null);
     s.go("comment on a pull request", Event::CommentOnPullRequest { key: key.clone(), body: " note ".into() });
+    s.answer("pullRequests.comment", Value::Null);
     s.go("a thread for a pull request", Event::StartPullRequestThread { key: key.clone() });
     let pull_request = json!({ "number": 12, "title": "Fix parser", "url": "https://example.test/o/calc/pull/12", "baseBranch": "main", "headBranch": "fix-parser", "state": "open" });
     s.answer("git.preparePullRequestThread", json!({ "pullRequest": pull_request, "worktreePath": "/wt/pr-12", "branch": "fix-parser" }));
@@ -4832,6 +5300,16 @@ fn every_request_the_core_sends_is_as_recorded() {
     s.set(Event::SettleThread { thread_id: "t1".into(), settled: true });
     s.go("reconnect", Event::Reconnect);
     s.socket("the socket opens again: what waited is sent", SocketEvent::Opened);
+    // ---- issues ----
+    s.go("the project's issues", Event::LoadIssues { project_id: "p1".into() });
+    s.answer("issues.list", issue_list());
+    let issue_id = DomovoiApp.view(&s.model).issues.issue_rows[0].issue_id.clone();
+    s.go("read an issue", Event::SelectIssue { issue_id: issue_id.clone() });
+    s.go("the issue composer", Event::StartIssueThread { issue_id });
+    s.set(Event::SetWorkspaceMode { mode: "worktree".into() });
+    s.go("launch on the issue", Event::Send);
+    s.answer("orchestration.launchThread", json!({ "threadId": "t-issue" }));
+
     let environment = s.model.active_env.clone().expect("a server is active");
     s.go("forget the server", Event::ForgetEnvironment { id: environment });
 
@@ -5380,7 +5858,7 @@ fn unified_artifacts_panel_versions_modes_and_thread_switch() {
             },
             {
                 "id": "i-update", "runId": "r1", "ordinal": 2, "type": "dynamic_tool",
-                "toolName": "mcp__t3__t3_artifact_update", "status": "completed",
+                "toolName": "mcp__domovoi__artifact_update", "status": "completed",
                 "input": { "id": "calc", "title": "Calculator Pro", "content": "<!doctype html><html><body>v2</body></html>" },
                 "output": { "id": "calc", "version": 2 }
             },
@@ -5684,7 +6162,7 @@ fn a_saved_entry_for_this_machines_server_is_signed_in_again_once() {
     assert_eq!(model.environments.len(), 1, "the saved entry, not a second one");
 
     // With a server that takes the new sign-in, the user sees nothing of it.
-    shell.routes.insert("/api/auth/websocket-ticket/rpc".into(), (200, json!({ "ticket": "tick-2", "expiresAt": "2026-11-13T00:00:00.000Z" })));
+    shell.routes.insert("/api/auth/websocket-ticket/rpc".into(), (200, ticket_answer("tick-2")));
     let mut model = Model::default();
     shell.requests.clear();
     let effects = launch(&mut shell, &mut model, "desktop");
@@ -6072,4 +6550,158 @@ fn a_server_reached_under_a_name_it_does_not_answer_to_says_what_to_do() {
     shell.routes.insert("/api/auth/websocket-ticket/rpc".into(), Shell::paired().routes["/api/auth/websocket-ticket/rpc"].clone());
     let effects = shell.drive(&mut model, Event::Reconnect);
     assert!(socket_url(&effects).is_some());
+}
+
+#[test]
+fn ai_pr_review_codebase_index_and_failover_pool_flows() {
+    let (mut model, _) = connected();
+    model.projects = vec![records::project(json!({ "id": "p1", "title": "api", "workspaceRoot": "/repo/api" }))];
+
+    // 1. Load Projects settings -> requests projects.indexStatus; ReindexProject -> projects.reindex.
+    let sent = sent_requests(&run(&mut model, Event::LoadSettings { section: "projects".into() }));
+    assert!(sent.iter().any(|r| r["tag"] == "projects.indexStatus" && r["payload"]["projectId"] == "p1"));
+    let sent = sent_requests(&run(&mut model, Event::ReindexProject { project_id: "p1".into() }));
+    assert_eq!(sent[0]["tag"], "projects.reindex");
+    assert_eq!(sent[0]["payload"]["projectId"], "p1");
+    let req_id = sent[0]["id"].as_str().unwrap().to_owned();
+    let _ = sock(
+        &mut model,
+        exit_ok(
+            &req_id,
+            json!({
+                "projectId": "p1",
+                "status": "ready",
+                "commitSha": "deadbeef1234",
+                "indexedAt": "2026-11-26T20:00:00Z",
+                "fileCount": 42,
+                "packageCount": 3,
+                "edgeCount": 19,
+                "symbolCount": 110,
+                "conventionPaths": ["AGENTS.md", "REVIEW.md"],
+            }),
+        ),
+    );
+    let view = DomovoiApp.view(&model);
+    let idx = &view.settings.projects[0].index;
+    assert_eq!((idx.status.as_str(), idx.file_count, idx.package_count, idx.edge_count, idx.symbol_count), ("ready", 42, 3, 19, 110));
+    assert_eq!(idx.convention_paths, vec!["AGENTS.md", "REVIEW.md"]);
+
+    // 2. Load Providers settings -> requests providers.failoverStatus; SaveFailoverPool -> server.updateSettings.
+    let sent = sent_requests(&run(&mut model, Event::LoadSettings { section: "providers".into() }));
+    let fo_req = sent.iter().find(|r| r["tag"] == "providers.failoverStatus").expect("failoverStatus requested");
+    let fo_id = fo_req["id"].as_str().unwrap().to_owned();
+    let _ = sock(
+        &mut model,
+        exit_ok(
+            &fo_id,
+            json!({
+                "pools": [{ "id": "default", "name": "Default", "instanceIds": ["claudeAgent", "codex"], "sameDriverFirst": true, "allowCrossProvider": true }],
+                "instances": [
+                    { "instanceId": "claudeAgent", "driver": "claudeAgent", "displayName": "Claude", "available": false, "limitedUntil": "2026-11-26T21:00:00Z", "lastError": "429", "activeJobs": 0 },
+                    { "instanceId": "codex", "driver": "codex", "displayName": "Codex", "available": true, "activeJobs": 1 },
+                ],
+            }),
+        ),
+    );
+    let view = DomovoiApp.view(&model);
+    assert_eq!(view.settings.failover_pools.len(), 1);
+    assert_eq!(view.settings.failover_instances.len(), 2);
+    assert!(!view.settings.failover_instances[0].available);
+    assert!(view.settings.failover_instances[1].available);
+
+    let sent = sent_requests(&run(
+        &mut model,
+        Event::SaveFailoverPool {
+            pool_id: "default".into(),
+            name: "Default".into(),
+            instance_ids: vec!["codex".into(), "claudeAgent".into()],
+            same_driver_first: true,
+            allow_cross_provider: false,
+        },
+    ));
+    assert_eq!(sent[0]["tag"], "server.updateSettings");
+    assert_eq!(sent[0]["payload"]["patch"]["failoverPools"][0]["instanceIds"], json!(["codex", "claudeAgent"]));
+    assert_eq!(sent[0]["payload"]["patch"]["failoverPools"][0]["allowCrossProvider"], json!(false));
+
+    // 3. PR review lifecycle: select -> start -> toggle finding -> publish -> cancel.
+    model.pages.prs = vec![records::pull_request(json!({
+        "projectId": "p1",
+        "repository": "o/api",
+        "number": 7,
+        "title": "Harden auth",
+        "state": "open",
+        "isDraft": false,
+    }))];
+    let key = DomovoiApp.view(&model).pull_requests.items[0].key.clone();
+    let sent = sent_requests(&run(&mut model, Event::SelectPullRequest { key: key.clone() }));
+    assert!(sent.iter().any(|r| r["tag"] == "pullRequests.reviews.get"));
+    assert!(sent.iter().any(|r| r["tag"] == "pullRequests.reviews.subscribe"));
+
+    let sent = sent_requests(&run(&mut model, Event::StartPrReview { key: key.clone(), full: true }));
+    assert_eq!(sent[0]["tag"], "pullRequests.reviews.start");
+    assert_eq!(sent[0]["payload"]["forceFull"], json!(true));
+    let start_id = sent[0]["id"].as_str().unwrap().to_owned();
+    let reload = sent_requests(&sock(&mut model, exit_ok(&start_id, json!({ "runId": "rev-1", "status": "queued" }))));
+    let get_req = reload.iter().find(|r| r["tag"] == "pullRequests.reviews.get").expect("reloads review after start");
+    let get_id = get_req["id"].as_str().unwrap().to_owned();
+    let _ = sock(
+        &mut model,
+        exit_ok(
+            &get_id,
+            json!({
+                "run": {
+                    "id": "rev-1",
+                    "prKey": "github.com:o/api#7",
+                    "projectId": "p1",
+                    "host": "github.com",
+                    "repository": "o/api",
+                    "number": 7,
+                    "headSha": "cafebabe1234",
+                    "baseRef": "main",
+                    "baseSha": "11112222",
+                    "mergeBaseSha": "11112222",
+                    "scopeMode": "full",
+                    "status": "validated",
+                    "phase": "validated",
+                    "riskScore": 72,
+                    "riskDrivers": [{ "points": 20, "label": "Auth path", "detail": "Touches token parser" }],
+                    "summary": "Found one high-severity token validation issue.",
+                    "createdAt": "2026-11-26T20:00:00Z",
+                    "updatedAt": "2026-11-26T20:01:00Z",
+                },
+                "findings": [{
+                    "id": "f-1",
+                    "runId": "rev-1",
+                    "kind": "finding",
+                    "severity": "high",
+                    "title": "Missing signature check",
+                    "detail": "Token signature is not verified before decode.",
+                    "action": "Verify HMAC before parsing claims.",
+                    "path": "src/auth.rs",
+                    "line": 42,
+                    "side": "new",
+                    "evidence": [{ "path": "src/auth.rs", "line": 42, "quote": "let claims = decode_unverified(tok)?;" }],
+                    "selected": true,
+                    "sourceStage": "primary",
+                }]
+            }),
+        ),
+    );
+    let view = DomovoiApp.view(&model);
+    let rev = view.pull_requests.selected.as_ref().unwrap().ai_review.as_ref().unwrap();
+    assert_eq!((rev.run_id.as_str(), rev.status.as_str(), rev.risk_score, rev.selected_count), ("rev-1", "validated", 72, 1));
+    assert!(rev.can_publish);
+    assert_eq!(rev.findings[0].evidence_quotes, vec!["src/auth.rs:42 — let claims = decode_unverified(tok)?;"]);
+
+    let sent = sent_requests(&run(&mut model, Event::TogglePrFinding { run_id: "rev-1".into(), finding_id: "f-1".into(), selected: false }));
+    assert_eq!(sent[0]["tag"], "pullRequests.reviews.setFindingSelected");
+    assert_eq!(sent[0]["payload"]["selected"], json!(false));
+
+    let sent = sent_requests(&run(&mut model, Event::PublishPrReview { key: key.clone(), run_id: "rev-1".into() }));
+    assert_eq!(sent[0]["tag"], "pullRequests.reviews.publish");
+    assert_eq!(sent[0]["payload"]["runId"], "rev-1");
+
+    let sent = sent_requests(&run(&mut model, Event::CancelPrReview { run_id: "rev-1".into() }));
+    assert_eq!(sent[0]["tag"], "pullRequests.reviews.cancel");
+    assert_eq!(sent[0]["payload"]["runId"], "rev-1");
 }

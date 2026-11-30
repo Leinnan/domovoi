@@ -11,6 +11,7 @@ mod palette;
 pub mod panel;
 pub mod provider_editor;
 pub mod scheduled_editor;
+mod issues;
 mod pull_requests;
 mod settings;
 mod sidebar;
@@ -45,6 +46,14 @@ pub fn view(app: &App) -> Element<'_, Message> {
         layers.push(render_overlay(app, ov));
     }
 
+    if let Some(picker) = &app.vm.composer.issue_picker {
+        layers.push(issues::picker_sheet(picker, &app.issue_picker_query));
+    }
+
+    if let Some(sheet) = app.vm.thread.as_ref().and_then(|thread| thread.pull_request_sheet.as_ref()) {
+        layers.push(issues::sheet(app, sheet));
+    }
+
     // Over overlays, so what the image viewer did ("Image copied") shows.
     if let Some(toast) = &app.vm.toast {
         layers.push(w::toast(
@@ -69,7 +78,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
 }
 
 fn workspace(app: &App) -> Element<'_, Message> {
-    let shows_panel = !matches!(app.vm.route.as_str(), "pull-requests" | "usage");
+    let shows_panel = !matches!(app.vm.route.as_str(), "pull-requests" | "issues" | "usage");
     let panel_open = app.vm.panel.open && shows_panel;
 
     let mut split = row![];
@@ -84,6 +93,7 @@ fn workspace(app: &App) -> Element<'_, Message> {
             Some(t) => thread::thread_view(app, t),
             None => thread::new_thread_view(app),
         },
+        "issues" => issues::view(app),
         "pull-requests" => pull_requests::view(app),
         "usage" => usage::view(app),
         _ => thread::new_thread_view(app),
@@ -128,9 +138,28 @@ fn top_bar(app: &App, shows_panel: bool) -> Element<'_, Message> {
     .style(w::ghost_style)
     .on_press(Message::Overlay(Some(Overlay::ServerMenu)));
 
-    let route_is_pr = app.vm.route == "pull-requests";
-    let route_is_usage = app.vm.route == "usage";
-    let route_is_chat = !route_is_pr && !route_is_usage;
+    let route_key: &str = match app.vm.route.as_str() {
+        "issues" => "issues",
+        "pull-requests" => "pull-requests",
+        "usage" => "usage",
+        _ => "thread",
+    };
+
+    let route_tabs = w::segmented(
+        &[
+            ("thread", Some(Icon::MessageSquare), "Threads"),
+            ("issues", None, "Issues"),
+            ("pull-requests", Some(Icon::GitPullRequest), "Pull Requests"),
+            ("usage", Some(Icon::BarChart2), "Usage"),
+        ],
+        route_key,
+        |r| match r {
+            "issues" => core(Event::ShowRoute { route: "issues".into() }),
+            "pull-requests" => core(Event::ShowRoute { route: "pull-requests".into() }),
+            "usage" => core(Event::ShowRoute { route: "usage".into() }),
+            _ => core(Event::NewThread { project_id: None }),
+        },
+    );
 
     let nav = row![
         w::icon_button_tinted(
@@ -140,31 +169,8 @@ fn top_bar(app: &App, shows_panel: bool) -> Element<'_, Message> {
             app.prefs.show_sidebar,
         ),
         server_btn,
-        Space::new().width(S),
-        button(
-            row![w::themed_icon(Icon::MessageSquare, ICON_SMALL, move |c| if route_is_chat { c.accent } else { c.muted }), text("Threads").size(TEXT_SMALL)]
-                .spacing(XS)
-                .align_y(Alignment::Center)
-        )
-        .padding(SMALL_BUTTON_PAD)
-        .style(w::segment_style(route_is_chat))
-        .on_press(core(Event::NewThread { project_id: None })),
-        button(
-            row![w::themed_icon(Icon::GitPullRequest, ICON_SMALL, move |c| if route_is_pr { c.accent } else { c.muted }), text("Pull Requests").size(TEXT_SMALL)]
-                .spacing(XS)
-                .align_y(Alignment::Center)
-        )
-        .padding(SMALL_BUTTON_PAD)
-        .style(w::segment_style(route_is_pr))
-        .on_press(core(Event::ShowRoute { route: "pull-requests".into() })),
-        button(
-            row![w::themed_icon(Icon::BarChart2, ICON_SMALL, move |c| if route_is_usage { c.accent } else { c.muted }), text("Usage").size(TEXT_SMALL)]
-                .spacing(XS)
-                .align_y(Alignment::Center)
-        )
-        .padding(SMALL_BUTTON_PAD)
-        .style(w::segment_style(route_is_usage))
-        .on_press(core(Event::ShowRoute { route: "usage".into() })),
+        Space::new().width(XS),
+        route_tabs,
     ]
     .spacing(XS)
     .align_y(Alignment::Center);
@@ -182,6 +188,7 @@ fn top_bar(app: &App, shows_panel: bool) -> Element<'_, Message> {
         .padding([4.0, S])
         .style(w::secondary_style)
         .on_press(core(Event::OpenPalette)),
+        Space::new().width(XS),
         w::icon_button_tinted(
             Icon::PanelRight,
             &format!("Toggle side panel ({})", w::shortcut_label("Mod+J")),
@@ -199,7 +206,7 @@ fn top_bar(app: &App, shows_panel: bool) -> Element<'_, Message> {
 
     container(row![nav, Space::new().width(Length::Fill), right].align_y(Alignment::Center))
         .height(TOP_BAR)
-        .padding([0.0, S])
+        .padding([0.0, CHROME_PAD_X])
         .width(Length::Fill)
         .style(w::sunken)
         .into()
@@ -259,7 +266,7 @@ fn status_bar(app: &App) -> Element<'_, Message> {
 
     container(row![left, Space::new().width(Length::Fill), right].align_y(Alignment::Center))
         .height(STATUS_BAR)
-        .padding([0.0, M])
+        .padding([0.0, CHROME_PAD_X])
         .width(Length::Fill)
         .style(w::surface)
         .into()
@@ -332,10 +339,38 @@ fn render_overlay<'a>(app: &'a App, ov: &'a Overlay) -> Element<'a, Message> {
             }
             col = col
                 .push(w::divider())
+                .push(w::menu_item(Icon::Server, "Manage Servers…", Message::OpenSettings(SettingsSection::Servers), false))
                 .push(w::menu_item(Icon::Plus, "Add Server…", Message::ShowAddServer(true), false))
                 .push(w::menu_item(Icon::Smile, "Customize Companion…", Message::OpenSettings(SettingsSection::Companion), false))
                 .push(w::menu_item(Icon::Power, "Disconnect", core(Event::Disconnect), true));
-            w::dialog(col, 360.0).into()
+            w::menu_dialog(col, 360.0).into()
+        }
+        Overlay::SidebarAddMenu => {
+            let col = column![
+                w::dialog_header(Some((Icon::FolderPlus, |c| c.accent)), "Workspace & Threads", Some(close.clone())),
+                w::menu_item(
+                    Icon::FolderPlus,
+                    "New Project…",
+                    Message::Overlay(Some(Overlay::NewProject { name: String::new(), path: String::new() })),
+                    false,
+                ),
+                w::menu_item(
+                    Icon::FolderOpen,
+                    "Browse Server Folders…",
+                    Message::Overlay(Some(Overlay::FolderBrowser)),
+                    false,
+                ),
+                w::menu_item(
+                    Icon::Download,
+                    "Import Agent Sessions…",
+                    Message::Overlay(Some(Overlay::ImportSessions { selected: Vec::new() })),
+                    false,
+                ),
+                w::divider(),
+                w::menu_item(Icon::MessageSquare, "New Scratch Thread", core(Event::OpenScratch), false),
+            ]
+            .spacing(XXS);
+            w::menu_dialog(col, 320.0).into()
         }
         Overlay::ThreadMenu(tid) => {
             let found = find_thread_row(app, tid);
@@ -375,7 +410,7 @@ fn render_overlay<'a>(app: &'a App, ov: &'a Overlay) -> Element<'a, Message> {
                 w::menu_item(Icon::Trash2, "Delete Thread…", Message::Overlay(Some(Overlay::ConfirmDeleteThread { thread_id: tid.clone(), title })), true),
             ]
             .spacing(XXS);
-            w::dialog(col, 340.0).into()
+            w::menu_dialog(col, 340.0).into()
         }
         Overlay::ProjectMenu(pid) => {
             let proj = app.vm.sidebar.projects.iter().find(|p| p.id == *pid);
@@ -387,6 +422,7 @@ fn render_overlay<'a>(app: &'a App, ov: &'a Overlay) -> Element<'a, Message> {
             ));
             col = col
                 .push(w::menu_item(Icon::Plus, "New Thread", core(Event::NewThread { project_id: Some(pid.clone()) }), false))
+                .push(w::menu_item(Icon::Plus, "Start from Issue…", core(Event::OpenIssuePicker { project_id: Some(pid.clone()), from_draft: false }), false))
                 .push(w::menu_item(
                     Icon::Pencil,
                     "Rename…",
@@ -416,7 +452,7 @@ fn render_overlay<'a>(app: &'a App, ov: &'a Overlay) -> Element<'a, Message> {
                     ));
                 }
             }
-            w::dialog(col, 340.0).into()
+            w::menu_dialog(col, 340.0).into()
         }
         Overlay::RenameThread { thread_id, value } => {
             let tid = thread_id.clone();
@@ -511,6 +547,17 @@ fn render_overlay<'a>(app: &'a App, ov: &'a Overlay) -> Element<'a, Message> {
             440.0,
         )
         .into(),
+        Overlay::ConfirmPullRequest { title, message, .. } => w::dialog(
+            column![
+                w::dialog_header(Some((Icon::GitPullRequest, |c| c.warning)), title.clone(), None),
+                w::muted(message, TEXT_UI),
+                w::dialog_actions(vec![
+                    w::label_button("Cancel", w::secondary_style, Some(close.clone())).into(),
+                    w::label_button("Confirm", w::danger_style, Some(Message::SubmitOverlay)).into(),
+                ]),
+            ].spacing(M),
+            460.0,
+        ).into(),
         Overlay::ConfirmFullAccess => w::dialog(
             column![
                 w::dialog_header(Some((Icon::Shield, |c| c.danger)), "Allow Full Access?", None),
@@ -544,7 +591,7 @@ fn render_overlay<'a>(app: &'a App, ov: &'a Overlay) -> Element<'a, Message> {
                         .on_press(core(Event::SnoozeThread { thread_id: thread_id.clone(), until_ms })),
                 );
             }
-            w::dialog(col, 360.0).into()
+            w::menu_dialog(col, 360.0).into()
         }
         Overlay::NewProject { name, path } => {
             let p_clone = path.clone();

@@ -1,4 +1,4 @@
-//! Review guides (t3code `PullRequestReviewGuideService`): a guided tour
+//! Review guides: a guided tour
 //! of a pull request, written by the review guide model after reading the
 //! change read-only in a scratch worktree at its head. A guide is kept per
 //! pull request (the latest head it was written for), as JSON under
@@ -22,8 +22,7 @@ fn runs() -> &'static Mutex<HashMap<String, GuideRun>> {
 
 /// A file name for the pull request (host, repository, number).
 pub fn key(host: &str, repository: &str, number: u64) -> String {
-    let clean = |s: &str| s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '.' { c } else { '_' }).collect::<String>();
-    format!("{}__{}__{number}", clean(host), clean(repository))
+    domovoi_model::typed::pull_request_review_key(host, repository, number)
 }
 
 fn path(userdata: &Path, key: &str) -> PathBuf {
@@ -238,7 +237,7 @@ pub fn start(userdata: PathBuf, key: String, root: String, change: Change, head:
         if r.get(&key).is_some_and(|run| matches!(run, GuideRun::Running { head_sha, .. } if *head_sha == head)) {
             return;
         }
-        r.insert(key.clone(), GuideRun::Running { head_sha: head.clone(), started_at: domovoi_contracts::iso_now().into() });
+        r.insert(key.clone(), GuideRun::Running { head_sha: head.clone(), started_at: crate::time_fmt::iso_now().into() });
     }
     tokio::spawn(async move {
         let outcome = write(&userdata, &key, &root, &change, &head, &settings).await;
@@ -250,7 +249,7 @@ pub fn start(userdata: PathBuf, key: String, root: String, change: Change, head:
             Err(detail) => {
                 tracing::warn!(%key, "review guide failed: {detail}");
                 let detail = if detail.trim().is_empty() { "The review guide could not be written.".into() } else { detail };
-                r.insert(key, GuideRun::Failed { head_sha: head, failed_at: domovoi_contracts::iso_now().into(), detail });
+                r.insert(key, GuideRun::Failed { head_sha: head, failed_at: crate::time_fmt::iso_now().into(), detail });
             }
         }
     });
@@ -262,9 +261,14 @@ async fn write(userdata: &Path, key: &str, root: &str, c: &Change, head: &str, s
     git(root, &["fetch", "--quiet", "origin", &format!("pull/{}/head", c.number)]).await.ok();
     git(root, &["cat-file", "-e", &format!("{head}^{{commit}}")]).await.map_err(|_| format!("The head commit {head} is not available locally."))?;
     git(root, &["worktree", "add", "--detach", "--quiet", &scratch_s, head]).await?;
+    let range = format!("{}...HEAD", c.base_commit);
+    let diff_text = git(&scratch_s, &["diff", "--unified=3", "--no-color", &range]).await.unwrap_or_default();
+    let hunks = crate::review::evidence::parse_diff_hunks(&diff_text);
     let req = crate::text_gen::Request {
         operation: "generateReviewGuide", cwd: Some(&scratch_s), prompt: crate::text_gen::Prompt::with_schema(prompt(c, &settings.instructions), schema()),
         model: settings.model.clone(), investigate: true,
+        // A guide is written when someone asks for it.
+        attended: true,
     };
     let answer = crate::text_gen::generate(req).await;
     let _ = git(root, &["worktree", "remove", "--force", &scratch_s]).await;
@@ -272,13 +276,22 @@ async fn write(userdata: &Path, key: &str, root: &str, c: &Change, head: &str, s
     // The model's answer, in the shape of `schema()`.
     let answer = answer.map_err(|e| e.detail)?;
     let tour: Fields<ModelTour> = serde_json::from_value(answer).map_err(|e| e.to_string())?;
-    let stops = clean_stops(&tour);
+    let mut stops = clean_stops(&tour);
+    if !hunks.is_empty() {
+        for stop in &mut stops {
+            stop.excerpts.retain(|e| {
+                let side = if matches!(e.side, ExcerptSide::Old) { "old" } else { "new" };
+                crate::review::evidence::validate_hunk_range(&hunks, &e.path, side, e.start, e.end)
+            });
+            stop.notes.retain(|n| crate::review::evidence::validate_hunk_range(&hunks, &n.path, "new", n.line, n.line));
+        }
+    }
     if stops.is_empty() {
         return Err("The model returned no stops.".into());
     }
     // A guide names the model that wrote it; the general selection may name less than a model.
     let model_selection: ModelSelection = settings.model.selection().ok_or_else(|| "The model selected for review guides cannot be named in a guide.".to_owned())?;
-    let guide = ReviewGuide { head_sha: head.to_owned(), generated_at: domovoi_contracts::iso_now().into(), model_selection, stops };
+    let guide = ReviewGuide { head_sha: head.to_owned(), generated_at: crate::time_fmt::iso_now().into(), model_selection, stops };
     let p = path(userdata, key);
     std::fs::create_dir_all(p.parent().expect("a file under the guides directory")).map_err(|e| e.to_string())?;
     std::fs::write(&p, serde_json::to_vec_pretty(&guide).map_err(|e| e.to_string())?).map_err(|e| e.to_string())

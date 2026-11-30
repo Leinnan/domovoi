@@ -66,8 +66,16 @@ struct ThreadListView: View {
         )
     }
 
+    @Environment(\.horizontalSizeClass) private var sizeClass
+
     var body: some View {
         List(selection: selection) {
+            if sizeClass == .regular {
+                Section("Project Work") {
+                    Button("Issues", systemImage: "number") { open(.issues) }
+                    Button("Pull Requests", systemImage: "arrow.triangle.pull") { open(.pullRequests) }
+                }
+            }
             // Nothing in titles (the list below filters) nor in messages.
             if !search.isEmpty, !sidebar.searching, sidebar.searchResults.isEmpty, nothingListed {
                 ContentUnavailableView.search(text: search)
@@ -173,7 +181,10 @@ struct ThreadListView: View {
                         }
                         .accessibilityLabel("New thread in \(project.title)")
                     }
-                    .contextMenu { Button("Change Icon…") { iconProject = project } }
+                    .contextMenu {
+                        Button("Start from Issue…") { core.update(.openIssuePicker(projectId: project.id, fromDraft: false)) }
+                        Button("Change Icon…") { iconProject = project }
+                    }
                 }
             }
             if !byStatus, !sidebar.snoozed.isEmpty, search.isEmpty {
@@ -267,6 +278,10 @@ struct ThreadListView: View {
                 ServerMenu(core: core, open: open)
             }
             ToolbarItemGroup(placement: .topBarTrailing) {
+                if sizeClass != .regular {
+                    Button("Project Work", systemImage: "arrow.triangle.pull") { open(.projectWork) }
+                        .labelStyle(.iconOnly)
+                }
                 // ⌘K is the Thread menu's (a hardware keyboard).
                 Button { core.update(.openPalette) } label: { Image(systemName: "command") }
                     .accessibilityLabel("Command Palette")
@@ -549,7 +564,12 @@ struct ServerMenu: View {
                     }
                 }
             }
+            Button { open(.issues) } label: { Label("Issues", systemImage: "number") }
             Button { open(.pullRequests) } label: { Label("Pull Requests", systemImage: "arrow.triangle.pull") }
+            let scheduledCount = core.view.settings.scheduledTasks.filter(\.enabled).count
+            Button { open(.scheduledTasks) } label: {
+                Label(scheduledCount > 0 ? "Scheduled Tasks (\(scheduledCount))" : "Scheduled Tasks", systemImage: "calendar.badge.clock")
+            }
             Button { open(.usage) } label: { Label("Usage", systemImage: "chart.bar") }
             Button { open(.settings) } label: { Label("Settings", systemImage: "gearshape") }
         } label: {

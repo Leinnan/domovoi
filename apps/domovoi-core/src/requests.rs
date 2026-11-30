@@ -33,7 +33,7 @@ impl std::fmt::Debug for Request {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut out = f.debug_struct("Request");
         out.field("method", &self.method);
-        if self.method == SECRETS_ANSWER_REQUEST {
+        if matches!(self.method, SECRETS_ANSWER_REQUEST | "issueTrackers.connect") {
             out.field("payload", &"(left out)");
         } else {
             out.field("payload", &self.payload);
@@ -115,6 +115,26 @@ pub fn orchestration_subscribe_thread(thread: &ThreadId, after_sequence: Option<
         payload["afterSequence"] = json!(after);
     }
     built("orchestration.subscribeThread", payload)
+}
+
+pub fn orchestration_subscribe_thread_window(thread: &ThreadId, after_sequence: Option<u64>) -> Request {
+    let mut payload = json!({ "threadId": thread, "requestCompletionMarker": true });
+    if let Some(after) = after_sequence {
+        payload["afterSequence"] = json!(after);
+    }
+    built("orchestration.subscribeThreadWindow", payload)
+}
+
+pub fn orchestration_get_turn_item(thread_id: &str, item_id: &str) -> Request {
+    built("orchestration.getTurnItem", json!({ "threadId": thread_id, "itemId": item_id }))
+}
+
+pub fn orchestration_get_thread_history(thread: &ThreadId, before: &str) -> Request {
+    built("orchestration.getThreadHistory", json!({ "threadId": thread, "before": before }))
+}
+
+pub fn orchestration_get_thread_history_around(thread: &ThreadId, entry_id: &str) -> Request {
+    built("orchestration.getThreadHistory", json!({ "threadId": thread, "aroundEntry": entry_id }))
 }
 
 /// Domovoi's own: forgets what a thread's "Allow for Thread" answers allowed.
@@ -565,24 +585,77 @@ pub fn git_prepare_pull_request_thread(cwd: &str, reference: &str) -> Request {
 }
 
 /// The open pull requests of the server's projects.
-pub fn pull_requests_list() -> Request {
-    built("pullRequests.list", json!({ "state": "open", "limit": 50 }))
+pub fn git_prepare_pull_request(input: &domovoi_model::typed::PullRequestPrepareInput) -> Request {
+    built("git.preparePullRequest", json!(input))
+}
+
+pub fn git_create_reviewed_pull_request(payload: Value) -> Request {
+    built("git.runStackedAction", payload)
+}
+
+pub fn issue_list(payload: Value) -> Request {
+    built("issues.list", payload)
+}
+
+pub fn issue_resolve(payload: Value) -> Request {
+    built("issues.resolve", payload)
+}
+
+pub fn issue_detail(payload: Value) -> Request {
+    built("issues.detail", payload)
+}
+
+pub fn issue_comments(payload: Value) -> Request {
+    built("issues.comments", payload)
+}
+
+pub fn issue_tracker_connect(payload: Value) -> Request {
+    built("issueTrackers.connect", payload)
+}
+
+pub fn issue_tracker_bind(payload: Value) -> Request {
+    built("issueTrackers.bindProject", payload)
+}
+
+pub fn issue_trackers_list() -> Request {
+    built("issueTrackers.list", json!({}))
+}
+
+pub fn project_integration(project_id: &str) -> Request {
+    built("sourceControl.projectStatus", json!({ "projectId": project_id }))
+}
+
+pub fn pull_requests_list(project_id: Option<&str>, state: &str, query: &str, involvement: &str) -> Request {
+    built("pullRequests.list", json!({
+        "state": state, "limit": 50, "projectId": project_id,
+        "query": (!query.is_empty()).then_some(query),
+        "involvement": (!involvement.is_empty()).then_some(involvement),
+    }))
 }
 
 /// What names a pull request to the server, with `more` about the call.
 fn about(pull_request: &PullRequestListEntry, mut more: Value) -> Value {
     more["projectId"] = json!(pull_request.project_id);
+    more["host"] = json!(pull_request.host);
     more["repository"] = json!(pull_request.repository);
     more["number"] = json!(pull_request.number);
     more
 }
 
-pub fn pull_requests_summary(pull_request: &PullRequestListEntry) -> Request {
-    built("pullRequests.summary", about(pull_request, json!({})))
+pub fn pull_request_detail(entry: &PullRequestListEntry) -> Request {
+    built("pullRequests.detail", about(entry, json!({})))
 }
 
-pub fn pull_requests_checks(pull_request: &PullRequestListEntry) -> Request {
-    built("pullRequests.checks", about(pull_request, json!({})))
+pub fn pull_request_conversation(entry: &PullRequestListEntry) -> Request {
+    built("pullRequests.activity", about(entry, json!({})))
+}
+
+pub fn pull_request_linked_threads(entry: &PullRequestListEntry) -> Request {
+    built("pullRequests.linkedThreads", about(entry, json!({})))
+}
+
+pub fn pull_request_changed_files(entry: &PullRequestListEntry) -> Request {
+    built("pullRequests.changedFiles", about(entry, json!({})))
 }
 
 /// `merge_method` is how a merge lands, and is sent with a merge only.
@@ -601,6 +674,47 @@ pub fn pull_requests_submit_review(pull_request: &PullRequestListEntry, verdict:
 
 pub fn pull_requests_comment(pull_request: &PullRequestListEntry, body: &str) -> Request {
     built("pullRequests.comment", about(pull_request, json!({ "body": body })))
+}
+
+pub fn pull_requests_reviews_get(pull_request: &PullRequestListEntry) -> Request {
+    built("pullRequests.reviews.get", about(pull_request, json!({})))
+}
+
+pub fn pull_requests_reviews_start(pull_request: &PullRequestListEntry, force_full: bool) -> Request {
+    built("pullRequests.reviews.start", about(pull_request, json!({ "forceFull": force_full })))
+}
+
+pub fn pull_requests_reviews_cancel(run_id: &str) -> Request {
+    built("pullRequests.reviews.cancel", json!({ "runId": run_id }))
+}
+
+pub fn pull_requests_reviews_set_finding_selected(run_id: &str, finding_id: &str, selected: bool) -> Request {
+    built("pullRequests.reviews.setFindingSelected", json!({ "runId": run_id, "findingId": finding_id, "selected": selected }))
+}
+
+pub fn pull_requests_reviews_publish(pull_request: &PullRequestListEntry, run_id: &str) -> Request {
+    built("pullRequests.reviews.publish", about(pull_request, json!({ "runId": run_id })))
+}
+
+pub fn pull_requests_reviews_subscribe(entry: &PullRequestListEntry) -> Request {
+    let key = domovoi_model::typed::pull_request_review_key(&entry.host, &entry.repository, entry.number);
+    built("pullRequests.reviews.subscribe", json!({ "prKey": key }))
+}
+
+pub fn projects_index_status(project_id: &str) -> Request {
+    built("projects.indexStatus", json!({ "projectId": project_id }))
+}
+
+pub fn projects_reindex(project_id: &str, force: bool) -> Request {
+    built("projects.reindex", json!({ "projectId": project_id, "force": force }))
+}
+
+pub fn providers_failover_status() -> Request {
+    bare("providers.failoverStatus")
+}
+
+pub fn server_update_failover_pools(pools: &[domovoi_model::typed::FailoverPoolConfig]) -> Request {
+    built("server.updateSettings", json!({ "patch": { "failoverPools": pools } }))
 }
 
 // ---- terminals ----
@@ -803,7 +917,7 @@ mod tests {
         assert_eq!(sent(&server_update_settings(SettingsPatch::Settings(&one)))["payload"], json!({ "patch": { "defaultAutoPull": true } }));
     }
 
-    /// `secrets.answerRequest` as t3code's schema has it; its value shows in
+    /// `secrets.answerRequest` as the server reads it; its value shows in
     /// no debug output.
     #[test]
     fn a_secret_answer_carries_the_value_only_in_its_payload() {

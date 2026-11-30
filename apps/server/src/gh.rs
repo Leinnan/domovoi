@@ -55,9 +55,9 @@ impl GhError {
 
 /// t3code's `UNAVAILABLE_REQUIREMENT` for GitHub.
 pub const REQUIREMENT_MISSING: &str =
-    "No GitHub credential on the server. Set GH_TOKEN, or install the GitHub CLI (https://cli.github.com/) and run `gh auth login`.";
+    "The GitHub CLI is missing on the Domovoi server. Install gh there, then run gh auth login.";
 pub const REQUIREMENT_UNAUTHENTICATED: &str =
-    "GitHub has no working credential for this host. Run `gh auth login`, or check the account and hosts in Settings → Source Control.";
+    "The Domovoi server has no working GitHub credential for this host. Run gh auth login on that server, then check the connection again.";
 
 fn binary() -> String {
     std::env::var("DOMOVOI_GH_BINARY").unwrap_or_else(|_| "gh".into())

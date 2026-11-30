@@ -99,3 +99,183 @@ reason = "Clients show `label` and `percent`, which the core derives from it."
 [fields."SecretRequestView.delivery"]
 missing = ["*"]
 reason = "The core words what delivery means into SecretRequestView.hint, which every client shows; the raw value is for tests and future clients."
+
+[fields."ComposerView.issue_handoff"]
+missing = ["macos", "desktop", "windows"]
+reason = "Phones navigate to a separate new-thread screen on issue handoff. Desktop shells already render the core route."
+
+[events.CheckProjectIntegration]
+missing = ["windows"]
+reason = "WinUI is outside the Project Work rollout."
+
+[events.FilterPullRequests]
+missing = ["windows"]
+reason = "WinUI is outside the Project Work rollout."
+
+[events.LoadOlderIssueComments]
+missing = ["windows"]
+reason = "WinUI is outside the Project Work rollout."
+
+[events.LoadPullRequestFiles]
+missing = ["windows"]
+reason = "WinUI is outside the Project Work rollout."
+
+[events.SearchIssues]
+missing = ["windows"]
+reason = "WinUI is outside the Project Work rollout."
+
+[fields."PullRequestsView.state_filter"]
+missing = ["windows"]
+reason = "WinUI is outside the Project Work rollout."
+
+[fields."PullRequestsView.involvement"]
+missing = ["windows"]
+reason = "WinUI is outside the Project Work rollout."
+
+[fields."PullRequestsView.project_errors"]
+missing = ["windows"]
+reason = "WinUI is outside the Project Work rollout."
+
+[fields."PullRequestsView.viewers"]
+missing = ["windows"]
+reason = "WinUI is outside the Project Work rollout."
+
+[fields."PullRequestsView.integration"]
+missing = ["windows"]
+reason = "WinUI is outside the Project Work rollout."
+
+[fields."PullRequestRowView.review_status"]
+missing = ["windows"]
+reason = "WinUI is outside the Project Work rollout."
+
+[fields."PullRequestDetailView.review_status"]
+missing = ["windows"]
+reason = "WinUI is outside the Project Work rollout."
+
+[fields."PullRequestDetailView.merge_status"]
+missing = ["windows"]
+reason = "WinUI is outside the Project Work rollout."
+
+[fields."PullRequestDetailView.allowed_actions"]
+missing = ["windows"]
+reason = "WinUI is outside the Project Work rollout."
+
+[fields."PullRequestDetailView.merge_methods"]
+missing = ["windows"]
+reason = "WinUI is outside the Project Work rollout."
+
+[fields."PullRequestDetailView.review_verdicts"]
+missing = ["windows"]
+reason = "WinUI is outside the Project Work rollout."
+
+[fields."PullRequestDetailView.can_comment"]
+missing = ["windows"]
+reason = "WinUI is outside the Project Work rollout."
+
+[fields."PullRequestDetailView.conversation"]
+missing = ["windows"]
+reason = "WinUI is outside the Project Work rollout."
+
+[fields."PullRequestDetailView.conversation_loading"]
+missing = ["windows"]
+reason = "WinUI is outside the Project Work rollout."
+
+[fields."PullRequestDetailView.conversation_error"]
+missing = ["windows"]
+reason = "WinUI is outside the Project Work rollout."
+
+[fields."PullRequestDetailView.conversation_truncated"]
+missing = ["windows"]
+reason = "WinUI is outside the Project Work rollout."
+
+[fields."PullRequestDetailView.submission_result"]
+missing = ["windows"]
+reason = "WinUI is outside the Project Work rollout."
+
+[fields."PullRequestDetailView.files_loading"]
+missing = ["windows"]
+reason = "WinUI is outside the Project Work rollout."
+
+[fields."PullRequestDetailView.files_loaded"]
+missing = ["windows"]
+reason = "WinUI is outside the Project Work rollout."
+
+[fields."PullRequestDetailView.files_truncated"]
+missing = ["windows"]
+reason = "WinUI is outside the Project Work rollout."
+
+[fields."PullRequestDetailView.files_error"]
+missing = ["windows"]
+reason = "WinUI is outside the Project Work rollout."
+
+[fields."ProjectIntegrationView.account"]
+missing = ["windows"]
+reason = "WinUI is outside the Project Work rollout."
+
+[fields."WorkCommentView.time"]
+missing = ["windows"]
+reason = "WinUI is outside the Project Work rollout."
+
+[fields."IssuesView.issue_query"]
+missing = ["windows"]
+reason = "WinUI is outside the Project Work rollout."
+
+[fields."IssuesView.issue_selected"]
+missing = ["windows"]
+reason = "WinUI is outside the Project Work rollout."
+
+[fields."IssuesView.issue_detail_loading"]
+missing = ["windows"]
+reason = "WinUI is outside the Project Work rollout."
+
+[fields."IssuesView.issue_detail_error"]
+missing = ["windows"]
+reason = "WinUI is outside the Project Work rollout."
+
+[fields."IssueRowView.issue_state"]
+missing = ["windows"]
+reason = "WinUI is outside the Project Work rollout."
+
+[fields."IssueRowView.issue_assignees"]
+missing = ["windows"]
+reason = "WinUI is outside the Project Work rollout."
+
+[fields."IssueDetailView.issue_body"]
+missing = ["macos", "ios", "android", "desktop"]
+reason = "Kept for the legacy WinUI issue detail view. Other clients use the structured issue detail."
+
+[fields."IssueDetailView.issue_comments"]
+missing = ["macos", "ios", "android", "desktop"]
+reason = "Kept for the legacy WinUI issue detail view. Other clients use the structured issue detail."
+
+[fields."IssueDetailView.closing_pull_request_url"]
+missing = ["macos", "ios", "android", "desktop"]
+reason = "Kept for the legacy WinUI issue detail view. Other clients use the structured issue detail."
+
+[fields."IssueDetailView.comments"]
+missing = ["windows"]
+reason = "WinUI is outside the Project Work rollout."
+
+[fields."IssueDetailView.related"]
+missing = ["windows"]
+reason = "WinUI is outside the Project Work rollout."
+
+[fields."IssueDetailView.older_comments"]
+missing = ["windows"]
+reason = "WinUI is outside the Project Work rollout."
+
+[fields."IssueDetailView.loading_comments"]
+missing = ["windows"]
+reason = "WinUI is outside the Project Work rollout."
+
+[fields."IssueDetailView.comments_error"]
+missing = ["windows"]
+reason = "WinUI is outside the Project Work rollout."
+
+[fields."PullRequestSheetView.pr_sheet_repository"]
+missing = ["windows"]
+reason = "WinUI is outside the Project Work rollout."
+
+[fields."PullRequestSheetView.pr_sheet_progress"]
+missing = ["windows"]
+reason = "WinUI is outside the Project Work rollout."

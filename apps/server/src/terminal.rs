@@ -264,7 +264,7 @@ impl Session {
             self.rows = grid.rows;
             self.screen.set_size(dimension(grid.rows), dimension(grid.cols));
             self.resize_since_clear = true;
-            self.updated_at = domovoi_contracts::iso_now();
+            self.updated_at = crate::time_fmt::iso_now();
             self.next_event(Happened::Resized);
             let _ = metadata.send(TerminalMetadataEvent::Upsert { terminal: Box::new(self.summary()) });
         }
@@ -626,7 +626,7 @@ impl Terminals {
             if prior.map(|p| (p.agent, p.activity)) != next.map(|p| (p.agent, p.activity)) {
                 session.agent_revision += 1;
                 session.agent = next;
-                session.updated_at = domovoi_contracts::iso_now();
+                session.updated_at = crate::time_fmt::iso_now();
                 changed = true;
             }
         }
@@ -724,7 +724,9 @@ impl Terminals {
         // `cmd.exe` can't start in a `\\?\C:\…` folder.
         cmd.cwd(crate::util::plain_path(std::path::Path::new(cwd)));
         cmd.env("TERM", "xterm-256color");
-        cmd.env("T3CODE_THREAD_ID", thread_id);
+        for (name, value) in thread_env(thread_id) {
+            cmd.env(name, value);
+        }
         for (k, v) in env {
             cmd.env(k, v);
         }
@@ -766,7 +768,7 @@ impl Terminals {
             sequence: 1,
             cols: grid.cols,
             rows: grid.rows,
-            updated_at: domovoi_contracts::iso_now(),
+            updated_at: crate::time_fmt::iso_now(),
             killer: Some(child.clone_killer()),
             master: Some(pair.master),
             input: Some(input),
@@ -827,7 +829,7 @@ impl Terminals {
                     let (title, cwd) = (s.screen.callbacks().title.clone(), s.screen.callbacks().cwd.clone());
                     s.screen.process(text.as_bytes());
                     if s.screen.callbacks().title != title || s.screen.callbacks().cwd != cwd {
-                        s.updated_at = domovoi_contracts::iso_now();
+                        s.updated_at = crate::time_fmt::iso_now();
                         if s.screen.callbacks().cwd != cwd {
                             this.persist(s);
                         }
@@ -853,7 +855,7 @@ impl Terminals {
             s.agent = None;
             s.agent_thread_id = None;
             let _ = self.details.send(());
-            s.updated_at = domovoi_contracts::iso_now();
+            s.updated_at = crate::time_fmt::iso_now();
             s.next_event(Happened::Exited(code));
             self.persist(s);
             self.capture(s);
@@ -1136,7 +1138,7 @@ mod tests {
     /// What the streams send, as JSON: a terminal that ran, was resized,
     /// cleared, ended and was closed, and the lists that followed it.
     #[tokio::test]
-    async fn events_and_failures_are_written_as_t3code_reads_them() {
+    async fn events_and_failures_are_written_as_clients_read_them() {
         use serde_json::json;
         let t = Terminals::default();
         let mut listed = t.metadata_updates();
@@ -1210,4 +1212,17 @@ mod tests {
             json!({ "_tag": "TerminalSessionLookupError", "threadId": "th", "terminalId": "t1" })
         );
     }
+}
+
+/// The variable that tells what runs for a thread which thread that is
+/// (its terminals, an agent's shells): `rpc::local_servers` reads it off a
+/// process to say whose dev server it is.
+pub const THREAD_ENV: &str = "DOMOVOI_THREAD_ID";
+/// What it was called, which scripts written until now still read. Set
+/// beside the new name for one release.
+pub const OLD_THREAD_ENV: &str = "T3CODE_THREAD_ID";
+
+/// Both names of [`THREAD_ENV`], set to `thread_id`.
+pub fn thread_env(thread_id: &str) -> [(String, String); 2] {
+    [(THREAD_ENV.to_owned(), thread_id.to_owned()), (OLD_THREAD_ENV.to_owned(), thread_id.to_owned())]
 }

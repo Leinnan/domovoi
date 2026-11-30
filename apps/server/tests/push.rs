@@ -16,6 +16,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
 
+/// The socket URL names the version of the protocol the test speaks.
+const PROTOCOL: u32 = domovoi_model::PROTOCOL_VERSION;
+
 fn http() -> reqwest::Client {
     let _ = rustls::crypto::ring::default_provider().install_default();
     reqwest::Client::new()
@@ -96,6 +99,9 @@ fn start_with(tag: &str, env: &[(&str, String)]) -> Server {
         .args(["--apns-key", dir.join("AuthKey_TEST.p8").to_str().unwrap(), "--apns-key-id", "KEYID12345", "--apns-team-id", "TEAMID6789"])
         .envs(env.iter().map(|(k, v)| (*k, v.as_str())))
         .env("DOMOVOI_CLAUDE_BINARY", "/usr/bin/false")
+        // Nor a runtime for Claude, which a turn would otherwise download.
+        .env("DOMOVOI_CLAUDE_ACP_BINARY", "/usr/bin/false")
+        .env_remove("DOMOVOI_CLAUDE_DRIVER")
         .env("DOMOVOI_CODEX_BINARY", "/usr/bin/false")
         .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
         .env("DOMOVOI_AGENT_SESSIONS_HOME", dir.join("agent-home"))
@@ -124,7 +130,7 @@ fn pair_code(server: &Server) -> String {
 /// A paired "phone": a bearer token.
 async fn phone(server: &Server) -> String {
     let body = format!(
-        "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange&subject_token={}&subject_token_type=urn%3At3%3Aparams%3Aoauth%3Atoken-type%3Aenvironment-bootstrap&requested_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token&client_device_type=mobile",
+        "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange&subject_token={}&subject_token_type=urn%3Adomovoi%3Aparams%3Aoauth%3Atoken-type%3Aenvironment-bootstrap&requested_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token&client_device_type=mobile",
         pair_code(server)
     );
     let res: Value = http()
@@ -167,7 +173,7 @@ async fn socket(server: &Server, token: &str) -> Ws {
         .json()
         .await
         .unwrap();
-    let url = format!("ws://127.0.0.1:{}/ws?orchestrationProtocol=2&wsTicket={}", server.port, res["ticket"].as_str().unwrap());
+    let url = format!("ws://127.0.0.1:{}/ws?protocol={PROTOCOL}&wsTicket={}", server.port, res["ticket"].as_str().unwrap());
     tokio_tungstenite::connect_async(url.into_client_request().unwrap()).await.unwrap().0
 }
 

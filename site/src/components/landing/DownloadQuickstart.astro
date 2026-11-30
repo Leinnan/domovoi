@@ -1,0 +1,472 @@
+---
+import AnimatedLantern from './AnimatedLantern.astro';
+import { GITHUB_BLOB_BASE, RELEASES_URL, withBase } from '../../lib/url';
+
+const targets = [
+  {
+    id: 'macos',
+    label: 'macOS',
+    uiBadge: 'Native SwiftUI + AppKit (Apple Silicon, macOS 15+)',
+    artifact: 'Domovoi-<version>-macos.dmg',
+    installNote:
+      'Open the DMG and drag Domovoi.app and Domovoi Server.app into /Applications. No pairing code is needed on the same Mac.',
+    step1: 'open "/Applications/Domovoi Server.app"\n# Or from a terminal:\ndomovoi-server --remote',
+    step2: 'domovoi-server pair --remote   # prints QR code & domovoi:// link',
+    step3: 'domovoi-server autostart on && domovoi-server doctor',
+    docLink: '/docs/platforms/',
+    docLabel: 'macOS platform guide',
+  },
+  {
+    id: 'windows',
+    label: 'Windows',
+    uiBadge: 'Pure-Rust Native WinUI 3 (Windows 10 1809+, x64)',
+    artifact: 'Domovoi-<version>-x64.msi',
+    installNote:
+      'Run the per-user MSI installer—no administrator privileges and no Visual C++ redistributable required. Includes Domovoi.exe and Domovoi Server.',
+    step1: 'domovoi-server --remote',
+    step2: 'domovoi-server pair --remote   # scan QR or open domovoi:// link',
+    step3: 'domovoi-server service install # Windows Scheduled Task + auto-restart\ndomovoi-server doctor',
+    docLink: '/docs/windows/',
+    docLabel: 'Full Windows & MSI guide',
+  },
+  {
+    id: 'linux',
+    label: 'Linux',
+    uiBadge: 'Pure-Rust GPU-Accelerated Iced (Wayland & X11)',
+    artifact: 'domovoi-desktop-<version>-linux-<arch>.tar.gz',
+    installNote:
+      'Unpack the desktop and/or server tarball. Run ./install.sh inside the desktop folder for the icon, launcher entry, and domovoi:// handler.',
+    step1: 'tar -xzf domovoi-server-*-linux-*.tar.gz\n./domovoi-server --remote',
+    step2: './domovoi-server pair --remote # prints terminal QR & domovoi:// link',
+    step3: './domovoi-server service install --linger  # headless systemd unit\n./domovoi-server doctor',
+    docLink: '/docs/remote-access/#a-linux-server',
+    docLabel: 'Headless Linux server guide',
+  },
+  {
+    id: 'ios',
+    label: 'iOS / iPadOS',
+    uiBadge: 'Native SwiftUI (iOS / iPadOS 26+ · Live Activities & Widgets)',
+    artifact: 'TestFlight / Release Build (or Xcode source build)',
+    installNote:
+      'Install on iPhone or iPad, then scan the QR code or tap the domovoi:// pairing link from your Mac, Linux, or Windows server.',
+    step1: '# On the machine hosting your repos:\ndomovoi-server --remote',
+    step2: 'domovoi-server pair --remote   # scan QR in the iPhone/iPad camera',
+    step3: '# Optional: bring your own Apple APNs key for Live Activities:\ndomovoi-server --apns-key AuthKey.p8 --apns-key-id XXXX --apns-team-id YYYY --apns-private-alerts',
+    docLink: '/docs/remote-access/#push-notifications-iphone',
+    docLabel: 'iPhone pairing & private APNs',
+  },
+  {
+    id: 'android',
+    label: 'Android',
+    uiBadge: 'Kotlin + Jetpack Compose (Material 3 Adaptive · UnifiedPush)',
+    artifact: 'Release APK (or build from source · Android 10+)',
+    installNote:
+      "Install on Android 10+ and scan your server's QR code. Install ntfy or NextPush for encrypted UnifiedPush background alerts with zero Google Play Services.",
+    step1: '# On the machine hosting your repos:\ndomovoi-server --remote',
+    step2: 'domovoi-server pair --remote   # scan QR inside Domovoi on Android',
+    step3: '# Open Domovoi once with a UnifiedPush distributor installed—\n# RFC 8291 encrypted Web Push registers automatically (zero keys needed).',
+    docLink: '/docs/remote-access/#push-notifications-android',
+    docLabel: 'Android UnifiedPush setup',
+  },
+];
+---
+
+<section class="section section-feature download-section" id="download">
+  <div class="container">
+    <div class="section-header centered" data-reveal>
+      <div class="dl-mark-wrap">
+        <AnimatedLantern idPrefix="dl-lantern" size={48} class="dl-lantern-mark" />
+      </div>
+      <h2 class="section-title">Up and running in two minutes.</h2>
+      <p class="section-lead">
+        Install the native release for your OS, start <code>domovoi-server</code> beside your
+        existing Claude Code, Codex, OpenCode, pi, or Antigravity CLI, and pair any device over
+        iroh.
+      </p>
+    </div>
+
+    <div class="dl-card bento-card" data-download-widget data-spotlight data-reveal>
+      <div class="dl-bar">
+        <div class="segmented" role="tablist" aria-label="Operating system downloads">
+          {targets.map((t, idx) => (
+            <button
+              type="button"
+              role="tab"
+              id={`dl-tab-${t.id}`}
+              aria-controls={`dl-panel-${t.id}`}
+              class:list={['segmented-btn', idx === 0 && 'is-active']}
+              aria-selected={idx === 0 ? 'true' : 'false'}
+              data-dl-tab={t.id}
+            >
+              {t.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {targets.map((t, idx) => (
+        <div
+          class:list={['dl-panel', idx === 0 && 'is-active']}
+          role="tabpanel"
+          id={`dl-panel-${t.id}`}
+          aria-labelledby={`dl-tab-${t.id}`}
+          tabindex="0"
+          data-dl-panel={t.id}
+          hidden={idx !== 0}
+        >
+          <!-- Split Terminal Runbook (replaces repetitive 3-card step boxes) -->
+          <div class="dl-runbook">
+            <div class="dl-meta">
+              <span class="dl-toolkit">{t.uiBadge}</span>
+              <h3 class="editorial-subhead">Download for {t.label}</h3>
+              <p class="dl-note">{t.installNote}</p>
+
+              <div class="dl-cta-stack">
+                <a
+                  href={RELEASES_URL}
+                  class="btn btn-primary"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  GitHub Releases ↗
+                </a>
+                <code class="dl-artifact">{t.artifact}</code>
+              </div>
+
+              <div class="dl-links">
+                <a href={withBase(t.docLink)} class="link-chevron">
+                  <span>{t.docLabel}</span>
+                  <span aria-hidden="true">›</span>
+                </a>
+                <a
+                  href={`${GITHUB_BLOB_BASE}/docs/development.md`}
+                  class="dl-source-link"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  Build from source (development.md) ↗
+                </a>
+              </div>
+            </div>
+
+            <ol class="dl-timeline" aria-label={`${t.label} setup commands`}>
+              <li class="dl-step">
+                <span class="step-num" aria-hidden="true">1</span>
+                <div class="step-body">
+                  <div class="step-head">
+                    <strong>Start server &amp; enable iroh</strong>
+                    <button type="button" class="copy-btn" data-copy={t.step1}>Copy</button>
+                  </div>
+                  <pre tabindex="0"><code>{t.step1}</code></pre>
+                </div>
+              </li>
+
+              <li class="dl-step">
+                <span class="step-num" aria-hidden="true">2</span>
+                <div class="step-body">
+                  <div class="step-head">
+                    <strong>Pair a remote device</strong>
+                    <button type="button" class="copy-btn" data-copy={t.step2}>Copy</button>
+                  </div>
+                  <pre tabindex="0"><code>{t.step2}</code></pre>
+                </div>
+              </li>
+
+              <li class="dl-step">
+                <span class="step-num" aria-hidden="true">3</span>
+                <div class="step-body">
+                  <div class="step-head">
+                    <strong>Run in background &amp; verify</strong>
+                    <button type="button" class="copy-btn" data-copy={t.step3}>Copy</button>
+                  </div>
+                  <pre tabindex="0"><code>{t.step3}</code></pre>
+                </div>
+              </li>
+            </ol>
+          </div>
+        </div>
+      ))}
+    </div>
+  </div>
+</section>
+
+<style>
+  .download-section {
+    padding-block-end: var(--space-section);
+  }
+
+  .dl-mark-wrap {
+    display: flex;
+    justify-content: center;
+    margin-bottom: var(--space-4);
+  }
+
+  .dl-lantern-mark {
+    border-radius: 12px;
+    filter: drop-shadow(0 6px 18px rgba(242, 153, 50, 0.25));
+  }
+
+  .dl-card {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-6);
+  }
+
+  .dl-bar {
+    display: flex;
+    justify-content: flex-start;
+    padding-bottom: var(--space-5);
+    border-bottom: 1px solid var(--border);
+  }
+
+  .dl-panel[hidden] {
+    display: none;
+  }
+
+  .dl-panel {
+    min-width: 0;
+    animation: dl-panel-enter 240ms var(--ease-apple);
+  }
+
+  @keyframes dl-panel-enter {
+    from {
+      opacity: 0;
+      transform: translateY(5px);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+
+  /* Split Terminal Runbook */
+  .dl-runbook {
+    display: grid;
+    grid-template-columns: minmax(0, 0.78fr) minmax(0, 1.22fr);
+    gap: var(--space-10);
+    align-items: start;
+  }
+
+  .dl-meta {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-4);
+  }
+
+  .dl-toolkit {
+    font-family: var(--font-mono);
+    font-size: var(--text-xs);
+    color: var(--brass-light);
+  }
+
+  .dl-meta h3 {
+    margin: 0;
+  }
+
+  .dl-note {
+    margin: 0;
+    font-size: var(--text-body);
+    color: var(--text-muted);
+    line-height: var(--lh-body);
+  }
+
+  .dl-cta-stack {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: var(--space-2);
+    padding-top: var(--space-2);
+  }
+
+  .dl-artifact {
+    font-size: var(--text-xs);
+    color: var(--text-faint);
+  }
+
+  .dl-links {
+    margin-top: var(--space-2);
+    padding-top: var(--space-4);
+    border-top: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: var(--space-2);
+  }
+
+  .dl-source-link {
+    color: var(--text-muted);
+    text-decoration: none;
+    font-size: var(--text-sm);
+    transition: color var(--dur-fast) var(--ease-apple);
+  }
+
+  .dl-source-link:hover {
+    color: var(--text);
+  }
+
+  /* Connected 1 -> 2 -> 3 terminal timeline */
+  .dl-timeline {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .dl-step {
+    position: relative;
+    display: grid;
+    grid-template-columns: 28px minmax(0, 1fr);
+    gap: var(--space-4);
+    padding-bottom: var(--space-5);
+  }
+
+  .dl-step:last-child {
+    padding-bottom: 0;
+  }
+
+  .dl-step:not(:last-child)::before {
+    content: '';
+    position: absolute;
+    left: 13px;
+    top: 30px;
+    bottom: 4px;
+    width: 1px;
+    background: linear-gradient(to bottom, var(--brass-border), var(--border));
+  }
+
+  .step-num {
+    width: 28px;
+    height: 28px;
+    border-radius: 50%;
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+    color: var(--accent);
+    font-family: var(--font-mono);
+    font-size: var(--text-micro);
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    margin-top: 4px;
+  }
+
+  .step-body {
+    min-width: 0;
+    background: var(--bg-sunken);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    padding: var(--space-3) var(--space-4) var(--space-4);
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+  }
+
+  .step-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-2);
+  }
+
+  .step-head strong {
+    font-size: var(--text-sm);
+    color: var(--text);
+    font-weight: 600;
+  }
+
+  .copy-btn {
+    min-block-size: var(--target-min);
+    padding: var(--space-2) var(--space-3);
+    font-size: var(--text-xs);
+    border-radius: var(--radius-pill);
+    border: 1px solid var(--border);
+    background: var(--bg-surface);
+    color: var(--text-muted);
+    cursor: pointer;
+    transition:
+      border-color var(--dur-fast) var(--ease-apple),
+      color var(--dur-fast) var(--ease-apple),
+      background-color var(--dur-fast) var(--ease-apple);
+  }
+
+  .copy-btn:hover {
+    color: var(--text);
+    border-color: var(--border-strong);
+    background: var(--bg-raised);
+  }
+
+  .copy-btn.is-copied {
+    color: var(--success);
+    border-color: var(--success-border);
+    background: var(--success-soft);
+  }
+
+  .step-body pre {
+    margin: 0;
+    overflow-x: auto;
+    font-size: var(--text-xs);
+    line-height: var(--lh-body);
+    color: var(--brass-light);
+  }
+
+  @media (max-width: 960px) {
+    .dl-runbook {
+      grid-template-columns: 1fr;
+      gap: var(--space-8);
+    }
+  }
+</style>
+
+<script is:inline>
+  (() => {
+    const root = document.querySelector('[data-download-widget]');
+    if (!root) return;
+    const tabs = root.querySelectorAll('[data-dl-tab]');
+    const panels = root.querySelectorAll('[data-dl-panel]');
+
+    const activate = (id) => {
+      tabs.forEach((t) => {
+        const active = t.dataset.dlTab === id;
+        t.classList.toggle('is-active', active);
+        t.setAttribute('aria-selected', active ? 'true' : 'false');
+      });
+      panels.forEach((p) => {
+        const active = p.dataset.dlPanel === id;
+        p.classList.toggle('is-active', active);
+        p.hidden = !active;
+      });
+    };
+
+    tabs.forEach((tab) => {
+      tab.addEventListener('click', () => activate(tab.dataset.dlTab));
+    });
+
+    // Auto-select visitor OS cleanly on initial load.
+    const ua = navigator.userAgent || '';
+    if (/iPhone|iPad|iPod/i.test(ua)) activate('ios');
+    else if (/Android/i.test(ua)) activate('android');
+    else if (/Windows/i.test(ua)) activate('windows');
+    else if (/Linux/i.test(ua)) activate('linux');
+
+    root.querySelectorAll('[data-copy]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const text = btn.getAttribute('data-copy') || '';
+        try {
+          await navigator.clipboard.writeText(text);
+          const prev = btn.textContent;
+          btn.textContent = 'Copied ✓';
+          btn.classList.add('is-copied');
+          setTimeout(() => {
+            btn.textContent = prev;
+            btn.classList.remove('is-copied');
+          }, 1500);
+        } catch {
+          // Clipboard blocked.
+        }
+      });
+    });
+  })();
+</script>

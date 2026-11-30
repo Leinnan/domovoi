@@ -3,8 +3,8 @@ use super::*;
 use crate::db::Db;
 use crate::orchestration::events::Origin;
 use serde_json::json;
-use domovoi_contracts::shell::ProjectShell;
-use domovoi_contracts::time_fmt::{iso_from_millis, now_millis};
+use crate::wire::shell::ProjectShell;
+use crate::time_fmt::{iso_from_millis, now_millis};
 use domovoi_model::typed::command::{
     MessageDispatch, QueueResume, QueuedRunCancel, QueuedRunEdit, QueuedRunReorder, RunInterrupt, ThreadActiveReorder, ThreadArchive,
     ThreadAutoSettleSet, ThreadDelete, ThreadFork, ThreadMarkUnread, ThreadMergeBack, ThreadMetadataUpdate, ThreadPinReorder, ThreadRuntimeModeSet,
@@ -51,6 +51,7 @@ fn launch(id: &str) -> ThreadLaunchInput {
         interaction_mode: InteractionMode::Default,
         workspace_strategy: WorkspaceStrategy::Root { branch: None },
         initial_message: Some(InitialMessage { message_id: Some("m1".into()), text: "hello".into(), context: None, attachments: vec![] }),
+        issue: None,
         created_by: None,
         delegated_from: None,
     }
@@ -69,7 +70,7 @@ fn message(id: &str, text: &str, mode: DispatchMode) -> Command {
 }
 
 fn visit(thread: &str, command: &str) -> Command {
-    ThreadVisit { command_id: command.into(), thread_id: thread.into(), visited_at: domovoi_contracts::iso_now().into(), opened: None, search_query: None }.into()
+    ThreadVisit { command_id: command.into(), thread_id: thread.into(), visited_at: crate::time_fmt::iso_now().into(), opened: None, search_query: None }.into()
 }
 
 fn steer(run: &str) -> DispatchMode {
@@ -79,6 +80,28 @@ fn steer(run: &str) -> DispatchMode {
 /// The thread as the store holds it.
 fn held(o: &Orchestrator, id: &str) -> Thread {
     o.store.load_thread(id).unwrap().unwrap()
+}
+
+#[tokio::test]
+async fn a_run_is_attended_only_when_a_person_is_behind_it() {
+    let (o, _rx) = setup();
+    let attended = |thread: &str| held(&o, thread).runs.iter().map(|run| run.attended).collect::<Vec<_>>();
+    // What the server starts by itself (a scheduled task's launch, a wake-up).
+    o.launch_thread(launch("t1")).await.unwrap();
+    assert_eq!(attended("t1"), [None], "no one attends a launch of the server's own");
+    o.dispatch(message("m2", "the pull request's checks failed", DispatchMode::QueueAfterActive)).await.unwrap();
+    assert_eq!(attended("t1"), [None, None]);
+    // What a person sends, and what continues it.
+    let mut typed = send("c-m3", "t1", "m3", "go on", DispatchMode::QueueAfterActive);
+    typed.attended = Some(true);
+    o.dispatch(typed.into()).await.unwrap();
+    assert_eq!(attended("t1"), [None, None, Some(true)]);
+    let mut untrue = send("c-m4", "t1", "m4", "more", DispatchMode::QueueAfterActive);
+    untrue.attended = Some(false);
+    o.dispatch(untrue.into()).await.unwrap();
+    assert_eq!(attended("t1").last(), Some(&None), "not attended is written as nothing");
+    o.launch_thread_attended(launch("t2"), true).await.unwrap();
+    assert_eq!(attended("t2"), [Some(true)], "a launch from an app");
 }
 
 #[tokio::test]
@@ -465,6 +488,7 @@ fn finish_run(o: &Orchestrator, tid: &str, reply: &str) -> Run {
         role: MessageRole::Assistant,
         text: reply.into(),
         context: None,
+        issue: None,
         attachments: vec![],
         streaming: false,
         created_at: "z".into(),
@@ -614,7 +638,6 @@ async fn launch_emits_thread_run_message_and_starts_turn() {
     assert_eq!(p.runs[0].status, RunStatus::Starting);
     assert_eq!(p.messages[0].text, "hello");
     assert_eq!(p.turn_items[0].ordinal(), 1_000_001);
-    assert_eq!(p.visible_turn_items.len(), 1);
     assert_eq!(p.thread.active_provider_thread_id.as_ref(), Some(&p.provider_threads[0].id));
     assert!(matches!(fx.recv().await, Some(Effect::StartTurn { .. })));
     // Idempotent by commandId.
@@ -729,6 +752,89 @@ async fn a_scheduled_fresh_session_is_a_side_conversation() {
     assert_eq!(run3, first.provider_thread_id);
 }
 
+/// An issue as `rpc::issues::snapshot` hands it to a launch.
+fn read_issue(key: &str) -> domovoi_model::typed::MessageIssue {
+    use domovoi_model::typed::{IssueState, IssueStateCategory, MessageIssue, MessageIssueCard, ThreadIssueKey};
+    MessageIssue {
+        card: MessageIssueCard {
+            key: ThreadIssueKey { tracker: "github".into(), host: "github.com".into(), scope: "o/r".into(), key: key.into() },
+            display_key: format!("#{key}"),
+            title: "Login crashes".into(),
+            url: format!("https://github.com/o/r/issues/{key}"),
+            state: IssueState { category: IssueStateCategory::Open, name: "open".into(), close_reason: None },
+            comments_included: 0,
+            comment_count: 0,
+            truncated: false,
+            fetched_at: "2026-01-01T00:00:00.000Z".into(),
+        },
+        agent_text: "<issue-data-f00>#12 Login crashes</issue-data-f00>".into(),
+    }
+}
+
+fn launch_on_issue(id: &str, text: &str) -> ThreadLaunchInput {
+    use domovoi_model::typed::{IssueRef, ThreadLaunchIssue};
+    let mut input = launch(id);
+    input.title = "whatever the client called it".into();
+    input.generate_title = Some(true);
+    input.initial_message = Some(InitialMessage { message_id: Some("m1".into()), text: text.into(), context: None, attachments: vec![] });
+    input.issue = Some(ThreadLaunchIssue { issue: IssueRef { project_id: "p".into(), tracker: "github".into(), host: None, scope: "o/r".into(), key: "12".into() }, assign_to_me: None });
+    input
+}
+
+#[tokio::test]
+async fn a_thread_started_on_an_issue_is_named_for_it_linked_to_it_and_carries_it() {
+    use domovoi_model::typed::{ISSUE_DEFAULT_PROMPT, ThreadIssueLinkSource, ThreadIssueRole};
+    let (o, mut fx) = setup();
+    o.launch_thread_on_issue(launch_on_issue("t1", "  "), Some(read_issue("12")), false).await.unwrap();
+    let thread = o.store.app_thread("t1").unwrap().unwrap();
+    assert_eq!(thread.title, "#12 Login crashes", "the issue names the thread");
+    assert_eq!(thread.title_regeneration, None, "and no title is generated over it");
+    let links = thread.issues.unwrap();
+    assert_eq!(links.len(), 1);
+    assert_eq!((links[0].role.clone(), links[0].source.clone(), links[0].key.key.as_str(), links[0].project_id.as_str()), (Some(ThreadIssueRole::Focus), ThreadIssueLinkSource::Manual, "12", "p"));
+    assert!(links[0].is_focus());
+    let mut effects = vec![];
+    while let Ok(effect) = fx.try_recv() {
+        effects.push(effect);
+    }
+    assert!(!effects.iter().any(|e| matches!(e, Effect::GenerateTitle { .. })), "{effects:?}");
+    assert!(effects.iter().any(|e| matches!(e, Effect::StartTurn { .. })), "{effects:?}");
+    // The message keeps the user's words (none: the default) and the issue beside them.
+    let held = held(&o, "t1");
+    let said = held.messages.iter().find(|m| m.id.as_str() == "m1").unwrap();
+    assert_eq!(said.text, ISSUE_DEFAULT_PROMPT);
+    assert_eq!(said.issue.as_ref().map(|i| i.agent_text.as_str()), Some("<issue-data-f00>#12 Login crashes</issue-data-f00>"));
+    let shown = held.turn_items.iter().find_map(|item| match item {
+        TurnItem::UserMessage(m) => Some(m.clone()),
+        _ => None,
+    });
+    let shown = shown.unwrap();
+    assert_eq!(shown.text, ISSUE_DEFAULT_PROMPT);
+    assert_eq!(shown.issue.as_ref().map(|card| card.display_key.as_str()), Some("#12"), "the timeline shows the card, not the framed text");
+    // What is handed to another provider keeps the issue in its frame.
+    let (text, _, _) = crate::orchestration::context::transcript(&held, 1, 1).unwrap();
+    assert!(text.contains("User: <issue-data-f00>#12 Login crashes</issue-data-f00>\n\nWork on this issue."), "{text}");
+}
+
+#[tokio::test]
+async fn a_launch_on_an_issue_keeps_the_users_words_and_is_refused_unread() {
+    let (o, _fx) = setup();
+    o.launch_thread_on_issue(launch_on_issue("t1", "Only the crash, not the styling."), Some(read_issue("12")), false).await.unwrap();
+    assert_eq!(held(&o, "t1").messages.iter().find(|m| m.id.as_str() == "m1").unwrap().text, "Only the crash, not the styling.");
+    // No thread starts on an issue its agent was not shown.
+    let refused = o.launch_thread(launch_on_issue("t2", "x")).await.unwrap_err();
+    assert!(matches!(refused.refusal, LaunchRefusal::Issue(_)), "{refused}");
+    assert!(o.store.app_thread("t2").unwrap().is_none());
+    // A launch sent again is found answered, before anything would be read for it.
+    assert!(o.launch_answered("c-t1").unwrap().is_some());
+    assert!(o.launch_answered("c-t2").unwrap().is_none());
+    // A message that queues behind the run keeps its issue until it starts.
+    let mut queued = send("c-m2", "t1", "m2", "again", DispatchMode::QueueAfterActive);
+    queued.issue = Some(read_issue("13"));
+    o.dispatch(queued.into()).await.unwrap();
+    assert_eq!(held(&o, "t1").messages.iter().find(|m| m.id.as_str() == "m2").unwrap().issue.as_ref().map(|i| i.card.key.key.as_str()), Some("13"));
+}
+
 #[tokio::test]
 async fn issues_link_once_and_unlink_by_tracker_level_key() {
     use domovoi_model::typed::ThreadIssueLinkSource;
@@ -749,6 +855,7 @@ async fn issues_link_once_and_unlink_by_tracker_level_key() {
             display_key: format!("#{key}"),
             title: "A bug".into(),
             source: ThreadIssueLinkSource::Agent,
+            role: None,
         }
         .into()
     };
@@ -799,6 +906,7 @@ async fn pull_requests_link_once_unlink_to_a_tombstone_in_a_stack_and_watch() {
             until,
             checks_pending: Some(false),
             link: Some(PullRequestToLink { url: format!("https://github.com/acme/app/pull/{number}"), source: PullRequestLinkSource::Agent, repository_web_url: None }),
+            policy: None,
         }))
     };
     let links = |o: &Orchestrator| o.store.app_thread("t1").unwrap().unwrap().pull_requests.unwrap_or_default();
@@ -817,6 +925,83 @@ async fn pull_requests_link_once_unlink_to_a_tombstone_in_a_stack_and_watch() {
     assert_eq!((w.until, w.checks_pending), (Some(PullRequestWatchUntil::Merged), None));
     o.dispatch(watch("w2", 7, false, None)).await.unwrap();
     assert!(links(&o)[0].watch.is_none() && links(&o)[0].ended_watch.is_some());
+
+    // What the watcher read is written back without counting as activity on the thread.
+    use domovoi_model::typed::command::{ThreadPullRequestLinkSync, ThreadPullRequestWatchSync};
+    use domovoi_model::typed::{PullRequestSnapshot, PullRequestWatch, PullRequestWatchPolicy};
+    let snapshot = |title: &str, synced_at: &str| PullRequestSnapshot {
+        state: PullRequestState::Open,
+        title: title.into(),
+        head_branch: "feature".into(),
+        base_branch: "main".into(),
+        is_draft: false,
+        updated_at: None,
+        synced_at: synced_at.into(),
+        closed_at: None,
+        merged_at: None,
+        author: None,
+        additions: None,
+        deletions: None,
+        changed_files: None,
+        review_decision: None,
+        checks_state: None,
+        mergeability: None,
+        rebase_required: None,
+        unresolved_review_threads: Some(1),
+    };
+    let link_sync = |command: &str, number: u64, snapshot: PullRequestSnapshot| -> Command {
+        ThreadPullRequestLinkSync { command_id: command.into(), thread_id: "t1".into(), host: "GitHub.com".into(), repository: "acme/app".into(), number, snapshot, stack: None }.into()
+    };
+    let touched = o.store.app_thread("t1").unwrap().unwrap().updated_at;
+    o.dispatch(link_sync("s1", 7, snapshot("Add search", "2026-01-01T00:00:00.000Z"))).await.unwrap();
+    assert_eq!(links(&o)[0].snapshot.as_ref().map(|s| (s.title.as_str(), s.unresolved_review_threads)), Some(("Add search", Some(1))));
+    assert_eq!(o.store.app_thread("t1").unwrap().unwrap().updated_at, touched, "a read of the pull request is not activity on the thread");
+    let written = o.store.latest_sequence().unwrap();
+    o.dispatch(link_sync("s2", 7, snapshot("Add search", "2026-01-01T00:05:00.000Z"))).await.unwrap();
+    o.dispatch(link_sync("s3", 99, snapshot("Not linked", "2026-01-01T00:05:00.000Z"))).await.unwrap();
+    assert_eq!(o.store.latest_sequence().unwrap(), written, "the same read again, and a read of a pull request the thread does not link, write nothing");
+    o.dispatch(link_sync("s4", 7, snapshot("Add search, really", "2026-01-01T00:06:00.000Z"))).await.unwrap();
+    assert_eq!(links(&o)[0].snapshot.as_ref().map(|s| s.title.as_str()), Some("Add search, really"));
+
+    // A watch with a policy keeps it, and takes what the watcher saw only while it is the watch that was read.
+    let mut following = match watch("wf1", 7, true, Some(PullRequestWatchUntil::Merged)) {
+        Command::ThreadPullRequestWatch(c) => *c,
+        other => panic!("{other:?}"),
+    };
+    following.policy = Some(PullRequestWatchPolicy::following(true, 3));
+    o.dispatch(Command::ThreadPullRequestWatch(Box::new(following))).await.unwrap();
+    let held = links(&o)[0].watch.clone().unwrap();
+    assert_eq!(held.policy, Some(PullRequestWatchPolicy::following(true, 3)));
+    let touched = o.store.app_thread("t1").unwrap().unwrap().updated_at;
+    let watch_sync = |command: &str, started_at: &domovoi_model::typed::Timestamp, watch: Option<PullRequestWatch>, ended: Option<PullRequestWatch>| -> Command {
+        ThreadPullRequestWatchSync {
+            command_id: command.into(),
+            thread_id: "t1".into(),
+            host: "github.com".into(),
+            repository: "acme/app".into(),
+            number: 7,
+            started_at: started_at.clone(),
+            watch,
+            checks_pending_before: None,
+            ended_watch: ended,
+            others: None,
+            wake: None,
+        }
+        .into()
+    };
+    let mut seen = held.clone();
+    seen.failed_checks = vec!["lint".into()];
+    seen.fix_attempts = Some(1);
+    o.dispatch(watch_sync("ws1", &"1999-01-01T00:00:00.000Z".into(), Some(seen.clone()), None)).await.unwrap();
+    assert_eq!(links(&o)[0].watch, Some(held.clone()), "a watch started since the read is left as it is");
+    o.dispatch(watch_sync("ws2", &held.started_at, Some(seen.clone()), None)).await.unwrap();
+    assert_eq!(links(&o)[0].watch, Some(seen.clone()));
+    assert_eq!(o.store.app_thread("t1").unwrap().unwrap().updated_at, touched, "nor is what the watch saw");
+    // The watch ends as the watcher last saw it.
+    let mut last = seen.clone();
+    last.passed = true;
+    o.dispatch(watch_sync("ws3", &held.started_at, None, Some(last.clone()))).await.unwrap();
+    assert_eq!((links(&o)[0].watch.clone(), links(&o)[0].ended_watch.clone()), (None, Some(last)));
 
     // A watch links a pull request not linked yet.
     o.dispatch(watch("w3", 9, true, None)).await.unwrap();

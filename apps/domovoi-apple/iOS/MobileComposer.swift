@@ -50,6 +50,13 @@ struct MobileComposer: View {
             } else if !composer.slashCommands.isEmpty {
                 commandChips(composer.slashCommands, sigil: "/") { core.update(.pickSlashCommand(name: $0)) }
             }
+            if autofocus {
+                IssueComposerControls(core: core) {
+                    draftSync?.cancel()
+                    if text != composer.draft { core.update(.setDraft(text: text)) }
+                    focused = false
+                }
+            }
             panel
         }
         .padding(.horizontal, Space.s)
@@ -77,7 +84,15 @@ struct MobileComposer: View {
         }
         .onDisappear {
             draftSync?.cancel()
-            if text != composer.draft { core.update(.setDraft(text: text)) }
+            if (!autofocus || core.view.route == "new-thread") && text != composer.draft {
+                core.update(.setDraft(text: text))
+            }
+        }
+        .onChange(of: composer.issuePicker != nil) { _, open in
+            if open { focused = false }
+        }
+        .onChange(of: composer.workspaceRequired) { _, required in
+            if required { focused = false }
         }
         .onChange(of: composer.draftRevision) { _, _ in
             text = composer.draft
@@ -98,7 +113,7 @@ struct MobileComposer: View {
                 Task {
                     // After the push animation, or the keyboard is refused.
                     try? await Task.sleep(for: .milliseconds(450))
-                    focused = true
+                    if core.view.composer.issuePicker == nil && core.view.composer.issueChip == nil { focused = true }
                 }
             }
         }
@@ -289,11 +304,11 @@ struct MobileComposer: View {
                     .buttonBorderShape(.circle)
                     .tint(planning ? Tint.plan : .accentColor)
                     // Typed but not synced yet: Send syncs before it sends.
-                    .disabled(!composer.canSend && !(draftSync != nil && typed))
+                    .disabled(composer.workspaceRequired || (!composer.canSend && !(draftSync != nil && typed)))
                     .glassEffectID("send", in: glass)
                     // A hardware keyboard: Return is a new line in the field.
                     .keyboardShortcut(.return, modifiers: .command)
-                    .accessibilityLabel(composer.sending ? "Sending" : (composer.canStop || composer.queuesOffline) ? "Queue message" : "Send")
+                    .accessibilityLabel(composer.sending ? "Sending" : (composer.canStop || composer.queuesOffline) ? "Queue message" : composer.issueChip != nil ? "Start thread" : "Send")
                 }
             }
         }

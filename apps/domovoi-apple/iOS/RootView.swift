@@ -9,15 +9,23 @@ enum Screen: Hashable {
     case terminal
     case files
     case git
+    case issues
     case pullRequests
+    case relatedPullRequest(String)
+    case projectWork
+    case integrations
     case usage
     case settings
+    case serverHub(String)
     case companion(String)
     case importSessions
     case browseFolders
     case serverSettings
+    case serverProjects
+    case archivedThreads
     case providers
     case scheduledTasks
+    case scheduledTask(String)
     case maintenance
     case access
 }
@@ -103,6 +111,7 @@ struct MainStack: View {
                 }
             }
         }
+        .background { ThreadPullRequestControls(core: core, showStatus: false) }
         .onReceive(IOSSnapshots.navigate) { screens in path = screens }
         .sheet(isPresented: Binding(
             get: { core.view.palette != nil },
@@ -130,16 +139,26 @@ struct MainStack: View {
         }
         // The open thread was archived or deleted (the core went to a new
         // thread): on iPad the detail column must not wait on it forever.
+        .onChange(of: core.view.composer.issueHandoff) { _, _ in
+            if core.view.route == "new-thread" { open(.newThread) }
+        }
         .onChange(of: core.view.route) { _, route in
             // Only when the top screen is a thread the core no longer has open:
             // a New Thread asked for from inside a thread pushes its own screen.
             guard route == "new-thread", core.view.threadId == nil, case .thread = path.last else { return }
             path = []
         }
-        // Another server: the screens of the old one mean nothing there.
-        .onChange(of: core.view.connection.activeEnvironmentId) { _, _ in
-            path = []
+        // Another server: leave threads of the old server, but stay in Settings
+        // when the user switched servers from inside Settings.
+        .onChange(of: core.view.connection.activeEnvironmentId) { _, newId in
             awaitingProject = false
+            if path.first == .settings {
+                if path.count > 1 {
+                    path = newId.isEmpty ? [.settings] : [.settings, .serverHub(newId)]
+                }
+            } else {
+                path = []
+            }
         }
         // The core selects a project the server just made.
         .onChange(of: core.view.sidebar.selectedProjectId) { _, id in
@@ -188,7 +207,7 @@ struct MainStack: View {
         }
         let screens: [String: Screen] = [
             "action:diff": .diff, "action:terminal": .terminal, "action:files": .files, "action:git": .git,
-            "action:pull-requests": .pullRequests, "action:usage": .usage,
+            "action:issues": .issues, "action:pull-requests": .pullRequests, "action:usage": .usage, "action:scheduled-tasks": .scheduledTasks,
         ]
         if let screen = screens[id] {
             core.update(.closePalette)
@@ -248,24 +267,38 @@ struct MainStack: View {
         switch screen {
         case .thread(let id): ThreadScreen(core: core, threadId: id, open: open)
         case .newThread: NewThreadScreen(core: core, launched: { id in
-            path = [.thread(id)]
+            if path.last == .newThread { path.removeLast() }
+            open(.thread(id))
             AppDelegate.requestPush()
         })
         case .diff: DiffScreen(core: core)
         case .terminal: TerminalScreenIOS(core: core)
         case .files: FilesScreen(core: core)
         case .git: GitScreen(core: core)
-        case .pullRequests: PullRequestsScreen(core: core)
+        case .issues:
+            IssueBrowser(core: core, openThread: { open(.thread($0)) }, openPullRequest: { open(.relatedPullRequest($0)) })
+        case .pullRequests:
+            PullRequestBrowser(core: core, openThread: { open(.thread($0)) }, openComposer: { open(.newThread) })
+        case .relatedPullRequest(let key):
+            PullRequestBrowser(core: core, openThread: { open(.thread($0)) }, openComposer: { open(.newThread) }, initialKey: key)
+        case .projectWork:
+            ProjectWorkScreen(core: core, open: open)
+        case .integrations:
+            ProjectIntegrationPanel(core: core)
         case .usage: UsageScreen(core: core)
         case .settings: SettingsScreen(core: core)
+        case .serverHub(let id): ServerHubScreen(core: core, environmentId: id, open: open)
         case .companion(let id):
             CompanionEditor(core: core, environmentId: id)
                 .navigationTitle("Companion").navigationBarTitleDisplayMode(.inline)
         case .importSessions: ImportSessionsScreen(core: core)
         case .browseFolders: FolderBrowserScreen(core: core, open: open, expectProject: { awaitingProject = true })
         case .serverSettings: ServerSettingsScreen(core: core)
+        case .serverProjects: ServerProjectsScreen(core: core)
+        case .archivedThreads: ArchivedThreadsScreen(core: core)
         case .providers: ProvidersScreen(core: core)
         case .scheduledTasks: ScheduledTasksScreen(core: core, open: open)
+        case .scheduledTask(let id): ScheduledTaskDetail(core: core, taskId: id, open: open)
         case .maintenance: MaintenanceScreen(core: core)
         case .access: AccessScreen(core: core)
         }
@@ -334,5 +367,28 @@ struct ServerChangedView: View {
         .padding(Space.xl)
         .frame(maxWidth: 420)
         .navigationDestination(isPresented: $pairing) { AddServerView(core: core, onboarding: false) }
+    }
+}
+
+
+private struct ProjectWorkScreen: View {
+    @ObservedObject var core: Core
+    var open: (Screen) -> Void
+    @State private var pullRequests = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Picker("Project Work", selection: $pullRequests) {
+                Text("Issues").tag(false)
+                Text("Pull Requests").tag(true)
+            }
+            .pickerStyle(.segmented)
+            .padding(.horizontal, Space.m)
+            if pullRequests {
+                PullRequestBrowser(core: core, openThread: { open(.thread($0)) }, openComposer: { open(.newThread) })
+            } else {
+                IssueBrowser(core: core, openThread: { open(.thread($0)) }, openPullRequest: { open(.relatedPullRequest($0)) })
+            }
+        }
     }
 }

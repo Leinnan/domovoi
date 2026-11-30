@@ -790,6 +790,11 @@ fn to_detail(p: &Supported, raw: &GhPullRequest, access: &RepoAccess, viewer: Op
         state,
         is_draft: raw.is_draft.unwrap_or(false),
         mergeability: raw.mergeability(),
+        merge_blocker: match merge_state.as_str() {
+            "BLOCKED" => Some("blocked"),
+            "DIRTY" => Some("conflicting"),
+            _ => None,
+        },
         additions: raw.additions.unwrap_or(0),
         deletions: raw.deletions.unwrap_or(0),
         changed_files: raw.changed_files.unwrap_or(0),
@@ -1249,6 +1254,30 @@ struct GhCommitParents {
     parents: Rows<GhSha>,
 }
 
+#[derive(Deserialize)]
+struct GhChangedFile {
+    filename: String,
+    previous_filename: Option<String>,
+    status: String,
+    patch: Option<String>,
+}
+
+pub(super) async fn changed_files(p: &Supported, number: u64) -> Result<super::pull_requests::ChangedFiles, GhError> {
+    let endpoint = format!("repos/{}/pulls/{number}/files?per_page=100", p.repository);
+    let files: Vec<GhChangedFile> = gh::run_json(p.cwd(), &p.host, &["api", &endpoint]).await?;
+    let truncated = files.len() >= 100;
+    let files = files.into_iter().map(|file| {
+        let change = match file.status.as_str() {
+            "added" | "copied" => "added",
+            "removed" => "deleted",
+            "renamed" => "renamed",
+            _ => "modified",
+        };
+        super::pull_requests::ChangedFile { path: file.filename, old_path: file.previous_filename, change, patch: file.patch }
+    }).collect();
+    Ok(super::pull_requests::ChangedFiles { files, truncated })
+}
+
 /// Which file of a diff to read, and how it changed.
 pub struct FileOfDiff<'a> {
     /// One commit of the pull request against its parent, rather than the whole change.
@@ -1308,7 +1337,7 @@ pub async fn files_viewed(p: &Supported, number: u64) -> Result<FilesViewed, GhE
     Ok(FilesViewed { files, truncated: pull_request.files.has_more() })
 }
 
-/// What a changed file is, judged from its path (t3code's `classifyChangedFile`).
+/// What a changed file is, judged from its path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FileKind {
     Code,
@@ -1395,8 +1424,7 @@ fn to_breakdown(files: &Rows<GhFile>) -> ChangeBreakdown {
     breakdown(rows(files).map(|f| (f.path.as_deref().unwrap_or(""), f.additions.unwrap_or(0), f.deletions.unwrap_or(0))))
 }
 
-/// The lines of a change by what its files are, from each file's `(path, additions, deletions)`
-/// (t3code's `toChangeBreakdown`).
+/// The lines of a change by what its files are, from each file's `(path, additions, deletions)`.
 pub fn breakdown<'a>(files: impl Iterator<Item = (&'a str, u64, u64)>) -> ChangeBreakdown {
     let mut breakdown = ChangeBreakdown::default();
     for (path, additions, deletions) in files {
@@ -1632,7 +1660,7 @@ mod tests {
     }
 
     #[test]
-    fn the_capabilities_are_those_of_t3code() {
+    fn the_capabilities_are_the_bundled_ones() {
         assert_eq!(
             json!(capabilities()),
             json!({
@@ -1681,7 +1709,7 @@ mod tests {
     }
 
     #[test]
-    fn classifies_changed_files_like_t3code() {
+    fn classifies_changed_files() {
         for (path, kind) in [
             ("Cargo.lock", FileKind::Generated),
             ("src/__generated__/x.ts", FileKind::Generated),

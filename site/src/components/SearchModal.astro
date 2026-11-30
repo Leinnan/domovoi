@@ -1,0 +1,240 @@
+---
+import { withBase } from '../lib/url';
+
+const pagefindUrl = withBase('/pagefind/pagefind.js');
+---
+
+<dialog class="search-dialog" id="domovoi-search" aria-label="Search Domovoi documentation">
+  <div class="search-box">
+    <div class="search-header">
+      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="11" cy="11" r="8"></circle>
+        <path d="m21 21-4.3-4.3"></path>
+      </svg>
+      <input
+        id="domovoi-search-input"
+        type="search"
+        aria-label="Search documentation"
+        placeholder="Search docs"
+        autocomplete="off"
+        spellcheck="false"
+      />
+      <button type="button" class="search-close" data-close-search aria-label="Close search">
+        Esc
+      </button>
+    </div>
+
+    <div class="search-results" id="domovoi-search-results" role="region" aria-live="polite">
+      <p class="search-hint">
+        100% offline static index (Pagefind). Queries never leave your browser.
+      </p>
+    </div>
+  </div>
+</dialog>
+
+<style>
+  .search-dialog {
+    padding: 0;
+    border: 1px solid var(--glass-border);
+    border-radius: var(--radius-xl);
+    background: var(--glass-surface);
+    backdrop-filter: var(--glass-blur);
+    -webkit-backdrop-filter: var(--glass-blur);
+    color: var(--text);
+    width: min(640px, calc(100vw - var(--space-8)));
+    max-height: min(76vh, 580px);
+    box-shadow: var(--specular-top), var(--shadow-float);
+    margin-top: 10vh;
+  }
+
+  .search-dialog::backdrop {
+    background: rgba(6, 8, 14, 0.64);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+  }
+
+  .search-box {
+    display: flex;
+    flex-direction: column;
+    max-height: min(76vh, 580px);
+  }
+
+  .search-header {
+    display: flex;
+    align-items: center;
+    gap: var(--space-3);
+    padding: var(--space-3) var(--space-5);
+    border-bottom: 1px solid var(--border);
+    color: var(--text-muted);
+  }
+
+  .search-header input {
+    flex: 1;
+    min-width: 0;
+    min-height: var(--target-min);
+    border: none;
+    background: transparent;
+    color: var(--text);
+    font-size: var(--text-body);
+  }
+
+  .search-header input::placeholder {
+    color: var(--text-faint);
+  }
+
+  .search-close {
+    min-block-size: var(--target-min);
+    min-inline-size: var(--target-min);
+    padding: var(--space-2) var(--space-3);
+    font-family: var(--font-mono);
+    font-size: var(--text-caption);
+    border-radius: var(--radius-pill);
+    border: 1px solid var(--border);
+    background: var(--bg-sunken);
+    color: var(--text-muted);
+    cursor: pointer;
+    transition: border-color var(--dur-fast) var(--ease-apple), color var(--dur-fast) var(--ease-apple);
+  }
+
+  .search-close:hover {
+    color: var(--text);
+    border-color: var(--border-strong);
+  }
+
+  .search-results {
+    padding: var(--space-3);
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+  }
+
+  .search-hint {
+    margin: var(--space-2);
+    font-size: var(--text-sm);
+    color: var(--text-faint);
+  }
+
+  /* Concentric inner radius: 28px outer - 12px padding = 16px */
+  .search-results :global(.search-item) {
+    display: block;
+    padding: var(--space-3) var(--space-4);
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border);
+    background: color-mix(in srgb, var(--bg-surface) 88%, transparent);
+    text-decoration: none;
+    transition: border-color var(--dur-fast) var(--ease-apple), background-color var(--dur-fast) var(--ease-apple);
+  }
+
+  .search-results :global(.search-item:hover) {
+    border-color: var(--brass-border);
+    background: var(--bg-raised);
+  }
+
+  .search-results :global(.search-item-title) {
+    display: block;
+    font-size: var(--text-sm);
+    font-weight: 600;
+    color: var(--text);
+    margin-bottom: var(--space-1);
+  }
+
+  .search-results :global(.search-item-excerpt) {
+    display: block;
+    font-size: var(--text-xs);
+    color: var(--text-muted);
+    line-height: var(--lh-body);
+  }
+
+  .search-results :global(mark) {
+    background: var(--accent-soft);
+    color: var(--accent);
+    padding: 0 3px;
+    border-radius: 4px;
+  }
+</style>
+
+<script is:inline define:vars={{ pagefindUrl }}>
+  (() => {
+    const dialog = document.getElementById('domovoi-search');
+    const input = document.getElementById('domovoi-search-input');
+    const resultsEl = document.getElementById('domovoi-search-results');
+    if (!dialog || !input || !resultsEl) return;
+
+    let pagefindPromise = null;
+    const loadPagefind = () => {
+      if (!pagefindPromise) {
+        pagefindPromise = import(pagefindUrl).then(async (mod) => {
+          await mod.init();
+          return mod;
+        });
+      }
+      return pagefindPromise;
+    };
+
+    const openDialog = () => {
+      if (!dialog.open) {
+        dialog.showModal();
+        input.focus();
+        loadPagefind().catch(() => {});
+      }
+    };
+
+    document.querySelectorAll('[data-open-search]').forEach((btn) => {
+      btn.addEventListener('click', openDialog);
+    });
+
+    document.querySelectorAll('[data-close-search]').forEach((btn) => {
+      btn.addEventListener('click', () => dialog.close());
+    });
+
+    dialog.addEventListener('click', (e) => {
+      if (e.target === dialog) dialog.close();
+    });
+
+    dialog.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        dialog.close();
+      }
+    });
+
+    window.addEventListener('keydown', (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        openDialog();
+      }
+    });
+
+    let seq = 0;
+    input.addEventListener('input', async () => {
+      const q = input.value.trim();
+      const id = ++seq;
+      if (!q) {
+        resultsEl.innerHTML =
+          '<p class="search-hint">100% offline static index (Pagefind). Queries never leave your browser.</p>';
+        return;
+      }
+      try {
+        const pf = await loadPagefind();
+        const search = await pf.search(q);
+        if (id !== seq) return;
+        const items = await Promise.all(search.results.slice(0, 8).map((r) => r.data()));
+        if (id !== seq) return;
+        if (!items.length) {
+          resultsEl.innerHTML = '<p class="search-hint">No matching pages found.</p>';
+          return;
+        }
+        resultsEl.innerHTML = items
+          .map(
+            (item) =>
+              `<a class="search-item" href="${item.url}"><span class="search-item-title">${item.meta?.title || item.url}</span><span class="search-item-excerpt">${item.excerpt}</span></a>`,
+          )
+          .join('');
+      } catch {
+        resultsEl.innerHTML =
+          '<p class="search-hint">Offline search index is generated during production build (<code>npm run build</code>).</p>';
+      }
+    });
+  })();
+</script>

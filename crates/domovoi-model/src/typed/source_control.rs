@@ -250,6 +250,71 @@ pub struct PullRequestSummary {
 /// Domovoi server always does.
 pub type PullRequestActionResult = Option<PullRequestSummary>;
 
+/// Fields consumed by native clients from `pullRequests.detail`.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PullRequestDetail {
+    #[serde(flatten)]
+    pub summary: PullRequestSummary,
+    pub body: String,
+    pub checks: Vec<PullRequestCheck>,
+    pub viewer_permissions: PullRequestViewerPermissions,
+    pub merge_capabilities: PullRequestMergeCapabilities,
+    pub merge_blocker: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct PullRequestViewerPermissions {
+    pub actions: Vec<PullRequestAction>,
+    pub verdicts: Vec<String>,
+    pub comment: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct PullRequestMergeCapabilities {
+    pub merge: bool,
+    pub squash: bool,
+    pub rebase: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PullRequestConversation {
+    pub comments: Vec<PullRequestComment>,
+    pub comments_truncated: bool,
+    pub review_threads_truncated: bool,
+    pub review_threads: Vec<PullRequestConversationThread>,
+    #[serde(default)]
+    pub overview_threads: Vec<PullRequestConversationThread>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct PullRequestConversationThread {
+    pub comments: Vec<PullRequestComment>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PullRequestComment {
+    pub author: Option<PullRequestActor>,
+    pub body: String,
+    pub created_at: Timestamp,
+    pub url: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct PullRequestLinkedThreads {
+    pub threads: Vec<PullRequestLinkedThread>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PullRequestLinkedThread {
+    pub id: String,
+    pub title: String,
+    pub archived_at: Option<Timestamp>,
+}
+
 /// One check that ran, or runs, on a pull request's head (`PullRequestCheck`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

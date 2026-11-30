@@ -81,7 +81,7 @@ fn count(url: &url::Url, key: &str) -> usize {
     url.query_pairs().filter(|(k, _)| k == key).count()
 }
 
-/// Checks a sign-in link the agent gave (t3code `parseAntigravityAuthorizationUrl`):
+/// Checks a sign-in link the agent gave:
 /// Google's authorization endpoint (`/o/oauth2/v2/auth`, or `/o/oauth2/auth`
 /// as the native CLI uses), a code flow, one state, and a redirect to an
 /// unprivileged loopback port (`127.0.0.1`, or `localhost` with the CLI's
@@ -349,7 +349,7 @@ pub async fn start(instance: &str, owner: &str) -> Result<AuthState, Failure> {
         inner.operation = Operation::Auth;
         inner.flow = Some(Flow { id: flow_id.clone(), owner: owner.to_owned(), expires: tokio::time::Instant::now() + AUTH_TIMEOUT, pending: None, callback_sent: false, task: None, rpc: None });
     }
-    let expires_at = domovoi_contracts::time_fmt::iso_from_millis(domovoi_contracts::time_fmt::now_millis() + AUTH_TIMEOUT.as_millis() as i64);
+    let expires_at = crate::time_fmt::iso_from_millis(crate::time_fmt::now_millis() + AUTH_TIMEOUT.as_millis() as i64);
     let state = AuthState {
         instance_id: instance.to_owned(),
         phase: "starting",
@@ -468,7 +468,7 @@ async fn sign_in(c: &Arc<Controller>, flow_id: &str, method: AuthMethod) -> Resu
 
 /// The account's models, each with its thinking levels: those are listed
 /// only for the selected model, so each is selected once, then the
-/// session's own again (t3code `publishCatalog`).
+/// session's own again.
 async fn publish_catalog(instance: &str, l: &launch::Launch, session: &Value) {
     super::session_started(instance, l.method(), l.exe.version.as_deref(), session, None);
     let options = &session["configOptions"];

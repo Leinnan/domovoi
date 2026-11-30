@@ -1,0 +1,462 @@
+---
+import { Image } from 'astro:assets';
+import macosDiff from '../../assets/screenshots/macos-diff.png';
+import macosGit from '../../assets/screenshots/macos-git.png';
+import macosPalette from '../../assets/screenshots/macos-palette.png';
+import macosUsage from '../../assets/screenshots/macos-usage.png';
+import { withBase } from '../../lib/url';
+
+const tabs = [
+  {
+    id: 'diffs',
+    label: 'Threads & Diffs',
+    title: 'Inspect every agent edit beside the conversation',
+    desc: 'Review uncommitted diffs inline, rewind to earlier checkpoints, spin up isolated git worktrees, and automatically sync existing Claude Code or Codex terminal sessions.',
+    points: [
+      'Inline diff, files, terminal, artifacts & Git side panel',
+      'Automatic import & resume of ~/.claude/projects and ~/.codex/sessions',
+      'Checkpoints let you rewind risky changes in one click',
+    ],
+  },
+  {
+    id: 'git',
+    label: 'Git, Issues & PRs',
+    title: 'Worktrees, pull requests, and issues in one workspace',
+    desc: 'Browse branch changes, inspect GitHub pull requests and GitLab merge requests, post reviews, and link GitHub, GitLab, or Linear issues directly to active threads.',
+    points: [
+      'Per-file +/- stats and branch status right beside the thread',
+      'PR/MR check status, review sheets, and inline comments',
+      'Linked GitHub, GitLab, and Linear issues without leaving Domovoi',
+    ],
+  },
+  {
+    id: 'palette',
+    label: 'Command Palette',
+    title: 'Navigate threads, projects, and panels from the keyboard',
+    desc: 'Jump across threads, repositories, side-panel tabs, and actions with native keyboard shortcuts and instant fuzzy search.',
+    points: [
+      '⌘K / Ctrl+K command palette across every desktop shell',
+      'Native keybindings shared across macOS, Windows, and Linux',
+      'Steer active turns or reorder queued follow-ups without leaving the keyboard',
+    ],
+  },
+  {
+    id: 'usage',
+    label: 'Usage & Limits',
+    title: 'Track token usage and recover from rate limits automatically',
+    desc: 'See multi-provider token composition, cache hit rates, and per-model breakdowns across Claude Code, Codex, pi, and Antigravity—and snooze threads until a window resets.',
+    points: [
+      'Unified multi-provider meters (Claude, Codex, pi, Antigravity)',
+      'Hourly and daily breakdowns plus cache efficiency tracking',
+      'Snooze threads hitting a limit and auto-resume once the window resets',
+    ],
+  },
+  {
+    id: 'mobile-automation',
+    label: 'Mobile & Webhooks',
+    title: 'Stay in control from your phone or automate headless runs',
+    desc: 'Approve commands from iPhone Live Activities or Android UnifiedPush notifications, reconnect to persistent PTY shells without losing state, and trigger prompts via HMAC-SHA256 webhooks.',
+    points: [
+      'Persistent PTY terminals with split panes and reconnect screen recovery',
+      'Live headless browser preview + encrypted local dev-server tunnel',
+      'Cron schedules, HMAC-verified webhooks, and built-in MCP subagent tools',
+    ],
+  },
+];
+---
+
+<section class="section section-feature" id="features">
+  <div class="container">
+    <div class="section-header centered" data-reveal>
+      <h2 class="section-title">Designed for real daily engineering work.</h2>
+      <p class="section-lead">
+        Explore real views from the native Domovoi client—from inline diffs and Git panels to
+        multi-provider usage meters and remote mobile approvals.
+      </p>
+    </div>
+
+    <div class="showcase" data-feature-showcase data-reveal>
+      <div class="showcase-bar">
+        <div class="segmented" role="tablist" aria-label="Domovoi workflow views">
+          {tabs.map((tab, idx) => (
+            <button
+              type="button"
+              role="tab"
+              id={`showcase-tab-${tab.id}`}
+              aria-controls={`showcase-panel-${tab.id}`}
+              class:list={['segmented-btn', idx === 0 && 'is-active']}
+              aria-selected={idx === 0 ? 'true' : 'false'}
+              data-showcase-tab={tab.id}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {tabs.map((tab, idx) => (
+        <div
+          class:list={['showcase-panel', idx === 0 && 'is-active']}
+          role="tabpanel"
+          id={`showcase-panel-${tab.id}`}
+          aria-labelledby={`showcase-tab-${tab.id}`}
+          tabindex="0"
+          data-showcase-panel={tab.id}
+          hidden={idx !== 0}
+        >
+          <div class="showcase-media">
+            {tab.id === 'diffs' && (
+              <Image
+                src={macosDiff}
+                alt="Domovoi thread view with inline uncommitted diffs side panel"
+                widths={[760, 1280]}
+                sizes="(max-width: 860px) 100vw, 1080px"
+                class="showcase-img"
+              />
+            )}
+            {tab.id === 'git' && (
+              <Image
+                src={macosGit}
+                alt="Domovoi Git panel listing changed files, branches, and line deltas beside an agent thread"
+                widths={[760, 1280]}
+                sizes="(max-width: 860px) 100vw, 1080px"
+                class="showcase-img"
+              />
+            )}
+            {tab.id === 'palette' && (
+              <Image
+                src={macosPalette}
+                alt="Domovoi keyboard command palette overlaying a thread with instant shortcuts"
+                widths={[760, 1200]}
+                sizes="(max-width: 860px) 100vw, 1080px"
+                class="showcase-img showcase-img-top"
+              />
+            )}
+            {tab.id === 'usage' && (
+              <Image
+                src={macosUsage}
+                alt="Domovoi multi-provider usage dashboard showing Claude, Codex, and pi token metrics and cache hit rate"
+                widths={[760, 1280]}
+                sizes="(max-width: 860px) 100vw, 1080px"
+                class="showcase-img"
+              />
+            )}
+            {tab.id === 'mobile-automation' && (
+              <div class="composite-preview">
+                <div class="mini-terminal">
+                  <div class="mini-bar">
+                    <span>Persistent PTY · survives disconnect</span>
+                    <span class="mini-status">
+                      <span class="live-dot" aria-hidden="true"></span>
+                      live
+                    </span>
+                  </div>
+                  <pre tabindex="0"><code>$ domovoi-server remote status
+remote:    on (direct P2P · 14 ms)
+endpoint:  9f4c...a82b (Ed25519)
+devices:   2 paired, 1 connected
+push:      APNs (private alerts) · UnifiedPush ready</code></pre>
+                </div>
+
+                <div class="mini-spec-strip">
+                  <div class="mini-spec">
+                    <strong>Approve tool calls from your lock screen</strong>
+                    <p>Native App Intents on iPhone Live Activities and UnifiedPush actions on Android—zero Domovoi push relay.</p>
+                  </div>
+                  <div class="mini-spec">
+                    <strong>Trigger agent turns from CI with HMAC-SHA256</strong>
+                    <p>Expose only <code>/api/hooks/</code> behind your proxy with signature verification and request coalescing.</p>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+
+          <!-- Open frameless editorial caption directly on page rhythm -->
+          <div class="showcase-caption">
+            <div class="showcase-caption-lead">
+              <h3 class="editorial-subhead">{tab.title}</h3>
+              <p>{tab.desc}</p>
+              <a href={withBase('/docs/features/')} class="link-chevron">
+                <span>Explore all features</span>
+                <span aria-hidden="true">›</span>
+              </a>
+            </div>
+            <ul class="showcase-points">
+              {tab.points.map((pt) => (
+                <li>{pt}</li>
+              ))}
+            </ul>
+          </div>
+        </div>
+      ))}
+    </div>
+  </div>
+</section>
+
+<style>
+  .showcase {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-8);
+  }
+
+  .showcase-bar {
+    display: flex;
+    justify-content: center;
+  }
+
+  .showcase-panel {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-8);
+    animation: panel-reveal 280ms var(--ease-apple);
+  }
+
+  @keyframes panel-reveal {
+    from {
+      opacity: 0;
+      transform: translateY(6px) scale(0.994);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+
+  .showcase-panel[hidden] {
+    display: none;
+  }
+
+  /* Locked 16:10 gallery stage eliminates vertical tab-switch layout jumps */
+  .showcase-media {
+    width: 100%;
+    aspect-ratio: 16 / 10;
+    border-radius: var(--radius-xl);
+    overflow: hidden;
+    background: #141416;
+    border: 1px solid var(--border-strong);
+    box-shadow: var(--shadow-frame);
+    display: flex;
+    align-items: stretch;
+  }
+
+  .showcase-img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    object-position: center;
+  }
+
+  .showcase-img-top {
+    object-position: top center;
+  }
+
+  /* Open frameless editorial caption (breaks boxed-card stacking) */
+  .showcase-caption {
+    display: grid;
+    grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
+    gap: var(--space-8);
+    align-items: start;
+    padding-top: var(--space-6);
+    border-top: 1px solid var(--border);
+  }
+
+  .showcase-caption-lead h3 {
+    margin: 0 0 var(--space-3);
+  }
+
+  .showcase-caption-lead p {
+    margin: 0 0 var(--space-4);
+    font-size: var(--text-body);
+    color: var(--text-muted);
+    line-height: var(--lh-body);
+    max-width: 58ch;
+  }
+
+  .showcase-points {
+    margin: 0;
+    padding: var(--space-1) 0 0 var(--space-6);
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-3);
+    font-size: var(--text-body);
+    color: var(--text);
+    line-height: var(--lh-body);
+    border-left: 1px solid var(--border);
+  }
+
+  .composite-preview {
+    width: 100%;
+    height: 100%;
+    padding: var(--space-8);
+    background: var(--bg-base);
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: var(--space-6);
+  }
+
+  .mini-terminal {
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border-strong);
+    background: var(--bg-sunken);
+    overflow: hidden;
+  }
+
+  .mini-bar {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: var(--space-3) var(--space-4);
+    background: var(--bg-surface);
+    border-bottom: 1px solid var(--border);
+    font-family: var(--font-mono);
+    font-size: var(--text-micro);
+    color: var(--text-muted);
+  }
+
+  .mini-status {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--success);
+  }
+
+  .live-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--success);
+    animation: live-pulse 2.2s ease-in-out infinite;
+  }
+
+  @keyframes live-pulse {
+    0%,
+    100% {
+      opacity: 1;
+      box-shadow: 0 0 0 0 color-mix(in srgb, var(--success) 55%, transparent);
+    }
+    50% {
+      opacity: 0.7;
+      box-shadow: 0 0 0 6px transparent;
+    }
+  }
+
+  .mini-terminal pre {
+    margin: 0;
+    padding: var(--space-5);
+    font-size: var(--text-sm);
+    line-height: var(--lh-prose);
+    color: var(--brass-light);
+    overflow-x: auto;
+  }
+
+  .mini-terminal pre:focus-visible {
+    outline-offset: -3px;
+  }
+
+  .mini-spec-strip {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--space-6);
+    padding-top: var(--space-5);
+    border-top: 1px solid var(--border);
+  }
+
+  .mini-spec {
+    padding-right: var(--space-5);
+    border-right: 1px solid var(--border);
+  }
+
+  .mini-spec:last-child {
+    padding-right: 0;
+    border-right: none;
+  }
+
+  .mini-spec strong {
+    display: block;
+    font-size: var(--text-body);
+    color: var(--text);
+    margin-bottom: var(--space-2);
+  }
+
+  .mini-spec p {
+    margin: 0;
+    font-size: var(--text-body);
+    color: var(--text-muted);
+    line-height: var(--lh-body);
+  }
+
+  .mini-spec code {
+    color: var(--brass-light);
+    font-size: 0.9em;
+  }
+
+  @media (max-width: 860px) {
+    .showcase-media {
+      border-radius: var(--radius-md);
+    }
+
+    .showcase-caption {
+      grid-template-columns: 1fr;
+    }
+
+    .showcase-points {
+      border-left: none;
+      border-top: 1px solid var(--border);
+      padding-left: var(--space-5);
+      padding-top: var(--space-5);
+    }
+
+    .showcase-media:has(.composite-preview) {
+      aspect-ratio: auto;
+    }
+
+    .composite-preview {
+      padding: var(--space-5);
+    }
+
+    .mini-spec-strip {
+      grid-template-columns: 1fr;
+      gap: var(--space-5);
+    }
+
+    .mini-spec {
+      padding-right: 0;
+      padding-bottom: var(--space-4);
+      border-right: none;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .mini-spec:last-child {
+      padding-bottom: 0;
+      border-bottom: none;
+    }
+  }
+</style>
+
+<script is:inline>
+  (() => {
+    const root = document.querySelector('[data-feature-showcase]');
+    if (!root) return;
+    const tabs = root.querySelectorAll('[data-showcase-tab]');
+    const panels = root.querySelectorAll('[data-showcase-panel]');
+
+    tabs.forEach((tab) => {
+      tab.addEventListener('click', () => {
+        const id = tab.dataset.showcaseTab;
+        tabs.forEach((t) => {
+          const active = t === tab;
+          t.classList.toggle('is-active', active);
+          t.setAttribute('aria-selected', active ? 'true' : 'false');
+        });
+        panels.forEach((p) => {
+          const active = p.dataset.showcasePanel === id;
+          p.classList.toggle('is-active', active);
+          p.hidden = !active;
+        });
+      });
+    });
+  })();
+</script>

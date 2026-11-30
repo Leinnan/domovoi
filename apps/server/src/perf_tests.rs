@@ -87,6 +87,7 @@ fn message(thread: &str, id: &str, text: &str, streaming: bool) -> EventBody {
         role: MessageRole::Assistant,
         text: text.to_owned(),
         context: None,
+        issue: None,
         attachments: vec![],
         streaming,
         created_at: at(),
@@ -148,6 +149,16 @@ fn flush(store: &Store, thread: &str, text: &str, streaming: bool) {
     store.append_event(thread, turn_item(thread, &id, 1_000_000, text, streaming), &o).expect("item");
 }
 
+/// One measurement as `tools/perf.py` reads it: a name, a number and its unit.
+fn report(name: &str, value: f64, unit: &str) {
+    println!("PERF {name} {value:.4} {unit}");
+}
+
+/// The time of one of `n` calls, in microseconds.
+fn micros(total: Duration, n: u32) -> f64 {
+    total.as_secs_f64() * 1e6 / f64::from(n)
+}
+
 fn per_call(total: Duration, n: u32) -> String {
     format!("{:>9.1} µs", total.as_secs_f64() * 1e6 / f64::from(n))
 }
@@ -185,6 +196,9 @@ fn perf_append_and_shell_by_thread_size() {
             "perf n={n:>5}: append per event {}   thread_shell from SQL per call {}   flush + 10 subscribers' shells (cached) {}",
             per_call(append, reps), per_call(shell, reps), per_call(cached, reps),
         );
+        report(&format!("store.append_event.{n}"), micros(append, reps), "us");
+        report(&format!("store.thread_shell_from_sql.{n}"), micros(shell, reps), "us");
+        report(&format!("store.flush_and_10_shells.{n}"), micros(cached, reps), "us");
         let _ = std::fs::remove_dir_all(dir);
     }
 }
@@ -210,7 +224,9 @@ fn perf_resume_after_other_threads_were_busy() {
             got = store.thread_events_after("t1", after, through).expect("events").len();
         }
         assert_eq!(got, 50);
-        println!("perf other-thread events={noise:>6}: thread_events_after (50 of mine) {}", per_call(started.elapsed(), reps));
+        let took = started.elapsed();
+        println!("perf other-thread events={noise:>6}: thread_events_after (50 of mine) {}", per_call(took, reps));
+        report(&format!("store.resume_behind.{noise}"), micros(took, reps), "us");
         let _ = std::fs::remove_dir_all(dir);
     }
 }
@@ -246,6 +262,7 @@ fn perf_event_log_bytes_per_streamed_reply() {
         (after - before) / total as i64,
         page_bytes as f64 / 1e6,
     );
+    report("store.reply_20k.event_log_bytes", (after - before) as f64, "bytes");
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -254,7 +271,7 @@ fn perf_event_log_bytes_per_streamed_reply() {
 /// An orchestrator on `store`, with the project its threads launch in.
 fn orchestrator(store: Store) -> (Orchestrator, tokio::sync::mpsc::UnboundedReceiver<crate::orchestration::commands::Effect>) {
     store
-        .create_project(domovoi_contracts::shell::ProjectShell {
+        .create_project(crate::wire::shell::ProjectShell {
             id: "p".into(), title: "p".into(), has_custom_title: false, workspace_root: std::env::temp_dir().to_string_lossy().into(),
             repository_identity: None, default_model_selection: None, default_thread_env_mode: None, auto_pull: false,
             favicon_path: None, project_icon: None, scripts: vec![], pinned_at: None, archived_at: None,
@@ -293,6 +310,12 @@ fn count_commits(store: &Store) -> Arc<AtomicU64> {
 fn percentile(sorted: &[Duration], p: f64) -> f64 {
     let i = ((sorted.len() as f64 - 1.0) * p).round() as usize;
     sorted[i].as_secs_f64() * 1e6
+}
+
+fn median_micros(times: &[Duration]) -> f64 {
+    let mut sorted = times.to_vec();
+    sorted.sort();
+    percentile(&sorted, 0.5)
 }
 
 fn spread(mut times: Vec<Duration>) -> String {
@@ -354,6 +377,9 @@ async fn perf_streamed_flush_through_turn() {
             "perf n={n:>5}: streamed flush through Turn {}   {:.1} events and {:.1} commits per flush",
             per_call(spent, flushes), f64::from(events) / f64::from(flushes), commits.load(Ordering::Relaxed) as f64 / f64::from(flushes),
         );
+        report(&format!("turn.flush.{n}"), micros(spent, flushes), "us");
+        report(&format!("turn.events_per_flush.{n}"), f64::from(events) / f64::from(flushes), "count");
+        report(&format!("turn.commits_per_flush.{n}"), commits.load(Ordering::Relaxed) as f64 / f64::from(flushes), "count");
         let _ = std::fs::remove_dir_all(dir);
     }
 }
@@ -369,7 +395,7 @@ async fn perf_command_latency_by_thread_size() {
         let reps = 20u32;
         let (mut visits, mut sends) = (vec![], vec![]);
         for i in 0..reps {
-            let visit = json!({ "type": "thread.visit", "commandId": format!("v{i}"), "threadId": "t1", "visitedAt": domovoi_contracts::iso_now() });
+            let visit = json!({ "type": "thread.visit", "commandId": format!("v{i}"), "threadId": "t1", "visitedAt": crate::time_fmt::iso_now() });
             // From the JSON a client sends, as before commands were typed: decoding is part of the cost.
             let started = Instant::now();
             crate::rpc::shell::dispatch_command(&o, visit).await.expect("visit");
@@ -380,6 +406,8 @@ async fn perf_command_latency_by_thread_size() {
             crate::rpc::shell::dispatch_command(&o, send).await.expect("send");
             sends.push(started.elapsed());
         }
+        report(&format!("command.thread_visit.{n}.p50"), median_micros(&visits), "us");
+        report(&format!("command.message_dispatch.{n}.p50"), median_micros(&sends), "us");
         println!("perf n={n:>5}: thread.visit {}\n              message.dispatch {}", spread(visits), spread(sends));
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -410,6 +438,7 @@ fn perf_appends_with_concurrent_turns() {
             })
             .collect();
         let times: Vec<Duration> = workers.into_iter().flat_map(|w| w.join().expect("worker")).collect();
+        report(&format!("store.flush3_with_{turns}_turns.p50"), median_micros(&times), "us");
         println!("perf {turns} turn(s) streaming at once, 1000-entity threads: one flush (3 events) {}", spread(times));
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -479,14 +508,16 @@ fn perf_shell_snapshot_of_many_threads() {
         let snap = crate::rpc::shell::snapshot_of(&store).expect("snapshot");
         assert_eq!(snap.threads.len(), 500);
     }
-    println!("perf shell snapshot, 500 threads of 40 entities: {:.1} ms", started.elapsed().as_secs_f64() * 1e3 / f64::from(reps));
+    let took = started.elapsed();
+    println!("perf shell snapshot, 500 threads of 40 entities: {:.1} ms", took.as_secs_f64() * 1e3 / f64::from(reps));
+    report("shell.snapshot_500_threads", micros(took, reps), "us");
     let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A project at `root`, for launches there.
 fn project_at(store: &Store, id: &str, root: &std::path::Path) {
     store
-        .create_project(domovoi_contracts::shell::ProjectShell {
+        .create_project(crate::wire::shell::ProjectShell {
             id: id.into(), title: id.into(), has_custom_title: false, workspace_root: root.to_string_lossy().into(),
             repository_identity: None, default_model_selection: None, default_thread_env_mode: None, auto_pull: false,
             favicon_path: None, project_icon: None, scripts: vec![], pinned_at: None, archived_at: None,
@@ -528,6 +559,7 @@ async fn perf_launch_idle_thread() {
                 assert_eq!(launched.projection.thread.branch.as_deref(), Some("main"), "the branch was looked up");
             }
         }
+        report(&format!("launch.idle.{project}.p50"), median_micros(&times), "us");
         println!("perf idle launch, {project:>5}: {}", spread(times));
     }
     let _ = std::fs::remove_dir_all(dir);
@@ -551,6 +583,8 @@ fn perf_shell_first_items_encode() {
         bytes = items.iter().map(|i| serde_json::to_string(&serde_json::to_value(i).expect("value")).expect("text").len()).collect();
         times.push(started.elapsed());
     }
+    report("shell.first_items_1000_threads.p50", median_micros(&times), "us");
+    report("shell.first_items_1000_threads.bytes", bytes.iter().sum::<usize>() as f64, "bytes");
     println!("perf shell first items, 1000 threads: {} ; bytes per item {bytes:?}", spread(times));
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -576,7 +610,235 @@ async fn perf_bytes_allocated_by_streamed_deltas() {
         "perf 20,000-character reply in 5000 deltas: {:.2} MB allocated ({:.0}x the reply), {:.1} ms",
         bytes as f64 / 1e6, bytes as f64 / text.len() as f64, took.as_secs_f64() * 1e3,
     );
+    report("turn.deltas_20k.allocated_bytes", bytes as f64, "bytes");
+    report("turn.deltas_20k.time", took.as_secs_f64() * 1e6, "us");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// One item of a thread subscription as the socket carries it: the frame's bytes.
+fn thread_frame(item: &impl serde::Serialize) -> String {
+    let value = domovoi_rpc::encoded(item).expect("an item is plain data");
+    domovoi_rpc::connection::Outgoing::Chunk { request_id: "1".into(), values: vec![value] }.frame()
+}
+
+/// Opening a thread: what its snapshot costs to read from the database and
+/// to encode, and how many bytes the client is sent.
+#[test]
+#[ignore = "measurement; run with --ignored --nocapture"]
+fn perf_thread_snapshot_by_thread_size() {
+    for n in [100usize, 1000, 5000] {
+        let (store, dir) = temp_store("thread-snapshot");
+        seed(&store, "t1", n);
+        let reps = 5u32;
+        let (mut build, mut encode, mut pack, mut bytes, mut packed) = (Duration::ZERO, Duration::ZERO, Duration::ZERO, 0, 0);
+        for _ in 0..reps {
+            let started = Instant::now();
+            let (_, item) = crate::orchestration::stream::snapshot_item(&store, "t1", false).expect("snapshot");
+            build += started.elapsed();
+            let started = Instant::now();
+            let frame = thread_frame(&item);
+            encode += started.elapsed();
+            bytes = frame.len();
+            let started = Instant::now();
+            packed = domovoi_rpc::packed::pack(frame).len();
+            pack += started.elapsed();
+        }
+        println!(
+            "perf n={n:>5}: thread snapshot build {}   encode {}   {:.2} MB   pack {}   {:.2} MB",
+            per_call(build, reps), per_call(encode, reps), bytes as f64 / 1e6, per_call(pack, reps), packed as f64 / 1e6,
+        );
+        report(&format!("thread.snapshot.build.{n}"), micros(build, reps), "us");
+        report(&format!("thread.snapshot.encode.{n}"), micros(encode, reps), "us");
+        report(&format!("thread.snapshot.bytes.{n}"), bytes as f64, "bytes");
+        report(&format!("thread.snapshot.pack.{n}"), micros(pack, reps), "us");
+        report(&format!("thread.snapshot.packed_bytes.{n}"), packed as f64, "bytes");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// A 20,000-character reply streamed through `Turn` in 20-character deltas
+/// over about ten seconds (the flush throttle runs on the clock): the bytes a
+/// client watching the thread is sent, the events it is sent them in, and
+/// what the reply leaves in the database once it is final.
+#[tokio::test]
+#[ignore = "measurement; run with --ignored --nocapture"]
+async fn perf_wire_and_disk_bytes_per_streamed_reply() {
+    let (store, dir) = temp_store("reply-bytes");
+    let (o, _effects) = orchestrator(store.clone());
+    launched(&o, "t1", 10).await;
+    let stored = |store: &Store| -> (i64, i64) {
+        store
+            .db()
+            .with(|c| {
+                let events: i64 = c.query_row("SELECT COALESCE(SUM(LENGTH(payload)), 0) FROM events", [], |r| r.get(0))?;
+                let records: i64 = c.query_row("SELECT COALESCE(SUM(LENGTH(record)), 0) FROM thread_entities", [], |r| r.get(0))?;
+                Ok((events, records))
+            })
+            .expect("bytes")
+    };
+    let before = stored(&store);
+    let mut turn = turn_of(&store, "t1");
+    let mut live = store.subscribe();
+    let (mut text, mut sent, mut events, mut peak) = (String::new(), 0usize, 0u32, 0i64);
+    let mut drain = |sent: &mut usize, events: &mut u32| {
+        while let Ok(event) = live.try_recv() {
+            // As a client watching the thread is sent it.
+            if event.thread_event.as_ref().is_some_and(|sent| !sent.body.for_the_server_only()) {
+                *sent += thread_frame(&crate::orchestration::stream::Sent::Live(event)).len();
+                *events += 1;
+            }
+        }
+    };
+    for _ in 0..1000 {
+        turn.assistant_delta("live", &mut text, "twenty characters...");
+        drain(&mut sent, &mut events);
+        peak = peak.max(stored(&store).0);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    turn.assistant("live", &text, false, None);
+    drain(&mut sent, &mut events);
+    let after = stored(&store);
+    let reply = text.len();
+    println!(
+        "perf streamed reply of {reply} chars through Turn: {events} events, {:.2} MB sent to one subscriber ({:.0}x the reply); event log at its largest {:.2} MB, left {:.2} MB; records left {:.2} MB",
+        sent as f64 / 1e6, sent as f64 / reply as f64, (peak - before.0) as f64 / 1e6, (after.0 - before.0) as f64 / 1e6, (after.1 - before.1) as f64 / 1e6,
+    );
+    report("turn.reply_20k.wire_bytes", sent as f64, "bytes");
+    report("turn.reply_20k.events", f64::from(events), "count");
+    report("turn.reply_20k.event_log_peak_bytes", (peak - before.0) as f64, "bytes");
+    report("turn.reply_20k.event_log_left_bytes", (after.0 - before.0) as f64, "bytes");
+    report("turn.reply_20k.records_left_bytes", (after.1 - before.1) as f64, "bytes");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// On a copy of a real home's database (`DOMOVOI_PERF_HOME` names the home;
+/// its database is copied first and the copy is what is opened, so the home
+/// is never written): opening it, the shell snapshot, the largest thread's
+/// snapshot, and reading every thread as a search does. No server is started
+/// on it: one would run the home's scheduled tasks and unfinished work.
+#[test]
+#[ignore = "measurement over a real home; needs DOMOVOI_PERF_HOME"]
+fn perf_real_home() {
+    let Ok(home) = std::env::var("DOMOVOI_PERF_HOME") else {
+        println!("perf real home: skipped, DOMOVOI_PERF_HOME is not set");
+        return;
+    };
+    let source = std::path::Path::new(&home).join("userdata").join("domovoi.sqlite");
+    let dir = std::env::temp_dir().join(format!("domovoi-perf-real-{}", crate::util::new_uuid()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let path = dir.join("domovoi.sqlite");
+    std::fs::copy(&source, &path).unwrap_or_else(|e| panic!("{} could not be copied: {e}", source.display()));
+    // The first open brings the schema up to date, and the records to this
+    // build's format as a server's start does: timed, step by step.
+    let size_before = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    {
+        let db = Db::open(&path).expect("db");
+        let started = Instant::now();
+        let upgraded = crate::data_format::upgrade(&db, &dir.join("backups")).expect("the records are brought to this format");
+        let took = started.elapsed();
+        match upgraded {
+            Some(done) => {
+                println!("perf real home: {done} (in all {:.2} s)", took.as_secs_f64());
+                report("migration.backup", done.backup_took.as_secs_f64() * 1e6, "us");
+                for (to, _, step) in &done.steps {
+                    report(&format!("migration.to_format_{to}"), step.as_secs_f64() * 1e6, "us");
+                }
+                report("migration.total", took.as_secs_f64() * 1e6, "us");
+            }
+            None => println!("perf real home: the records are in this build's format already"),
+        }
+    }
+    report("real.database_bytes_before_upgrade", size_before as f64, "bytes");
+    let started = Instant::now();
+    let store = Store::new(Db::open(&path).expect("db"));
+    let opened = started.elapsed();
+    let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+
+    // First, before anything has read a thread: opening the largest one as
+    // the first thing after a start, then again.
+    let largest: String = store
+        .db()
+        .read(|c| c.query_row("SELECT thread_id FROM thread_entities GROUP BY thread_id ORDER BY SUM(LENGTH(record)) DESC LIMIT 1", [], |r| r.get(0)))
+        .expect("a thread with records");
+    let started = Instant::now();
+    let (_, item) = crate::orchestration::stream::snapshot_item(&store, &largest, false).expect("thread snapshot");
+    let build = started.elapsed();
+    let started = Instant::now();
+    let thread_frame_text = thread_frame(&item);
+    let encode = started.elapsed();
+    let thread_bytes = thread_frame_text.len();
+    let started = Instant::now();
+    let thread_packed = domovoi_rpc::packed::pack(thread_frame_text);
+    let pack = started.elapsed();
+    let started = Instant::now();
+    assert_eq!(domovoi_rpc::packed::unpack(&thread_packed).expect("unpacks").len(), thread_bytes);
+    let unpack = started.elapsed();
+    drop(item);
+    let started = Instant::now();
+    let again = crate::orchestration::stream::snapshot_item(&store, &largest, false).expect("thread snapshot");
+    let build_again = started.elapsed();
+    drop(again);
+
+    let started = Instant::now();
+    let snapshot = crate::rpc::shell::snapshot_of(&store).expect("shell snapshot");
+    let shell_cold = started.elapsed();
+    let threads = snapshot.threads.len() + snapshot.archived_threads.len();
+    let started = Instant::now();
+    let items = crate::rpc::shell::initial_items(crate::rpc::shell::snapshot_of(&store).expect("shell snapshot"));
+    let shell_frames: Vec<String> = items.iter().map(|i| thread_frame(i)).collect();
+    let shell_bytes: usize = shell_frames.iter().map(String::len).sum();
+    let shell_warm = started.elapsed();
+    let shell_packed: usize = shell_frames.into_iter().map(|frame| domovoi_rpc::packed::pack(frame).len()).sum();
+
+    let ids: Vec<String> = store.thread_ids().expect("thread ids").into_iter().map(|(id, _)| id).collect();
+    let started = Instant::now();
+    let mut loaded = 0;
+    for id in &ids {
+        loaded += usize::from(store.load_thread(id).expect("thread").is_some());
+    }
+    let every = started.elapsed();
+    // Every thread opened once: what the clients are sent, and what packing saves of it.
+    let (mut every_bytes, mut every_packed, mut pack_every) = (0usize, 0usize, Duration::ZERO);
+    for id in &ids {
+        let Ok((_, item)) = crate::orchestration::stream::snapshot_item(&store, id, false) else { continue };
+        let frame = thread_frame(&item);
+        every_bytes += frame.len();
+        let started = Instant::now();
+        every_packed += domovoi_rpc::packed::pack(frame).len();
+        pack_every += started.elapsed();
+    }
+    report("real.every_thread.snapshot.bytes", every_bytes as f64, "bytes");
+    report("real.every_thread.snapshot.packed_bytes", every_packed as f64, "bytes");
+    report("real.every_thread.snapshot.pack", pack_every.as_secs_f64() * 1e6, "us");
+
+    println!(
+        "perf real home ({:.0} MB, {threads} threads): open {:.1} ms; shell snapshot cold {:.1} ms, then with its frames {:.1} ms and {:.2} MB; largest thread snapshot build {:.1} ms (again {:.1} ms), encode {:.1} ms, {:.2} MB; reading all {loaded} threads {:.0} ms",
+        size as f64 / 1e6, opened.as_secs_f64() * 1e3, shell_cold.as_secs_f64() * 1e3, shell_warm.as_secs_f64() * 1e3, shell_bytes as f64 / 1e6,
+        build.as_secs_f64() * 1e3, build_again.as_secs_f64() * 1e3, encode.as_secs_f64() * 1e3, thread_bytes as f64 / 1e6, every.as_secs_f64() * 1e3,
+    );
+    report("real.largest_thread.snapshot.build_again", build_again.as_secs_f64() * 1e6, "us");
+    report("real.database_bytes", size as f64, "bytes");
+    report("real.open", opened.as_secs_f64() * 1e6, "us");
+    report("real.shell_snapshot.cold", shell_cold.as_secs_f64() * 1e6, "us");
+    report("real.shell_snapshot.with_frames", shell_warm.as_secs_f64() * 1e6, "us");
+    report("real.shell_snapshot.bytes", shell_bytes as f64, "bytes");
+    report("real.largest_thread.snapshot.build", build.as_secs_f64() * 1e6, "us");
+    report("real.largest_thread.snapshot.encode", encode.as_secs_f64() * 1e6, "us");
+    report("real.largest_thread.snapshot.bytes", thread_bytes as f64, "bytes");
+    report("real.largest_thread.snapshot.packed_bytes", thread_packed.len() as f64, "bytes");
+    report("real.largest_thread.snapshot.pack", pack.as_secs_f64() * 1e6, "us");
+    report("real.largest_thread.snapshot.unpack", unpack.as_secs_f64() * 1e6, "us");
+    report("real.shell_snapshot.packed_bytes", shell_packed as f64, "bytes");
+    report("real.read_every_thread", every.as_secs_f64() * 1e6, "us");
+    drop(store);
+    // `DOMOVOI_PERF_KEEP` keeps the upgraded copy, to look at (`doctor --records --home-dir <it>`).
+    if std::env::var_os("DOMOVOI_PERF_KEEP").is_some() {
+        std::fs::create_dir_all(dir.join("userdata")).expect("userdata");
+        std::fs::rename(&path, dir.join("userdata").join("domovoi.sqlite")).expect("the copy is kept");
+        println!("perf real home: the upgraded copy is the home {}", dir.display());
+    } else {
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
 
 /// Every statement a thread's ordinary life runs (launch, a streamed and a
@@ -610,7 +872,7 @@ async fn hot_queries_use_an_index() {
     let visit = domovoi_model::typed::command::ThreadVisit {
         command_id: "v1".into(),
         thread_id: "t1".into(),
-        visited_at: domovoi_contracts::iso_now().into(),
+        visited_at: crate::time_fmt::iso_now().into(),
         opened: None,
         search_query: None,
     };
@@ -654,7 +916,8 @@ async fn hot_queries_use_an_index() {
     assert!(scans.is_empty(), "statements that read a whole table:\n{}", scans.join("\n"));
 }
 
-/// A streamed update is its node, message and turn item: three events, one commit.
+/// A reply's flush is its turn item, in one commit; the last is the reply's
+/// message and the turn item. No node is recorded for an item.
 #[tokio::test]
 async fn a_streamed_update_is_one_commit() {
     let store = Store::new(Db::open_in_memory().expect("db"));
@@ -664,11 +927,24 @@ async fn a_streamed_update_is_one_commit() {
     let mut turn = turn_of(&store, "t1");
     let mut live = store.subscribe();
     let commits = count_commits(&store);
+    let written = |live: &mut tokio::sync::broadcast::Receiver<Arc<crate::store::StoredEvent>>| {
+        let mut types = vec![];
+        while let Ok(event) = live.try_recv() {
+            types.push(event.event_type.clone());
+        }
+        types
+    };
     turn.assistant("live", "Hello", true, None);
-    assert_eq!(commits.load(Ordering::Relaxed), 1, "the reply's three events commit together");
-    let first = live.try_recv().expect("the node's event");
-    assert_eq!(first.event_type, "node.updated");
-    assert_eq!([live.try_recv().expect("message").event_type.as_str(), live.try_recv().expect("item").event_type.as_str()], ["message.updated", "turn-item.updated"]);
+    assert_eq!(commits.load(Ordering::Relaxed), 1);
+    assert_eq!(written(&mut live), ["turn-item.updated"]);
+    std::thread::sleep(Duration::from_millis(130));
+    turn.assistant("live", "Hello there", true, None);
+    assert_eq!(commits.load(Ordering::Relaxed), 2);
+    assert_eq!(written(&mut live), ["turn-item.updated"], "a streaming flush is the turn item alone");
+    turn.assistant("live", "Hello there.", false, None);
+    assert_eq!(commits.load(Ordering::Relaxed), 3);
+    assert_eq!(written(&mut live), ["message.updated", "turn-item.updated"], "the whole reply is written with its message");
     turn.item("tool-1", Work::Command { input: "ls".into(), output: None, exit_code: None }, TurnItemStatus::Running);
-    assert_eq!(commits.load(Ordering::Relaxed), 2, "a tool item's two events commit together");
+    assert_eq!(commits.load(Ordering::Relaxed), 4);
+    assert_eq!(written(&mut live), ["turn-item.updated"], "a tool item is one event");
 }

@@ -53,7 +53,8 @@ pub struct SpawnOptions {
 }
 
 pub struct RpcClient {
-    stdin: Mutex<ChildStdin>,
+    /// `None` once closed ([`RpcClient::close`]).
+    stdin: Mutex<Option<ChildStdin>>,
     /// JSON-RPC 2.0 framing (`"jsonrpc": "2.0"` on every message), as ACP agents speak it.
     jsonrpc2: bool,
     next_id: AtomicI64,
@@ -69,8 +70,11 @@ pub struct RpcClient {
 impl RpcClient {
     /// Spawns `program args...` and starts reading its stdout. Every received
     /// message, and every answer and notification sent, is passed to `log`
-    /// (direction, message) for diagnostics. Requests sent are not: they
-    /// carry prompts and sign-in details.
+    /// (direction, message) for diagnostics. Of a request sent, only its id
+    /// and method are: its parameters carry prompts and sign-in details. The
+    /// handshake's are the exception (`initialize`: who this client says it
+    /// is, and what it asks to use), so a log shows what the agent was told.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn spawn(
         program: &str,
         args: &[&str],
@@ -131,7 +135,7 @@ impl RpcClient {
         let pending: Pending = Arc::default();
         let log: Arc<dyn Fn(&str, &Value) + Send + Sync> = Arc::new(log);
         let tree = crate::process::Tree::of(child.id());
-        let client = Arc::new(RpcClient { stdin: Mutex::new(stdin), jsonrpc2, next_id: AtomicI64::new(1), pending: pending.clone(), child: Mutex::new(child), _tree: tree, log: log.clone() });
+        let client = Arc::new(RpcClient { stdin: Mutex::new(Some(stdin)), jsonrpc2, next_id: AtomicI64::new(1), pending: pending.clone(), child: Mutex::new(child), _tree: tree, log: log.clone() });
         let log_in = log;
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
@@ -178,6 +182,7 @@ impl RpcClient {
         let mut line = serde_json::to_vec(&msg).expect("serializable");
         line.push(b'\n');
         let mut stdin = self.stdin.lock().await;
+        let stdin = stdin.as_mut().ok_or(RpcError::Closed)?;
         stdin.write_all(&line).await?;
         stdin.flush().await?;
         Ok(())
@@ -187,6 +192,11 @@ impl RpcClient {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.pending.lock().await.insert(id, tx);
+        let mut shown = json!({ "id": id, "method": method });
+        if method == "initialize" {
+            shown["params"] = params.clone();
+        }
+        (self.log)("outgoing", &shown);
         self.send(&json!({ "id": id, "method": method, "params": params })).await?;
         match rx.await {
             Ok(Ok(v)) => Ok(v),
@@ -221,6 +231,17 @@ impl RpcClient {
 
     pub async fn kill(&self) {
         let _ = self.child.lock().await.kill().await;
+    }
+
+    /// Ends the child by closing its input, for one that exits when its
+    /// client goes: it gets `grace` to finish what it is in the middle of
+    /// (a credential it is renewing, a file it is writing) before it is killed.
+    pub async fn close(&self, grace: std::time::Duration) {
+        drop(self.stdin.lock().await.take());
+        let mut child = self.child.lock().await;
+        if tokio::time::timeout(grace, child.wait()).await.is_err() {
+            let _ = child.kill().await;
+        }
     }
 }
 
@@ -267,5 +288,36 @@ for line in sys.stdin:
         assert!(got_note);
         assert!(matches!(c.request("fail", Value::Null).await, Err(RpcError::Remote(_))));
         c.kill().await;
+    }
+
+    #[tokio::test]
+    async fn a_request_is_logged_by_its_method_and_only_the_handshake_with_what_it_says() {
+        let logged: Arc<std::sync::Mutex<Vec<(String, Value)>>> = Arc::default();
+        let kept = logged.clone();
+        let (c, _rx) = RpcClient::spawn(if cfg!(windows) { "python" } else { "python3" }, &["-c", FAKE], None, move |direction, msg| {
+            kept.lock().unwrap().push((direction.to_owned(), msg.clone()));
+        })
+        .unwrap();
+        let _ = c.request("ping", json!({ "prompt": "a secret" })).await.unwrap();
+        // No answer comes for a method the stand-in does not know: only the sending is looked at.
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(200), c.request("initialize", json!({ "clientInfo": { "name": "domovoi" } }))).await;
+        let sent: Vec<Value> = logged.lock().unwrap().iter().filter(|(d, m)| d == "outgoing" && m.get("method").is_some()).map(|(_, m)| m.clone()).collect();
+        assert_eq!(sent[0], json!({ "id": 1, "method": "ping" }), "a request's parameters stay out of the log");
+        assert_eq!(sent[1], json!({ "id": 2, "method": "initialize", "params": { "clientInfo": { "name": "domovoi" } } }));
+        c.kill().await;
+    }
+
+    #[tokio::test]
+    async fn a_closed_child_ends_by_itself_and_takes_no_more_requests() {
+        let (c, mut rx) = RpcClient::spawn(if cfg!(windows) { "python" } else { "python3" }, &["-c", FAKE], None, |_, _| {}).unwrap();
+        let started = std::time::Instant::now();
+        c.close(std::time::Duration::from_secs(30)).await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(20), "its input closed, it exited without being killed");
+        assert!(matches!(c.request("ping", json!(1)).await, Err(RpcError::Closed)));
+        loop {
+            if matches!(rx.recv().await, Some(Incoming::Closed) | None) {
+                break;
+            }
+        }
     }
 }

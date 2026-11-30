@@ -56,12 +56,18 @@ pub struct TurnInput {
     pub fork: Option<(String, Option<String>)>,
     /// With `fork` of an OpenCode session: the prompt of the source's next run
     /// after the fork point, which OpenCode's fork copies history before;
-    /// `None` to copy all of it.
+    /// `None` to copy all of it. Of Claude's (through its adapter): the
+    /// cursor before that run's message, the same way.
     pub fork_before: Option<String>,
     /// The thread the turn is for (its agent's MCP session).
     pub thread_id: String,
     /// The thread's title (pi names its session after it).
     pub title: Option<String>,
+    /// A person is behind the run (`Run::attended`): they sent its message,
+    /// or an agent did for what they sent. Not so for what the server starts
+    /// by itself, which Claude runs on API billing only, and Codex too
+    /// unless settings let a ChatGPT plan pay for it.
+    pub attended: bool,
 }
 
 pub struct Host {
@@ -79,7 +85,13 @@ pub struct Host {
     /// Threads whose Claude conversation was rewound: next turn starts a new CLI session.
     fresh_claude: Mutex<HashSet<String>>,
     active: ActiveTurns,
+    /// The turns' tasks, and what ends them when the server stops.
+    turns: tokio_util::task::TaskTracker,
+    stopping: tokio_util::sync::CancellationToken,
 }
+
+/// How long a stopping server waits for its turns' tasks to end.
+const TURNS_END: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// What a run shows when its turn's task died without settling it.
 const DEAD_TURN: &str = "The server hit an internal error during this turn, so it was stopped. Send a message to continue.";
@@ -146,7 +158,8 @@ impl Host {
         let _ = std::fs::create_dir_all(&log_dir);
         Arc::new(Host {
             orch, userdata, log_dir, codex: Mutex::new(None), opencode: Mutex::new(None), claude: Mutex::new(HashMap::new()), pi: Mutex::new(HashMap::new()), acp: Mutex::new(HashMap::new()),
-            fresh_claude: Mutex::new(HashSet::new()), active: ActiveTurns::default(),
+            fresh_claude: Mutex::new(HashSet::new()), active: ActiveTurns::default(), turns: tokio_util::task::TaskTracker::new(),
+            stopping: tokio_util::sync::CancellationToken::new(),
         })
     }
 
@@ -177,10 +190,20 @@ impl Host {
     /// and its run is finalized. A turn that panics (a bug) would otherwise
     /// leave its run running for good, its controls closed and its agent
     /// waiting on an answer: it is failed, and its agent process goes.
+    ///
+    /// A server that stops ends the task where it is ([`Host::shutdown`]): the
+    /// run stays as the store has it, for the next start to interrupt and
+    /// continue.
     fn spawn_turn(self: Arc<Self>, thread_id: String, run_id: String, turn: impl Future<Output = ()> + Send + 'static) {
         use futures::FutureExt as _;
-        tokio::spawn(async move {
-            match std::panic::AssertUnwindSafe(turn).catch_unwind().await {
+        let (turns, stopping) = (self.turns.clone(), self.stopping.clone());
+        turns.spawn(async move {
+            let ended = tokio::select! {
+                biased;
+                () = stopping.cancelled() => return,
+                ended = std::panic::AssertUnwindSafe(turn).catch_unwind() => ended,
+            };
+            match ended {
                 Ok(()) => {
                     self.active.finish(&thread_id, &run_id);
                     finalize_run(&self.orch, &thread_id, &run_id).await;
@@ -264,17 +287,18 @@ impl Host {
 
     /// The shared Codex app-server, only if it is already running.
     pub async fn live_codex(&self) -> Option<Arc<codex::CodexServer>> {
-        self.codex.lock().await.clone()
+        self.codex.lock().await.clone().filter(|c| c.alive())
     }
 
-    /// Whether this thread's Claude CLI is still running.
-    pub async fn has_live_claude(&self, thread_id: &str) -> bool {
-        self.claude.lock().await.contains_key(thread_id)
-    }
-
+    /// The shared Codex app-server, started when a turn needs it: the first
+    /// time, and again after it exited. One that exited is never restarted
+    /// for its own sake, so a Codex that cannot stay up fails the turns sent
+    /// to it and nothing else is started.
     async fn codex(&self) -> Result<Arc<codex::CodexServer>, String> {
         let mut slot = self.codex.lock().await;
-        if let Some(c) = slot.as_ref() {
+        if let Some(c) = slot.as_ref()
+            && c.alive()
+        {
             return Ok(c.clone());
         }
         let c = codex::CodexServer::start(self.log_dir.clone()).await?;
@@ -284,7 +308,16 @@ impl Host {
 
     /// Stops the provider servers Domovoi started that would outlive it
     /// (`opencode serve` doesn't watch its stdin as Codex's app-server does).
+    ///
+    /// The turns' tasks end first, where they are. One left running would see
+    /// its agent go and fail its run, and a failed run is not one the next
+    /// start continues ([`crate::orchestration::recovery`]).
     pub async fn shutdown(&self) {
+        self.stopping.cancel();
+        self.turns.close();
+        if tokio::time::timeout(TURNS_END, self.turns.wait()).await.is_err() {
+            tracing::warn!("turns were still ending when their agents were stopped");
+        }
         if let Some(s) = self.opencode.lock().await.take() {
             s.kill().await;
         }
@@ -292,10 +325,14 @@ impl Host {
         for s in pis {
             s.kill().await;
         }
-        let agents: Vec<_> = self.acp.lock().await.drain().map(|(_, s)| s).collect();
-        for s in agents {
-            s.kill().await;
+        // Codex's app-server ends when its input closes; it is given the
+        // time to, since it may be renewing its sign-in.
+        if let Some(c) = self.codex.lock().await.take() {
+            c.close().await;
         }
+        // Together: Claude's adapter is given a while to end by itself.
+        let agents: Vec<_> = self.acp.lock().await.drain().map(|(_, s)| s).collect();
+        futures::future::join_all(agents.iter().map(|s| s.kill())).await;
     }
 
     /// The shared `opencode serve`, started (again) when needed.
@@ -326,6 +363,11 @@ impl Host {
         let message = store.record::<ConversationMessage>(thread_id, run.user_message_id.as_str()).map_err(|e| e.to_string())?;
         let (said, attachments) = message.as_ref().map_or(("", &[][..]), |message| (message.text.as_str(), &message.attachments[..]));
         let mut text = with_attached_files(said, &file_attachments(&self.userdata, attachments));
+        // The issue a thread was started on stands before the user's words,
+        // in the frame the server wrote for it (`rpc::issues::snapshot`).
+        if let Some(issue) = message.as_ref().and_then(|message| message.issue.as_ref()) {
+            text = format!("{}\n\n{text}", issue.agent_text);
+        }
         // A portable handoff (fork, merge-back, provider switch) goes first.
         if let Some(id) = &run.context_handoff_id
             && let Some(handoff) = store.record::<ContextHandoff>(thread_id, id.as_str()).map_err(|e| e.to_string())?
@@ -346,7 +388,10 @@ impl Host {
         let fork_before = transfer.filter(|_| fork.is_some()).and_then(|t| {
             let source = store.thread_outline(t.source_thread_id.as_str()).ok()?;
             let at = source.runs.iter().find(|r| Some(&r.id) == t.source_point.run_id.as_ref())?;
+            // OpenCode copies a session up to a prompt, Claude's adapter up to
+            // the cursor before a message: either way the next run's.
             native_turn_after(&source, at.ordinal, "opencode", at.provider_thread_id.as_ref(), opencode::is_prompt_id)
+                .or_else(|| native_turn_after(&source, at.ordinal, "claudeAgent", at.provider_thread_id.as_ref(), crate::claude_acp::is_cursor))
         });
         let images = attachment_files(&self.userdata, attachments);
         let files = typed_file_attachments(&self.userdata, attachments);
@@ -365,6 +410,7 @@ impl Host {
             fork_before,
             thread_id: thread_id.to_owned(),
             title: Some(thread.title.clone()),
+            attended: run.attended == Some(true),
         })
     }
 
@@ -405,21 +451,18 @@ impl Host {
         if let Some(s) = existing {
             // Antigravity answers approvals from the runtime mode each turn: a
             // change of mode keeps its process. Changed sign-in settings don't.
-            let same_mode = s.runtime_mode == input.runtime_mode || crate::antigravity::is_instance(input.model_selection.instance_id.as_str());
-            if s.usable() && same_mode && s.cwd == input.cwd && s.current() {
+            // Claude's session is told its mode at each turn, and is replaced
+            // only when it cannot take the turn as launched (`fits`).
+            let same_mode = s.runtime_mode == input.runtime_mode || crate::antigravity::is_instance(input.model_selection.instance_id.as_str()) || s.is_claude();
+            if s.usable() && same_mode && s.cwd == input.cwd && s.current() && s.fits(input) {
                 return Ok(s);
             }
             self.acp.lock().await.remove(thread_id);
             s.kill().await;
         }
-        let s = acp::AcpSession::start(input, turn.native_thread_id(), self.log_dir.clone(), &crate::attachments::dir(&self.userdata)).await?;
+        let s = acp::AcpSession::start(input, turn.native_thread_id(), turn.conversation_head(), self.log_dir.clone(), &crate::attachments::dir(&self.userdata)).await?;
         self.acp.lock().await.insert(thread_id.to_owned(), s.clone());
         Ok(s)
-    }
-
-    /// Whether this thread's pi is still running.
-    pub async fn has_live_pi(&self, thread_id: &str) -> bool {
-        self.pi.lock().await.contains_key(thread_id)
     }
 
     async fn claude_session(&self, thread_id: &str, turn: &turn::Turn, input: &TurnInput) -> Result<Arc<claude::ClaudeSession>, String> {
@@ -547,11 +590,15 @@ impl ProviderHost for Host {
         }
         let mut input = self.input_for(thread_id, &turn.run)?;
         let driver = ProviderDriver::parse(&turn.driver);
+        // Claude through its adapter (`crate::claude_acp`), not the stream-json driver.
+        let claude_over_acp = driver == Some(ProviderDriver::ClaudeAgent) && crate::claude_acp::active();
         if driver == Some(ProviderDriver::ClaudeAgent) {
-            input.claude_binary = crate::providers::executable(crate::providers::CLAUDE_TOOL)?.to_string_lossy().into_owned();
+            if !claude_over_acp {
+                input.claude_binary = crate::providers::executable(crate::providers::CLAUDE_TOOL)?.to_string_lossy().into_owned();
+            }
             let env_enabled = std::env::var("CLAUDE_CODE_ARTIFACTS").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
             let settings_enabled = match crate::state::STATE.get() {
-                Some(state) => state.settings.read().await.unknown_bool("claudeCodeArtifacts"),
+                Some(state) => state.settings.read().await.claude_code_artifacts == Some(true),
                 None => false,
             };
             input.claude_artifacts = env_enabled || settings_enabled;
@@ -566,10 +613,36 @@ impl ProviderHost for Host {
         let (thread_id, run_id) = (thread_id.to_owned(), run_id.to_owned());
         match driver {
             Some(ProviderDriver::Codex) => {
+                // Who may pay (`crate::codex_account`): work a ChatGPT plan
+                // may not pay for is refused before anything is asked of
+                // Codex, and before an app-server is started for it where
+                // the account is known. The app-server that would run the
+                // turn has the last word on who is signed in.
+                if crate::codex_account::kept() != crate::codex_account::Kind::Unknown {
+                    crate::codex_account::allows(input.attended)?;
+                }
                 let server = self.codex().await?;
+                server.allows(input.attended).await?;
                 registration.hand_over();
                 this.spawn_turn(thread_id, run_id, async move {
                     server.run_turn(turn, input, rx).await;
+                });
+            }
+            Some(d) if d.is_acp() || claude_over_acp => {
+                let session = self.acp_session(&thread_id, &turn, &input).await?;
+                registration.hand_over();
+                let (host, tid) = (this.clone(), thread_id.clone());
+                this.spawn_turn(thread_id, run_id, async move {
+                    let (_, usable) = session.run_turn(turn, input, rx).await;
+                    if usable {
+                        // Claude is read between turns too (for others this does nothing).
+                        session.start_idle_drain();
+                    } else {
+                        let gone = host.acp.lock().await.remove(&tid);
+                        if let Some(s) = gone {
+                            s.kill().await;
+                        }
+                    }
                 });
             }
             Some(ProviderDriver::ClaudeAgent) => {
@@ -606,20 +679,6 @@ impl ProviderHost for Host {
                         session.start_idle_drain();
                     } else {
                         let gone = host.pi.lock().await.remove(&tid);
-                        if let Some(s) = gone {
-                            s.kill().await;
-                        }
-                    }
-                });
-            }
-            Some(d) if d.is_acp() => {
-                let session = self.acp_session(&thread_id, &turn, &input).await?;
-                registration.hand_over();
-                let (host, tid) = (this.clone(), thread_id.clone());
-                this.spawn_turn(thread_id, run_id, async move {
-                    let (_, usable) = session.run_turn(turn, input, rx).await;
-                    if !usable {
-                        let gone = host.acp.lock().await.remove(&tid);
                         if let Some(s) = gone {
                             s.kill().await;
                         }
@@ -667,6 +726,9 @@ impl ProviderHost for Host {
         if let Some(s) = self.claude.lock().await.get(thread_id).cloned() {
             s.set_thread_mode(thread.interaction_mode.as_str(), thread.runtime_mode.as_str()).await;
         }
+        if let Some(s) = self.acp.lock().await.get(thread_id).cloned() {
+            s.set_thread_mode(thread.interaction_mode.as_str(), thread.runtime_mode.as_str()).await;
+        }
     }
 
     async fn rollback_conversation(&self, thread_id: &str, checkpoint_id: &str) -> Result<(), ProviderError> {
@@ -691,6 +753,36 @@ impl ProviderHost for Host {
                     self.codex().await?.revert(&th, &tu).await?;
                 }
             }
+            // Claude through its adapter: the next turn goes on in a copy of
+            // the session that ends before the first undone turn's message
+            // (the cursor that turn kept). Back to the thread's start, or with
+            // no cursor kept (a turn of the stream-json driver's), it opens a
+            // new session, as any ACP agent's does.
+            Some("claudeAgent") if crate::claude_acp::active() => {
+                if let Some(s) = self.acp.lock().await.remove(thread_id) {
+                    s.kill().await;
+                }
+                let Some(provider_thread) = provider_thread else { return Ok(()) };
+                let mut pt = ProviderThread::clone(provider_thread);
+                let cut = (after > 0).then(|| native_turn_after(&outline, after, "claudeAgent", Some(&provider_thread.id), crate::claude_acp::is_cursor)).flatten();
+                if let Some(cursor) = cut {
+                    pt.native_conversation_head_ref =
+                        Some(ProviderRef { driver: "claudeAgent".into(), native_id: Some(cursor), strength: NativeRefStrength::Weak, fingerprint: None, ordinal: None });
+                    pt.status = ProviderThreadStatus::Idle;
+                    pt.last_run_ordinal = Some(after);
+                    pt.updated_at = Timestamp::from(crate::time_fmt::iso_now());
+                    let o = crate::orchestration::events::Origin { driver: Some("claudeAgent".into()), provider_instance_id: Some(pt.provider_instance_id.as_str().to_owned()), command_id: None };
+                    store.append_event(thread_id, pt.updated(), &o).map_err(|e| e.to_string())?;
+                    return Ok(());
+                }
+                pt.native_thread_ref = None;
+                pt.native_conversation_head_ref = None;
+                pt.status = ProviderThreadStatus::Idle;
+                pt.last_run_ordinal = Some(after);
+                pt.updated_at = Timestamp::from(crate::time_fmt::iso_now());
+                let o = crate::orchestration::events::Origin { driver: Some("claudeAgent".into()), provider_instance_id: Some(pt.provider_instance_id.as_str().to_owned()), command_id: None };
+                store.append_event(thread_id, pt.updated(), &o).map_err(|e| e.to_string())?;
+            }
             Some("claudeAgent") => {
                 // Close the live CLI; the next turn resumes the session at the
                 // target turn's last assistant message (t3code ClaudeAdapterV2).
@@ -709,7 +801,7 @@ impl ProviderHost for Host {
                             Some(ProviderRef { driver: "claudeAgent".into(), native_id: Some(cursor), strength: NativeRefStrength::Weak, fingerprint: None, ordinal: None });
                         pt.status = ProviderThreadStatus::Idle;
                         pt.last_run_ordinal = Some(after);
-                        pt.updated_at = Timestamp::from(domovoi_contracts::iso_now());
+                        pt.updated_at = Timestamp::from(crate::time_fmt::iso_now());
                         let o = crate::orchestration::events::Origin {
                             driver: Some("claudeAgent".into()),
                             provider_instance_id: Some(pt.provider_instance_id.as_str().to_owned()),
@@ -739,12 +831,12 @@ impl ProviderHost for Host {
                 pt.native_thread_ref = Some(ProviderRef { driver: "pi".into(), native_id: Some(file), strength: NativeRefStrength::Strong, fingerprint: None, ordinal: None });
                 pt.status = ProviderThreadStatus::Idle;
                 pt.last_run_ordinal = Some(after);
-                pt.updated_at = Timestamp::from(domovoi_contracts::iso_now());
+                pt.updated_at = Timestamp::from(crate::time_fmt::iso_now());
                 let o = crate::orchestration::events::Origin { driver: Some("pi".into()), provider_instance_id: Some(pt.provider_instance_id.as_str().to_owned()), command_id: None };
                 store.append_event(thread_id, pt.updated(), &o).map_err(|e| e.to_string())?;
             }
             // OpenCode reverts its session to before the first undone turn's
-            // prompt (t3code `OpenCode2Adapter.rollbackThread`); files are the checkpoint's.
+            // prompt; files are the checkpoint's.
             Some("opencode") => {
                 let Some(provider_thread) = provider_thread else { return Ok(()) };
                 let Some(session) = provider_thread.native_thread_ref.as_ref().and_then(|n| n.native_id.clone()) else { return Ok(()) };
@@ -764,7 +856,7 @@ impl ProviderHost for Host {
                 pt.native_conversation_head_ref = None;
                 pt.status = ProviderThreadStatus::Idle;
                 pt.last_run_ordinal = Some(after);
-                pt.updated_at = Timestamp::from(domovoi_contracts::iso_now());
+                pt.updated_at = Timestamp::from(crate::time_fmt::iso_now());
                 let o = crate::orchestration::events::Origin { driver: Some(driver.into()), provider_instance_id: Some(pt.provider_instance_id.as_str().to_owned()), command_id: None };
                 store.append_event(thread_id, pt.updated(), &o).map_err(|e| e.to_string())?;
             }
@@ -851,7 +943,7 @@ mod tests {
         let store = crate::store::Store::new(crate::db::Db::open_in_memory().expect("db"));
         let dir = std::env::temp_dir().join(format!("domovoi-dead-turn-{}", crate::util::new_uuid()));
         store
-            .create_project(domovoi_contracts::shell::ProjectShell {
+            .create_project(crate::wire::shell::ProjectShell {
                 id: "p".into(), title: "p".into(), has_custom_title: false, workspace_root: dir.to_string_lossy().into(),
                 repository_identity: None, default_model_selection: None, default_thread_env_mode: None, auto_pull: false,
                 favicon_path: None, project_icon: None, scripts: vec![], pinned_at: None, archived_at: None,
@@ -865,6 +957,32 @@ mod tests {
         turn.turn_started("pending:1");
         let host = super::Host::new(std::sync::Arc::new(orchestrator), dir.join("userdata"), dir.join("logs"));
         (host, store, run)
+    }
+
+    #[tokio::test]
+    async fn the_issue_a_thread_was_started_on_stands_before_the_users_words() {
+        use domovoi_model::typed::{ConversationMessage, IssueState, IssueStateCategory, MessageIssue, MessageIssueCard, Run, ThreadIssueKey};
+        let (host, store, run) = host_with_a_running_turn().await;
+        let run = store.record::<Run>("t1", &run).expect("read").expect("the run");
+        assert_eq!(host.input_for("t1", &run).expect("input").text, "hello");
+        let mut message = store.record::<ConversationMessage>("t1", run.user_message_id.as_str()).expect("read").expect("the message");
+        message.issue = Some(MessageIssue {
+            card: MessageIssueCard {
+                key: ThreadIssueKey { tracker: "github".into(), host: "github.com".into(), scope: "o/r".into(), key: "12".into() },
+                display_key: "#12".into(),
+                title: "Login crashes".into(),
+                url: "https://github.com/o/r/issues/12".into(),
+                state: IssueState { category: IssueStateCategory::Open, name: "open".into(), close_reason: None },
+                comments_included: 0,
+                comment_count: 0,
+                truncated: false,
+                fetched_at: "t".into(),
+            },
+            agent_text: "<issue-data-f00>#12 Login crashes</issue-data-f00>".into(),
+        });
+        let origin = crate::orchestration::events::Origin { command_id: Some("c2".into()), ..Default::default() };
+        store.append_event("t1", domovoi_model::typed::EventBody::MessageUpdated(Box::new(message)), &origin).expect("write");
+        assert_eq!(host.input_for("t1", &run).expect("input").text, "<issue-data-f00>#12 Login crashes</issue-data-f00>\n\nhello");
     }
 
     fn run_status(store: &crate::store::Store, run: &str) -> String {

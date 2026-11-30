@@ -35,10 +35,13 @@ macro_rules! plain_settings {
                 $($text_key => settings.$text.as_deref().map_or(Held::Unset, Held::Text),)+
                 "defaultRuntimeMode" => settings.default_runtime_mode.as_ref().map_or(Held::Unset, |mode| Held::Text(mode.as_str())),
                 "branchNamingMode" => settings.branch_naming_mode.as_ref().map_or(Held::Unset, |mode| Held::Text(mode.as_str())),
+                "claudeSubscriptionUse" => settings.claude_subscription_use.as_ref().map_or(Held::Unset, |allowed| Held::Text(allowed.as_str())),
+                "codexSubscriptionUse" => settings.codex_subscription_use.as_ref().map_or(Held::Unset, |allowed| Held::Text(allowed.as_str())),
                 "sidebarAutoSettleAfterDays" => match &settings.sidebar_auto_settle_after_days {
                     Some(Some(days)) => Held::Number(days),
                     _ => Held::Unset,
                 },
+                "prWatchMaxFixAttempts" => settings.pr_watch_max_fix_attempts.as_ref().map_or(Held::Unset, Held::Number),
                 _ => Held::Unset,
             }
         }
@@ -51,7 +54,10 @@ macro_rules! plain_settings {
                 $(($text_key, Typed::Text(text)) => settings.$text = Some(text.clone()),)+
                 ("defaultRuntimeMode", Typed::Text(mode)) => settings.default_runtime_mode = named(mode),
                 ("branchNamingMode", Typed::Text(mode)) => settings.branch_naming_mode = named(mode),
+                ("claudeSubscriptionUse", Typed::Text(allowed)) => settings.claude_subscription_use = named(allowed),
+                ("codexSubscriptionUse", Typed::Text(allowed)) => settings.codex_subscription_use = named(allowed),
                 ("sidebarAutoSettleAfterDays", Typed::Number(days)) => settings.sidebar_auto_settle_after_days = Some(Some(Number::from(*days))),
+                ("prWatchMaxFixAttempts", Typed::Number(attempts)) => settings.pr_watch_max_fix_attempts = Some(Number::from((*attempts).max(0))),
                 _ => return false,
             }
             true
@@ -74,6 +80,11 @@ plain_settings! {
         "saveTerminalScreens" => save_terminal_screens,
         "removeAgentCreditsOnMerge" => remove_agent_credits_on_merge,
         "reviewGuidesEnabled" => review_guides_enabled,
+        "aiReviewEnabled" => ai_review_enabled,
+        "aiReviewLensEnabled" => ai_review_lens_enabled,
+        "failoverLimitedThreads" => failover_limited_threads,
+        "prWatcherEnabled" => pr_watcher_enabled,
+        "prWatchWakeOnFailedChecks" => pr_watch_wake_on_failed_checks,
         "autoResumeLimitedThreads" => auto_resume_limited_threads,
         "snoozeLimitedThreads" => snooze_limited_threads,
     }
@@ -82,6 +93,8 @@ plain_settings! {
         "worktreesDirectory" => worktrees_directory,
         "branchNamePrefix" => branch_name_prefix,
         "addProjectBaseDirectory" => add_project_base_directory,
+        "aiReviewDepthMode" => ai_review_depth_mode,
+        "aiReviewInstructions" => ai_review_instructions,
     }
 }
 

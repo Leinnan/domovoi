@@ -45,7 +45,7 @@ use crate::gh::lenient::{Fields, Loose, Rows, Scalar, rows};
 use crate::gh::{self, GhError, Var};
 use crate::rpc::Never;
 use crate::state::{AppState, ConnCtx};
-use effect_rpc::Router;
+use domovoi_rpc::Router;
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use serde::de::{DeserializeOwned, IgnoredAny};
@@ -197,7 +197,7 @@ fn route_kind(host: &str, kind: Option<String>) -> Option<String> {
 }
 
 /// The repository a project is of: as its row says, or as its folder says now.
-async fn project_identity(project: &domovoi_contracts::shell::ProjectShell) -> Option<RepositoryIdentity> {
+async fn project_identity(project: &crate::wire::shell::ProjectShell) -> Option<RepositoryIdentity> {
     match &project.repository_identity {
         Some(identity) => Some(identity.clone()),
         None => crate::vcs::repository_identity(&project.workspace_root).await,
@@ -248,8 +248,7 @@ async fn workspace_projects(
     Ok(ws)
 }
 
-/// t3code's `requireProject`.
-async fn require_project(state: &AppState, r: &PrRef) -> Result<Supported, Failure> {
+pub(crate) async fn require_project(state: &AppState, r: &PrRef) -> Result<Supported, Failure> {
     let ws = workspace_projects(state, Some(&r.project_id), None, None).await?;
     let own = ws.supported.first().cloned();
     let repository = r.repository.trim();
@@ -340,7 +339,21 @@ pub(crate) async fn read_for_agent(
     Ok((summary, checks))
 }
 
-/// The web address of a pull request on `host` (t3code's `changeRequestUrl`):
+/// For the agent's pull request tools and the watcher: the conversations on
+/// a pull request's diff that are still open (not resolved, not outdated).
+pub(crate) async fn read_reviews_for_agent(state: &AppState, project_id: &str, host: &str, repository: &str, number: u64) -> Result<Vec<super::pull_request_records::ReviewThread>, Failure> {
+    let r = PrRef { project_id: project_id.to_owned(), host: Some(host.to_owned()), expected_account_id: None, repository: repository.to_owned(), number };
+    let p = require_project(state, &r).await?;
+    let found = match p.provider {
+        Provider::GitHub => github::activity(&p, number).await,
+        Provider::GitLab => gitlab::activity(&p, number).await,
+    }
+    .map_err(failed(&p, "activity"))?;
+    let activity = found.ok_or_else(|| Failure::not_found("activity", "The pull request was not found."))?;
+    Ok(activity.review_threads.into_iter().filter(|thread| !thread.is_resolved && !thread.is_outdated).collect())
+}
+
+/// The web address of a pull request on `host`:
 /// GitLab's `/-/merge_requests/N` on a host whose name says it is GitLab, else GitHub's `/pull/N`.
 pub(crate) fn change_request_url(host: &str, repository: &str, number: u64) -> String {
     if crate::glab::recognizes_host(host) {
@@ -406,7 +419,7 @@ fn counter_stream(tx: &'static watch::Sender<u64>) -> BoxStream<'static, Result<
     .boxed()
 }
 
-/// Visible pull request keys of a thread record (t3code's `linkedKeys`).
+/// Visible pull request keys of a thread record.
 fn linked_keys(thread: &AppThread) -> Vec<String> {
     if thread.deleted_at.is_some() || thread.lineage.side_chat == Some(true) {
         return vec![];
@@ -437,7 +450,6 @@ enum LinkedChange {
     Reordered,
 }
 
-/// t3code's `makeLinkedThreadsChangeDetector`.
 #[derive(Default)]
 struct LinkedDetector {
     views: HashMap<String, Option<String>>,
@@ -628,7 +640,6 @@ fn narrowing(f: &ListFilters) -> gitlab::Narrowing<'_> {
     }
 }
 
-/// t3code's `matchesRowFilters`.
 fn matches_filters(row: &ListRow, f: &ListFilters, viewer: &str) -> bool {
     let e = &row.entry;
     let names: HashSet<String> = e.labels.iter().map(|l| l.name.trim().to_lowercase()).collect();
@@ -796,7 +807,6 @@ async fn list_stats(state: &AppState, input: ListStatsInput) -> Result<ListStats
 
 const FILTER_OPTIONS_LIMIT: usize = 100;
 
-/// t3code's `rankFilterOptions`.
 fn rank_filter_options<T>(items: Vec<T>, query: Option<&str>, key_of: fn(&T) -> String, texts_of: fn(&T) -> Vec<String>, host_order: bool, pages_truncated: bool) -> (Vec<T>, bool) {
     let query = query.unwrap_or("").trim().to_lowercase();
     let mut unique: Vec<T> = vec![];
@@ -1009,6 +1019,39 @@ async fn diff_file_contents(p: Supported, r: PrRef, input: DiffFileInput) -> Res
     .map_err(failed(&p, "diffFileContents"))
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ChangedFile {
+    pub path: String,
+    pub old_path: Option<String>,
+    pub change: &'static str,
+    pub patch: Option<String>,
+}
+
+#[derive(Serialize)]
+pub(super) struct ChangedFiles {
+    pub files: Vec<ChangedFile>,
+    pub truncated: bool,
+}
+
+async fn changed_files(p: Supported, r: PrRef, _: NoFields) -> Result<ChangedFiles, Failure> {
+    let mut result = match p.provider {
+        Provider::GitHub => github::changed_files(&p, r.number).await,
+        Provider::GitLab => gitlab::changed_files(&p, r.number).await,
+    }.map_err(failed(&p, "changedFiles"))?;
+    let mut budget = 256 * 1024;
+    for file in &mut result.files {
+        if let Some(patch) = &file.patch {
+            if patch.len() > (64 * 1024).min(budget) {
+                file.patch = None;
+            } else {
+                budget -= patch.len();
+            }
+        }
+    }
+    Ok(result)
+}
+
 async fn files_viewed(p: Supported, r: PrRef, _: NoFields) -> Result<FilesViewed, Failure> {
     match p.provider {
         Provider::GitHub => github::files_viewed(&p, r.number).await.map_err(failed(&p, "filesViewed")),
@@ -1025,7 +1068,7 @@ async fn change_breakdown(p: Supported, r: PrRef, _: NoFields) -> Result<Option<
     .map_err(failed(&p, "changeBreakdown"))
 }
 
-async fn head_sha(p: &Supported, number: u64) -> Result<Option<String>, GhError> {
+pub(crate) async fn head_sha(p: &Supported, number: u64) -> Result<Option<String>, GhError> {
     match p.provider {
         Provider::GitHub => github::head_sha(p, number).await,
         Provider::GitLab => gitlab::head_sha(p, number).await,
@@ -1640,8 +1683,57 @@ struct InvalidateInput {
     files_viewed_only: Loose<bool>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProjectStatusInput {
+    project_id: String,
+}
+
+async fn project_status(state: &AppState, input: ProjectStatusInput) -> Result<Value, Failure> {
+    let workspace = workspace_projects(state, Some(&input.project_id), None, None).await?;
+    let Some(project) = workspace.supported.first() else {
+        return Ok(serde_json::json!({
+            "project_id": input.project_id, "host": "", "provider": "", "repository": "", "account": "",
+            "status": "unsupported", "message": "This project has no supported GitHub or GitLab remote."
+        }));
+    };
+    gh::forget_identities();
+    crate::glab::forget_identities();
+    let identity = project.identity().await;
+    let account = identity.as_ref().map(|(_, login)| login.as_str()).unwrap_or_default();
+    let access = match &identity {
+        Ok(_) => {
+            let listing = Listing { state: "open", involvement: None, query: None, fetch: 1 };
+            match project.provider {
+                Provider::GitHub => github::list(project, &listing, now_ms()).await,
+                Provider::GitLab => gitlab::list(project, &listing, account, &narrowing(&ListFilters::default()), now_ms()).await,
+            }.map(|_| ())
+        }
+        Err(error) => Err(error.clone()),
+    };
+    let (status, message) = match access {
+        Ok(()) => ("connected", "Repository access verified.".to_owned()),
+        Err(error) => {
+            use crate::gh::GhReason;
+            let status = match error.reason {
+                GhReason::MissingTool => "missing_tool",
+                GhReason::Unauthenticated => "signed_out",
+                GhReason::NotFound | GhReason::Forbidden => "access_denied",
+                GhReason::RateLimited => "rate_limited",
+                GhReason::Failed => "failed",
+            };
+            (status, cli_detail(project.provider, &error))
+        }
+    };
+    Ok(serde_json::json!({
+        "project_id": input.project_id, "host": project.host, "provider": project.provider.kind(),
+        "repository": project.repository, "account": account, "status": status, "message": message
+    }))
+}
+
 pub fn register(r: Router<ConnCtx>) -> Router<ConnCtx> {
     let r = r
+        .unary("sourceControl.projectStatus", |ctx: Arc<ConnCtx>, input: ProjectStatusInput| async move { project_status(&ctx.state, input).await })
         .unary("pullRequests.list", |ctx: Arc<ConnCtx>, input: ListInput| async move {
             ensure_linked_detector(&ctx.state);
             list(&ctx.state, input).await
@@ -1685,6 +1777,7 @@ pub fn register(r: Router<ConnCtx>) -> Router<ConnCtx> {
     let r = routed_method(r, "pullRequests.activity", activity);
     let r = routed_method(r, "pullRequests.threadComments", thread_comments);
     let r = routed_method(r, "pullRequests.diffFileContents", diff_file_contents);
+    let r = routed_method(r, "pullRequests.changedFiles", changed_files);
     let r = routed_method(r, "pullRequests.filesViewed", files_viewed);
     let r = routed_method(r, "pullRequests.changeBreakdown", change_breakdown);
     let r = routed_method(r, "pullRequests.setFilesViewed", set_files_viewed);
@@ -1719,7 +1812,7 @@ mod tests {
     }
 
     #[test]
-    fn linked_thread_detector_follows_t3code() {
+    fn linked_threads_are_detected() {
         let mut d = LinkedDetector::default();
         // A thread unseen since start counts as changed on its first full event.
         assert_eq!(observe(&mut d, &thread_event("thread.pinned", json!([]), "1")), Some(LinkedChange::Changed));
@@ -1765,7 +1858,7 @@ mod tests {
     }
 
     #[test]
-    fn filters_rows_like_t3code() {
+    fn filters_rows() {
         let item = row(&["Bug"], true, Some("approved"), "Me");
         assert!(matches_filters(&item, &filters(json!({ "draft": "only", "author": "@me", "labels": [["bug", "x"]] })), "me"));
         assert!(!matches_filters(&item, &filters(json!({ "draft": "hide" })), "me"));

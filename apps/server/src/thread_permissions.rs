@@ -13,6 +13,22 @@ use rusqlite::params;
 use serde_json::Value;
 
 pub const CLAUDE: &str = "claudeAgent";
+/// Commands allowed for a thread word for word, which Domovoi matches
+/// itself: given to Claude as a rule, a command with a `*` in it would allow
+/// more than the command that was shown.
+pub const CLAUDE_COMMANDS: &str = "claudeAgent.command";
+
+/// The rule that allows `tool` with `input` again in its thread, and which
+/// kind of rule it is ([`CLAUDE`] or [`CLAUDE_COMMANDS`]): the exact command
+/// for `Bash`, the tool itself for any other. `None` for a command with no text.
+pub fn rule_for(tool: &str, input: &Value) -> Option<(&'static str, String)> {
+    match (tool, input["command"].as_str().map(str::trim)) {
+        ("Bash", Some(command)) if !command.is_empty() => Some((CLAUDE_COMMANDS, format!("Bash({command})"))),
+        ("Bash", _) => None,
+        (tool, _) if tool.is_empty() || tool.contains([',', '(']) => None,
+        (tool, _) => Some((CLAUDE, tool.to_owned())),
+    }
+}
 
 /// The `--allowedTools` entries a Claude permission update allows:
 /// `Tool` or `Tool(content)`. A rule with a comma would split the list, and
@@ -50,7 +66,7 @@ pub fn remember(store: &Store, thread_id: &str, provider: &str, rules: &[String]
     if rules.is_empty() {
         return;
     }
-    let now = domovoi_contracts::iso_now();
+    let now = crate::time_fmt::iso_now();
     let kept = store.db().with(|c| {
         for rule in rules {
             c.execute("INSERT OR IGNORE INTO thread_permission_rules VALUES (?1, ?2, ?3, ?4)", params![thread_id, provider, rule, now])?;
@@ -108,6 +124,14 @@ mod tests {
         assert!(super::rules(&store, "t1", "codex").is_empty());
         assert_eq!(forget(&store, "t1"), 2);
         assert!(super::rules(&store, "t1", CLAUDE).is_empty());
+
+        // What Domovoi derives itself when a request is allowed for the thread.
+        assert_eq!(rule_for("Bash", &json!({ "command": "rm -rf build/*" })), Some((CLAUDE_COMMANDS, "Bash(rm -rf build/*)".to_owned())), "a command is matched by Domovoi, word for word");
+        assert_eq!(rule_for("mcp__github__get_issue", &json!({ "number": 7 })), Some((CLAUDE, "mcp__github__get_issue".to_owned())));
+        assert_eq!(rule_for("Bash", &json!({})), None);
+        let (_, rule) = rule_for("Bash", &json!({ "command": "rm -rf build/*" })).unwrap();
+        assert!(allows(&[rule.clone()], &json!({ "tool_name": "Bash", "input": { "command": "rm -rf build/*" } })));
+        assert!(!allows(&[rule], &json!({ "tool_name": "Bash", "input": { "command": "rm -rf build/x" } })), "not what a wildcard would match");
     }
 
     #[test]

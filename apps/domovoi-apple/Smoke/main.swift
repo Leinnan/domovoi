@@ -9,46 +9,6 @@ import App
 import Foundation
 import ImageIO
 
-/// How long the main thread goes without running: a timer on another queue
-/// posts to the main queue every 2 ms and records how late each post runs.
-/// A frame is 8 to 16 ms, so a stall near that is a dropped frame in the app.
-final class MainStallProbe: @unchecked Sendable {
-    private let timer: DispatchSourceTimer
-    private let lock = NSLock()
-    private var pending = false
-    private var longest = 0.0
-
-    init() {
-        timer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "domovoi.smoke.stall", qos: .userInteractive))
-        timer.schedule(deadline: .now(), repeating: .milliseconds(2), leeway: .microseconds(200))
-        timer.setEventHandler { [self] in
-            lock.lock()
-            let waiting = pending
-            pending = true
-            lock.unlock()
-            if waiting { return }
-            let sent = DispatchTime.now().uptimeNanoseconds
-            DispatchQueue.main.async { [self] in
-                let late = Double(DispatchTime.now().uptimeNanoseconds - sent) / 1e6
-                lock.lock()
-                pending = false
-                longest = max(longest, late)
-                lock.unlock()
-            }
-        }
-        timer.resume()
-    }
-
-    /// The longest stall since the last call, in milliseconds.
-    func take() -> Double {
-        lock.lock()
-        defer { lock.unlock() }
-        let value = longest
-        longest = 0
-        return value
-    }
-}
-
 @MainActor
 func waitFor(_ seconds: Double, _ condition: () -> Bool) async -> Bool {
     let deadline = Date().addingTimeInterval(seconds)

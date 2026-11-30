@@ -24,6 +24,7 @@ struct KeyCaps: View {
 extension PaletteItemView {
     /// The command palette's symbol for the item's kind.
     var symbol: String {
+        if id == "action:scheduled-tasks" { return "calendar.badge.clock" }
         switch kind {
         case "thread": return "bubble.left"
         case "project": return "folder"

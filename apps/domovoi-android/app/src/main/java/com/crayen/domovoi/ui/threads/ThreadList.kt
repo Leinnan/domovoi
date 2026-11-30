@@ -27,6 +27,7 @@ import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Archive
 import androidx.compose.material.icons.outlined.Bedtime
+import androidx.compose.material.icons.outlined.CalendarMonth
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentCopy
@@ -162,6 +163,7 @@ fun ThreadListPane(core: Core, nav: Navigator, snackbars: SnackbarHostState, sel
                 title = { ServerMenu(core, nav) },
                 actions = {
                     IconButton(onClick = { core.update(Event.OpenPalette) }) { Icon(Icons.Outlined.Search, "Command palette") }
+                    TextButton(onClick = { nav.open(Screen.Issues) }) { Text("Issues") }
                     AddProjectMenu(addActions)
                 },
                 scrollBehavior = scroll,
@@ -263,7 +265,10 @@ fun ThreadListPane(core: Core, nav: Navigator, snackbars: SnackbarHostState, sel
                 for (project in if (byStatus) emptyList() else sidebar.projects) {
                     item("p/${project.id}") {
                         SectionHeader(project.title, leading = { ProjectIconTile(project.icon, core, size = 20.dp) }, trailing = {
-                            IconButton(onClick = { newThread(project.id) }) { Icon(Icons.Outlined.Edit, "New thread in ${project.title}", modifier = Modifier.size(20.dp)) }
+                            Row {
+                                TextButton(onClick = { core.update(Event.OpenIssuePicker(project.id, false)) }) { Text("Start from issue") }
+                                IconButton(onClick = { newThread(project.id) }) { Icon(Icons.Outlined.Edit, "New thread in ${project.title}", modifier = Modifier.size(20.dp)) }
+                            }
                         })
                     }
                     project.threads.forEach { row(it, project.id) }
@@ -531,10 +536,19 @@ private fun ThreadRow(
                         fontWeight = if (thread.statusLabel.isNotEmpty()) FontWeight.Medium else FontWeight.Normal,
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(Space.xs), verticalAlignment = Alignment.CenterVertically) {
+                        if (thread.scheduledTaskCount > 0u) {
+                            Icon(
+                                Icons.Outlined.CalendarMonth,
+                                if (thread.scheduledActive) "Scheduled" else "Scheduled, paused",
+                                modifier = Modifier.size(12.dp),
+                                tint = if (thread.scheduledActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                         if (thread.relation == "fork") Icon(Icons.AutoMirrored.Outlined.CallSplit, "Fork", modifier = Modifier.size(12.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                         if (thread.inWorktree) Icon(Icons.Outlined.Layers, "In its own worktree", modifier = Modifier.size(12.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                         SourceBadge(thread.source)
                         if (thread.pinned) Icon(Icons.Filled.PushPin, "Pinned", modifier = Modifier.size(12.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                        thread.issueBadge?.let { Text(it, style = MaterialTheme.typography.labelSmall) }
                         if (thread.pullRequest.isNotEmpty()) PullRequestBadge(thread.pullRequest, thread.pullRequestState)
                     }
                 }

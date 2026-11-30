@@ -13,6 +13,9 @@ struct ThreadView: View {
     @State private var deletingId: String?
     /// A scheduled task for the open thread, being set up.
     @State private var scheduling: ScheduledTaskEdit?
+    /// A connected scheduled task opened from the thread banner or menu.
+    @State private var inspectingTaskId: String?
+    @Environment(\.openSettings) private var openSettings
 
     /// Reads only the thread's header: the rows (which change on every
     /// streamed token) are read by `ThreadContent`, so the title, toolbar
@@ -23,21 +26,42 @@ struct ThreadView: View {
         #endif
         let header = core.view.header
         VStack(spacing: 0) {
-            if header != nil { ThreadContent(core: core, artifactJump: artifactJump) }
-            ForEach(header?.waitingChildren ?? [], id: \.threadId) { child in
-                WaitingChildBanner(child: child) { core.update(.selectThread(threadId: $0)) }
-                    .padding(.horizontal, Space.gutter)
-                    .padding(.top, Space.xs)
-                    .frame(maxWidth: Space.column)
-                    .frame(maxWidth: .infinity)
+            if header != nil {
+                ThreadContent(
+                    core: core,
+                    artifactJump: artifactJump,
+                    onInspectTask: { task in
+                        core.update(.loadSettings(section: "scheduled"))
+                        core.update(.loadScheduledRuns(id: task.id))
+                        inspectingTaskId = task.id
+                    },
+                    onEditTask: { task in
+                        core.update(.loadSettings(section: "scheduled"))
+                        scheduling = ScheduledTaskEditor.from(task)
+                    }
+                )
+                    .modifier(TranscriptTextScaleModifier())
             }
-            if let header, header.plan != nil || header.tasks != nil {
-                WorkProgressStrip(plan: header.plan, tasks: header.tasks) { progress = true }
-                    .padding(.horizontal, Space.gutter)
-                    .padding(.top, Space.xs)
-                    .frame(maxWidth: Space.column)
-                    .frame(maxWidth: .infinity)
+            VStack(spacing: 0) {
+                ForEach(header?.waitingChildren ?? [], id: \.threadId) { child in
+                    WaitingChildBanner(child: child) { core.update(.selectThread(threadId: $0)) }
+                        .padding(.horizontal, Space.gutter)
+                        .padding(.top, Space.xs)
+                        .frame(maxWidth: Space.column)
+                        .frame(maxWidth: .infinity)
+                }
+                if let header, header.plan != nil || header.tasks != nil {
+                    WorkProgressStrip(plan: header.plan, tasks: header.tasks) { progress = true }
+                        .padding(.horizontal, Space.gutter)
+                        .padding(.top, Space.xs)
+                        .frame(maxWidth: Space.column)
+                        .frame(maxWidth: .infinity)
+                }
             }
+            .animation(.snappy, value: header?.tasks == nil && header?.plan == nil)
+            .animation(.snappy, value: header?.waitingChildren.map(\.threadId))
+            .id(header?.id)
+            .transition(.identity)
             ComposerPane(core: core)
         }
         .navigationTitle(header.map { $0.title.isEmpty ? "New Thread" : $0.title } ?? "Thread")
@@ -89,12 +113,29 @@ struct ThreadView: View {
                             Button("Reveal Working Folder") { NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: thread.cwd) }
                         }
                         Button("Copy Thread ID") { Platform.copy(thread.id) }
-                        Button("Schedule This Thread…") {
-                            guard let page = core.view.thread, page.id == thread.id else { return }
-                            core.update(.loadSettings(section: "scheduled"))
-                            scheduling = ScheduledTaskEditor.new(thread: page)
+                        let boundTasks = thread.scheduledTasks.filter(\.isBound)
+                        if !boundTasks.isEmpty {
+                            ForEach(boundTasks, id: \.id) { task in
+                                Button(task.enabled ? "Schedule: \(task.name)" : "Schedule: \(task.name) (Paused)") {
+                                    core.update(.loadSettings(section: "scheduled"))
+                                    core.update(.loadScheduledRuns(id: task.id))
+                                    inspectingTaskId = task.id
+                                }
+                            }
+                            Button("Add Another Schedule…") {
+                                guard let page = core.view.thread, page.id == thread.id else { return }
+                                core.update(.loadSettings(section: "scheduled"))
+                                scheduling = ScheduledTaskEditor.new(thread: page)
+                            }
+                            .disabled(thread.archived)
+                        } else {
+                            Button("Schedule This Thread…") {
+                                guard let page = core.view.thread, page.id == thread.id else { return }
+                                core.update(.loadSettings(section: "scheduled"))
+                                scheduling = ScheduledTaskEditor.new(thread: page)
+                            }
+                            .disabled(thread.archived)
                         }
-                        .disabled(thread.archived)
                         Button("Forget Allowed Tools") { core.update(.forgetThreadPermissions(threadId: thread.id)) }
                             .help("The tools “Allow for Thread” allowed here are asked about again from the agent’s next start")
                         Divider()
@@ -121,9 +162,27 @@ struct ThreadView: View {
         .sheet(item: $scheduling) { draft in
             NavigationStack {
                 ScheduledTaskEditor(core: core, draft: draft) { scheduling = nil }
-                    .navigationTitle("Schedule Thread")
+                    .navigationTitle(draft.id.isEmpty ? "Schedule Thread" : "Edit Task")
             }
             .frame(minWidth: 520, minHeight: 560)
+        }
+        .sheet(isPresented: Binding(get: { inspectingTaskId != nil }, set: { if !$0 { inspectingTaskId = nil } })) {
+            if let id = inspectingTaskId {
+                ThreadScheduledTaskInspector(
+                    core: core,
+                    taskId: id,
+                    onEdit: { task in
+                        inspectingTaskId = nil
+                        scheduling = ScheduledTaskEditor.from(task)
+                    },
+                    onOpenSettings: {
+                        inspectingTaskId = nil
+                        SettingsTab.shared.selection = SettingsSectionKind.scheduled.rawValue
+                        openSettings()
+                    },
+                    onClose: { inspectingTaskId = nil }
+                )
+            }
         }
         .sheet(isPresented: $progress) {
             if let header {
@@ -131,8 +190,6 @@ struct ThreadView: View {
             }
         }
         .onChange(of: header?.id) { artifacts = false; progress = false; artifactJump = nil }
-        .animation(.snappy, value: header?.tasks == nil && header?.plan == nil)
-        .animation(.snappy, value: header?.waitingChildren.map(\.threadId))
         .confirmationDialog("Delete this thread?", isPresented: $confirmDelete, titleVisibility: .visible) {
             Button("Delete Thread", role: .destructive) {
                 if let id = deletingId { core.update(.deleteThread(threadId: id)) }
@@ -148,6 +205,8 @@ struct ThreadView: View {
 private struct ThreadContent: View {
     @ObservedObject var core: Core
     let artifactJump: String?
+    let onInspectTask: (ThreadScheduledTaskView) -> Void
+    let onEditTask: (ScheduledTaskView) -> Void
 
     var body: some View {
         if let thread = core.view.thread {
@@ -157,10 +216,110 @@ private struct ThreadContent: View {
             }
             // One per thread: another thread starts at its own end (or where
             // it was read), not with this one's scroll state.
+            ThreadPullRequestControls(core: core)
             WorkLinksStrip(links: thread.links)
-            Transcript(core: core, thread: thread, artifactJump: artifactJump)
-                .id(thread.id)
+            ThreadScheduledTasksStrip(
+                core: core,
+                tasks: thread.scheduledTasks,
+                onOpenTask: onInspectTask,
+                onEditTask: onEditTask
+            )
+            if thread.loading, thread.items.isEmpty, thread.pendingSends.isEmpty, thread.queued.isEmpty,
+               !thread.working, thread.backgroundTasks.isEmpty {
+                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                Transcript(core: core, thread: thread, artifactJump: artifactJump)
+                    .id(thread.id)
+                    .transition(.identity)
+            }
             ApprovalArea(core: core)
+        }
+    }
+}
+
+/// Quick-inspect sheet for a scheduled task opened from inside a thread on macOS.
+private struct ThreadScheduledTaskInspector: View {
+    @ObservedObject var core: Core
+    let taskId: String
+    let onEdit: (ScheduledTaskView) -> Void
+    let onOpenSettings: () -> Void
+    let onClose: () -> Void
+    @State private var confirmDelete = false
+
+    private var task: ScheduledTaskView? { core.view.settings.scheduledTasks.first { $0.id == taskId } }
+    private var runs: [ScheduledRunView] { core.view.settings.scheduledRunsTask == taskId ? core.view.settings.scheduledRuns : [] }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: Space.s) {
+                if let task {
+                    Image(systemName: task.statusIcon).foregroundStyle(task.statusTint)
+                    Text(task.name).font(.headline).lineLimit(1)
+                    ScheduledStatusPill(text: task.statusLabel, icon: task.statusIcon, tint: task.statusTint, pulsing: task.runState == "Running")
+                } else {
+                    Text("Scheduled Task").font(.headline)
+                }
+                Spacer()
+                Button("All Tasks…", action: onOpenSettings)
+                Button("Done", action: onClose).keyboardShortcut(.cancelAction)
+            }
+            .padding(Space.l)
+            Divider()
+            if let task {
+                Form {
+                    Section {
+                        Toggle("Enabled", isOn: Binding(get: { task.enabled }, set: { core.update(.setScheduledEnabled(id: task.id, enabled: $0)) }))
+                        LabeledContent("Schedule", value: task.schedule)
+                        if let next = task.formattedNextRun { LabeledContent("Next run", value: next) }
+                        LabeledContent("Destination", value: task.destination)
+                        if !task.modelLabel.isEmpty { LabeledContent("Model", value: task.modelLabel) }
+                        LabeledContent("Permissions", value: task.permissionsLabel)
+                        if !task.blockedByPolicy.isEmpty {
+                            Label(task.blockedByPolicy, systemImage: "exclamationmark.shield.fill").foregroundStyle(Tint.danger)
+                        }
+                        if !task.lastError.isEmpty {
+                            Label(task.lastError, systemImage: "exclamationmark.triangle.fill").foregroundStyle(Tint.danger)
+                        }
+                        HStack(spacing: Space.s) {
+                            if task.scheduleKind != "webhook" {
+                                Button("Run Now", systemImage: "play.fill") { core.update(.runScheduledNow(id: task.id)) }
+                                    .buttonStyle(.borderedProminent)
+                                    .disabled(!task.blockedByPolicy.isEmpty)
+                            }
+                            Button("Edit…", systemImage: "pencil") { onEdit(task) }
+                            Spacer()
+                            Button("Delete…", role: .destructive) { confirmDelete = true }
+                        }
+                    }
+                    Section("Prompt") {
+                        Text(task.prompt).font(.callout).textSelection(.enabled)
+                    }
+                    if task.scheduleKind == "webhook" {
+                        Section("Webhook") {
+                            WebhookTaskDetails(core: core, task: task)
+                        }
+                    }
+                    Section("Recent Runs") {
+                        ScheduledRunsList(runs: runs) { threadId in
+                            onClose()
+                            core.update(.selectThread(threadId: threadId))
+                        }
+                    }
+                }
+                .formStyle(.grouped)
+            } else {
+                ContentUnavailableView("Task Not Found", systemImage: "calendar.badge.exclamationmark", description: Text("This scheduled task is no longer on the server."))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .frame(minWidth: 500, idealWidth: 540, minHeight: 420, idealHeight: 520)
+        .confirmationDialog("Delete “\(task?.name ?? "this task")”?", isPresented: $confirmDelete, titleVisibility: .visible) {
+            Button("Delete Task", role: .destructive) {
+                core.update(.deleteScheduled(id: taskId))
+                onClose()
+            }
+        } message: {
+            Text("It stops running. Threads it already started stay.")
         }
     }
 }

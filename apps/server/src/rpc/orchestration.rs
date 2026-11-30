@@ -12,13 +12,13 @@ use super::shell::text_or_empty;
 use crate::orchestration::failure::{Failure, ForceStopReason, StopWorkflowReason, WorkflowScriptReason};
 use crate::orchestration::projection;
 use crate::state::{AppState, ConnCtx};
-use effect_rpc::Router;
+use domovoi_rpc::Router;
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use domovoi_contracts::shell::ProjectShell;
+use crate::wire::shell::ProjectShell;
 use domovoi_model::typed::command::RunInterrupt;
 use domovoi_model::typed::{
     AppThread, EventBody, MessageId, ProjectId, Run, RunId, RunStatus, Subagent, SubagentStatus, ThreadId, ThreadShell, Timestamp, TurnItem,
@@ -463,7 +463,7 @@ async fn force_stop(ctx: Arc<ConnCtx>, input: ForceStopInput) -> Result<ForceSto
     };
     if let Some(run) = target.filter(|run| is_active_run(run)) {
         let interrupt = RunInterrupt {
-            command_id: format!("server:force-stop:{}:{}", run.id, domovoi_contracts::time_fmt::now_millis()).into(),
+            command_id: format!("server:force-stop:{}:{}", run.id, crate::time_fmt::now_millis()).into(),
             thread_id: input.thread_id.as_str().into(),
             run_id: Some(run.id.clone()),
             reason: Some("force-stop".into()),
@@ -667,7 +667,7 @@ struct NativeChildWork {
     children: Vec<crate::antigravity::child_work::Child>,
 }
 
-/// The children of the batch whose thread `child` is (t3code `NativeChildWorkQuery`):
+/// The children of the batch whose thread `child` is:
 /// a provider-native Antigravity subagent of its parent, read from the
 /// parent session's log with its sibling batches of that session.
 fn native_child_work(state: &crate::state::AppState, child: &str) -> Vec<crate::antigravity::child_work::Child> {
@@ -715,7 +715,7 @@ pub fn register(r: Router<ConnCtx>) -> Router<ConnCtx> {
         Ok::<_, Failure>(Forgotten { forgotten: crate::thread_permissions::forget(&ctx.state.store, &input.thread_id) })
     })
     .unary("orchestration.getThreadProjection", |ctx: Arc<ConnCtx>, input: ThreadOnly| async move {
-        crate::orchestration::stream::snapshot(&ctx.state.store, &input.thread_id).map(|snapshot| snapshot.projection)
+        crate::orchestration::stream::snapshot(&ctx.state.store, &input.thread_id, true).map(|snapshot| snapshot.projection)
     })
     .unary("orchestration.getThreadTitles", |ctx: Arc<ConnCtx>, input: ThreadIds| async move { of_threads(&ctx.state, &input.thread_ids, |t| t.title) })
     .unary("orchestration.getThreadLinkMetadata", |ctx: Arc<ConnCtx>, input: ThreadIds| async move {
@@ -742,9 +742,6 @@ pub fn register(r: Router<ConnCtx>) -> Router<ConnCtx> {
         })
     })
     .unary("orchestration.searchThread", |ctx: Arc<ConnCtx>, input: FindInput| async move { search_thread(&ctx.state, &input) })
-    .stream("orchestration.searchThreadStream", |ctx: Arc<ConnCtx>, input: FindInput| {
-        futures::stream::once(async move { search_thread(&ctx.state, &input) }).boxed()
-    })
     .unary("orchestration.searchThreads", |ctx: Arc<ConnCtx>, input: SearchThreadsInput| async move {
         search_threads(&ctx.state, &input)
     })
@@ -759,10 +756,6 @@ pub fn register(r: Router<ConnCtx>) -> Router<ConnCtx> {
         Ok::<_, Failure>(NativeChildWork { children })
     })
     .stream("orchestration.subscribeCommandOutput", |ctx, input: CommandOutputInput| command_output(ctx, input))
-    .stream("orchestration.subscribePromptSuggestion", |_ctx: Arc<ConnCtx>, _input: ThreadOnly| {
-        // Domovoi's adapters produce no prompt suggestions; the latest is none.
-        futures::stream::once(async { Ok::<Option<Nothing>, Failure>(None) }).chain(futures::stream::pending())
-    })
 }
 
 #[cfg(test)]
@@ -811,7 +804,7 @@ mod tests {
     }
 
     #[test]
-    fn occurrence_folding_matches_t3code() {
+    fn occurrences_are_folded() {
         assert_eq!(occurrences("Don’t DON'T don't", "don't").len(), 3);
         assert_eq!(occurrences("aaaa", "aa").len(), 2, "non-overlapping");
         assert_eq!(occurrences("ΟΔΟΣ", "οδοσ").len(), 1);

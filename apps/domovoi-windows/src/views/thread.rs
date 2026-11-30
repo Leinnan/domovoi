@@ -95,6 +95,9 @@ pub fn thread(core: &CoreLink, thread: &Thread, sidebar: &SidebarView, icons: Ic
             tell(core, "Open", Event::SelectThread { thread_id: child.thread_id.clone() }).into(),
         ]));
     }
+    if let Some(status) = super::issues::thread_status(core, page, draw) {
+        top.push(status);
+    }
     if !page.links.is_empty() {
         let chips = page.links.iter().map(|link| {
             let (on_act, url) = (draw.on_act.clone(), link.url.clone());
@@ -105,6 +108,42 @@ pub fn thread(core: &CoreLink, thread: &Thread, sidebar: &SidebarView, icons: Ic
                 .tooltip(if link.kind == "pull_request" { "Open the pull request in the browser" } else { "Open the issue in the browser" })
         });
         top.push(StackPanel::new().orientation(Orientation::Horizontal).spacing(6.0).children(chips.collect::<Vec<View>>()).into());
+    }
+    if !page.scheduled_tasks.is_empty() {
+        for task in &page.scheduled_tasks {
+            let is_bound = task.relation == "bound";
+            let mut detail_parts: Vec<String> = Vec::new();
+            if !task.blocked_by_policy.is_empty() {
+                detail_parts.push(task.blocked_by_policy.clone());
+            } else if !task.run_state.is_empty() {
+                detail_parts.push(task.run_state.clone());
+            } else if is_bound && !task.enabled {
+                detail_parts.push("Paused".into());
+            } else {
+                if !task.schedule.is_empty() {
+                    detail_parts.push(task.schedule.clone());
+                }
+                if is_bound && task.enabled && task.schedule_kind != "webhook" && !task.next_run.is_empty() && task.next_run != "—" {
+                    detail_parts.push(format!("Next {}", task.next_run));
+                }
+            }
+            let heading = if is_bound { task.name.clone() } else { format!("Started by “{}”", task.name) };
+            let mut cells: Vec<View> = vec![
+                TextBlock::new().text(heading).font_weight(FontWeight::SEMI_BOLD).vertical_alignment(VerticalAlignment::Center).into(),
+                caption(&detail_parts.join(" · ")).vertical_alignment(VerticalAlignment::Center).into(),
+            ];
+            if is_bound && task.schedule_kind != "webhook" && task.blocked_by_policy.is_empty() {
+                cells.push(tell(core, "Run Now", Event::RunScheduledNow { id: task.id.clone() }).into());
+            }
+            let (on_menu, task_id) = (hooks.on_menu.clone(), task.id.clone());
+            cells.push(
+                Button::new()
+                    .content(TextBlock::new().text(if is_bound { "Edit…" } else { "Open" }).font_size(theme::CAPTION))
+                    .on_click(move || on_menu.call(format!("task-edit:{task_id}").as_str().into()))
+                    .into(),
+            );
+            top.push(banner("\u{E787}", cells));
+        }
     }
     if !page.limit_resets.is_empty() {
         let mut cells: Vec<View> = vec![TextBlock::new().text(format!("Usage limit reached · resets {}", page.limit_resets)).vertical_alignment(VerticalAlignment::Center).into()];
@@ -133,6 +172,17 @@ pub fn thread(core: &CoreLink, thread: &Thread, sidebar: &SidebarView, icons: Ic
                 .horizontal_alignment(HorizontalAlignment::Center)
                 .content(TextBlock::new().text(format!("Show earlier messages ({hidden} more)")).font_size(theme::CAPTION))
                 .on_click(move || on_act.call(Act::Earlier))
+                .into(),
+        );
+    }
+    if hidden == 0 && page.has_earlier {
+        let on_act = draw.on_act.clone();
+        rows.push(
+            Button::new()
+                .horizontal_alignment(HorizontalAlignment::Center)
+                .content(caption(if page.loading_earlier { "Loading earlier messages…" } else { "Show earlier messages" }))
+                .is_enabled(!page.loading_earlier)
+                .on_click(move || on_act.call(Act::EarlierPage))
                 .into(),
         );
     }

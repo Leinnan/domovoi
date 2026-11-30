@@ -127,6 +127,7 @@ pub struct MainWindow {
     opens_at: Option<WindowPlacement>,
     /// The thread search as typed.
     search: String,
+    issue_picker_query: String,
     /// What the panel beside the thread keeps: what is typed and folded in it.
     panel: panel::State,
     /// What is typed and chosen on the Pull Requests page.
@@ -166,6 +167,8 @@ pub enum Message {
     Command(Command),
     /// The thread search's text.
     Search(Rc<str>),
+    IssuePickerQuery(Rc<str>),
+    SubmitIssueSearch,
     ToastAction,
     /// Forget the server that refuses this device.
     ForgetServer,
@@ -246,7 +249,11 @@ impl MainWindow {
         for event in core.take() {
             match event {
                 HostEvent::Delta(delta) => {
+                    let was_picking_issue = self.store.composer.issue_picker.is_some();
                     let changed = self.store.apply(*delta);
+                    if !was_picking_issue && let Some(picker) = &self.store.composer.issue_picker {
+                        self.issue_picker_query.clone_from(&picker.issue_picker_query);
+                    }
                     sidebar_changed |= changed.sidebar;
                     settings_changed |= changed.settings;
                     panel_changed |= changed.panel;
@@ -319,6 +326,19 @@ impl MainWindow {
         }
         let connection = Rc::clone(&self.store.connection);
         core.set_server(&connection.server_url, connection.remote);
+        // Switching servers while Settings is open clears drafts and reloads the active server section once connected.
+        if self.in_settings && connection.state == "connected" && !connection.active_environment_id.is_empty() {
+            let key = (connection.active_environment_id.clone(), self.settings.section);
+            if self.settings.loaded_for.as_ref() != Some(&key) {
+                if self.settings.loaded_for.as_ref().is_some_and(|(env, _)| *env != key.0) {
+                    self.settings.drafts.clear();
+                }
+                self.settings.loaded_for = Some(key);
+                for event in self.settings.section.loads() {
+                    core.send(event);
+                }
+            }
+        }
         // A turn that just ended shows on the companion's face for a moment.
         if let Some(until) = self.reaction.observe(&connection.active_environment_id, &connection.activity, now_ms()) {
             self.reaction_until = Some(until);
@@ -511,6 +531,10 @@ impl MainWindow {
                 self.transcript.shown += transcript::WINDOW;
                 self.refresh_pictures();
             }
+            Act::EarlierPage => {
+                self.transcript.shown += transcript::WINDOW;
+                self.send(Event::LoadEarlier);
+            }
             Act::Progress => {
                 self.transcript.progress_open = !self.transcript.progress_open;
                 // The page is shorter with the plan open: one that was at its end stays there.
@@ -700,9 +724,15 @@ impl MainWindow {
     fn open_settings(&mut self) {
         if !self.in_settings {
             self.in_settings = true;
-            // The first time, the server's own settings; after, where it was left.
-            let connected = self.store.connection.state == "connected";
-            let section = if self.settings.section == settings::Section::Appearance && connected { settings::Section::General } else { self.settings.section };
+            // The first time, the server's own settings when a server exists; after, where it was left.
+            let has_servers = !self.store.connection.environments.is_empty();
+            let section = if self.settings.section == settings::Section::Appearance && has_servers {
+                settings::Section::General
+            } else if self.settings.section.is_server_scoped() && !has_servers {
+                settings::Section::Servers
+            } else {
+                self.settings.section
+            };
             self.open_section(section);
         }
     }
@@ -710,8 +740,11 @@ impl MainWindow {
     /// Shows `section` of Settings and asks the core for what it shows.
     fn open_section(&mut self, section: settings::Section) {
         self.settings.section = section;
-        for event in section.loads() {
-            self.send(event);
+        if self.store.connection.state == "connected" {
+            self.settings.loaded_for = Some((self.store.connection.active_environment_id.clone(), section));
+            for event in section.loads() {
+                self.send(event);
+            }
         }
     }
 
@@ -779,8 +812,19 @@ impl MainWindow {
                 self.overlay = Overlay::TaskEditor(Box::new(settings::task::TaskDraft::new_task(project.unwrap_or_default())));
             }
             ("task-edit", id) => {
+                for event in settings::Section::Scheduled.loads() {
+                    self.send(event);
+                }
                 if let Some(task) = self.store.settings.scheduled_tasks.iter().find(|t| t.id == id) {
                     self.overlay = Overlay::TaskEditor(Box::new(settings::task::TaskDraft::from_task(task)));
+                }
+            }
+            ("task-duplicate", id) => {
+                for event in settings::Section::Scheduled.loads() {
+                    self.send(event);
+                }
+                if let Some(task) = self.store.settings.scheduled_tasks.iter().find(|t| t.id == id) {
+                    self.overlay = Overlay::TaskEditor(Box::new(settings::task::TaskDraft::duplicate(task)));
                 }
             }
             ("t-schedule", id) => {
@@ -801,7 +845,15 @@ impl MainWindow {
                 };
                 self.overlay = Overlay::TaskEditor(Box::new(draft));
             }
-            ("companion-server", id) => self.settings.companion_server = Some(id.to_owned()),
+            ("env-configure", id) => {
+                if self.store.connection.active_environment_id != id {
+                    self.settings.drafts.clear();
+                    self.settings.loaded_for = None;
+                    self.send(Event::SelectEnvironment { id: id.to_owned() });
+                }
+                self.in_settings = true;
+                self.open_section(settings::Section::General);
+            }
             ("go", "palette") => self.command(Command::Palette),
             ("go", "files") => self.command(Command::PaletteFiles),
             ("go", "content") => self.command(Command::PaletteContent),
@@ -1007,6 +1059,7 @@ impl Component for MainWindow {
             watch: None,
             opens_at,
             search: String::new(),
+            issue_picker_query: String::new(),
             earlier: HashSet::new(),
             smoke: launch.smoke,
             panel: panel::State::default(),
@@ -1208,6 +1261,11 @@ impl Component for MainWindow {
                 self.size = size;
                 self.fit_terminal();
             }
+            Message::IssuePickerQuery(query) => self.issue_picker_query = query.to_string(),
+            Message::SubmitIssueSearch => {
+                self.send(Event::SetIssuePickerQuery { query: self.issue_picker_query.clone() });
+                self.send(Event::SearchIssuePicker);
+            }
             Message::Query(text) => {
                 if *text != *self.picker.query {
                     self.picker = new_thread::Picker { query: text.to_string(), marked: 0 };
@@ -1388,9 +1446,10 @@ impl Component for MainWindow {
             ),
             (Some(core), None) => {
                 // The pages beside the threads take the thread's place, and need no composer or panel.
-                let beside_threads = matches!(&*self.store.route, "pull-requests" | "usage");
+                let beside_threads = matches!(&*self.store.route, "issues" | "pull-requests" | "usage");
                 let draw = transcript::Draw { size: f64::from(self.prefs.text_size), dark: self.dark, media: &self.media, diagrams: &self.store.diagrams, state: &self.transcript, on_act: &on_act };
                 let main = match &self.store.thread {
+                    _ if &*self.store.route == "issues" => crate::views::issues::page(core, &self.store.issues, &self.store.sidebar, &context.callback(Message::OpenUrl)),
                     _ if &*self.store.route == "pull-requests" => pull_requests::page(core, &self.store.pull_requests, &self.pulls, &draw, &context.callback(Message::Pulls)),
                     _ if &*self.store.route == "usage" => usage::page(core, &self.store.usage, self.dark, &context.callback(Message::OpenUrl)),
                     Some(open) => thread::thread(
@@ -1524,6 +1583,15 @@ impl Component for MainWindow {
             None => windows_reactor::ContentDialog::new().is_open(false),
         };
         let mut layers: Vec<View> = vec![title_bar.into(), Border::new().grid_row(1).on_preview_key_down(self.on_keys.clone()).content(body).into()];
+        if let (Some(core), Some(picker)) = (&self.core, &self.store.composer.issue_picker) {
+            layers.push(crate::views::issues::picker_sheet(
+                core, picker, &self.issue_picker_query,
+                context.callback(Message::IssuePickerQuery), context.callback(|()| Message::SubmitIssueSearch),
+            ));
+        }
+        if let (Some(core), Some(sheet)) = (&self.core, self.store.thread.as_ref().and_then(|thread| thread.page.pull_request_sheet.as_ref())) {
+            layers.push(crate::views::issues::review_sheet(core, sheet, &context.callback(Message::OpenUrl)));
+        }
         if let Some((pictures, at)) = &self.transcript.viewer {
             layers.push(self.viewer(pictures, *at, &on_act));
         }

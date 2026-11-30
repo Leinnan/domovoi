@@ -1,5 +1,5 @@
-//! Operations: `/health` and `/ready`, compressed HTTP responses, the RPC
-//! socket's orchestration protocol check (HTTP 426), and `domovoi-server doctor`.
+//! Operations: `/health` and `/ready`, compressed HTTP responses, what the RPC
+//! socket tells a client of another protocol version, and `domovoi-server doctor`.
 
 #![cfg_attr(windows, allow(dead_code, reason = "the tests using these helpers script fake CLIs as shell scripts, so they run on Unix only"))]
 
@@ -9,6 +9,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+/// The socket URL names the version of the protocol the test speaks.
+const PROTOCOL: u32 = domovoi_model::PROTOCOL_VERSION;
 
 /// iroh (through domovoi-remote) turns on reqwest's rustls backend without a crypto
 /// provider, so every client needs one installed first.
@@ -107,44 +110,150 @@ async fn health_ready_compression_and_protocol_check() {
     assert_eq!(brotli.headers().get("content-encoding").and_then(|v| v.to_str().ok()), Some("br"));
 
     // JSON too.
-    let environment = client.get(format!("{base}/.well-known/t3/environment")).header("accept-encoding", "gzip").send().await.unwrap();
+    let environment = client.get(format!("{base}/.well-known/domovoi/environment")).header("accept-encoding", "gzip").send().await.unwrap();
     assert_eq!(environment.headers().get("content-encoding").and_then(|v| v.to_str().ok()), Some("gzip"));
     let environment: Value = serde_json::from_slice(&gunzip(&environment.bytes().await.unwrap())).unwrap();
-    assert_eq!(environment["orchestrationProtocolVersion"], 2);
+    assert_eq!(environment["orchestrationProtocolVersion"], PROTOCOL);
+    // An app from before the server was named after Domovoi asks where it always did, and is answered the same.
+    let as_before: Value = client.get(format!("{base}/.well-known/t3/environment")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(as_before, environment);
 
-    // The socket refuses another protocol before it asks for a credential.
-    for query in ["", "?orchestrationProtocol=1", "?orchestrationProtocol=two"] {
+    // The socket asks for a credential first, whatever protocol the URL names.
+    for query in [String::new(), "?orchestrationProtocol=2".to_owned(), format!("?protocol={PROTOCOL}")] {
         let req = format!("ws://127.0.0.1:{}/ws{query}", server.port).into_client_request().unwrap();
         let Err(tokio_tungstenite::tungstenite::Error::Http(res)) = tokio_tungstenite::connect_async(req).await else {
-            panic!("the socket opened for {query:?}");
+            panic!("the socket opened without a credential for {query:?}");
         };
-        assert_eq!(res.status(), 426, "{query:?}");
-        let body: Value = serde_json::from_slice(res.body().as_deref().unwrap()).unwrap();
-        assert_eq!(
-            body,
-            serde_json::json!({
-                "code": "orchestration_protocol_incompatible",
-                "message": "Update this client to one that supports orchestration protocol 2.",
-                "orchestrationProtocolVersion": 2,
-            })
-        );
-        assert!(res.headers().get("content-encoding").is_none());
+        assert_eq!(res.status(), 401, "{query:?}");
     }
-    let req = format!("ws://127.0.0.1:{}/ws?orchestrationProtocol=2", server.port).into_client_request().unwrap();
-    let Err(tokio_tungstenite::tungstenite::Error::Http(res)) = tokio_tungstenite::connect_async(req).await else {
-        panic!("the socket opened without a credential");
-    };
-    assert_eq!(res.status(), 401);
+}
+
+/// A signed-in client of another protocol version is told which side to
+/// update, as a defect (the one thing every version of the app shows), at
+/// once and again for whatever it sends; nothing it asks for is answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_of_another_protocol_version_is_told_to_update() {
+    use futures::StreamExt;
+    let (server, mut current) = start_signed_in("protocol", &[]).await;
+    send(&mut current, "1", "subscribeServerLifecycle", serde_json::json!({})).await;
+    let first = next_frame(&mut current).await;
+    assert_eq!((first["_tag"].as_str(), first["requestId"].as_str()), (Some("Chunk"), Some("1")), "this version is served: {first}");
+
+    let token = bearer_token(&server).await;
+    // An app from before the versions were compared, an older one that names
+    // its version, and one newer than the server.
+    for (query, advice) in [
+        ("orchestrationProtocol=2".to_owned(), "Update Domovoi on this device."),
+        (format!("protocol={}", PROTOCOL - 1), "Update Domovoi on this device."),
+        (format!("protocol={}", PROTOCOL + 1), "Update domovoi-server on the machine it runs on."),
+    ] {
+        let mut req = format!("ws://127.0.0.1:{}/ws?{query}", server.port).into_client_request().unwrap();
+        req.headers_mut().insert("authorization", format!("Bearer {token}").parse().unwrap());
+        let mut ws = tokio_tungstenite::connect_async(req).await.unwrap_or_else(|e| panic!("the socket did not open for {query}: {e}")).0;
+        let told = next_frame(&mut ws).await;
+        assert_eq!(told["_tag"], "Defect", "{query}: {told}");
+        assert!(told["defect"].as_str().unwrap().ends_with(advice), "{query}: {told}");
+        send(&mut ws, "1", "subscribeServerLifecycle", serde_json::json!({})).await;
+        assert_eq!(next_frame(&mut ws).await, told, "{query}: every frame is answered with the same advice");
+        let nothing_more = tokio::time::timeout(Duration::from_millis(300), ws.next()).await;
+        assert!(nothing_more.is_err(), "{query}: the request itself is not served");
+    }
+}
+
+/// A client that asks for packed frames (`pack` on the socket URL) is sent
+/// its large frames deflated, and its small ones as they are; one that does
+/// not ask is sent every frame as it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_asks_is_sent_large_frames_packed() {
+    use futures::StreamExt;
+    let (server, mut plain) = start_signed_in("packed", &[]).await;
+    let token = bearer_token(&server).await;
+    let mut req = format!("ws://127.0.0.1:{}/ws?protocol={PROTOCOL}&pack=1", server.port).into_client_request().unwrap();
+    req.headers_mut().insert("authorization", format!("Bearer {token}").parse().unwrap());
+    let mut packing = tokio_tungstenite::connect_async(req).await.unwrap().0;
+
+    // The configuration is tens of kilobytes.
+    for ws in [&mut plain, &mut packing] {
+        send(ws, "1", "subscribeServerConfig", serde_json::json!({})).await;
+    }
+    let text = |message: tokio_tungstenite::tungstenite::Message| message.into_text().unwrap().to_string();
+    let sent_plain = text(plain.next().await.unwrap().unwrap());
+    let sent_packed = text(packing.next().await.unwrap().unwrap());
+    assert!(sent_plain.starts_with('{'), "not asked for: {}", &sent_plain[..40]);
+    assert!(sent_packed.starts_with(domovoi_rpc::packed::PACKED), "{}", &sent_packed[..40]);
+    assert!(sent_packed.len() * 2 < sent_plain.len(), "{} -> {}", sent_plain.len(), sent_packed.len());
+    let unpacked: Value = serde_json::from_str(&domovoi_rpc::packed::unpack(&sent_packed).unwrap()).unwrap();
+    let plain: Value = serde_json::from_str(&sent_plain).unwrap();
+    assert_eq!((unpacked["_tag"].as_str(), unpacked["requestId"].as_str()), (Some("Chunk"), Some("1")));
+    assert_eq!(unpacked["values"][0]["type"], plain["values"][0]["type"]);
+
+    // A small frame is sent as it is: here the refusal of a method there is none of.
+    send(&mut packing, "2", "no.such.method", serde_json::json!({})).await;
+    loop {
+        let sent = text(tokio::time::timeout(Duration::from_secs(10), packing.next()).await.expect("a frame").unwrap().unwrap());
+        let frame = domovoi_rpc::packed::unpack(&sent).unwrap();
+        assert_eq!(sent.starts_with(domovoi_rpc::packed::PACKED), frame.len() >= domovoi_rpc::packed::PACK_FROM, "{} bytes", frame.len());
+        if serde_json::from_str::<Value>(&frame).unwrap()["requestId"] == "2" {
+            assert!(frame.len() < domovoi_rpc::packed::PACK_FROM, "{} bytes", frame.len());
+            break;
+        }
+    }
+}
+
+/// The next text frame, parsed.
+async fn next_frame(ws: &mut Ws) -> Value {
+    use futures::StreamExt;
+    loop {
+        let message = tokio::time::timeout(Duration::from_secs(10), ws.next()).await.expect("a frame").expect("the socket is open").unwrap();
+        if let tokio_tungstenite::tungstenite::Message::Text(text) = message {
+            return serde_json::from_str(&text).unwrap();
+        }
+    }
+}
+
+/// A bearer token for a new device, from a pairing code minted beside the running server.
+/// The code is offered as an app from before does: under the name it had (`urn:t3:…`).
+async fn bearer_token(server: &Server) -> String {
+    let out = Command::new(env!("CARGO_BIN_EXE_domovoi-server"))
+        .env("DOMOVOI_NO_SESSION_IMPORT", "1")
+        .env("DOMOVOI_NO_SHELL_ENV", "1")
+        .args(["--home-dir", server.home.to_str().unwrap(), "--port", &server.port.to_string(), "pair"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let code = text.lines().find_map(|l| l.split("#token=").nth(1)).expect("a pairing code").trim().to_owned();
+    let body = format!(
+        "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange&subject_token={code}&subject_token_type=urn%3At3%3Aparams%3Aoauth%3Atoken-type%3Aenvironment-bootstrap&requested_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token&client_device_type=mobile"
+    );
+    let res: Value = http_client()
+        .post(format!("http://127.0.0.1:{}/oauth/token", server.port))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(body)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    res["access_token"].as_str().expect("an access token").to_owned()
 }
 
 /// Runs `domovoi-server doctor --json` with `home` and `path` as PATH.
 fn doctor(home: &Path, port: u16, path: &Path) -> (i32, Value) {
+    doctor_with(home, port, path, &[])
+}
+
+/// [`doctor`], with more variables in its environment.
+fn doctor_with(home: &Path, port: u16, path: &Path, env: &[(&str, &str)]) -> (i32, Value) {
     let out = Command::new(env!("CARGO_BIN_EXE_domovoi-server"))
         .env("DOMOVOI_NO_SESSION_IMPORT", "1")
         .env("DOMOVOI_NO_SHELL_ENV", "1")
         .env("PATH", path)
         // The CLIs the test names, not the developer's (found in the usual folders too).
         .env("DOMOVOI_CLAUDE_BINARY", path.join("claude"))
+        // Claude's runtime too: the adapter, as a server with nothing said runs it.
+        .env("DOMOVOI_CLAUDE_ACP_BINARY", path.join("claude-agent-acp"))
+        .env_remove("DOMOVOI_CLAUDE_DRIVER")
         .env("DOMOVOI_CODEX_BINARY", path.join("codex"))
         .env("DOMOVOI_OPENCODE_BINARY", path.join("missing").join("opencode"))
         .env("DOMOVOI_PI_BINARY", path.join("missing").join("pi"))
@@ -152,6 +261,7 @@ fn doctor(home: &Path, port: u16, path: &Path) -> (i32, Value) {
         .env("DOMOVOI_AUTOSTART_DIR", path.join("autostart"))
         .env("DOMOVOI_SYSTEMD_USER_DIR", path.join("systemd"))
         .env("DOMOVOI_AGENT_SESSIONS_HOME", home.join("agent-home"))
+        .envs(env.iter().copied())
         .args(["--home-dir", home.to_str().unwrap(), "--port", &port.to_string(), "doctor", "--json"])
         .output()
         .unwrap();
@@ -183,6 +293,7 @@ fn doctor_reports_a_temp_home() {
     script(&bin, "git", r#"case "$1" in --version) echo "git version 2.50.0";; lfs) echo "git-lfs/3.7.0 (GitHub; darwin arm64; go 1.24)";; esac"#);
     script(&bin, "gh", r#"case "$1" in --version) echo "gh version 2.80.0 (2025-09-01)";; auth) echo "not logged in" >&2; exit 1;; esac"#);
     script(&bin, "claude", r#"echo "2.1.0 (Claude Code)""#);
+    script(&bin, "claude-agent-acp", r#"echo "0.113.0""#);
     script(&bin, "codex", "exec /bin/sleep 30");
     let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
 
@@ -197,7 +308,7 @@ fn doctor_reports_a_temp_home() {
     assert_eq!(check(&report, "git-lfs")["status"], "ok");
     assert_eq!(check(&report, "gh")["status"], "warn", "{report}");
     assert_eq!(check(&report, "provider:claudeAgent")["status"], "ok");
-    assert!(check(&report, "provider:claudeAgent")["detail"].as_str().unwrap().starts_with("2.1.0 (Claude Code) at "), "{report}");
+    assert!(check(&report, "provider:claudeAgent")["detail"].as_str().unwrap().starts_with("claude-agent-acp 0.113.0 at "), "Claude's runtime is its adapter: {report}");
     assert_eq!(check(&report, "remote")["status"], "ok");
     assert_eq!(check(&report, "private")["status"], "ok", "{report}");
     assert_eq!(check(&report, "local-sign-in")["status"], "ok", "no server, no descriptor: {report}");
@@ -207,6 +318,14 @@ fn doctor_reports_a_temp_home() {
     assert_eq!(check(&report, "port")["status"], "ok", "{report}");
     assert!(report["checks"].as_array().unwrap().iter().all(|c| c["detail"].as_str().is_some_and(|d| !d.is_empty() && !d.contains('\n'))));
     assert_eq!(report["ok"], true);
+
+    // The driver the adapter replaced runs the `claude` that is installed: that one is checked.
+    let (_, report) = doctor_with(&home, free, &bin, &[("DOMOVOI_CLAUDE_DRIVER", "stream-json")]);
+    assert!(check(&report, "provider:claudeAgent")["detail"].as_str().unwrap().starts_with("2.1.0 (Claude Code) at "), "{report}");
+    // No runtime installed is a warning that says how to get one.
+    let (code, report) = doctor_with(&home, free, &bin, &[("DOMOVOI_CLAUDE_ACP_BINARY", "")]);
+    assert_eq!((code, &check(&report, "provider:claudeAgent")["status"]), (0, &serde_json::json!("warn")), "{report}");
+    assert!(check(&report, "provider:claudeAgent")["detail"].as_str().unwrap().contains("Settings"), "{report}");
 
     // A home that is not a directory fails, and the exit code says so.
     let not_dir = temp_home("doctor-file");
@@ -247,6 +366,9 @@ async fn start_signed_in(tag: &str, env: &[(&str, String)]) -> (Server, Ws) {
         // System tools only, and no provider CLI but the ones `env` names.
         .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
         .env("DOMOVOI_CLAUDE_BINARY", "/usr/bin/false")
+        // Nor a runtime for Claude, which a turn would otherwise download.
+        .env("DOMOVOI_CLAUDE_ACP_BINARY", "/usr/bin/false")
+        .env_remove("DOMOVOI_CLAUDE_DRIVER")
         .env("DOMOVOI_CODEX_BINARY", "/usr/bin/false")
         .env("DOMOVOI_OPENCODE_BINARY", "/nonexistent/opencode")
         .env("DOMOVOI_PI_BINARY", "/nonexistent/pi")
@@ -267,15 +389,9 @@ async fn start_signed_in(tag: &str, env: &[(&str, String)]) -> (Server, Ws) {
         }
     }
     let server = Server { child, port, home };
-    let res = http_client()
-        .post(format!("http://127.0.0.1:{port}/api/auth/browser-session"))
-        .json(&serde_json::json!({ "credential": code }))
-        .send()
-        .await
-        .unwrap();
-    let cookie = res.headers().get("set-cookie").unwrap().to_str().unwrap().split(';').next().unwrap().to_owned();
-    let mut req = format!("ws://127.0.0.1:{port}/ws?orchestrationProtocol=2").into_client_request().unwrap();
-    req.headers_mut().insert("cookie", cookie.parse().unwrap());
+    let session = sign_in(&format!("http://127.0.0.1:{port}"), &code).await;
+    let mut req = format!("ws://127.0.0.1:{port}/ws?protocol={PROTOCOL}").into_client_request().unwrap();
+    req.headers_mut().insert("authorization", session.parse().unwrap());
     (server, tokio_tungstenite::connect_async(req).await.unwrap().0)
 }
 
@@ -359,7 +475,9 @@ async fn update_provider_runs_npm_and_streams_its_progress() {
     let root = temp_home("update-cli");
     let launcher = npm_installed_claude(&root);
     let root = root.canonicalize().unwrap();
-    let (server, mut ws) = start_signed_in("update", &[("DOMOVOI_CLAUDE_BINARY", launcher.to_string_lossy().into_owned())]).await;
+    // An update of the `claude` on the machine is the stream-json driver's: the adapter's Claude Code comes with it.
+    let (server, mut ws) =
+        start_signed_in("update", &[("DOMOVOI_CLAUDE_BINARY", launcher.to_string_lossy().into_owned()), ("DOMOVOI_CLAUDE_DRIVER", "stream-json".to_owned())]).await;
 
     // Every client's provider list follows the update.
     send(&mut ws, "config", "subscribeServerConfig", serde_json::json!({})).await;
@@ -422,4 +540,20 @@ async fn update_provider_runs_npm_and_streams_its_progress() {
     }
     drop(server);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Exchanges a pairing code for a session; the `Authorization` header that presents it.
+async fn sign_in(base: &str, code: &str) -> String {
+    let res = try_sign_in(base, code).await;
+    assert_eq!(res.status(), 200);
+    let token: Value = res.json().await.unwrap();
+    format!("Bearer {}", token["access_token"].as_str().expect("an access token"))
+}
+
+/// The answer to a pairing code offered for a session.
+async fn try_sign_in(base: &str, code: &str) -> reqwest::Response {
+    let body = format!(
+        "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange&subject_token={code}&subject_token_type=urn%3Adomovoi%3Aparams%3Aoauth%3Atoken-type%3Aenvironment-bootstrap&requested_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token"
+    );
+    http_client().post(format!("{base}/oauth/token")).header("content-type", "application/x-www-form-urlencoded").body(body).send().await.unwrap()
 }

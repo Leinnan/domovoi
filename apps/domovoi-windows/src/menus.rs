@@ -37,6 +37,7 @@ pub fn event(what: &str, id: &str, now_ms: i64) -> Option<Event> {
         "more" => Event::ShowAllInSection { section: id.to_owned() },
         "more-project" => Event::ShowAllThreads { project_id: id.to_owned() },
         "new" => Event::NewThread { project_id: Some(id.to_owned()) },
+        "new-issue" => Event::OpenIssuePicker { project_id: Some(id.to_owned()), from_draft: false },
         "route" => Event::ShowRoute { route: id.to_owned() },
         "group" => Event::SetSidebarGrouping { grouping: id.to_owned() },
         "env-select" => Event::SelectEnvironment { id: id.to_owned() },

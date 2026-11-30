@@ -760,6 +760,32 @@ fn messages_after_click(app: &App, label: &str) -> Vec<Message> {
 }
 
 #[test]
+fn the_composer_opens_the_issue_picker_and_attaches_the_selected_result() {
+    let (mut app, _) = App::new();
+    app.vm = sample_connected_vm();
+    app.vm.route = "new-thread".into();
+    app.vm.thread = None;
+    app.vm.composer.issue_available = true;
+    let messages = messages_after_click(&app, "Attach issue");
+    assert!(messages.iter().any(|message| matches!(
+        message, Message::Core(event) if matches!(**event, Event::OpenIssuePicker { project_id: None, from_draft: false })
+    )));
+
+    app.vm.composer.issue_picker = Some(IssuePickerView {
+        issue_picker_project: "Calculator".into(),
+        issue_picker_rows: vec![IssueRowView {
+            issue_id: "issue-12".into(), issue_label: "#12 Fix the parser".into(),
+            issue_source: "github.com · owner/repo".into(), ..Default::default()
+        }],
+        ..Default::default()
+    });
+    let messages = messages_after_click(&app, "Attach");
+    assert!(messages.iter().any(|message| matches!(
+        message, Message::Core(event) if matches!(event.as_ref(), Event::SelectIssuePickerResult { issue_id } if issue_id == "issue-12")
+    )));
+}
+
+#[test]
 fn required_questions_hold_submit_until_answered() {
     let (mut app, _) = App::new();
     app.prefs.appearance = Appearance::Dark;
@@ -1049,4 +1075,150 @@ fn a_link_from_outside_asks_before_anything_connects() {
     assert!(matches!(pressed.as_slice(), [Message::AnswerLink { id: 8, accept: false }]), "{pressed:?}");
     let pressed = messages_after_click_at(&app, iced::Point::new(720.0, 120.0));
     assert!(pressed.is_empty(), "{pressed:?}");
+}
+
+#[test]
+fn sidebar_grouping_add_menu_and_right_click_thread_actions() {
+    use iced::mouse;
+
+    let (mut app, _) = App::new();
+    app.prefs.appearance = Appearance::Dark;
+    app.vm = sample_connected_vm();
+
+    // Verify center thread header and right panel tab bar align horizontally.
+    {
+        let mut ui = Simulator::with_size(crate::ui::fonts::settings(), Size::new(1440.0, 900.0), crate::views::view(&app));
+        let header_y = ui.find("Artifacts (1)").unwrap().visible_bounds().unwrap().center().y;
+        let panel_tab_y = ui.find("Diff").unwrap().visible_bounds().unwrap().center().y;
+        assert!(
+            (header_y - panel_tab_y).abs() <= 2.0,
+            "thread header ({header_y}) and panel tab bar ({panel_tab_y}) should align"
+        );
+    }
+
+    // Footer "Add…" button opens SidebarAddMenu with all workspace/scratch items.
+    click(&mut app, "Add…");
+    assert_eq!(app.overlay, Some(Overlay::SidebarAddMenu));
+    snapshot(&app, "32-sidebar-add-menu");
+    {
+        let mut ui = Simulator::with_size(crate::ui::fonts::settings(), Size::new(1440.0, 900.0), crate::views::view(&app));
+        for item in ["New Project…", "Browse Server Folders…", "Import Agent Sessions…", "New Scratch Thread"] {
+            assert!(ui.find(item).is_ok(), "missing menu item: {item}");
+        }
+    }
+    let _ = app.update(Message::Overlay(None));
+
+    // Right-clicking a sidebar thread row opens ThreadMenu for that thread.
+    let row_center = {
+        let mut ui = Simulator::with_size(crate::ui::fonts::settings(), Size::new(1440.0, 900.0), crate::views::view(&app));
+        ui.find("Audit iroh relay reconnects").unwrap().visible_bounds().unwrap().center()
+    };
+    let right_clicked: Vec<Message> = {
+        let mut ui = Simulator::with_size(crate::ui::fonts::settings(), Size::new(1440.0, 900.0), crate::views::view(&app));
+        ui.point_at(row_center);
+        ui.simulate([
+            iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)),
+            iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Right)),
+        ]);
+        ui.into_messages().collect()
+    };
+    assert!(
+        right_clicked.iter().any(|m| matches!(m, Message::Overlay(Some(Overlay::ThreadMenu(id))) if id == "t2")),
+        "right-clicking thread row should open ThreadMenu(t2): {right_clicked:?}"
+    );
+
+    // Project grouping view with nested threads and earlier sessions toggle.
+    app.vm.sidebar.grouping = "project".into();
+    app.vm.sidebar.projects[0].earlier_count = 3;
+    snapshot(&app, "33-sidebar-project-grouping");
+}
+
+#[test]
+fn settings_scope_grouping_and_server_switching() {
+    let (mut app, _) = App::new();
+    app.prefs.appearance = Appearance::Dark;
+    app.vm = sample_connected_vm();
+
+    // Open Servers tab under THIS DEVICE and verify both scope headers appear.
+    let _ = app.update(Message::OpenSettings(SettingsSection::Servers));
+    assert_eq!(app.overlay, Some(Overlay::Settings(SettingsSection::Servers)));
+    snapshot(&app, "34-settings-servers");
+    {
+        let mut ui = Simulator::with_size(crate::ui::fonts::settings(), Size::new(1440.0, 900.0), crate::views::view(&app));
+        for label in ["THIS DEVICE", "SERVER", "Appearance", "Servers", "SAVED SERVERS", "Configure"] {
+            assert!(ui.find(label).is_ok(), "missing expected settings label: {label}");
+        }
+    }
+
+    // Open server-scoped Providers section and toggle the inline Server Switcher.
+    let _ = app.update(Message::OpenSettings(SettingsSection::Providers));
+    let _ = app.update(Message::ToggleSettingsServerPicker);
+    assert!(app.settings_server_picker_open);
+    snapshot(&app, "35-settings-server-switcher");
+
+    // Selecting another server closes the picker while staying on Providers in Settings.
+    let _ = app.update(Message::SelectSettingsServer("e2".into()));
+    assert!(!app.settings_server_picker_open);
+    assert_eq!(app.overlay, Some(Overlay::Settings(SettingsSection::Providers)));
+
+    // When disconnected, server-scoped sections stay visible with an offline placeholder.
+    app.vm.connection.state = "disconnected".into();
+    let mut ui = Simulator::with_size(crate::ui::fonts::settings(), Size::new(1440.0, 900.0), crate::views::view(&app));
+    assert!(ui.find("Reconnect").is_ok(), "disconnected server settings should show Reconnect");
+}
+
+#[test]
+fn project_work_has_separate_details_and_confirms_merge() {
+    let (mut app, _) = App::new();
+    app.vm = sample_connected_vm();
+    app.vm.route = "pull-requests".into();
+    app.vm.pull_requests = PullRequestsView {
+        state_filter: "open".into(),
+        items: vec![PullRequestRowView {
+            key: "calc-12".into(),
+            title: "Fix parser tests".into(),
+            repository: "acme/calc".into(),
+            number: 12,
+            state: "open".into(),
+            ..Default::default()
+        }],
+        selected: Some(PullRequestDetailView {
+            key: "calc-12".into(),
+            title: "Fix parser tests".into(),
+            number: 12,
+            repository: "acme/calc".into(),
+            state: "open".into(),
+            head: "parser".into(),
+            base: "main".into(),
+            allowed_actions: vec!["merge".into()],
+            merge_methods: vec!["squash".into()],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    snapshot(&app, "22-pull-requests-overview");
+    let messages = messages_after_click(&app, "Merge…");
+    assert!(messages.iter().any(|message| matches!(message,
+        Message::Overlay(Some(Overlay::ConfirmPullRequest { method, .. })) if method == "squash")));
+    for message in messages { let _ = app.update(message); }
+    snapshot(&app, "23-pull-request-merge-confirmation");
+
+    app.overlay = None;
+    app.window_size = Size::new(900.0, 780.0);
+    app.vm.route = "issues".into();
+    app.vm.issues.issue_project = Some("p1".into());
+    let issue = IssueRowView {
+        issue_id: "calc-issue-8".into(),
+        issue_label: "#8 Handle blank input".into(),
+        issue_state: "Open".into(),
+        issue_source: "github.com · acme/calc".into(),
+        linked_thread_id: Some("t1".into()),
+        ..Default::default()
+    };
+    app.vm.issues.issue_rows = vec![issue.clone()];
+    app.vm.issues.issue_selected = Some(issue);
+    app.work_show_detail = true;
+    let mut ui = Simulator::with_size(crate::ui::fonts::settings(), app.window_size, crate::views::view(&app));
+    assert!(ui.find("Back to List").is_ok());
+    assert!(ui.find("Open Thread").is_ok());
 }

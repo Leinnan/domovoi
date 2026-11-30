@@ -13,6 +13,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
+/// The socket URL names the version of the protocol the test speaks.
+const PROTOCOL: u32 = domovoi_model::PROTOCOL_VERSION;
+
 type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 fn http() -> reqwest::Client {
@@ -84,6 +87,9 @@ fn start_with(tag: &str, browser: Option<&str>, args: &[&str]) -> Server {
         .env("DOMOVOI_NO_SHELL_ENV", "1")
         .env("DOMOVOI_AGENT_SESSIONS_HOME", home.join("agent-home"))
         .env("DOMOVOI_CLAUDE_BINARY", "/usr/bin/false")
+        // Nor a runtime for Claude, which a turn would otherwise download.
+        .env("DOMOVOI_CLAUDE_ACP_BINARY", "/usr/bin/false")
+        .env_remove("DOMOVOI_CLAUDE_DRIVER")
         .env("DOMOVOI_CODEX_BINARY", "/usr/bin/false")
         .env("DOMOVOI_PREVIEW_BROWSER_BINARY", browser.unwrap_or("/nonexistent/chrome"))
         .env("RUST_LOG", "warn")
@@ -104,18 +110,16 @@ fn start_with(tag: &str, browser: Option<&str>, args: &[&str]) -> Server {
     Server { child, port, pairing, home }
 }
 
-/// A session cookie for `code`.
-async fn cookie_for(server: &impl Base, code: &str) -> String {
-    let res = http().post(format!("http://127.0.0.1:{}/api/auth/browser-session", server.port())).json(&json!({ "credential": code })).send().await.unwrap();
-    assert_eq!(res.status(), 200);
-    res.headers().get("set-cookie").unwrap().to_str().unwrap().split(';').next().unwrap().to_owned()
+/// A session for `code`: the `Authorization` header that presents it.
+async fn session_for(server: &impl Base, code: &str) -> String {
+    sign_in(&format!("http://127.0.0.1:{}", server.port()), code).await
 }
 
-/// A cookie of a device granted only `permissions`.
-async fn limited_cookie(server: &Server, owner: &str, permissions: &[&str]) -> String {
+/// A session of a device granted only `permissions`.
+async fn limited_session(server: &Server, owner: &str, permissions: &[&str]) -> String {
     let res: Value = http()
         .post(format!("http://127.0.0.1:{}/api/domovoi/remote/pairing", server.port))
-        .header("cookie", owner)
+        .header("authorization", owner)
         .json(&json!({ "permissions": permissions }))
         .send()
         .await
@@ -123,22 +127,22 @@ async fn limited_cookie(server: &Server, owner: &str, permissions: &[&str]) -> S
         .json()
         .await
         .unwrap();
-    cookie_for(server, res["code"].as_str().expect("a pairing code")).await
+    session_for(server, res["code"].as_str().expect("a pairing code")).await
 }
 
-async fn ws(server: &impl Base, path: &str, cookie: Option<&str>) -> Result<Ws, tokio_tungstenite::tungstenite::Error> {
+async fn ws(server: &impl Base, path: &str, session: Option<&str>) -> Result<Ws, tokio_tungstenite::tungstenite::Error> {
     let mut req = format!("ws://127.0.0.1:{}{path}", server.port()).into_client_request().unwrap();
-    if let Some(c) = cookie {
-        req.headers_mut().insert("cookie", c.parse().unwrap());
+    if let Some(session) = session {
+        req.headers_mut().insert("authorization", session.parse().unwrap());
     }
     tokio_tungstenite::connect_async(req).await.map(|(s, _)| s)
 }
 
 /// The refusal a WebSocket upgrade got: status, the tunnel's marker headers, body.
-async fn refused(server: &impl Base, path: &str, cookie: Option<&str>) -> (u16, Vec<String>, String) {
-    match ws(server, path, cookie).await {
+async fn refused(server: &impl Base, path: &str, session: Option<&str>) -> (u16, Vec<String>, String) {
+    match ws(server, path, session).await {
         Err(tokio_tungstenite::tungstenite::Error::Http(res)) => {
-            let markers = ["x-t3-tunnel-port-refused", "x-t3-tunnel-disabled"].iter().filter(|h| res.headers().get(**h).is_some_and(|v| v == "1")).map(|h| (*h).to_owned()).collect();
+            let markers = ["x-domovoi-tunnel-port-refused", "x-domovoi-tunnel-disabled"].iter().filter(|h| res.headers().get(**h).is_some_and(|v| v == "1")).map(|h| (*h).to_owned()).collect();
             (res.status().as_u16(), markers, String::from_utf8_lossy(res.body().as_deref().unwrap_or_default()).into_owned())
         }
         Err(e) => panic!("{path}: {e}"),
@@ -146,41 +150,13 @@ async fn refused(server: &impl Base, path: &str, cookie: Option<&str>) -> (u16, 
     }
 }
 
-async fn rpc(server: &Server, cookie: &str) -> Ws {
-    ws(server, "/ws?orchestrationProtocol=2", Some(cookie)).await.unwrap()
-}
-
-/// Every RPC frame the tests sent and got, for `wire-check.ts`.
-static TRANSCRIPT: std::sync::Mutex<Vec<Value>> = std::sync::Mutex::new(Vec::new());
-
-fn record(conn: u64, frame: &Value) {
-    TRANSCRIPT.lock().unwrap().push(json!({ "kind": "ws", "conn": conn, "frame": frame }));
-}
-
-/// Decodes what was recorded with t3code's schemas (skipped without Node 26 and the reference checkout).
-fn schema_check(name: &str) {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let node = std::env::var("DOMOVOI_NODE").unwrap_or_else(|_| "node".into());
-    let version = Command::new(&node).arg("--version").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned());
-    let major: u32 = version.as_deref().and_then(|v| v.trim_start_matches('v').split('.').next()?.parse().ok()).unwrap_or(0);
-    if !root.join(".reference/t3code/packages/contracts").exists() || major < 26 {
-        eprintln!("schema check skipped (needs .reference/t3code and Node 26+, found {version:?})");
-        return;
-    }
-    let file = std::env::temp_dir().join(format!("domovoi-preview-{name}-{}.ndjson", std::process::id()));
-    let lines: String = TRANSCRIPT.lock().unwrap().iter().map(|r| format!("{r}\n")).collect();
-    std::fs::write(&file, lines).unwrap();
-    let res = Command::new(&node).arg(root.join("conformance/wire-check.ts")).arg(&file).output().unwrap();
-    let _ = std::fs::remove_file(&file);
-    let text = String::from_utf8_lossy(&res.stdout);
-    assert!(res.status.success(), "t3code schema check failed:\n{text}");
-    eprintln!("{}", text.trim());
+async fn rpc(server: &Server, session: &str) -> Ws {
+    ws(server, &format!("/ws?protocol={PROTOCOL}"), Some(session)).await.unwrap()
 }
 
 /// One request's Exit frame.
 async fn call(ws: &mut Ws, id: &str, tag: &str, payload: Value) -> Value {
     let req = json!({ "_tag": "Request", "id": id, "tag": tag, "payload": payload, "headers": [] });
-    record(1, &req);
     ws.send(Message::Text(req.to_string().into())).await.unwrap();
     loop {
         let msg = tokio::time::timeout(Duration::from_secs(30), ws.next()).await.expect("an answer").expect("open").unwrap();
@@ -191,7 +167,6 @@ async fn call(ws: &mut Ws, id: &str, tag: &str, payload: Value) -> Value {
             continue;
         }
         if v["requestId"] == id && v["_tag"] == "Exit" {
-            record(1, &v);
             return v;
         }
     }
@@ -228,7 +203,7 @@ async fn next_binary(ws: &mut Ws) -> Option<Vec<u8>> {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_tunnel_reaches_loopback_ports_only_while_it_is_on() {
     let server = start("tunnel", None);
-    let owner = cookie_for(&server, &server.pairing).await;
+    let owner = session_for(&server, &server.pairing).await;
     let echo = echo_server().await;
 
     // Bytes go to the loopback port and back, both ways.
@@ -241,8 +216,8 @@ async fn the_tunnel_reaches_loopback_ports_only_while_it_is_on() {
     assert_eq!(next_binary(&mut elsewhere).await.as_deref(), Some(&b"still loopback"[..]));
     drop(elsewhere);
 
-    // A WebSocket ticket stands in for the cookie.
-    let ticket: Value = http().post(format!("http://127.0.0.1:{}/api/auth/websocket-ticket/media", server.port)).header("cookie", &owner).send().await.unwrap().json().await.unwrap();
+    // A WebSocket ticket stands in for the session's token.
+    let ticket: Value = http().post(format!("http://127.0.0.1:{}/api/auth/websocket-ticket/media", server.port)).header("authorization", &owner).send().await.unwrap().json().await.unwrap();
     let mut by_ticket = ws(&server, &format!("/api/preview/tunnel?port={echo}&wsTicket={}", ticket["ticket"].as_str().unwrap()), None).await.unwrap();
     by_ticket.send(Message::Binary(b"ticket".to_vec().into())).await.unwrap();
     assert_eq!(next_binary(&mut by_ticket).await.as_deref(), Some(&b"ticket"[..]));
@@ -252,18 +227,18 @@ async fn the_tunnel_reaches_loopback_ports_only_while_it_is_on() {
     for bad in ["", "?port=0", "?port=65536", "?port=http", "?port=1.5"] {
         assert_eq!(refused(&server, &format!("/api/preview/tunnel{bad}"), Some(&owner)).await.0, 400, "{bad:?}");
     }
-    let plain = http().get(format!("http://127.0.0.1:{}/api/preview/tunnel?port={echo}", server.port)).header("cookie", &owner).send().await.unwrap();
+    let plain = http().get(format!("http://127.0.0.1:{}/api/preview/tunnel?port={echo}", server.port)).header("authorization", &owner).send().await.unwrap();
     assert_eq!(plain.status(), 400, "not an upgrade");
     assert_eq!(refused(&server, &format!("/api/preview/tunnel?port={echo}"), None).await.0, 401);
-    let reader = limited_cookie(&server, &owner, &["orchestration:read"]).await;
+    let reader = limited_session(&server, &owner, &["orchestration:read"]).await;
     let (status, _, body) = refused(&server, &format!("/api/preview/tunnel?port={echo}"), Some(&reader)).await;
     assert_eq!(status, 403);
     assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["requiredPermission"], "terminal:operate", "{body}");
     let own = refused(&server, &format!("/api/preview/tunnel?port={}", server.port), Some(&owner)).await;
-    assert_eq!(own, (403, vec!["x-t3-tunnel-port-refused".to_owned()], format!("Port {} is this T3 Code server's own port.", server.port)));
+    assert_eq!(own, (403, vec!["x-domovoi-tunnel-port-refused".to_owned()], format!("Port {} is this Domovoi server's own port.", server.port)));
     let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let nothing = refused(&server, &format!("/api/preview/tunnel?port={closed}"), Some(&owner)).await;
-    assert_eq!(nothing, (502, vec!["x-t3-tunnel-port-refused".to_owned()], format!("Nothing accepted a connection on loopback port {closed}.")));
+    assert_eq!(nothing, (502, vec!["x-domovoi-tunnel-port-refused".to_owned()], format!("Nothing accepted a connection on loopback port {closed}.")));
 
     // Switching the tunnel off closes the one open and refuses new ones.
     let mut socket = rpc(&server, &owner).await;
@@ -280,7 +255,7 @@ async fn the_tunnel_reaches_loopback_ports_only_while_it_is_on() {
     .await;
     assert_eq!(ended, Ok(true), "the open tunnel closed");
     let disabled = refused(&server, &format!("/api/preview/tunnel?port={echo}"), Some(&owner)).await;
-    assert_eq!(disabled, (403, vec!["x-t3-tunnel-disabled".to_owned()], "The preview tunnel is turned off on this T3 Code server.".to_owned()));
+    assert_eq!(disabled, (403, vec!["x-domovoi-tunnel-disabled".to_owned()], "The preview tunnel is turned off on this Domovoi server.".to_owned()));
     let on = call(&mut socket, "2", "server.updateSettings", json!({ "patch": { "enablePreviewTunnel": true } })).await;
     assert_eq!(on["exit"]["_tag"], "Success", "{on}");
     let mut again = ws(&server, &format!("/api/preview/tunnel?port={echo}"), Some(&owner)).await.unwrap();
@@ -288,7 +263,7 @@ async fn the_tunnel_reaches_loopback_ports_only_while_it_is_on() {
     assert_eq!(next_binary(&mut again).await.as_deref(), Some(&b"on again"[..]));
 
     // Signing the session out closes its tunnels.
-    let out = http().post(format!("http://127.0.0.1:{}/api/domovoi/session/end", server.port)).header("cookie", &owner).send().await.unwrap();
+    let out = http().post(format!("http://127.0.0.1:{}/api/domovoi/session/end", server.port)).header("authorization", &owner).send().await.unwrap();
     assert_eq!(out.status(), 200);
     let ended = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
@@ -376,13 +351,12 @@ async fn the_server_browser_runs_streams_and_closes_a_server_tab() {
         }
     };
     let server = start("browser", Some(&browser));
-    let owner = cookie_for(&server, &server.pairing).await;
+    let owner = session_for(&server, &server.pairing).await;
     let site = web_page().await;
     let mut socket = rpc(&server, &owner).await;
     // What subscribers are told, decoded with t3code's schemas at the end.
     let mut events = rpc(&server, &owner).await;
     let subscribe = json!({ "_tag": "Request", "id": "events", "tag": "subscribePreviewEvents", "payload": {}, "headers": [] });
-    record(2, &subscribe);
     events.send(Message::Text(subscribe.to_string().into())).await.unwrap();
     tokio::time::sleep(Duration::from_millis(200)).await;
     let opened = call(&mut socket, "open", "preview.open", json!({ "threadId": "t-browser", "url": format!("127.0.0.1:{site}/"), "runtime": "server", "colorScheme": "light", "zoomFactor": 1 })).await;
@@ -420,7 +394,7 @@ async fn the_server_browser_runs_streams_and_closes_a_server_tab() {
     assert_eq!(probe["editable"], false, "{probe}");
 
     // A viewer without `preview:operate` watches only.
-    let reader = limited_cookie(&server, &owner, &["orchestration:read"]).await;
+    let reader = limited_session(&server, &owner, &["orchestration:read"]).await;
     let mut watcher = ws(&server, &stream, Some(&reader)).await.unwrap();
     let control = viewer_message(&mut watcher, "control").await;
     assert_eq!((control["canOperate"].clone(), control["controller"].clone()), (json!(false), json!("another-viewer")), "{control}");
@@ -453,18 +427,16 @@ async fn the_server_browser_runs_streams_and_closes_a_server_tab() {
         let v: Value = serde_json::from_str(&t).unwrap();
         if v["_tag"] == "Chunk" {
             kinds.extend(v["values"].as_array().unwrap().iter().map(|e| e["type"].as_str().unwrap_or_default().to_owned()));
-            record(2, &v);
             events.send(Message::Text(json!({ "_tag": "Ack", "requestId": "events" }).to_string().into())).await.unwrap();
         }
     }
     assert!(kinds.first().is_some_and(|k| k == "opened") && kinds.last().is_some_and(|k| k == "closed") && kinds.iter().any(|k| k == "navigated"), "{kinds:?}");
-    schema_check("browser");
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn without_a_browser_server_tabs_stay_announced_and_streams_are_unavailable() {
     let server = start("nobrowser", None);
-    let owner = cookie_for(&server, &server.pairing).await;
+    let owner = session_for(&server, &server.pairing).await;
     let mut socket = rpc(&server, &owner).await;
     let opened = call(&mut socket, "open", "preview.open", json!({ "threadId": "t-none", "url": "localhost:5173", "runtime": "server" })).await;
     let tab_id = opened["exit"]["value"]["tabId"].as_str().expect("a tab").to_owned();
@@ -473,7 +445,7 @@ async fn without_a_browser_server_tabs_stay_announced_and_streams_are_unavailabl
     let list = call(&mut socket, "list", "preview.list", json!({ "threadId": "t-none" })).await;
     let tab = &list["exit"]["value"]["sessions"][0];
     assert_eq!((tab["navStatus"]["_tag"].clone(), tab.get("headless").cloned()), (json!("Loading"), None), "{tab}");
-    let upload = http().post(format!("http://127.0.0.1:{}/api/preview-stream/upload?threadId=t-none&tabId={tab_id}&chooser=x", server.port)).header("cookie", &owner).send().await.unwrap();
+    let upload = http().post(format!("http://127.0.0.1:{}/api/preview-stream/upload?threadId=t-none&tabId={tab_id}&chooser=x", server.port)).header("authorization", &owner).send().await.unwrap();
     assert_eq!(upload.status(), 409);
 }
 
@@ -505,11 +477,27 @@ async fn the_tunnel_works_over_iroh() {
         .await
         .unwrap();
     let remote = bridge.port();
-    let cookie = cookie_for(&remote, &code).await;
+    let session = session_for(&remote, &code).await;
     let echo = echo_server().await;
-    let mut tunnel = ws(&remote, &format!("/api/preview/tunnel?port={echo}"), Some(&cookie)).await.unwrap();
+    let mut tunnel = ws(&remote, &format!("/api/preview/tunnel?port={echo}"), Some(&session)).await.unwrap();
     tunnel.send(Message::Binary(b"over iroh".to_vec().into())).await.unwrap();
     assert_eq!(next_binary(&mut tunnel).await.as_deref(), Some(&b"over iroh"[..]));
     // A peer without a session reaches no tunnel.
     assert_eq!(refused(&remote, &format!("/api/preview/tunnel?port={echo}"), None).await.0, 401);
+}
+
+/// Exchanges a pairing code for a session; the `Authorization` header that presents it.
+async fn sign_in(base: &str, code: &str) -> String {
+    let res = try_sign_in(base, code).await;
+    assert_eq!(res.status(), 200);
+    let token: Value = res.json().await.unwrap();
+    format!("Bearer {}", token["access_token"].as_str().expect("an access token"))
+}
+
+/// The answer to a pairing code offered for a session.
+async fn try_sign_in(base: &str, code: &str) -> reqwest::Response {
+    let body = format!(
+        "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange&subject_token={code}&subject_token_type=urn%3Adomovoi%3Aparams%3Aoauth%3Atoken-type%3Aenvironment-bootstrap&requested_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token"
+    );
+    http().post(format!("{base}/oauth/token")).header("content-type", "application/x-www-form-urlencoded").body(body).send().await.unwrap()
 }

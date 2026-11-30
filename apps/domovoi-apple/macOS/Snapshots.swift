@@ -50,9 +50,44 @@ enum Snapshots {
             return
         }
         #endif
-        await capture("00-connect", dir)
+        if let fixture = env["DOMOVOI_PROJECT_WORK_FIXTURE"],
+           let server = env["DOMOVOI_SERVER"], let code = env["DOMOVOI_PAIRING"] {
+            core.update(.connect(serverUrl: server, pairingCode: code))
+            await wait(20) { core.view.connection.state == "connected" }
+            await captureProjectWork(core, fixture: fixture, directory: dir)
+            NSApp.terminate(nil)
+            return
+        }
+        let switchRuns = Int(env["DOMOVOI_THREAD_SWITCH_RUNS"] ?? "") ?? 0
+        if switchRuns <= 0 { await capture("00-connect", dir) }
         core.update(.connect(serverUrl: env["DOMOVOI_SERVER"] ?? "http://127.0.0.1:13774", pairingCode: env["DOMOVOI_PAIRING"] ?? ""))
         await wait(20) { core.view.connection.state == "connected" && !core.view.sidebar.projects.isEmpty }
+        if switchRuns > 0 {
+            await measureThreadSwitches(core, runs: switchRuns, environment: env, directory: dir)
+            NSApp.terminate(nil)
+            return
+        }
+        if env["DOMOVOI_WALK_ISSUES"] == "1",
+           let project = core.view.sidebar.projects.first(where: { !$0.isScratch }) {
+            core.update(.newThread(projectId: project.id))
+            await wait(5) { core.view.composer.issueAvailable }
+            await settle()
+            await capture("new-thread-issue-action", dir)
+            core.update(.openIssuePicker(projectId: project.id, fromDraft: false))
+            await wait(10) { !(core.view.composer.issuePicker?.issuePickerRows.isEmpty ?? true) }
+            if let issue = core.view.composer.issuePicker?.issuePickerRows.first(where: { $0.linkedThreadId == nil }) {
+                await settle()
+                await capture("issue-picker", dir)
+                core.update(.selectIssuePickerResult(issueId: issue.issueId))
+                await wait(5) { core.view.composer.issueChip != nil && core.view.composer.workspaceRequired }
+                if core.view.composer.issueChip != nil && core.view.composer.workspaceRequired {
+                    await settle()
+                    await capture("issue-attached", dir)
+                }
+            }
+            NSApp.terminate(nil)
+            return
+        }
         await wait(15) { core.view.composer.selectedModel != nil }
         await settle()
         await capture("01-new-thread", dir)
@@ -213,6 +248,41 @@ enum Snapshots {
     }
     #endif
 
+    /// Runs the normal detail view with a repeatable pair of threads.
+    private static func measureThreadSwitches(_ core: Core, runs: Int, environment: [String: String], directory: URL) async {
+        let pair = environment["DOMOVOI_THREAD_SWITCH_PAIR"]?.split(separator: ",").map(String.init)
+            ?? Array(core.view.sidebar.pickableRows.prefix(2).map(\.id))
+        guard pair.count == 2, pair[0] != pair[1] else {
+            print("thread-switch fixture needs two distinct thread IDs")
+            return
+        }
+        let artifacts = environment["DOMOVOI_THREAD_SWITCH_ARTIFACTS"] == "1"
+        let restore = environment["DOMOVOI_THREAD_SWITCH_RESTORE"] == "1"
+        let stalls = MainStallProbe()
+        for index in 0..<(runs + 2) {
+            if artifacts, index == 1 {
+                core.update(.showPanel(tab: "artifacts"))
+                await wait(5) { core.view.panelOpen && core.view.panel.tab == "artifacts" }
+                await settle(0.2)
+            }
+            let id = pair[index % pair.count]
+            _ = stalls.take()
+            print("thread-switch sample \(index < 2 ? "cold" : "reopen") \(index)")
+            core.update(.selectThread(threadId: id))
+            await wait(8) { !core.threadSwitchInProgress && core.view.threadId == id }
+            guard !core.threadSwitchInProgress, core.view.threadId == id else {
+                print("thread-switch layout timed out at sample \(index)")
+                return
+            }
+            print(String(format: "thread-switch longest main-thread stall %.1f ms", stalls.take()))
+            if index == (restore ? 2 : 1) { await capture("thread-switch-first-layout", directory) }
+            if restore, core.view.lines.count > 40 {
+                ScrollMemory.shared.anchors[id] = core.view.lines.dropLast(40).last?.id
+            }
+            await settle(0.15)
+        }
+    }
+
     private static func wait(_ seconds: Double, _ condition: () -> Bool) async {
         let deadline = Date().addingTimeInterval(seconds)
         while Date() < deadline, !condition() {
@@ -222,6 +292,38 @@ enum Snapshots {
 
     private static func settle(_ seconds: Double = 1) async {
         try? await Task.sleep(for: .seconds(seconds))
+    }
+
+    private static func captureProjectWork(_ core: Core, fixture: String, directory: URL) async {
+        core.update(.showRoute(route: "pull-requests"))
+        await wait(10) { !core.view.pullRequests.loading }
+        await settle()
+        await capture("project-work-empty", directory)
+        core.update(.addProject(path: fixture))
+        await wait(10) { core.view.sidebar.projects.contains { $0.workspaceRoot == fixture } }
+        guard let project = core.view.sidebar.projects.first(where: { $0.workspaceRoot == fixture }) else { return }
+        core.update(.filterPullRequests(projectId: project.id, state: "open", query: "", involvement: ""))
+        core.update(.showRoute(route: "pull-requests"))
+        await wait(10) { !core.view.pullRequests.items.isEmpty }
+        if let row = core.view.pullRequests.items.first {
+            core.update(.selectPullRequest(key: row.key))
+            await wait(10) { core.view.pullRequests.selected?.loading == false }
+            await settle()
+            await capture("project-work-pr", directory)
+        }
+        core.update(.loadIssues(projectId: project.id))
+        await wait(10) { !core.view.issues.issueRows.isEmpty }
+        if let issue = core.view.issues.issueRows.first {
+            core.update(.selectIssue(issueId: issue.issueId))
+            await wait(10) { core.view.issues.issueDetail != nil }
+            await settle()
+            await capture("project-work-issue", directory)
+            if let window = NSApp.windows.first(where: { $0.isVisible }) {
+                window.setContentSize(NSSize(width: 820, height: 720))
+                await settle()
+                await capture("project-work-issue-narrow", directory)
+            }
+        }
     }
 
     /// Writes every visible window (sheets included) as `<name>[-n].png`.

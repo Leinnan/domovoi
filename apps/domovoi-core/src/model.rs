@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use domovoi_model::typed::{
     AgentSessionProjectCandidate, AuthAccessSnapshot, ConversationMessage, DatabaseStorageStatus, ExecutionEnvironmentDescriptor,
-    FilesystemBrowseEntry, FindInThreadResult, HostResourcesSnapshot, ProjectEntry, ProjectShell, PullRequestChecks, PullRequestListEntry,
+    FilesystemBrowseEntry, FindInThreadResult, HostResourcesSnapshot, ProjectEntry, ProjectShell, PullRequestListEntry,
     PullRequestSummary, RemoteAccessStatus, RemotePairingLink, ResolvedKeybindingRule, ScheduledTask, ServerProcessDiagnosticsResult,
     ServerProvider, ServerSettings, ShellStatus, StorageCleanupReport, TerminalSummary, Thread, ThreadSearchMatch, ThreadShell, TurnItem,
     TurnItemId, UsageSummary, VcsStatusLocal, VcsStatusRemote,
@@ -228,6 +228,14 @@ pub struct Model {
     /// after a reconnect instead of loading it again.
     pub thread_sequence: u64,
     pub thread_loading: bool,
+    pub supports_thread_windows: bool,
+    pub thread_windowed: bool,
+    pub thread_force_full: bool,
+    pub defer_artifact_history: bool,
+    pub history_before: Option<String>,
+    pub history_loading: bool,
+    pub history_generation: u64,
+    pub thread_window_bytes: usize,
     /// Signed URLs (relative to the server) of attachments, by id; ones
     /// asked for are in `asset_urls` as empty until the answer comes.
     pub asset_urls: HashMap<String, String>,
@@ -291,6 +299,7 @@ pub struct Model {
 /// A thread sent to be started, before the server has it (`Model::starting_thread`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Launching {
+    pub issue: Option<crate::issues::IssueDraft>,
     pub id: String,
     pub project_id: String,
     pub title: String,
@@ -314,13 +323,16 @@ pub struct RecentThread {
     pub sequence: u64,
     /// Its transcript's rows, as built.
     pub rows: Vec<(TurnItemId, BuiltRow)>,
+    pub windowed: bool,
+    pub history_before: Option<String>,
+    pub window_bytes: usize,
+    pub cache_weight: usize,
 }
 
 /// At most this many threads are kept once left ...
 pub const RECENT_THREADS: usize = 8;
-/// ... holding at most this many turn items between them (a long thread's
-/// items with their rows are a few KB each).
-pub const RECENT_TURN_ITEMS: usize = 12_000;
+/// Budget for the wire payload retained by recent threads and their built rows.
+const RECENT_THREAD_BYTES: usize = 16 * 1024 * 1024;
 
 impl Model {
     /// Keeps the open thread, with its rows, among the recent ones, before
@@ -336,16 +348,22 @@ impl Model {
         }
         let rows: Vec<(TurnItemId, BuiltRow)> = self.item_cache.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).drain().collect();
         self.recent_threads.retain(|r| r.id != id);
-        self.recent_threads.push_back(RecentThread { id, thread, sequence: self.thread_sequence, rows });
-        let mut items: usize = self.recent_threads.iter().map(|r| r.thread.turn_items.len()).sum();
-        while self.recent_threads.len() > RECENT_THREADS || (items > RECENT_TURN_ITEMS && self.recent_threads.len() > 1) {
-            if let Some(old) = self.recent_threads.pop_front() {
-                items -= old.thread.turn_items.len();
-            }
+        let window_bytes = self.thread_window_bytes;
+        // Allow for both the records and the built view, including their
+        // per-item allocation overhead. Arc-backed payloads are shared.
+        let cache_weight = window_bytes.saturating_mul(2).saturating_add(thread.turn_items.len().saturating_mul(1024));
+        if cache_weight > RECENT_THREAD_BYTES {
+            return;
         }
-        // The newest alone may be over the budget: kept only if it fits.
-        if items > RECENT_TURN_ITEMS {
-            self.recent_threads.clear();
+        self.recent_threads.push_back(RecentThread {
+            id, thread, sequence: self.thread_sequence, rows, windowed: self.thread_windowed,
+            history_before: self.history_before.take(), window_bytes, cache_weight,
+        });
+        let mut bytes: usize = self.recent_threads.iter().map(|recent| recent.cache_weight).sum();
+        while self.recent_threads.len() > RECENT_THREADS || bytes > RECENT_THREAD_BYTES {
+            if let Some(oldest) = self.recent_threads.pop_front() {
+                bytes -= oldest.cache_weight;
+            }
         }
     }
 
@@ -356,6 +374,12 @@ impl Model {
     /// was, with the sequence to resume its stream after.
     pub fn open_thread(&mut self, id: Option<String>) {
         self.keep_open_thread();
+        self.history_before = None;
+        self.thread_windowed = false;
+        self.thread_force_full = false;
+        self.defer_artifact_history = false;
+        self.thread_window_bytes = 0;
+        self.invalidate_history_requests();
         let (thread, sequence) = match id.as_deref().and_then(|id| self.take_recent_thread(id)) {
             Some((thread, sequence)) => (Some(thread), sequence),
             None => (None, 0),
@@ -374,6 +398,11 @@ impl Model {
         self.composer.recall = None;
     }
 
+    pub fn invalidate_history_requests(&mut self) {
+        self.history_generation = self.history_generation.wrapping_add(1);
+        self.history_loading = false;
+    }
+
     /// The open thread, if what is held is `id`'s own.
     pub fn held_thread(&self, id: &str) -> Option<&domovoi_model::typed::Thread> {
         self.thread.as_ref().filter(|thread| thread.record.id.as_str() == id && self.selected_thread.as_deref() == Some(id))
@@ -386,6 +415,9 @@ impl Model {
         let cache = self.item_cache.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
         cache.clear();
         cache.extend(recent.rows);
+        self.thread_windowed = recent.windowed;
+        self.history_before = recent.history_before;
+        self.thread_window_bytes = recent.window_bytes;
         Some((recent.thread, recent.sequence))
     }
 }
@@ -482,6 +514,10 @@ pub struct Attachment {
 
 #[derive(Default)]
 pub struct Composer {
+    pub issue_drafts: HashMap<String, crate::issues::IssueDraft>,
+    pub issue_handoff: u32,
+    pub issue_picker: Option<crate::issues::Picker>,
+    pub issue_picker_revision: u64,
     /// Drafts per thread id, or `new:<project id>` for a new thread.
     pub drafts: HashMap<String, String>,
     pub draft_revision: u32,
@@ -732,11 +768,17 @@ pub struct ScheduledRun {
 
 #[derive(Default)]
 pub struct Pages {
+    pub pull_request_sheet: Option<crate::pull_request_sheet::Sheet>,
+    pub issues: crate::issues::Issues,
+    pub issue_trackers: domovoi_model::typed::IssueTrackerConnectionList,
     /// Each provider instance's sign-in and managed install, as last reported.
     pub provider_auth: std::collections::BTreeMap<String, domovoi_model::typed::ProviderAuthState>,
     pub provider_install: std::collections::BTreeMap<String, domovoi_model::typed::ProviderInstallState>,
     pub scheduled: Vec<ScheduledTask>,
     pub scheduled_time_zone: String,
+    /// Set once `LoadSettings("scheduled")` has been requested, gating the
+    /// full-thread scan for `scheduled_thread_choices`.
+    pub scheduled_choices_loaded: bool,
     /// The deliveries of the webhook task last opened: its id and its log.
     pub webhook_deliveries: Option<(String, Vec<WebhookDelivery>)>,
     /// Every scheduled task's latest run (a server without run history sends none).
@@ -756,8 +798,33 @@ pub struct Pages {
     /// A pull request action or thread checkout under way (its key).
     pub pr_busy: Option<String>,
     pub pr_selected: Option<String>,
-    pub pr_detail: Option<PullRequestSummary>,
-    pub pr_checks: Option<PullRequestChecks>,
+    pub pr_detail: Option<domovoi_model::typed::PullRequestDetail>,
+    pub pr_summary: Option<PullRequestSummary>,
+    pub pr_entry: Option<PullRequestListEntry>,
+    pub pr_detail_error: Option<String>,
+    pub pr_conversation: Option<domovoi_model::typed::PullRequestConversation>,
+    pub pr_conversation_error: Option<String>,
+    pub pr_linked_thread: Option<domovoi_model::typed::PullRequestLinkedThread>,
+    pub pr_detail_revision: u32,
+    pub pr_files: Option<(Vec<crate::view::DiffFileView>, bool)>,
+    pub pr_files_loading: bool,
+    pub pr_files_error: Option<String>,
+    pub prs_revision: u32,
+    pub prs_project: Option<String>,
+    pub prs_state: String,
+    pub prs_query: String,
+    pub prs_involvement: String,
+    pub prs_truncated: bool,
+    pub prs_project_errors: Vec<String>,
+    pub prs_viewers: Vec<String>,
+    pub pr_submission: Option<(String, Option<String>)>,
+    pub integration: Option<crate::view::ProjectIntegrationView>,
+    pub integration_revision: u32,
+    pub pr_review: Option<domovoi_model::typed::PrReviewResult>,
+    pub pr_review_busy: bool,
+    pub pr_review_phase_message: Option<String>,
+    pub failover_status: Option<domovoi_model::typed::FailoverStatusResult>,
+    pub project_indexes: std::collections::BTreeMap<String, domovoi_model::typed::ProjectIndexStatus>,
     pub usage_loading: bool,
     pub usage_error: Option<String>,
     pub usage: Option<UsageSummary>,
@@ -980,7 +1047,26 @@ impl Model {
             self.browser.loading = false;
             self.browser.error = Some("The connection dropped. Pull to try again.".into());
         }
-        self.pages.prs_loading = false;
+        crate::issues::disconnected(self);
+        crate::pull_request_sheet::disconnected(self);
+        let pages = &mut self.pages;
+        if std::mem::take(&mut pages.prs_loading) {
+            pages.prs_error = Some("The connection dropped while loading pull requests.".into());
+        }
+        if let Some(key) = pages.pr_busy.take() {
+            pages.pr_submission = Some((key, Some("The connection dropped. Refresh the pull request before retrying.".into())));
+        }
+        if std::mem::take(&mut pages.pr_files_loading) {
+            pages.pr_files_error = Some("The connection dropped while loading changed files.".into());
+        }
+        if pages.pr_selected.is_some() {
+            pages.pr_detail_error = Some("The connection to the server dropped.".into());
+            pages.pr_conversation_error = pages.pr_detail_error.clone();
+        }
+        if let Some(integration) = pages.integration.as_mut().filter(|status| status.status == "checking") {
+            integration.status = "failed".into();
+            integration.message = "The connection to the server dropped.".into();
+        }
         if self.pages.usage_loading {
             self.pages.usage_loading = false;
             if self.pages.usage.is_none() {

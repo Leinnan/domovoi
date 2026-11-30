@@ -185,6 +185,8 @@ pub struct Labels<'a> {
     projects: FxHashMap<&'a str, &'a str>,
     icons: FxHashMap<&'a str, ProjectIconView>,
     models: FxHashMap<(&'a str, &'a str), &'a str>,
+    /// Bound scheduled tasks per thread: `(count, any_enabled)`.
+    scheduled: FxHashMap<&'a str, (u32, bool)>,
 }
 
 impl<'a> Labels<'a> {
@@ -196,7 +198,17 @@ impl<'a> Labels<'a> {
             .flat_map(|p| p.models.iter().map(move |m| ((p.instance_id.as_str(), m.slug.as_str()), m.name.as_str())))
             .filter(|(_, name)| !name.is_empty())
             .collect();
-        Labels { projects, models, icons: model.projects.iter().map(|p| (p.id.as_str(), crate::project_icons::view(model, p, false))).collect() }
+        let mut scheduled: FxHashMap<&'a str, (u32, bool)> = FxHashMap::default();
+        for task in &model.pages.scheduled {
+            if let Some(tid) = task.thread_id.as_ref() {
+                let entry = scheduled.entry(tid.as_str()).or_insert((0, false));
+                entry.0 += 1;
+                if task.enabled {
+                    entry.1 = true;
+                }
+            }
+        }
+        Labels { projects, models, icons: model.projects.iter().map(|p| (p.id.as_str(), crate::project_icons::view(model, p, false))).collect(), scheduled }
     }
 
     pub(crate) fn model_label(&self, t: &'a ThreadShell) -> String {
@@ -260,11 +272,15 @@ pub(crate) fn pull_request_badge(t: &ThreadShell) -> (String, String) {
 
 fn row(model: &Model, labels: &Labels, t: &ThreadShell) -> ThreadRowView {
     let (pull_request, pull_request_state) = pull_request_badge(t);
+    let (scheduled_task_count, scheduled_active) = labels.scheduled.get(t.id.as_str()).copied().unwrap_or((0, false));
     ThreadRowView {
         plan_ready: t.has_actionable_proposed_plan && !matches!(shell_status(t), ShellStatus::Working | ShellStatus::Approval),
         plan_mode: is_planning(t),
+        issue_badge: pull_request.is_empty().then(|| t.issues.iter().flatten().find(|link| link.is_focus()).map(|link| link.display_key.clone())).flatten(),
         pull_request,
         pull_request_state,
+        scheduled_task_count,
+        scheduled_active,
         id: t.id.as_str().to_owned(),
         project_id: t.project_id.as_str().to_owned(),
         project_icon: labels.icons.get(t.project_id.as_str()).cloned().unwrap_or_default(),

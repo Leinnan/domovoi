@@ -305,6 +305,92 @@ pub struct ServerSettings {
     /// Which models the Usage tab counts; a value the schema does not accept is ignored (`ForwardCompatibleOptional`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_model_filter: Option<Lenient<UsageModelFilter>>,
+
+    // ---- Domovoi AI code review, failover pools & PR watcher ----
+
+    /// Priority-ordered provider-instance failover pools.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failover_pools: Option<Vec<crate::typed::FailoverPoolConfig>>,
+    /// Opt-in: hand off interactive threads to a healthy fallback instance on usage limit instead of waiting for reset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failover_limited_threads: Option<bool>,
+    /// Enable evidence-checked AI PR reviews.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_review_enabled: Option<bool>,
+    /// Model selection for AI PR reviews; falls back to `reviewGuideModelSelection`, then `textGenerationModelSelection`.
+    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    pub ai_review_model_selection: Option<Option<ModelSelection>>,
+    /// `auto` | `economic` | `deep`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_review_depth_mode: Option<String>,
+    /// Max reviewable files per chunk (clamped 2..=20, default 8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_review_chunk_size: Option<u32>,
+    /// Max concurrent review chunks (clamped 1..=8, default 3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_review_parallel_chunks: Option<u32>,
+    /// Run optional second-pass adversarial Lens review over primary chunk findings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_review_lens_enabled: Option<bool>,
+    /// Additional global instructions merged with repository convention docs (`REVIEW.md`, `AGENTS.md`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_review_instructions: Option<String>,
+    /// Enable background GitHub/GitLab PR watcher polling (for `watch_pull_request` and auto-reviews).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_watcher_enabled: Option<bool>,
+    /// PR watcher poll interval in seconds (default 60, minimum 15).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_watcher_interval_secs: Option<u64>,
+    /// Wake a thread's agent to fix the failed checks of a pull request made
+    /// from the thread. Defaults to `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_watch_wake_on_failed_checks: Option<bool>,
+    /// The most such wakes in a row for one pull request; `0` is no limit.
+    /// Defaults to `3`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_watch_max_fix_attempts: Option<serde_json::Number>,
+
+    // ---- Domovoi: Claude Code ----
+
+    /// Whether a claude.ai subscription may pay for Claude's work. Defaults to `never`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_subscription_use: Option<SubscriptionUse>,
+    /// Offer Claude Code its hosted `Artifact` tools. Defaults to `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_code_artifacts: Option<bool>,
+
+    // ---- Domovoi: Codex ----
+
+    /// Whether a ChatGPT plan may pay for Codex's work. Defaults to `attended`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_subscription_use: Option<SubscriptionUse>,
+}
+
+string_enum! {
+    /// Whether a subscription to the agent's maker (a claude.ai plan for
+    /// Claude, a ChatGPT plan for Codex) may pay for what Domovoi has the
+    /// agent do. Billing by use (an API key and the like) is never held back
+    /// by it.
+    SubscriptionUse {
+        /// No request is made on a subscription.
+        Never = "never",
+        /// Only the turns a person sends, and what those start.
+        Attended = "attended",
+        /// Everything, scheduled and background work too.
+        Always = "always",
+    }
+}
+
+impl SubscriptionUse {
+    /// Whether work of this kind may be paid by a subscription. A value
+    /// this build does not know allows none.
+    pub fn allows(&self, attended: bool) -> bool {
+        match self {
+            Self::Always => true,
+            Self::Attended => attended,
+            Self::Never | Self::Other(_) => false,
+        }
+    }
 }
 
 /// A value read the way `ForwardCompatibleOptional` reads one: a value that
@@ -677,11 +763,20 @@ pub struct ProjectSettingsOverrides {
     /// Unlike the other settings, overridden field by field for each instance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_instances: Option<BTreeMap<ProviderInstanceId, ProjectProviderInstanceOverride>>,
+    /// Automatically trigger incremental AI code reviews when new PRs or pushes appear on this project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_review_prs: Option<bool>,
+    /// PR comment trigger prefix (e.g. `/review`) that activates an AI code review on this project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_comment_trigger: Option<String>,
+    /// Publish validated AI code reviews automatically without waiting for manual triage (default false).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_publish_reviews: Option<bool>,
 }
 
 /// Every key of `ProjectSettingsOverrides`, to tell its settings from the
 /// keys a newer server added.
-const PROJECT_SETTINGS_OVERRIDE_KEYS: [&str; 28] = [
+const PROJECT_SETTINGS_OVERRIDE_KEYS: [&str; 31] = [
     "worktreeCleanup",
     "defaultModelSelection",
     "defaultRuntimeMode",
@@ -710,6 +805,9 @@ const PROJECT_SETTINGS_OVERRIDE_KEYS: [&str; 28] = [
     "responseStreamingMode",
     "speechProjectCustomWords",
     "providerInstances",
+    "autoReviewPrs",
+    "reviewCommentTrigger",
+    "autoPublishReviews",
 ];
 
 /// One project's overrides as `projectSettingsOverrides` holds them
@@ -1136,6 +1234,24 @@ mod tests {
     }
 
     #[test]
+    fn a_subscription_pays_only_for_what_the_setting_names() {
+        let settings: ServerSettings = round_trip(json!({ "claudeSubscriptionUse": "attended", "claudeCodeArtifacts": true }));
+        assert_eq!((settings.claude_subscription_use.clone(), settings.claude_code_artifacts), (Some(SubscriptionUse::Attended), Some(true)));
+        let allows = |value: &str| {
+            let use_ = SubscriptionUse::from(value);
+            (use_.allows(true), use_.allows(false))
+        };
+        assert_eq!(allows("never"), (false, false));
+        assert_eq!(allows("attended"), (true, false), "a person's turn, not background work");
+        assert_eq!(allows("always"), (true, true));
+        assert_eq!(allows("sometimes"), (false, false), "a value this build does not know allows nothing");
+        let newer: ServerSettings = round_trip(json!({ "claudeSubscriptionUse": "sometimes" }));
+        assert_eq!(newer.claude_subscription_use.unwrap().as_str(), "sometimes", "and is kept as it was sent");
+        let codex: ServerSettings = round_trip(json!({ "codexSubscriptionUse": "always" }));
+        assert_eq!((codex.codex_subscription_use, codex.claude_subscription_use), (Some(SubscriptionUse::Always), None), "each agent's is its own");
+    }
+
+    #[test]
     fn a_null_setting_is_told_from_an_absent_one() {
         let settings: ServerSettings = round_trip(json!({ "favorites": null, "sidebarAutoSettleAfterDays": null, "defaultThreadEnvMode": null }));
         assert_eq!((settings.favorites, settings.sidebar_auto_settle_after_days, settings.default_thread_env_mode), (Some(None), Some(None), Some(None)));
@@ -1220,6 +1336,7 @@ mod tests {
                 "sidebarAutoSettleAfterDays" => json!(3),
                 "responseStreamingMode" => json!("turn"),
                 "providerInstances" => json!({ "codex": { "enabled": false } }),
+                "reviewCommentTrigger" => json!("/review"),
                 _ => json!(true),
             };
             sent.insert(key.to_owned(), value);

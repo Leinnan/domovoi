@@ -1,0 +1,348 @@
+---
+import { GITHUB_BLOB_BASE, withBase } from '../../lib/url';
+
+const metrics = [
+  { value: '0', label: 'Analytics events', detail: 'No telemetry pipeline exists' },
+  { value: '0', label: 'Cloud accounts', detail: 'SQLite & keys stay on your disk' },
+  { value: '0', label: 'Opt-in trackers', detail: 'No checkbox left to uncheck' },
+  { value: '0', label: 'External CDNs', detail: 'Every byte is self-hosted' },
+];
+
+const layers = [
+  {
+    index: '01',
+    title: 'Domovoi Server',
+    verdict: 'Zero phone-home',
+    summary:
+      'Runs strictly on your machine with SQLite state locked to your OS user (0700/0600 on Unix, owner-only ACLs on Windows). No Domovoi cloud, no accounts, no cookies.',
+    bullets: [
+      'Zero analytics or telemetry endpoints anywhere in apps/server',
+      'DNS rebinding Host allowlist & foreign-Origin rejection on loopback',
+      'Optional admin policy.json locks settings or disables remote access',
+    ],
+    sourceLabel: 'apps/server/src/auth.rs',
+    sourcePath: 'apps/server/src/auth.rs',
+  },
+  {
+    index: '02',
+    title: 'Native Apps (5 OSes)',
+    verdict: 'Zero tracking SDKs',
+    summary:
+      'Talks exclusively to servers you pair. No Firebase, no Sentry, no crash reporters, and no third-party analytics libraries on any platform.',
+    bullets: [
+      'Apple PrivacyInfo.xcprivacy: NSPrivacyTracking = false, CollectedData = []',
+      'request_secret delivers passwords and tokens outside conversation transcripts',
+      'Credentials live in native OS keychains (Keychain, Credential Manager, Keystore)',
+    ],
+    sourceLabel: 'PrivacyInfo.xcprivacy',
+    sourcePath: 'apps/domovoi-apple/iOS/PrivacyInfo.xcprivacy',
+  },
+  {
+    index: '03',
+    title: 'Push Notifications',
+    verdict: 'No Domovoi relay',
+    summary:
+      'Get alerted when an agent needs approval without handing prompts, repository names, or device tokens to a central push service.',
+    bullets: [
+      'iPhone: Bring your own Apple APNs key + --apns-private-alerts hides titles & paths',
+      'Android: UnifiedPush (ntfy, NextPush) with RFC 8291 E2E encrypted Web Push',
+      'Zero Google Play Services required for background notifications or inline actions',
+    ],
+    sourceLabel: 'apps/server/src/push_web.rs',
+    sourcePath: 'apps/server/src/push_web.rs',
+  },
+];
+---
+
+<section class="section" id="privacy">
+  <div class="container">
+    <div class="section-header" data-reveal>
+      <h2 class="section-title">Zero data collected. Not even optional.</h2>
+      <p class="section-lead">
+        No analytics. No crash reporting. No usage metrics. No accounts. There is no hidden
+        "share anonymous diagnostics" checkbox to forget—because no telemetry pipeline exists
+        anywhere in Domovoi.
+      </p>
+    </div>
+
+    <div class="zero-strip" aria-label="Zero telemetry metrics" data-reveal-group>
+      {metrics.map((m) => (
+        <div class="zero-metric" data-reveal>
+          <span class="zero-num font-display">{m.value}</span>
+          <strong class="zero-label">{m.label}</strong>
+          <span class="zero-detail">{m.detail}</span>
+        </div>
+      ))}
+    </div>
+
+    <!-- Editorial Specification Ledger (replaces repetitive 2x2 boxed card grid) -->
+    <div class="audit-ledger">
+      <aside class="ledger-aside" data-reveal>
+        <h3 class="editorial-subhead">Verify every claim yourself.</h3>
+        <p class="ledger-aside-copy">
+          Open DevTools Network on this page (0 external hosts), run
+          <code class="inline-code">domovoi-server doctor</code> on your workstation, or read the
+          MIT-licensed Rust crates and privacy manifests directly on GitHub.
+        </p>
+        <div class="ledger-aside-actions">
+          <a href={withBase('/docs/security-and-privacy/')} class="btn btn-secondary btn-sm">
+            Security &amp; Privacy Deep Dive →
+          </a>
+        </div>
+      </aside>
+
+      <ol class="ledger-rows" data-reveal-group>
+        {layers.map((item) => (
+          <li class="ledger-row" data-reveal>
+            <div class="ledger-row-head">
+              <div class="ledger-title-group">
+                <span class="layer-index">{item.index}</span>
+                <h3 class="editorial-subhead">{item.title}</h3>
+              </div>
+              <span class="verdict-note">{item.verdict}</span>
+            </div>
+
+            <p class="ledger-summary">{item.summary}</p>
+
+            <ul class="ledger-list">
+              {item.bullets.map((b) => (
+                <li>{b}</li>
+              ))}
+            </ul>
+
+            <a
+              href={`${GITHUB_BLOB_BASE}/${item.sourcePath}`}
+              class="link-chevron source-link"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              <span>Inspect <code>{item.sourceLabel}</code></span>
+              <span aria-hidden="true">↗</span>
+            </a>
+          </li>
+        ))}
+      </ol>
+    </div>
+  </div>
+</section>
+
+<style>
+  /* Monumental hairline-divided metric band */
+  .zero-strip {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    border-top: 1px solid var(--border);
+    border-bottom: 1px solid var(--border);
+    margin-bottom: var(--space-12);
+  }
+
+  .zero-metric {
+    padding: var(--space-6) var(--space-6) var(--space-6) 0;
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
+    border-right: 1px solid var(--border);
+    transition: transform var(--dur-base) var(--ease-apple);
+  }
+
+  .zero-metric:not(:first-child) {
+    padding-left: var(--space-6);
+  }
+
+  .zero-metric:last-child {
+    border-right: none;
+    padding-right: 0;
+  }
+
+  .zero-num {
+    font-variation-settings: 'opsz' 144, 'SOFT' 35, 'WONK' 1;
+    font-size: clamp(2.75rem, 4.4vw, 3.75rem);
+    font-weight: 500;
+    line-height: 1;
+    letter-spacing: -0.04em;
+    font-variant-numeric: tabular-nums;
+    color: var(--success);
+    margin-bottom: var(--space-2);
+    transition: text-shadow var(--dur-base) var(--ease-apple);
+  }
+
+  .zero-metric:hover .zero-num {
+    text-shadow: 0 0 24px color-mix(in srgb, var(--success) 42%, transparent);
+  }
+
+  .zero-label {
+    font-size: var(--text-body);
+    font-weight: 600;
+    color: var(--text);
+  }
+
+  .zero-detail {
+    font-size: var(--text-sm);
+    color: var(--text-muted);
+  }
+
+  /* Asymmetric Editorial Specification Ledger */
+  .audit-ledger {
+    display: grid;
+    grid-template-columns: minmax(0, 0.72fr) minmax(0, 1.28fr);
+    gap: var(--space-12);
+    align-items: start;
+  }
+
+  .ledger-aside {
+    position: sticky;
+    top: calc(var(--nav-height) + var(--space-8));
+    padding-top: var(--space-2);
+  }
+
+  .ledger-aside h3 {
+    margin: 0 0 var(--space-4);
+  }
+
+  .ledger-aside-copy {
+    margin: 0 0 var(--space-6);
+    font-size: var(--text-body);
+    line-height: var(--lh-body);
+    color: var(--text-muted);
+    max-width: 34ch;
+  }
+
+  .ledger-aside-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-3);
+  }
+
+  .ledger-rows {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    border-top: 1px solid var(--border);
+  }
+
+  .ledger-row {
+    padding-block: var(--space-8);
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-4);
+  }
+
+  .ledger-row-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: var(--space-3);
+  }
+
+  .ledger-title-group {
+    display: flex;
+    align-items: baseline;
+    gap: var(--space-3);
+  }
+
+  .ledger-title-group h3 {
+    margin: 0;
+  }
+
+  .layer-index {
+    font-family: var(--font-mono);
+    font-size: var(--text-xs);
+    font-weight: 600;
+    color: var(--brass);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .verdict-note {
+    font-family: var(--font-mono);
+    font-size: var(--text-xs);
+    font-weight: 500;
+    color: var(--success);
+  }
+
+  .ledger-summary {
+    margin: 0;
+    font-size: var(--text-body);
+    color: var(--text);
+    line-height: var(--lh-body);
+    max-width: 64ch;
+  }
+
+  .ledger-list {
+    margin: 0;
+    padding-left: var(--space-5);
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+    font-size: var(--text-body);
+    color: var(--text-muted);
+    line-height: var(--lh-body);
+  }
+
+  .source-link {
+    align-self: flex-start;
+    margin-top: var(--space-1);
+    font-size: var(--text-sm);
+    color: var(--brass-light);
+  }
+
+  .source-link code {
+    font-size: 0.92em;
+  }
+
+  @media (max-width: 860px) {
+    .zero-strip {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+
+    .zero-metric {
+      padding: var(--space-5) var(--space-4);
+      border-right: none;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .zero-metric:not(:first-child) {
+      padding-left: var(--space-4);
+    }
+
+    .zero-metric:nth-child(odd) {
+      padding-left: 0;
+      border-right: 1px solid var(--border);
+    }
+
+    .zero-metric:nth-last-child(-n + 2) {
+      border-bottom: none;
+    }
+
+    .audit-ledger {
+      grid-template-columns: 1fr;
+      gap: var(--space-8);
+    }
+
+    .ledger-aside {
+      position: static;
+    }
+
+    .ledger-aside-copy {
+      max-width: 60ch;
+    }
+  }
+
+  @media (max-width: 480px) {
+    .zero-strip {
+      grid-template-columns: 1fr;
+    }
+
+    .zero-metric,
+    .zero-metric:nth-child(odd) {
+      padding-inline: 0;
+      border-right: none;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .zero-metric:last-child {
+      border-bottom: none;
+    }
+  }
+</style>

@@ -5,7 +5,7 @@
 //!
 //! The walks are driven the way a shell drives the core: events in, effects
 //! answered. What the server says comes from the recorded TypeScript-server
-//! sessions (`fixtures/golden`), from the sample payloads next to the typed
+//! sessions (`fixtures/native`), from the sample payloads next to the typed
 //! records (`crates/domovoi-model/tests/samples`), and, when `DOMOVOI_THREADS` names an
 //! export of a server's own threads, from the shells of those threads.
 //! Nothing here reaches into the model's server state, so the same file
@@ -87,7 +87,9 @@ impl<'a> Walk<'a> {
     fn new(name: &str, sink: &'a mut dyn FnMut(Step)) -> Self {
         let mut http = HashMap::new();
         http.insert("/oauth/token".to_owned(), (200, sample("auth.access-token")));
-        http.insert("/api/auth/websocket-ticket/rpc".to_owned(), (200, sample("auth.ws-ticket")));
+        let mut ticket = sample("auth.ws-ticket");
+        ticket["protocol"] = serde_json::json!(domovoi_model::PROTOCOL_VERSION);
+        http.insert("/api/auth/websocket-ticket/rpc".to_owned(), (200, ticket));
         Self { name: name.to_owned(), model: Model::default(), store: HashMap::new(), http, sent: vec![], saved: vec![], refused: vec![], given: HashSet::new(), made: vec![], steps: 0, unasked: 0, sink }
     }
 
@@ -336,7 +338,7 @@ struct Recorded {
 }
 
 fn recorded(name: &str) -> Vec<Recorded> {
-    let path = format!("{}/fixtures/golden/{name}/wire.ndjson", root());
+    let path = format!("{}/fixtures/native/{name}/wire.ndjson", root());
     let text = std::fs::read_to_string(path).expect("the recorded session");
     let mut requests: BTreeMap<(i64, String), Value> = BTreeMap::new();
     let mut out = vec![];
@@ -507,7 +509,7 @@ fn walk_lists(walk: &mut Walk) {
 
 /// The settings the server last sent, as the recording has them.
 fn recorded_settings() -> Value {
-    recorded("ts-session1").into_iter().filter(|frame| frame.kind == "Chunk" && frame.request["tag"] == "subscribeServerConfig").flat_map(|frame| frame.values).filter(|value| value["type"] == "snapshot").map(|value| value["config"]["settings"].clone()).last().expect("a recorded config snapshot")
+    recorded("session1").into_iter().filter(|frame| frame.kind == "Chunk" && frame.request["tag"] == "subscribeServerConfig").flat_map(|frame| frame.values).filter(|value| value["type"] == "snapshot").map(|value| value["config"]["settings"].clone()).last().expect("a recorded config snapshot")
 }
 
 /// The composer of a new thread: the model picker, favorites, hidden
@@ -692,32 +694,42 @@ fn walk_pages(walk: &mut Walk) {
             entry["projectId"] = json!(project.0);
         }
     }
-    walk.exit(|route| *route == Route::PullRequests, list.clone());
+    walk.exit(|route| matches!(route, Route::PullRequests(_)), list.clone());
     walk.step("pull requests listed");
     let keys: Vec<String> = walk.view().pull_requests.items.iter().map(|row| row.key.clone()).collect();
+    let mut detail = sample("pullRequests.summary");
+    detail["body"] = json!("Example pull request description");
+    detail["viewerPermissions"] = json!({ "actions": ["merge"], "verdicts": ["approve", "comment"], "comment": true });
+    detail["mergeCapabilities"] = json!({ "merge": false, "squash": true, "rebase": false });
+    detail["checks"] = sample("pullRequests.checks")["checks"].clone();
+    let activity = json!({ "comments": [], "commentsTruncated": false, "reviewThreads": [], "reviewThreadsTruncated": false });
     for key in &keys {
         walk.go("pull request opened", Event::SelectPullRequest { key: key.clone() });
-        walk.exit(|route| matches!(route, Route::PullRequestDetail(_)), sample("pullRequests.summary"));
-        walk.step("pull request summary");
-        walk.exit(|route| matches!(route, Route::PullRequestChecks(_)), sample("pullRequests.checks"));
+        walk.exit(|route| matches!(route, Route::PullRequestDetail(..)), detail.clone());
+        assert!(walk.view().pull_requests.selected.as_ref().is_some_and(|pr| !pr.loading && !pr.body.is_empty() && pr.merge_methods == ["squash"]));
+        walk.step("pull request detail");
+        walk.exit(|route| matches!(route, Route::PullRequestConversation(..)), activity.clone());
         walk.step("pull request checks");
     }
     if let Some(key) = keys.first() {
+        walk.go("return to the first pull request", Event::SelectPullRequest { key: key.clone() });
+        walk.exit(|route| matches!(route, Route::PullRequestDetail(..)), detail.clone());
         walk.go("merge", Event::PullRequestAction { key: key.clone(), action: "merge".into(), merge_method: "squash".into() });
         walk.exit(|route| matches!(route, Route::PullRequestAction { .. }), sample("pullRequests.runAction"));
         walk.step("merged");
-        walk.exit(|route| *route == Route::PullRequests, list.clone());
-        walk.exit(|route| matches!(route, Route::PullRequestDetail(_)), sample("pullRequests.summary"));
-        walk.exit(|route| matches!(route, Route::PullRequestChecks(_)), Value::Null);
+        walk.exit(|route| matches!(route, Route::PullRequests(_)), list.clone());
+        walk.exit(|route| matches!(route, Route::PullRequestDetail(..)), detail.clone());
+        walk.exit(|route| matches!(route, Route::PullRequestConversation(..)), activity.clone());
         walk.step("listed again");
         walk.go("review", Event::ReviewPullRequest { key: key.clone(), verdict: "approve".into(), body: " fine ".into() });
         walk.fail(|route| matches!(route, Route::PullRequestAction { .. }), "not allowed");
+        assert_eq!(walk.view().pull_requests.selected.as_ref().and_then(|pr| pr.submission_result.as_deref()), Some("not allowed"));
         walk.step("review refused");
         walk.go("comment", Event::CommentOnPullRequest { key: key.clone(), body: "note".into() });
         walk.exit(|route| matches!(route, Route::PullRequestAction { .. }), Value::Null);
-        walk.exit(|route| *route == Route::PullRequests, list.clone());
-        walk.exit(|route| matches!(route, Route::PullRequestDetail(_)), sample("pullRequests.summary"));
-        walk.exit(|route| matches!(route, Route::PullRequestChecks(_)), sample("pullRequests.checks"));
+        walk.exit(|route| matches!(route, Route::PullRequests(_)), list.clone());
+        walk.exit(|route| matches!(route, Route::PullRequestDetail(..)), detail.clone());
+        walk.exit(|route| matches!(route, Route::PullRequestConversation(..)), activity.clone());
         walk.step("commented");
     }
     for key in keys.iter().rev() {
@@ -729,10 +741,10 @@ fn walk_pages(walk: &mut Walk) {
     let mut none = list.clone();
     none["entries"] = json!([]);
     walk.ev(Event::LoadPullRequests);
-    walk.exit(|route| *route == Route::PullRequests, none);
+    walk.exit(|route| matches!(route, Route::PullRequests(_)), none);
     walk.step("no pull requests");
     walk.ev(Event::LoadPullRequests);
-    walk.fail(|route| *route == Route::PullRequests, "gh is not signed in");
+    walk.fail(|route| matches!(route, Route::PullRequests(_)), "gh is not signed in");
     walk.step("pull requests failed");
 
     walk.go("usage", Event::ShowRoute { route: "usage".into() });
@@ -1004,7 +1016,6 @@ fn stored<'a>(row: &'a Value, kind: &'a str) -> impl Iterator<Item = &'a Value> 
 fn snapshot_of(row: &Value) -> Value {
     let mut projection: Map<String, Value> = RecordKind::ALL.iter().map(|kind| (kind.collection().to_owned(), stored(row, kind.collection()).cloned().collect())).collect();
     projection.insert("thread".into(), row["thread"].clone());
-    projection.insert("visibleTurnItems".into(), json!([]));
     projection.insert("updatedAt".into(), row["thread"]["updatedAt"].clone());
     json!({ "kind": "snapshot", "snapshotSequence": 1, "projection": projection })
 }
@@ -1091,7 +1102,7 @@ fn exported(path: &str) -> (Vec<Value>, Vec<Value>, Vec<Value>) {
 fn walk_export(path: &str, sink: &mut dyn FnMut(Step)) {
     let (rows, shells, projects) = exported(path);
     let mut walk = Walk::connected("export", sink);
-    for frame in recorded("ts-session1") {
+    for frame in recorded("session1") {
         if frame.kind != "Chunk" {
             continue;
         }
@@ -1176,7 +1187,7 @@ fn walk_export(path: &str, sink: &mut dyn FnMut(Step)) {
 
 /// Every step of the measurement, in order.
 fn steps(sink: &mut dyn FnMut(Step)) {
-    for name in ["ts-session1", "ts-session2-boot"] {
+    for name in ["session1"] {
         let mut walk = Walk::connected(&format!("fixture:{name}"), sink);
         walk.step("connected");
         replay(&mut walk, name);
@@ -1338,7 +1349,7 @@ fn list_view_cost() {
     let (_, shells, projects) = exported(&path);
     let mut sink = |_: Step| {};
     let mut walk = Walk::connected("cost", &mut sink);
-    for frame in recorded("ts-session1").into_iter().filter(|frame| frame.kind == "Chunk" && frame.request["tag"] == "subscribeServerConfig") {
+    for frame in recorded("session1").into_iter().filter(|frame| frame.kind == "Chunk" && frame.request["tag"] == "subscribeServerConfig") {
         walk.chunk(|open| *open == Route::Config, &frame.values);
     }
     let snapshot = json!({ "kind": "snapshot", "snapshot": { "schemaVersion": 2, "snapshotSequence": 10, "threads": shells, "archivedThreads": [], "projects": projects } });

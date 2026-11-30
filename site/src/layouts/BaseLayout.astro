@@ -1,0 +1,103 @@
+---
+import '@fontsource-variable/fraunces/full.css';
+import '@fontsource-variable/fraunces/full-italic.css';
+import '@fontsource-variable/inter/opsz.css';
+import '@fontsource-variable/jetbrains-mono';
+import '../styles/hearth.css';
+import Navbar from '../components/Navbar.astro';
+import Footer from '../components/Footer.astro';
+import SearchModal from '../components/SearchModal.astro';
+import { withBase } from '../lib/url';
+
+interface Props {
+  title: string;
+  description: string;
+  pagefindIgnore?: boolean;
+}
+
+const { title, description, pagefindIgnore = false } = Astro.props;
+const canonicalUrl = new URL(Astro.url.pathname, Astro.site).toString();
+const faviconUrl = withBase('/favicon.svg');
+---
+
+<!doctype html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; font-src 'self'; connect-src 'self'; base-uri 'self'; form-action 'self'"
+    />
+    <meta name="referrer" content="no-referrer" />
+    <meta name="theme-color" content="#131317" data-theme-color />
+    <title>{title}</title>
+    <meta name="description" content={description} />
+    <link rel="canonical" href={canonicalUrl} />
+    <link rel="icon" type="image/svg+xml" href={faviconUrl} />
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content={title} />
+    <meta property="og:description" content={description} />
+    <meta property="og:url" content={canonicalUrl} />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content={title} />
+    <meta name="twitter:description" content={description} />
+    <script is:inline>
+      (() => {
+        try {
+          const saved = localStorage.getItem('domovoi-theme');
+          let theme = 'dark';
+          if (saved === 'light' || saved === 'dark') {
+            theme = saved;
+          } else if (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches) {
+            theme = 'light';
+          }
+          document.documentElement.setAttribute('data-theme', theme);
+          const meta = document.querySelector('meta[data-theme-color]');
+          if (meta) meta.setAttribute('content', theme === 'light' ? '#faf8f4' : '#131317');
+        } catch {
+          // Storage blocked: keep Hearth Dark default.
+        }
+      })();
+    </script>
+  </head>
+  <body>
+    <a class="skip-link" href="#main-content">Skip to content</a>
+    <Navbar />
+    <main id="main-content" tabindex="-1" data-pagefind-ignore={pagefindIgnore ? '' : undefined}>
+      <slot />
+    </main>
+    <Footer />
+    <SearchModal />
+    <script is:inline>
+      (() => {
+        // WAI-ARIA keyboard navigation (Left/Right/Home/End) for all segmented tablists.
+        document.querySelectorAll('[role="tablist"]').forEach((tablist) => {
+          const tabs = Array.from(tablist.querySelectorAll('[role="tab"]'));
+          if (tabs.length < 2) return;
+          const syncTabStops = () => {
+            tabs.forEach((tab) => {
+              tab.tabIndex = tab.getAttribute('aria-selected') === 'true' ? 0 : -1;
+            });
+          };
+          syncTabStops();
+          tablist.addEventListener('click', syncTabStops);
+          tablist.addEventListener('keydown', (e) => {
+            const idx = tabs.indexOf(document.activeElement);
+            if (idx === -1) return;
+            let nextIdx = -1;
+            if (e.key === 'ArrowRight') nextIdx = (idx + 1) % tabs.length;
+            else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + tabs.length) % tabs.length;
+            else if (e.key === 'Home') nextIdx = 0;
+            else if (e.key === 'End') nextIdx = tabs.length - 1;
+            if (nextIdx !== -1) {
+              e.preventDefault();
+              tabs[nextIdx].click();
+              tabs[nextIdx].focus();
+            }
+          });
+        });
+      })();
+    </script>
+  </body>
+</html>

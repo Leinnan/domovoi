@@ -35,6 +35,13 @@ fn thread_text(messages: &[Arc<ConversationMessage>], whole: bool) -> String {
         .collect::<Vec<_>>().join("\n\n")
 }
 
+/// Whether a person is behind what the thread is doing: its latest run is
+/// one they sent, or one an agent started for theirs (`Run::attended`).
+fn attended(store: &crate::store::Store, thread_id: &str) -> bool {
+    let runs = store.records::<domovoi_model::typed::Run>(thread_id).unwrap_or_default();
+    runs.iter().max_by_key(|run| run.ordinal).is_some_and(|run| run.attended == Some(true))
+}
+
 pub async fn title(orch: &Orchestrator, thread_id: &str, request_id: &str, regenerate: bool) {
     let store = orch.store();
     let (Ok(Some(thread)), Ok(messages)) = (store.app_thread(thread_id), store.records::<ConversationMessage>(thread_id)) else { return };
@@ -42,7 +49,7 @@ pub async fn title(orch: &Orchestrator, thread_id: &str, request_id: &str, regen
     let project = store.get_project(thread.project_id.as_str()).ok().flatten().map(|p| p.title);
     let previous = regenerate.then(|| thread.title.clone());
     let prompt = crate::text_gen::thread_title_prompt(&thread_text(&messages, regenerate), project.as_deref(), previous.as_deref(), settings.thread_title_instructions.as_deref());
-    let req = crate::text_gen::Request { operation: "generateThreadTitle", cwd: None, prompt, model: text_model(&settings), investigate: false };
+    let req = crate::text_gen::Request { operation: "generateThreadTitle", cwd: None, prompt, model: text_model(&settings), investigate: false, attended: attended(store, thread_id) };
     let outcome = |status: TitleRegenerationStatus, message: Option<String>| Some(TitleRegenerationOutcome { status, message });
     let (title, outcome) = match crate::text_gen::generate(req).await {
         Ok(answer) => match answer.title.as_deref().and_then(crate::text_gen::clean_title) {
@@ -73,6 +80,23 @@ pub fn branch_for(fragment: &str, mode: &str, prefix: &str) -> String {
     if mode != "static" || prefix.is_empty() { fragment.to_owned() } else { format!("{prefix}/{fragment}") }
 }
 
+/// The branch a thread started on an issue works on: the issue's key and
+/// title (`12-login-crashes`, `eng-4-login-crashes`, which is also how
+/// Linear finds an issue's branch), under the prefix as `branch_for` puts it.
+pub fn issue_branch(display_key: &str, title: &str, mode: &str, prefix: &str) -> String {
+    const LONGEST: usize = 50;
+    let fragment = crate::rpc::source_control::git_workflow::sanitize_branch_fragment(&format!("{}-{title}", display_key.trim_start_matches('#')));
+    let fragment = match fragment.char_indices().nth(LONGEST) {
+        // Cut after a whole word where there is one.
+        Some((end, _)) => {
+            let cut = &fragment[..end];
+            cut.rfind('-').filter(|at| *at > LONGEST / 2).map_or(cut, |at| &cut[..at]).trim_end_matches(['-', '/', '_', '.'])
+        }
+        None => fragment.as_str(),
+    };
+    branch_for(fragment, mode, prefix)
+}
+
 pub async fn branch(orch: &Orchestrator, thread_id: &str) {
     let store = orch.store();
     let (Ok(Some(thread)), Ok(messages)) = (store.app_thread(thread_id), store.records::<ConversationMessage>(thread_id)) else { return };
@@ -80,7 +104,7 @@ pub async fn branch(orch: &Orchestrator, thread_id: &str) {
     let settings = settings().await;
     let mode = settings.branch_naming_mode.as_ref().map_or("static", |mode| mode.as_str());
     let prompt = crate::text_gen::branch_name_prompt(&thread_text(&messages, false), mode, settings.branch_name_instructions.as_deref());
-    let req = crate::text_gen::Request { operation: "generateBranchName", cwd: None, prompt, model: text_model(&settings), investigate: false };
+    let req = crate::text_gen::Request { operation: "generateBranchName", cwd: None, prompt, model: text_model(&settings), investigate: false, attended: attended(store, thread_id) };
     let fragment = match crate::text_gen::generate(req).await {
         Ok(a) => a.branch.as_deref().and_then(crate::text_gen::clean_branch),
         Err(e) => {
@@ -89,7 +113,7 @@ pub async fn branch(orch: &Orchestrator, thread_id: &str) {
         }
     };
     let Some(fragment) = fragment else { return };
-    let wanted = branch_for(&fragment, mode, settings.branch_name_prefix.as_deref().unwrap_or("t3"));
+    let wanted = branch_for(&fragment, mode, settings.branch_name_prefix.as_deref().unwrap_or("domovoi"));
     if let Some(name) = rename_branch(worktree, current, &wanted).await {
         let renamed = ThreadMetadataUpdate {
             command_id: format!("branch-name:{thread_id}").into(),
@@ -150,6 +174,16 @@ mod tests {
         assert_eq!(branch_for("add-search", "static", ""), "add-search");
         assert_eq!(branch_for("feat/add-search", "semantic", "t3"), "feat/add-search");
         assert_eq!(branch_for("jira-12-x", "custom", "t3"), "jira-12-x");
+    }
+
+    #[test]
+    fn an_issues_branch_is_its_key_and_title() {
+        assert_eq!(issue_branch("#12", "Login crashes on submit", "static", "domovoi"), "domovoi/12-login-crashes-on-submit");
+        assert_eq!(issue_branch("ENG-4", "Żółć: can't “save”", "static", "domovoi"), "domovoi/eng-4-cant-save");
+        assert_eq!(issue_branch("#7", "", "semantic", "domovoi"), "7");
+        let long = issue_branch("#1234", "The quick brown fox jumps over the lazy dog and keeps on running for a very long time", "static", "");
+        assert_eq!(long, "1234-the-quick-brown-fox-jumps-over-the-lazy-dog");
+        assert!(issue_branch("#1", &"x".repeat(200), "static", "").len() <= 50);
     }
 
     #[tokio::test]

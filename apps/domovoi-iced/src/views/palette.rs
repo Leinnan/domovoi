@@ -40,10 +40,15 @@ pub fn view<'a>(_app: &'a App, pal: &'a PaletteView) -> Element<'a, Message> {
     }
 
     let placeholder = if pal.placeholder.is_empty() { "Search commands, threads, files…" } else { pal.placeholder.as_str() };
+    let highlighted_scheduled = pal.items.get(pal.highlighted as usize).is_some_and(|it| it.id == "action:scheduled-tasks");
     top = top.push(
         w::input(placeholder, &pal.query)
             .on_input(|q| core(Event::SetPaletteQuery { query: q }))
-            .on_submit(core(Event::RunPaletteItem { id: String::new() }))
+            .on_submit(if highlighted_scheduled {
+                Message::OpenSettings(crate::app::SettingsSection::Scheduled)
+            } else {
+                core(Event::RunPaletteItem { id: String::new() })
+            })
             .width(Length::Fill),
     );
     if pal.searching {
@@ -63,27 +68,28 @@ pub fn view<'a>(_app: &'a App, pal: &'a PaletteView) -> Element<'a, Message> {
     } else {
         for (idx, item) in pal.items.iter().take(40).enumerate() {
             let selected = idx == pal.highlighted as usize;
-            let ic = match item.kind.as_str() {
-                "thread" => Icon::MessageSquare,
-                "project" => Icon::Folder,
-                "file" => Icon::FileText,
-                "match" => Icon::Search,
-                _ => Icon::Command,
+            let ic = if item.id == "action:scheduled-tasks" {
+                Icon::CalendarClock
+            } else {
+                match item.kind.as_str() {
+                    "thread" => Icon::MessageSquare,
+                    "project" => Icon::Folder,
+                    "file" => Icon::FileText,
+                    "match" => Icon::Search,
+                    _ => Icon::Command,
+                }
             };
+            let mut info = Column::new().spacing(XXS).width(Length::Fill).push(
+                text(&item.title)
+                    .size(TEXT_UI)
+                    .font(if item.kind == "match" { fonts::MONO } else { fonts::MEDIUM }),
+            );
+            if !item.subtitle.is_empty() {
+                info = info.push(w::muted(&item.subtitle, TEXT_CAPTION));
+            }
             let mut r = row![
                 w::themed_icon(ic, ICON_SMALL, move |c| if selected { c.accent } else { c.muted }),
-                column![
-                    text(&item.title)
-                        .size(TEXT_UI)
-                        .font(if item.kind == "match" { fonts::MONO } else { fonts::MEDIUM }),
-                    if !item.subtitle.is_empty() {
-                        w::muted(&item.subtitle, TEXT_CAPTION)
-                    } else {
-                        w::muted("", TEXT_CAPTION)
-                    },
-                ]
-                .spacing(1.0)
-                .width(Length::Fill),
+                info,
             ]
             .spacing(S)
             .align_y(Alignment::Center);
@@ -93,8 +99,11 @@ pub fn view<'a>(_app: &'a App, pal: &'a PaletteView) -> Element<'a, Message> {
             }
 
             list = list.push(
-                w::list_row(r, selected, !item.subtitle.is_empty())
-                    .on_press(core(Event::RunPaletteItem { id: item.id.clone() })),
+                w::list_row(r, selected, !item.subtitle.is_empty()).on_press(if item.id == "action:scheduled-tasks" {
+                    Message::OpenSettings(crate::app::SettingsSection::Scheduled)
+                } else {
+                    core(Event::RunPaletteItem { id: item.id.clone() })
+                }),
             );
         }
     }
@@ -120,11 +129,11 @@ pub fn view<'a>(_app: &'a App, pal: &'a PaletteView) -> Element<'a, Message> {
             w::divider(),
             container(hints).padding(Padding { top: XS, left: XS, right: XS, bottom: 0.0 }),
         ]
-        .spacing(S),
+        .spacing(M),
     )
     .width(620)
     .max_height(500)
-    .padding(M)
+    .padding(L)
     .style(w::popover_style)
     .into()
 }

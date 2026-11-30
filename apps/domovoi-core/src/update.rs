@@ -75,9 +75,15 @@ pub fn request_asset_urls(model: &mut Model) -> Cmd {
         return Command::done();
     }
     let Some(thread) = model.thread.as_ref() else { return Command::done() };
+    let shown_messages: std::collections::HashSet<_> = if model.thread_windowed {
+        thread.turn_items.iter().filter_map(domovoi_model::typed::TurnItem::message_id).collect()
+    } else {
+        Default::default()
+    };
     let wanted: Vec<ImageAttachment> = thread
         .messages
         .iter()
+        .filter(|message| !model.thread_windowed || shown_messages.contains(&message.id))
         .flat_map(|m| &m.attachments)
         .filter_map(|a| match a {
             ChatAttachment::Image(image) if !model.asset_urls.contains_key(&image.id) => Some(image.clone()),
@@ -132,7 +138,7 @@ fn now(model: &Model) -> Timestamp {
 /// An orchestration command. It waits in the outbox until the server
 /// answers, and goes again after a dropped connection (the server answers a
 /// repeated command id from its receipt, so nothing happens twice).
-fn dispatch(model: &mut Model, command: impl Into<typed::Command>, label: &str) -> Cmd {
+pub(crate) fn dispatch(model: &mut Model, command: impl Into<typed::Command>, label: &str) -> Cmd {
     let command = command.into();
     // Marking a thread visited isn't worth queueing.
     if label == "Open thread" {
@@ -198,22 +204,28 @@ fn respond(thread_id: &str, request_id: &str, decision: &str, answers: Option<Ve
 /// The socket is gone with every open request: nothing answers them now,
 /// so whatever waits on one stops waiting (sends in the outbox go again).
 pub fn requests_lost(model: &mut Model) {
+    model.invalidate_history_requests();
     model.rpc.reset();
     model.asset_urls.retain(|_, url| !url.is_empty());
     model.socket_lost_flags();
 }
 
-fn ws_url(server_url: &str, surface: &str, ticket: &str) -> String {
+/// The socket's URL. `pack` asks for large frames deflated
+/// (`domovoi_rpc::packed`).
+fn ws_url(server_url: &str, ticket: &str, pack: bool) -> String {
     let base = server_url.trim_end_matches('/');
     let ws = base.replacen("https://", "wss://", 1).replacen("http://", "ws://", 1);
-    let surface = if surface.is_empty() { "desktop" } else { surface };
-    format!("{ws}/ws?clientSurface={surface}&orchestrationProtocol=2&wsTicket={ticket}")
+    let pack = if pack { "&pack=1" } else { "" };
+    format!("{ws}/ws?protocol={}{pack}&wsTicket={ticket}", domovoi_model::PROTOCOL_VERSION)
 }
 
 /// Opens the RPC socket with a one-time ticket.
 pub fn open_socket(model: &mut Model, ticket: &str) -> Cmd {
     model.rpc.reset();
-    let url = ws_url(&model.server_url, &model.surface, ticket);
+    // A server on this machine is read from memory: packing would cost both
+    // ends time and save nothing. Every other is across a network.
+    let across_a_network = model.active_environment().is_some_and(crate::model::Environment::is_remote) || crate::environments::loopback_port(&model.server_url).is_none();
+    let url = ws_url(&model.server_url, ticket, across_a_network);
     let attempt = model.attempt;
     Command::stream_from_shell(SocketOperation::Open { url }).then_send(move |event| Event::Socket { attempt, event })
 }
@@ -225,6 +237,7 @@ fn subscribe_core(model: &mut Model) -> Cmd {
         subscribe(model, requests::subscribe_server_lifecycle(), Route::Lifecycle),
         subscribe(model, shell_subscription(model), Route::Shell),
         subscribe(model, requests::subscribe_terminal_metadata(), Route::TerminalMetadata),
+        subscribe(model, requests::scheduled_tasks_subscribe(), Route::ScheduledTasks),
         call(model, requests::orchestration_get_archived_shell_snapshot(), Route::Archived),
     ];
     if let Some(t) = model.selected_thread.clone() {
@@ -266,12 +279,68 @@ pub fn subscribe_thread(model: &mut Model, thread_id: &str) -> Cmd {
     // The cursor is resumed only into the thread it is the cursor of.
     let showing = model.held_thread(thread_id).is_some() && model.thread_sequence > 0;
     model.thread_loading = !showing;
-    let request = requests::orchestration_subscribe_thread(&thread_id.into(), showing.then_some(model.thread_sequence));
+    if !showing {
+        let needs_full_history = model.panel.open && model.panel.tab == "artifacts" && !model.defer_artifact_history;
+        model.thread_windowed = model.supports_thread_windows && !model.thread_force_full && !needs_full_history;
+    }
+    let after = showing.then_some(model.thread_sequence);
+    let request = if model.thread_windowed {
+        requests::orchestration_subscribe_thread_window(&thread_id.into(), after)
+    } else {
+        requests::orchestration_subscribe_thread(&thread_id.into(), after)
+    };
+    call(model, request, route)
+}
+
+pub fn load_earlier(model: &mut Model) -> Cmd {
+    if model.history_loading || model.connection != Connection::Connected {
+        return Command::done();
+    }
+    let (Some(thread), Some(before)) = (model.selected_thread.clone(), model.history_before.as_deref()) else {
+        return Command::done();
+    };
+    let request = requests::orchestration_get_thread_history(&thread.as_str().into(), before);
+    model.history_loading = true;
+    call(model, request, Route::ThreadHistory { thread_id: thread, generation: model.history_generation, find_revision: None }).and(render())
+}
+
+/// Temporarily restores the full projection for actions that need rows across the whole transcript.
+pub fn load_full_transcript(model: &mut Model) -> Cmd {
+    if model.connection != Connection::Connected {
+        return Command::done();
+    }
+    let Some(tid) = model.selected_thread.clone().filter(|_| model.history_before.is_some()) else {
+        return Command::done();
+    };
+    let route = Route::Thread(tid.clone());
+    let stop = unsubscribe(model, &route);
+    model.invalidate_history_requests();
+    model.thread_windowed = false;
+    model.thread_force_full = true;
+    model.thread_sequence = 0;
+    model.history_before = None;
+    stop.and(call(model, requests::orchestration_subscribe_thread(&tid.as_str().into(), None), route))
+}
+
+pub fn reveal_history_match(model: &mut Model, entry_id: &str) -> Cmd {
+    let Some(thread) = model.selected_thread.as_ref().filter(|_| model.history_before.is_some()).cloned() else {
+        return Command::done();
+    };
+    let request = requests::orchestration_get_thread_history_around(&thread.as_str().into(), entry_id);
+    let route = Route::ThreadHistory {
+        thread_id: thread, generation: model.history_generation, find_revision: Some(model.find.revision),
+    };
     call(model, request, route)
 }
 
 fn unsubscribe_threads(model: &mut Model, keep: Option<&str>) -> Cmd {
-    let open: Vec<Route> = model.rpc_routes().into_iter().filter(|r| matches!(r, Route::Thread(t) if Some(t.as_str()) != keep)).collect();
+    let open: Vec<Route> = model.rpc_routes().into_iter().filter(|route| match route {
+        Route::Thread(thread) | Route::ThreadHistory { thread_id: thread, .. } | Route::ThreadItemDetail { thread_id: thread, .. } => {
+            Some(thread.as_str()) != keep
+        }
+        Route::FindInThread(_) => model.thread_windowed,
+        _ => false,
+    }).collect();
     Command::all(open.iter().map(|r| unsubscribe(model, r)).collect::<Vec<_>>())
 }
 
@@ -323,7 +392,7 @@ pub fn load_panel_tab(model: &mut Model) -> Cmd {
             }
             Command::done()
         }
-        "artifacts" => ensure_active_artifact_loaded(model),
+        "artifacts" if !model.defer_artifact_history => load_full_transcript(model).and(ensure_active_artifact_loaded(model)),
         _ => Command::done(),
     }
 }
@@ -887,8 +956,8 @@ pub fn skill_query(draft: &str) -> Option<(usize, &str)> {
     (boundary && !money && !q.contains(char::is_whitespace) && q.len() <= 80).then_some((start, q))
 }
 
-/// The app's own slash commands (t3code's `/model` and `/clear`, and
-/// `/plan` and `/fork`): what they take after their name, and what they do.
+/// The app's own slash commands (`/model`, `/clear`, `/plan` and
+/// `/fork`): what they take after their name, and what they do.
 pub const BUILTIN_COMMANDS: [(&str, &str, &str); 4] = [
     ("model", "[model]", "Switch the model (or pick one)"),
     ("plan", "", "Plan first: turn plan mode on or off"),
@@ -970,6 +1039,7 @@ fn set_draft(model: &mut Model, text: String) -> Cmd {
     // What the composer derives from the draft: whether it can be sent, and the slash menu.
     let before = model.composer.drafts.get(&key).map(String::as_str).unwrap_or_default();
     let derived_moved = before.trim().is_empty() != text.trim().is_empty()
+        || crate::issues::issue_reference(before).is_some() != crate::issues::issue_reference(&text).is_some()
         || slash_typed(before)
         || slash_typed(&text)
         || skill_query(before).is_some()
@@ -1006,6 +1076,9 @@ fn replace_draft(model: &mut Model, text: String) {
 
 /// Sends the draft: persists attachments first, then dispatches or launches.
 fn send_message(model: &mut Model) -> Cmd {
+    if model.composer.issue_picker.is_some() {
+        return Command::done();
+    }
     let text = model.draft().trim().to_owned();
     model.composer.recall = None;
     // `/model x`, `/plan`, `/fork`, `/clear …` are the app's own, not the agent's.
@@ -1015,7 +1088,14 @@ fn send_message(model: &mut Model) -> Cmd {
         let (name, arg) = (name.to_owned(), arg.to_owned());
         return run_builtin(model, &name, &arg);
     }
-    if (text.is_empty() && model.composer.attachments.is_empty()) || model.composer.sending {
+    let issue = crate::issues::draft(model);
+    if let Some(id) = issue.and_then(|draft| crate::issues::linked_thread(model, &draft.issue)).map(|thread| thread.id.as_str().to_owned()) {
+        return select_thread(model, id);
+    }
+    if issue.is_some_and(|draft| draft.workspace.is_none())
+        || (text.is_empty() && model.composer.attachments.is_empty() && issue.is_none())
+        || model.composer.sending
+    {
         return Command::done();
     }
     let thread_id = model.selected_thread.clone().unwrap_or_else(uuid);
@@ -1116,9 +1196,11 @@ pub fn finish_send(model: &mut Model, thread_id: &str, message_id: &str, new_thr
         return render();
     };
     let title: String = text.lines().next().unwrap_or("New thread").chars().take(60).collect();
+    let issue = model.composer.issue_drafts.remove(&key);
+    let workspace_mode = issue.as_ref().and_then(|draft| draft.workspace.as_deref()).unwrap_or(&model.composer.workspace_mode);
     let workspace_strategy = if let Some((worktree_path, branch, _)) = model.composer.existing_worktree.take() {
         WorkspaceStrategy::ExistingWorktree { worktree_path, branch: Some(branch) }
-    } else if model.composer.workspace_mode == "worktree" {
+    } else if workspace_mode == "worktree" {
         WorkspaceStrategy::Worktree { base_ref: model.composer.base_branch.clone().unwrap_or_else(|| "HEAD".into()), branch: None, start_from_origin: None }
     } else {
         WorkspaceStrategy::Root { branch: None }
@@ -1136,16 +1218,20 @@ pub fn finish_send(model: &mut Model, thread_id: &str, message_id: &str, new_thr
         interaction_mode: composer_interaction_mode(model).as_str().into(),
         workspace_strategy,
         initial_message: Some(InitialMessage { message_id: Some(message_id.into()), text: text.clone(), context: None, attachments }),
+        issue: issue.as_ref().map(|draft| domovoi_model::typed::ThreadLaunchIssue {
+            issue: draft.issue.clone(),
+            assign_to_me: Some(draft.assign),
+        }),
         created_by: None,
         delegated_from: None,
     };
     let request = requests::orchestration_launch_thread(launch);
-    let shown_title = launch_title(&text);
+    let shown_title = issue.as_ref().map_or_else(|| launch_title(&text), |draft| draft.label.clone());
     let out = Outgoing { request, message_id: None, route: Route::Launch(thread_id.to_owned()), label: "Start thread".into(), draft_key: key, text: text.clone(), sent_ms: model.now_ms };
     let sent = send_outgoing(model, out);
     // Shown at once, as the server will have it: the thread open, listed,
     // with its first message on its way.
-    model.starting_thread = Some(Launching { id: thread_id.to_owned(), project_id: project.clone(), title: shown_title, message_id: message_id.to_owned(), text });
+    model.starting_thread = Some(Launching { issue, id: thread_id.to_owned(), project_id: project.clone(), title: shown_title, message_id: message_id.to_owned(), text });
     open_launching(model, thread_id);
     sent.and(render())
 }
@@ -1186,7 +1272,12 @@ pub fn opened_launched(model: &mut Model, thread_id: &str) -> Cmd {
 pub fn launch_failed(model: &mut Model, thread_id: &str) -> Cmd {
     let Some(launching) = model.starting_thread.take_if(|l| l.id == thread_id) else { return Command::done() };
     if model.selected_thread.as_deref() == Some(thread_id) {
-        return start_new_thread(model, Some(launching.project_id));
+        let cmd = start_new_thread(model, Some(launching.project_id));
+        if let Some(issue) = launching.issue {
+            model.composer.issue_drafts.insert(model.draft_key(), issue);
+            model.composer.issue_handoff = model.composer.issue_handoff.wrapping_add(1);
+        }
+        return cmd;
     }
     Command::done()
 }
@@ -1273,6 +1364,11 @@ fn save_sidebar_layout(model: &Model) -> Cmd {
 }
 
 pub fn select_thread(model: &mut Model, thread_id: String) -> Cmd {
+    open_selected_thread(model, thread_id, false)
+}
+
+fn open_selected_thread(model: &mut Model, thread_id: String, defer_inspector: bool) -> Cmd {
+    model.composer.issue_picker = None;
     if model.selected_thread.as_deref() != Some(thread_id.as_str()) {
         model.panel.files.artifact_preview = None;
         model.panel.files.preview = None;
@@ -1295,6 +1391,7 @@ pub fn select_thread(model: &mut Model, thread_id: String) -> Cmd {
     // The thread left is kept; one opened lately is shown at once, as it was,
     // and its stream resumes after what it had.
     model.open_thread(Some(thread_id.clone()));
+    model.defer_artifact_history = defer_inspector && model.panel.open && model.panel.tab == "artifacts";
     model.composer.mention = None;
     model.composer.attachments.clear();
     cmds.push(subscribe_thread(model, &thread_id));
@@ -1335,15 +1432,26 @@ pub fn import_sessions(model: &mut Model, path: &str, project_id: &str) -> Cmd {
 
 /// A call about one pull request, which `request` makes of its entry in
 /// the list; `done` shows once it worked.
+pub(crate) fn reload_pr_review(model: &mut Model, entry: &PullRequestListEntry, key: String) -> Cmd {
+    call(model, requests::pull_requests_reviews_get(entry), Route::PrReview(key))
+}
+
 fn pr_call(model: &mut Model, key: &str, request: impl FnOnce(&PullRequestListEntry) -> Request, done: &str) -> Cmd {
-    let Some(e) = model.pages.prs.iter().find(|p| crate::present::pr_key(p) == key) else { return Command::done() };
+    if model.pages.pr_busy.is_some() { return render(); }
+    if model.connection != Connection::Connected {
+        model.pages.pr_submission = Some((key.to_owned(), Some("Connect to the server before trying again.".into())));
+        return render();
+    }
+    let Some(e) = model.pages.prs.iter().find(|p| crate::present::pr_key(p) == key).or_else(|| model.pages.pr_entry.as_ref().filter(|p| crate::present::pr_key(p) == key)) else { return Command::done() };
     let request = request(e);
     model.pages.pr_busy = Some(key.to_owned());
+    model.pages.pr_submission = None;
     call(model, request, Route::PullRequestAction { key: key.to_owned(), done: done.to_owned() }).and(render())
 }
 
 pub fn start_new_thread(model: &mut Model, project_id: Option<String>) -> Cmd {
     model.composer.existing_worktree = None;
+    model.composer.issue_picker = None;
     let mut cmds = vec![unsubscribe_threads(model, None), detach_terminals(model)];
     if let Some(p) = project_id {
         model.selected_project = Some(p);
@@ -1495,8 +1603,10 @@ fn palette_command(model: &mut Model, id: &str) -> Cmd {
         "action:terminal" => update(Event::ShowPanel { tab: "terminal".into() }, model),
         "action:files" => update(Event::ShowPanel { tab: "files".into() }, model),
         "action:git" => update(Event::ShowPanel { tab: "git".into() }, model),
+        "action:issues" => update(Event::ShowRoute { route: "issues".into() }, model),
         "action:pull-requests" => update(Event::ShowRoute { route: "pull-requests".into() }, model),
         "action:usage" => update(Event::ShowRoute { route: "usage".into() }, model),
+        "action:scheduled-tasks" => update(Event::LoadSettings { section: "scheduled".into() }, model),
         "action:scratch" => update(Event::OpenScratch, model),
         "action:find" => update(Event::FindInThread { query: String::new() }, model),
         "action:settle" => match model.selected_thread.clone() {
@@ -1619,8 +1729,20 @@ pub fn update(event: Event, model: &mut Model) -> Cmd {
             model.thread_gaps = 0;
             stop.and(subscribe_thread(model, &tid)).and(render())
         }
+        Event::LoadEarlier => load_earlier(model),
         Event::ExpandItem { id } => {
-            model.expanded.insert(id);
+            let detail = model.thread.as_ref().and_then(|thread| {
+                let domovoi_model::typed::TurnItem::CommandExecution(command) = thread.turn_items.get(id.as_str())? else { return None };
+                (command.output_omitted == Some(true)).then(|| thread.record.id.as_str().to_owned())
+            });
+            model.expanded.insert(id.clone());
+            if let Some(thread_id) = detail {
+                let request = requests::orchestration_get_turn_item(&thread_id, &id);
+                let route = Route::ThreadItemDetail { thread_id, item_id: id, generation: model.history_generation };
+                if !model.rpc.has(&route) {
+                    return call(model, request, route).and(render());
+                }
+            }
             render()
         }
         Event::CancelSend { id } => {
@@ -1808,10 +1930,32 @@ pub fn update(event: Event, model: &mut Model) -> Cmd {
 
         // ---- navigation / sidebar ----
         Event::SelectThread { thread_id } => select_thread(model, thread_id),
+        Event::SelectThreadForPresentation { thread_id } => open_selected_thread(model, thread_id, true),
+        Event::ThreadTranscriptPresented { thread_id } => {
+            if model.route == "thread" && model.selected_thread.as_deref() == Some(&thread_id) && model.defer_artifact_history {
+                model.defer_artifact_history = false;
+                load_panel_tab(model).and(render())
+            } else {
+                Command::done()
+            }
+        }
         Event::NewThread { project_id } => start_new_thread(model, project_id),
         Event::ShowRoute { route } => {
+            model.composer.issue_picker = None;
             model.route = route.clone();
+            if route != "thread" {
+                model.defer_artifact_history = false;
+            }
             match route.as_str() {
+                "issues" => {
+                    let current = crate::issues::project(model);
+                    let project = model.pages.prs_project.clone().filter(|id| !id.is_empty())
+                        .or_else(|| current.clone()).or_else(|| model.selected_project.clone());
+                    match project {
+                        Some(project_id) if current.as_ref() != Some(&project_id) => update(Event::LoadIssues { project_id }, model),
+                        _ => render(),
+                    }
+                }
                 "pull-requests" => update(Event::LoadPullRequests, model),
                 "usage" => update(Event::LoadUsage { days: if model.pages.usage_days == 0 { 7 } else { model.pages.usage_days } }, model),
                 _ => render(),
@@ -2383,6 +2527,13 @@ pub fn update(event: Event, model: &mut Model) -> Cmd {
             }
         }
         Event::SetWorkspaceMode { mode } => {
+            if model.composer.sending || !matches!(mode.as_str(), "local" | "worktree") {
+                return Command::done();
+            }
+            let key = model.draft_key();
+            if let Some(draft) = model.composer.issue_drafts.get_mut(&key) {
+                draft.workspace = Some(mode.clone());
+            }
             model.composer.workspace_mode = mode;
             if model.composer.base_branch.is_none() {
                 model.composer.base_branch = model.panel.git.local.as_ref().and_then(|local| local.ref_name.clone());
@@ -2525,6 +2676,7 @@ pub fn update(event: Event, model: &mut Model) -> Cmd {
 
         // ---- panel ----
         Event::TogglePanel => {
+            model.defer_artifact_history = false;
             model.panel.open = !model.panel.open;
             if model.panel.tab.is_empty() {
                 model.panel.tab = "diff".into();
@@ -2535,7 +2687,12 @@ pub fn update(event: Event, model: &mut Model) -> Cmd {
             let reload = !model.panel.open || model.panel.tab != tab;
             model.panel.open = true;
             model.panel.tab = tab;
-            if reload { load_panel_tab(model).and(render()) } else { render() }
+            if reload {
+                model.defer_artifact_history = false;
+                load_panel_tab(model).and(render())
+            } else {
+                render()
+            }
         }
         Event::SelectDiffSource { source } => {
             model.panel.diff.source = source;
@@ -2883,6 +3040,9 @@ pub fn update(event: Event, model: &mut Model) -> Cmd {
             a.and(b)
         }
         Event::GitAction { action, message } => {
+            if matches!(action.as_str(), "create_pr" | "commit_push_pr") && model.selected_thread.is_some() {
+                return crate::pull_request_sheet::open_from_git(model, &message);
+            }
             let cwd = model.panel.git.cwd.clone();
             if cwd.is_empty() || model.panel.git.busy {
                 return Command::done();
@@ -2959,9 +3119,26 @@ pub fn update(event: Event, model: &mut Model) -> Cmd {
 
         // ---- settings ----
         Event::LoadSettings { section } => match section.as_str() {
-            "providers" => call(model, requests::server_refresh_providers(false), Route::Command("Refresh providers".into())).and(provider_setup_streams(model)),
+            "providers" => {
+                let a = call(model, requests::server_refresh_providers(false), Route::Command("Refresh providers".into()));
+                let b = call(model, requests::providers_failover_status(), Route::FailoverStatus);
+                a.and(b).and(provider_setup_streams(model))
+            }
+            "projects" => {
+                let ids: Vec<String> = model.projects.iter().filter(|p| !p.workspace_root.ends_with("/scratch")).map(|p| p.id.as_str().to_owned()).collect();
+                let mut cmd = crate::issues::load_trackers(model);
+                for pid in ids {
+                    cmd = cmd.and(call(model, requests::projects_index_status(&pid), Route::ProjectIndex(pid)));
+                }
+                cmd.and(render())
+            }
             "general" => call(model, requests::server_refresh_providers(false), Route::Command("Refresh providers".into())),
-            "scheduled" => subscribe(model, requests::scheduled_tasks_subscribe(), Route::ScheduledTasks),
+            "scheduled" => {
+                model.pages.scheduled_choices_loaded = true;
+                let sub = subscribe(model, requests::scheduled_tasks_subscribe(), Route::ScheduledTasks);
+                let runs = call(model, requests::scheduled_tasks_list_runs(None, None), Route::ScheduledRuns(None));
+                sub.and(runs).and(render())
+            }
             "archived" => call(model, requests::orchestration_get_archived_shell_snapshot(), Route::Archived),
             "storage" => {
                 let a = subscribe(model, requests::server_get_database_storage(), Route::DatabaseStorage);
@@ -3110,10 +3287,47 @@ pub fn update(event: Event, model: &mut Model) -> Cmd {
         }
 
         // ---- pull requests / usage ----
+        event @ (Event::ConnectIssueTracker { .. } | Event::BindProjectIssueTracker { .. } | Event::LoadIssues { .. } | Event::SetIssueFilter { .. } | Event::LoadMoreIssues
+            | Event::SelectIssue { .. } | Event::StartIssueThread { .. } | Event::OpenIssuePicker { .. }
+            | Event::SearchIssues { .. } | Event::LoadOlderIssueComments | Event::SetIssuePickerQuery { .. } | Event::SearchIssuePicker | Event::LoadMoreIssuePicker
+            | Event::SelectIssuePickerResult { .. } | Event::ConfirmOutsideIssue | Event::CloseIssuePicker | Event::DetachIssue
+            | Event::SetAssignIssueToMe { .. }) => crate::issues::update(model, event),
+        event @ (Event::PreparePullRequest | Event::GeneratePullRequestDraft | Event::SetPullRequestSheetField { .. }
+            | Event::TogglePullRequestFile { .. } | Event::CreatePullRequest | Event::ClosePullRequestSheet
+            | Event::HandReviewCommentsToAgent | Event::StopFollowingPullRequest) => crate::pull_request_sheet::update(model, event),
+        Event::FilterPullRequests { project_id, state, query, involvement } => {
+            let p = &mut model.pages;
+            if p.prs_project.as_ref() != Some(&project_id) {
+                p.prs.clear();
+                p.prs_notice = None;
+                p.prs_project_errors.clear();
+                p.prs_truncated = false;
+            }
+            model.pages.prs_project = Some(project_id);
+            model.pages.prs_state = if matches!(state.as_str(), "open" | "closed" | "merged" | "all") { state } else { "open".into() };
+            model.pages.prs_query = query.trim().to_owned();
+            model.pages.prs_involvement = involvement;
+            update(Event::LoadPullRequests, model)
+        }
+        Event::CheckProjectIntegration { project_id } => {
+            model.pages.integration_revision += 1;
+            let revision = model.pages.integration_revision;
+            model.pages.integration = Some(crate::view::ProjectIntegrationView { project_id: project_id.clone(), status: if model.connection == Connection::Connected { "checking" } else { "failed" }.into(),
+                message: if model.connection == Connection::Connected { "" } else { "Connect to the Domovoi server to check repository access." }.into(),
+                ..Default::default() });
+            call(model, requests::project_integration(&project_id),
+                Route::ProjectIntegration(project_id, revision)).and(render())
+        }
         Event::LoadPullRequests => {
-            model.pages.prs_loading = true;
-            model.pages.prs_error = None;
-            call(model, requests::pull_requests_list(), Route::PullRequests).and(render())
+            let p = &mut model.pages;
+            let project = p.prs_project.get_or_insert_with(|| model.selected_project.clone().unwrap_or_default());
+            let state = if p.prs_state.is_empty() { "open" } else { p.prs_state.as_str() };
+            let request = requests::pull_requests_list((!project.is_empty()).then_some(project.as_str()), state, &p.prs_query, &p.prs_involvement);
+            p.prs_revision += 1;
+            let route = Route::PullRequests(p.prs_revision);
+            p.prs_loading = model.connection == Connection::Connected;
+            p.prs_error = (!p.prs_loading).then(|| "Connect to the server to load pull requests.".into());
+            call(model, request, route).and(render())
         }
         Event::PullRequestAction { key, action, merge_method } => {
             // How it lands goes with a merge only.
@@ -3139,7 +3353,12 @@ pub fn update(event: Event, model: &mut Model) -> Cmd {
         }
         Event::CommentOnPullRequest { key, body } => pr_call(model, &key, |pull_request| requests::pull_requests_comment(pull_request, body.trim()), "Comment posted."),
         Event::StartPullRequestThread { key } => {
-            let Some(e) = model.pages.prs.iter().find(|p| crate::present::pr_key(p) == key) else { return Command::done() };
+            if model.pages.pr_busy.is_some() { return render(); }
+            if model.connection != Connection::Connected {
+                model.toast("error", "Connect to the server before starting a worktree thread.");
+                return render();
+            }
+            let Some(e) = model.pages.prs.iter().find(|p| crate::present::pr_key(p) == key).or_else(|| model.pages.pr_entry.as_ref().filter(|p| crate::present::pr_key(p) == key)) else { return Command::done() };
             let reference = e.number.to_string();
             let Some(cwd) = model.project(e.project_id.as_str()).map(|p| p.workspace_root.clone()) else {
                 model.toast("error", "That pull request's project isn't on this server.");
@@ -3148,14 +3367,109 @@ pub fn update(event: Event, model: &mut Model) -> Cmd {
             model.pages.pr_busy = Some(key.clone());
             call(model, requests::git_prepare_pull_request_thread(&cwd, &reference), Route::PullRequestThread(key)).and(render())
         }
+        Event::LoadPullRequestFiles { key } => {
+            let p = &mut model.pages;
+            let Some(entry) = p.pr_entry.as_ref().filter(|entry| crate::present::pr_key(entry) == key) else { return render() };
+            if p.pr_files_loading { return render(); }
+            p.pr_files_loading = model.connection == Connection::Connected;
+            p.pr_files_error = (!p.pr_files_loading).then(|| "Connect to the server to load changed files.".into());
+            let request = requests::pull_request_changed_files(entry);
+            let route = Route::PullRequestFiles(key, p.pr_detail_revision);
+            call(model, request, route).and(render())
+        }
         Event::SelectPullRequest { key } => {
-            model.pages.pr_selected = Some(key.clone());
-            model.pages.pr_detail = None;
-            model.pages.pr_checks = None;
-            let Some(e) = model.pages.prs.iter().find(|p| crate::present::pr_key(p) == key) else { return render() };
-            let (summary, checks) = (requests::pull_requests_summary(e), requests::pull_requests_checks(e));
-            let a = call(model, summary, Route::PullRequestDetail(key.clone()));
-            let b = call(model, checks, Route::PullRequestChecks(key));
+            let p = &model.pages;
+            let find = |e: &&PullRequestListEntry| crate::present::pr_key(e) == key;
+            let Some(entry) = p.prs.iter().find(find).or_else(|| p.pr_entry.as_ref().filter(find)).cloned()
+                .or_else(|| crate::issues::related_pull_request(model, &key)) else { return Command::done() };
+            let previous = model.pages.pr_selected.clone().filter(|previous| previous != &key);
+            let stopped = if let Some(previous) = previous { unsubscribe(model, &Route::PrReviewStream(previous)) } else { Command::done() };
+            let p = &mut model.pages;
+            if p.pr_selected.as_ref() != Some(&key) {
+                p.pr_detail = None;
+                p.pr_summary = None;
+                p.pr_conversation = None;
+                p.pr_linked_thread = None;
+                p.pr_review = None;
+                p.pr_review_busy = false;
+                p.pr_review_phase_message = None;
+            }
+            p.pr_entry = Some(entry.clone());
+            p.pr_selected = Some(key.clone());
+            let offline = model.connection != Connection::Connected;
+            p.pr_detail_error = offline.then(|| "Connect to the server to load the pull request.".into());
+            p.pr_conversation_error = p.pr_detail_error.clone();
+            p.pr_detail_revision += 1;
+            p.pr_files = None;
+            p.pr_files_loading = false;
+            p.pr_files_error = None;
+            let revision = p.pr_detail_revision;
+            let detail = call(model, requests::pull_request_detail(&entry), Route::PullRequestDetail(key.clone(), revision));
+            let activity = call(model, requests::pull_request_conversation(&entry), Route::PullRequestConversation(key.clone(), revision));
+            let linked = call(model, requests::pull_request_linked_threads(&entry), Route::PullRequestLinkedThreads(key.clone(), revision));
+            let review = reload_pr_review(model, &entry, key.clone());
+            let changes = subscribe(model, requests::pull_requests_reviews_subscribe(&entry), Route::PrReviewStream(key));
+            stopped.and(detail).and(activity).and(linked).and(review).and(changes).and(render())
+        }
+        Event::StartPrReview { key, full } => {
+            let Some(e) = model.pages.prs.iter().find(|p| crate::present::pr_key(p) == key)
+                .or_else(|| model.pages.pr_entry.as_ref().filter(|entry| crate::present::pr_key(entry) == key)).cloned() else { return Command::done() };
+            model.pages.pr_review_busy = true;
+            model.pages.pr_review_phase_message = Some("Starting AI review…".into());
+            call(model, requests::pull_requests_reviews_start(&e, full), Route::PrReviewAction { key, done: "AI review started.".into() }).and(render())
+        }
+        Event::CancelPrReview { run_id } => {
+            let key = model.pages.pr_selected.clone().unwrap_or_default();
+            call(model, requests::pull_requests_reviews_cancel(&run_id), Route::PrReviewAction { key, done: "Review cancelled.".into() }).and(render())
+        }
+        Event::TogglePrFinding { run_id, finding_id, selected } => {
+            if let Some(review) = model.pages.pr_review.as_mut()
+                && let Some(f) = review.findings.iter_mut().find(|f| f.id == finding_id)
+            {
+                f.selected = selected;
+            }
+            let key = model.pages.pr_selected.clone().unwrap_or_default();
+            call(
+                model,
+                requests::pull_requests_reviews_set_finding_selected(&run_id, &finding_id, selected),
+                Route::PrReviewAction { key, done: String::new() },
+            )
+            .and(render())
+        }
+        Event::PublishPrReview { key, run_id } => {
+            let Some(e) = model.pages.prs.iter().find(|p| crate::present::pr_key(p) == key)
+                .or_else(|| model.pages.pr_entry.as_ref().filter(|entry| crate::present::pr_key(entry) == key)).cloned() else { return Command::done() };
+            model.pages.pr_review_busy = true;
+            model.pages.pr_review_phase_message = Some("Publishing validated findings…".into());
+            call(model, requests::pull_requests_reviews_publish(&e, &run_id), Route::PrReviewAction { key, done: "Review published.".into() }).and(render())
+        }
+        Event::ReindexProject { project_id } => {
+            model.pages.project_indexes.insert(
+                project_id.clone(),
+                domovoi_model::typed::ProjectIndexStatus { project_id: project_id.clone(), status: "indexing".into(), ..Default::default() },
+            );
+            call(model, requests::projects_reindex(&project_id, true), Route::ProjectIndex(project_id)).and(render())
+        }
+        Event::SaveFailoverPool { pool_id, name, instance_ids, same_driver_first, allow_cross_provider } => {
+            let mut pools = model
+                .settings
+                .as_ref()
+                .and_then(|s| s.failover_pools.clone())
+                .unwrap_or_default();
+            let entry = domovoi_model::typed::FailoverPoolConfig {
+                id: if pool_id.is_empty() { "default".into() } else { pool_id },
+                name: if name.trim().is_empty() { "Default Failover Pool".into() } else { name },
+                instance_ids: instance_ids.into_iter().map(ProviderInstanceId::from).collect(),
+                same_driver_first,
+                allow_cross_provider,
+            };
+            if let Some(existing) = pools.iter_mut().find(|p| p.id == entry.id) {
+                *existing = entry;
+            } else {
+                pools.push(entry);
+            }
+            let a = call(model, requests::server_update_failover_pools(&pools), Route::Settings);
+            let b = call(model, requests::providers_failover_status(), Route::FailoverStatus);
             a.and(b).and(render())
         }
         Event::LoadUsage { days } => {

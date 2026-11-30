@@ -19,8 +19,8 @@ use domovoi_model::typed::{
     AgentSessionImportResult, AgentSessionScanResult, Applied, ArchivedShellSnapshot, AssetCreateUrlResult, AuthAccessSnapshot,
     AuthAccessStreamEvent, DatabaseStorageItem, EventBody, FilesystemBrowseResult, FindInThreadResult, ForwardList, GitActionProgressEvent,
     GitPreparePullRequestThreadResult, HostResourcesSnapshot, MessageRole, PersistChatAttachmentsResult, Project, ProjectCreateNewResult,
-    ProjectEnsureScratchResult, ProjectEntriesResult, ProjectReadFileResult, ProjectShell, PullRequestChecksResult, PullRequestListResult,
-    PullRequestSummary, RecordRef, ReviewDiffPreviewResult, RuntimeRequestKind, ScheduledTaskList, SearchThreadsResult,
+    ProjectEnsureScratchResult, ProjectEntriesResult, ProjectReadFileResult, ProjectShell, PullRequestListResult,
+    RecordRef, ReviewDiffPreviewResult, RuntimeRequestKind, ScheduledTaskList, SearchThreadsResult,
     ServerAuthSessionMethod, ServerConfigStreamEvent, ServerLifecycleStreamEvent, ServerProcessDiagnosticsResult, ServerSettings,
     ServerUpsertKeybindingResult, ShellStatus, ShellStreamItem, ShellThreadLocation, StorageCleanupReportItem, TerminalAttachEvent,
     TerminalMetadataEvent, Thread, ThreadChange, ThreadShell, ThreadStreamItem, ThreadTurnDiff, TurnItem, UsageSummary, VcsListRefsResult,
@@ -88,6 +88,22 @@ fn notify_transition(model: &mut Model, shell: &ThreadShell) -> Option<Cmd> {
     Some(Command::request_from_shell(NotifyOperation { title, body: body.into(), thread_id: id, environment_id, request_id }).then_send(|_| crate::Event::Notified))
 }
 
+fn notify_pull_request(model: &Model, next: &ThreadShell) -> Vec<Cmd> {
+    use domovoi_model::typed::{pull_request_notices, pull_requests_seen};
+    let id = next.id.as_str();
+    if model.focused && model.selected_thread.as_deref() == Some(id) {
+        return vec![];
+    }
+    let Some(previous) = model.thread_shell(id) else { return vec![] };
+    let environment_id = model.environment.as_ref().map(|environment| environment.environment_id.as_str().to_owned())
+        .or_else(|| model.active_environment().map(|environment| environment.server_id.clone()))
+        .unwrap_or_default();
+    pull_request_notices(&pull_requests_seen(previous), &pull_requests_seen(next)).into_iter()
+        .map(|body| Command::request_from_shell(NotifyOperation {
+            title: next.title.clone(), body, thread_id: id.to_owned(), environment_id: environment_id.clone(), request_id: None,
+        }).then_send(|_| crate::Event::Notified)).collect()
+}
+
 fn upsert_project(list: &mut Vec<ProjectShell>, project: ProjectShell) {
     match list.iter_mut().find(|held| held.id == project.id) {
         Some(held) => *held = project,
@@ -116,7 +132,7 @@ fn shell_chunk(model: &mut Model, item: Value) -> Vec<Cmd> {
         }
     };
     match item {
-        // Identity-roots snapshots only refresh project identities (t3code ShellStream).
+        // Identity-roots snapshots only refresh project identities.
         ShellStreamItem::Snapshot { snapshot, resolved_repository_identity_roots: Some(_) } => {
             for mut project in snapshot.projects {
                 crate::project_icons::shell_project(&mut model.project_icons, &mut project);
@@ -132,6 +148,7 @@ fn shell_chunk(model: &mut Model, item: Value) -> Vec<Cmd> {
             }
             crate::project_icons::prune(model);
             model.threads = snapshot.threads;
+            cmds.push(crate::issues::load_trackers(model));
             // Where each thread stands now, so only a change from here notifies.
             model.notified.clear();
             for thread in &model.threads {
@@ -161,6 +178,7 @@ fn shell_chunk(model: &mut Model, item: Value) -> Vec<Cmd> {
                 upsert_thread(&mut model.archived, *thread);
             } else {
                 model.archived.retain(|held| held.id != thread.id);
+                cmds.extend(notify_pull_request(model, &thread));
                 if let Some(c) = notify_transition(model, &thread) {
                     cmds.push(c);
                 }
@@ -217,41 +235,8 @@ fn reach(thread: &Thread, applied: &Applied) -> Reach {
     }
 }
 
-/// domovoi-server writes the patch of a Codex edit on its `file_change` item as
-/// `diff`. The schema's field for an edit's diff is `diffStr`, the one a
-/// thread keeps: the patch is moved there.
-fn name_patches_as_the_schema_does(item: &mut Value) {
-    fn rename(turn_item: &mut Value) {
-        if turn_item["type"] == "file_change"
-            && let Some(fields) = turn_item.as_object_mut()
-            && !fields.contains_key("diffStr")
-            && let Some(patch) = fields.remove("diff")
-        {
-            fields.insert("diffStr".into(), patch);
-        }
-    }
-    if item["kind"] == "event" {
-        if item["event"]["type"] == "turn-item.updated"
-            && let Some(turn_item) = item.get_mut("event").and_then(|event| event.get_mut("payload"))
-        {
-            rename(turn_item);
-        }
-        return;
-    }
-    let Some(projection) = item.get_mut("projection") else { return };
-    for turn_item in projection.get_mut("turnItems").and_then(Value::as_array_mut).into_iter().flatten() {
-        rename(turn_item);
-    }
-    for visible in projection.get_mut("visibleTurnItems").and_then(Value::as_array_mut).into_iter().flatten() {
-        if let Some(turn_item) = visible.get_mut("item") {
-            rename(turn_item);
-        }
-    }
-}
-
 /// One item of a thread's stream, read from the JSON it arrived as.
-fn stream_item(mut item: Value) -> serde_json::Result<ThreadStreamItem> {
-    name_patches_as_the_schema_does(&mut item);
+fn stream_item(item: Value) -> serde_json::Result<ThreadStreamItem> {
     ThreadStreamItem::from_value(item)
 }
 
@@ -321,6 +306,7 @@ fn thread_chunk(model: &mut Model, tid: &str, item: Value) -> Vec<Cmd> {
         // A snapshot replaces the thread.
         ThreadStreamItem::Snapshot(snapshot) => {
             let sequence = snapshot.snapshot_sequence;
+            let before = snapshot.history_before.clone();
             let thread = Thread::from_snapshot(*snapshot);
             if thread.record.id.as_str() != tid {
                 note_misrouted(model, tid, "a snapshot of another thread");
@@ -328,6 +314,9 @@ fn thread_chunk(model: &mut Model, tid: &str, item: Value) -> Vec<Cmd> {
             }
             model.changes.frame_is_wide();
             model.cache_dirty = true;
+            model.invalidate_history_requests();
+            model.history_before = before;
+            model.thread_window_bytes = model.rpc.frame_bytes;
             model.thread_sequence = sequence;
             model.thread = Some(thread);
             model.thread_gaps = 0;
@@ -340,12 +329,15 @@ fn thread_chunk(model: &mut Model, tid: &str, item: Value) -> Vec<Cmd> {
             model.item_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
             model.markdown_prefixes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
             let urls = update::request_asset_urls(model);
-            if model.panel.open && model.panel.tab == "diff" {
-                return vec![urls, update::load_diff(model)];
+            if model.panel.open && matches!(model.panel.tab.as_str(), "diff" | "artifacts") {
+                return vec![urls, update::load_panel_tab(model)];
             }
             vec![urls]
         }
         ThreadStreamItem::Synchronized => {
+            if model.thread_windowed && let Some(sequence) = sequence {
+                model.thread_sequence = model.thread_sequence.max(sequence);
+            }
             model.changes.frame_is_wide();
             model.thread_loading = false;
             vec![update::request_asset_urls(model)]
@@ -385,6 +377,31 @@ fn thread_chunk(model: &mut Model, tid: &str, item: Value) -> Vec<Cmd> {
             if moved {
                 return vec![update::refresh_context(model)];
             }
+            vec![]
+        }
+        // A reply as it streams: the text added since the item's last version.
+        ThreadStreamItem::Append { sequence, thread_id, item_id, at, text, updated_at } => {
+            if thread_id.as_str() != tid {
+                note_misrouted(model, tid, "text added to an item of another thread");
+                return vec![];
+            }
+            let Some(thread) = model.thread.as_mut() else { return vec![] };
+            if model.thread_windowed && !thread.turn_items.contains(&item_id) {
+                model.thread_sequence = model.thread_sequence.max(sequence);
+                return vec![];
+            }
+            match thread.append(&item_id, at, &text, &updated_at) {
+                Some(applied) => match reach(thread, &applied) {
+                    Reach::Nothing => {}
+                    Reach::Row(item) => model.changes.row(&item),
+                    // Text the thread already held changes nothing.
+                    Reach::Everything if matches!(applied, Applied::Nothing) => {}
+                    Reach::Everything => model.changes.frame_is_wide(),
+                },
+                // The thread does not hold what this text follows: it is read again.
+                None => return reload_thread(model, tid, "text that does not follow what the thread holds"),
+            }
+            model.thread_sequence = model.thread_sequence.max(sequence);
             vec![]
         }
     }
@@ -442,6 +459,7 @@ fn chunk(model: &mut Model, route: &Route, v: Value) -> Vec<Cmd> {
                 Some(ServerConfigStreamEvent::Snapshot(snapshot)) => {
                     let config = snapshot.config;
                     let terminal_details = config.terminal_details == Some(true);
+                    model.supports_thread_windows = config.thread_windows == Some(true);
                     model.set_settings(Some(config.settings));
                     model.providers = listed(model, "a provider", config.providers);
                     model.keybindings = listed(model, "a keyboard shortcut", config.keybindings);
@@ -594,13 +612,41 @@ fn chunk(model: &mut Model, route: &Route, v: Value) -> Vec<Cmd> {
             match event {
                 GitActionProgressEvent::ActionFinished(finished) => {
                     model.panel.git.busy = false;
+                    crate::pull_request_sheet::finish(model, &finished.action_id, None);
                     model.toast("success", finished.result.toast.title);
                 }
                 GitActionProgressEvent::ActionFailed(failed) => {
                     model.panel.git.busy = false;
+                    crate::pull_request_sheet::finish(model, &failed.action_id, Some(failed.message.clone()));
                     model.panel.git.error = Some(failed.message);
                 }
                 _ => {}
+            }
+            vec![]
+        }
+        Route::PrReviewStream(selected_key) => {
+            if model.pages.pr_selected.as_deref() != Some(selected_key.as_str()) {
+                return vec![];
+            }
+            let Some(ev) = read::<domovoi_model::typed::PrReviewProgressEvent>(model, "an AI review progress update", v) else {
+                return vec![];
+            };
+            if !model.pages.pr_entry.as_ref().is_some_and(|entry|
+                domovoi_model::typed::pull_request_review_key(&entry.host, &entry.repository, entry.number) == ev.pr_key
+            ) {
+                return vec![];
+            }
+            model.pages.pr_review_phase_message = ev.message.clone();
+            if let Some(review) = ev.review {
+                model.pages.pr_review_busy = matches!(ev.status.as_str(), "queued" | "running");
+                model.pages.pr_review = Some(review);
+            } else if let Some(existing) = model.pages.pr_review.as_mut()
+                && let Some(run) = existing.run.as_mut()
+                && run.id == ev.run_id
+            {
+                run.status = ev.status.clone();
+                run.phase = ev.phase;
+                model.pages.pr_review_busy = matches!(ev.status.as_str(), "queued" | "running");
             }
             vec![]
         }
@@ -696,6 +742,52 @@ fn exit_ok(model: &mut Model, route: Route, value: Value) -> Vec<Cmd> {
         }
         Route::FindInThread(rev) if rev == model.find.revision => {
             model.find.result = read::<FindInThreadResult>(model, "what was found in the thread", value);
+            if let Some(found) = model.find.result.as_ref().and_then(|r| r.active_match.as_ref())
+                && model.thread.as_ref().is_some_and(|thread| {
+                    !thread.turn_items.contains(found.entry_id.as_str())
+                        && thread.turn_item_of_message(&found.entry_id.as_str().into()).is_none()
+                })
+            {
+                let id = found.entry_id.clone();
+                return vec![update::reveal_history_match(model, &id)];
+            }
+            vec![]
+        }
+        Route::ThreadItemDetail { thread_id, item_id, generation }
+            if model.selected_thread.as_deref() == Some(thread_id.as_str()) && model.history_generation == generation =>
+        {
+            #[derive(serde::Deserialize)]
+            struct Detail {
+                item: Option<TurnItem>,
+            }
+            if let Some(item) = read::<Detail>(model, "the command's output", value).and_then(|detail| detail.item)
+                && item.id().as_str() == item_id
+                && let Some(thread) = model.thread.as_mut()
+            {
+                thread.hydrate_item(item);
+                model.thread_window_bytes = model.thread_window_bytes.saturating_add(model.rpc.frame_bytes);
+            }
+            vec![]
+        }
+        Route::ThreadHistory { thread_id, generation, find_revision }
+            if model.selected_thread.as_deref() == Some(&thread_id)
+                && model.history_generation == generation
+                && find_revision.is_none_or(|rev| model.find.open && rev == model.find.revision) =>
+        {
+            if find_revision.is_none() {
+                model.history_loading = false;
+            }
+            if let Some(page) = read::<domovoi_model::typed::ThreadHistory>(model, "earlier messages", value)
+                && let Some(thread) = model.thread.as_mut()
+                && page.snapshot_sequence >= thread.snapshot_sequence
+            {
+                if find_revision.is_none() {
+                    model.history_before.clone_from(&page.history_before);
+                }
+                thread.extend_history(page);
+                model.thread_window_bytes = model.thread_window_bytes.saturating_add(model.rpc.frame_bytes);
+                return vec![update::request_asset_urls(model)];
+            }
             vec![]
         }
         Route::Mention(rev) => {
@@ -946,28 +1038,99 @@ fn exit_ok(model: &mut Model, route: Route, value: Value) -> Vec<Cmd> {
             model.pages.host = read::<HostResourcesSnapshot>(model, "the server's resources", value);
             vec![]
         }
-        Route::PullRequests => {
-            model.pages.prs_loading = false;
-            let list = read::<PullRequestListResult>(model, "the pull requests", value);
-            let (entries, providers) = list.map(|list| (list.entries, list.providers)).unwrap_or_default();
-            model.pages.prs = entries;
-            model.pages.prs_notice = providers.into_iter().filter(|provider| !provider.configured).find_map(|provider| provider.detail);
+        Route::IssueTrackers => {
+            if let Some(trackers) = read(model, "issue tracker connections", value) {
+                model.pages.issue_trackers = trackers;
+            }
             vec![]
         }
-        Route::PullRequestDetail(key) if model.pages.pr_selected.as_deref() == Some(key.as_str()) => {
-            model.pages.pr_detail = read::<PullRequestSummary>(model, "a pull request", value);
+        Route::IssueTrackerMutation => vec![crate::issues::load_trackers(model)],
+        Route::PreparePullRequest(id, generate) => crate::pull_request_sheet::reply(model, &id, generate, Ok(value)),
+        Route::Issues(..) | Route::IssueDetail(_) | Route::IssueBrowserResolve(_) | Route::OlderIssueComments(_) | Route::IssuePickerList(..) | Route::IssueResolve(_) => crate::issues::reply(model, route, Ok(value)),
+        Route::PullRequests(revision) if revision == model.pages.prs_revision => {
+            let list = serde_json::from_value::<PullRequestListResult>(value);
+            let p = &mut model.pages;
+            p.prs_loading = false;
+            match list {
+                Ok(list) => {
+                    p.prs = list.entries;
+                    p.prs_truncated = list.truncated;
+                    p.prs_project_errors = list.errors.into_iter().map(|e| format!("{} · {}", e.project_title, e.message)).collect();
+                    p.prs_viewers = list.viewers.into_iter().map(|(host, login)| format!("{host} · @{login}")).collect();
+                    p.prs_notice = if list.providers.is_empty() {
+                        Some("No repositories supported by this view. Check the project remote in Integrations.".into())
+                    } else {
+                        list.providers.into_iter().filter(|provider| !provider.configured).find_map(|provider| provider.detail)
+                    };
+                }
+                Err(error) => p.prs_error = Some(error.to_string()),
+            }
             vec![]
+        }
+        Route::PullRequestDetail(key, revision) if current_pr(model, &key, revision) => {
+            match serde_json::from_value(value) {
+                Ok(detail) => {
+                    model.pages.pr_detail = Some(detail);
+                    model.pages.pr_summary = None;
+                }
+                Err(error) => model.pages.pr_detail_error = Some(error.to_string()),
+            }
+            vec![]
+        }
+        Route::PullRequestConversation(key, revision) if current_pr(model, &key, revision) => {
+            match serde_json::from_value(value) {
+                Ok(activity) => model.pages.pr_conversation = Some(activity),
+                Err(error) => model.pages.pr_conversation_error = Some(error.to_string()),
+            }
+            vec![]
+        }
+        Route::PullRequestLinkedThreads(key, revision) if current_pr(model, &key, revision) => {
+            model.pages.pr_linked_thread = serde_json::from_value::<domovoi_model::typed::PullRequestLinkedThreads>(value)
+                .ok().and_then(|result| result.threads.into_iter().find(|thread| thread.archived_at.is_none()));
+            vec![]
+        }
+        Route::PullRequestFiles(key, revision) if current_pr(model, &key, revision) => {
+            model.pages.pr_files_loading = false;
+            match serde_json::from_value::<ChangedPullRequestFiles>(value) {
+                Ok(result) => {
+                    let files = result.files.into_iter().map(|file| {
+                        let mut diff = file.patch.filter(|patch| patch.lines().any(|line| line.starts_with("@@ ")))
+                            .and_then(|patch| crate::diff::parse_unified(&format!("--- a/file\n+++ b/file\n{patch}")).into_iter().next())
+                            .unwrap_or_default();
+                        diff.path = file.path;
+                        diff.old_path = file.old_path;
+                        diff.change = file.change;
+                        diff
+                    }).collect();
+                    model.pages.pr_files = Some((files, result.truncated));
+                }
+                Err(error) => model.pages.pr_files_error = Some(error.to_string()),
+            }
+            vec![]
+        }
+        Route::ProjectIntegration(project_id, revision) if revision == model.pages.integration_revision => {
+            let status: crate::view::ProjectIntegrationView = serde_json::from_value(value).unwrap_or_else(|error| crate::view::ProjectIntegrationView {
+                project_id, status: "failed".into(), message: error.to_string(), ..Default::default()
+            });
+            let refresh_prs = status.status == "connected" && model.pages.prs_project.as_ref()
+                .is_some_and(|project| project.is_empty() || project == &status.project_id);
+            model.pages.integration = Some(status);
+            if refresh_prs { vec![update::update(crate::app::Event::LoadPullRequests, model)] } else { vec![] }
         }
         Route::PullRequestAction { key, done } => {
             model.pages.pr_busy = None;
+            model.pages.pr_submission = Some((key.clone(), None));
+            if model.pages.pr_selected.as_ref() == Some(&key) {
+                model.pages.pr_summary = serde_json::from_value(value).ok();
+            }
             model.toast("info", done);
             let list = update::update(crate::app::Event::LoadPullRequests, model);
-            let detail = if model.pages.pr_selected.as_deref() == Some(key.as_str()) { update::update(crate::app::Event::SelectPullRequest { key }, model) } else { Command::done() };
+            let detail = if model.pages.pr_selected.as_ref() == Some(&key) { update::update(crate::app::Event::SelectPullRequest { key }, model) } else { Command::done() };
             vec![list, detail]
         }
         Route::PullRequestThread(key) => {
             model.pages.pr_busy = None;
-            let entry = model.pages.prs.iter().find(|p| crate::present::pr_key(p) == key);
+            let entry = model.pages.prs.iter().find(|p| crate::present::pr_key(p) == key).or_else(|| model.pages.pr_entry.as_ref().filter(|p| crate::present::pr_key(p) == key));
             let project = entry.map(|entry| entry.project_id.as_str().to_owned());
             let number = entry.map_or_else(|| "null".to_owned(), |entry| entry.number.to_string());
             let cmd = update::start_new_thread(model, project);
@@ -979,8 +1142,34 @@ fn exit_ok(model: &mut Model, route: Route, value: Value) -> Vec<Cmd> {
             }
             vec![cmd]
         }
-        Route::PullRequestChecks(key) if model.pages.pr_selected.as_deref() == Some(key.as_str()) => {
-            model.pages.pr_checks = read::<PullRequestChecksResult>(model, "a pull request's checks", value).flatten();
+        Route::PrReview(key) if model.pages.pr_selected.as_deref() == Some(key.as_str()) => {
+            let res = read::<domovoi_model::typed::PrReviewResult>(model, "an AI code review", value);
+            if let Some(res) = res {
+                model.pages.pr_review_busy = res.run.as_ref().is_some_and(|r| matches!(r.status.as_str(), "queued" | "running"));
+                model.pages.pr_review = Some(res);
+            }
+            vec![]
+        }
+        Route::PrReviewAction { key, done } => {
+            if model.pages.pr_selected.as_ref() == Some(&key) { model.pages.pr_review_busy = false; }
+            if !done.is_empty() {
+                model.toast("info", done);
+            }
+            if model.pages.pr_selected.as_deref() == Some(key.as_str())
+                && let Some(e) = model.pages.pr_entry.clone()
+            {
+                return vec![update::reload_pr_review(model, &e, key)];
+            }
+            vec![]
+        }
+        Route::FailoverStatus => {
+            model.pages.failover_status = read::<domovoi_model::typed::FailoverStatusResult>(model, "failover status", value);
+            vec![]
+        }
+        Route::ProjectIndex(pid) => {
+            if let Some(status) = read::<domovoi_model::typed::ProjectIndexStatus>(model, "a project codebase index", value) {
+                model.pages.project_indexes.insert(pid, status);
+            }
             vec![]
         }
         Route::ScheduledRuns(task) => {
@@ -1237,9 +1426,41 @@ fn exit_failed(model: &mut Model, route: Route, cause: &Value) -> Vec<Cmd> {
         Route::ListEntries(dir) => {
             model.panel.files.loading.remove(dir);
         }
-        Route::PullRequests => {
-            model.pages.prs_loading = false;
-            model.pages.prs_error = Some(message);
+        Route::PreparePullRequest(id, generate) => {
+            return crate::pull_request_sheet::reply(model, id, *generate, Err(message));
+        }
+        Route::Issues(..) | Route::IssueDetail(_) | Route::IssueBrowserResolve(_) | Route::OlderIssueComments(_) | Route::IssuePickerList(..) | Route::IssueResolve(_) => {
+            return crate::issues::reply(model, route, Err(message));
+        }
+        Route::PullRequests(revision) => {
+            if *revision == model.pages.prs_revision {
+                model.pages.prs_loading = false;
+                model.pages.prs_error = Some(message);
+            }
+            return vec![];
+        }
+        Route::PullRequestDetail(key, revision) => {
+            if current_pr(model, key, *revision) { model.pages.pr_detail_error = Some(message); }
+            return vec![];
+        }
+        Route::PullRequestConversation(key, revision) => {
+            if current_pr(model, key, *revision) { model.pages.pr_conversation_error = Some(message); }
+            return vec![];
+        }
+        Route::PullRequestFiles(key, revision) => {
+            if current_pr(model, key, *revision) {
+                model.pages.pr_files_loading = false;
+                model.pages.pr_files_error = Some(message);
+            }
+            return vec![];
+        }
+        Route::PullRequestLinkedThreads(..) => return vec![],
+        Route::ProjectIntegration(project_id, revision) => {
+            if *revision == model.pages.integration_revision {
+                model.pages.integration = Some(crate::view::ProjectIntegrationView {
+                    project_id: project_id.clone(), status: "failed".into(), message, ..Default::default()
+                });
+            }
             return vec![];
         }
         Route::ProjectIconChanged(id) => crate::project_icons::finish_save(model, id, Err(())),
@@ -1268,8 +1489,17 @@ fn exit_failed(model: &mut Model, route: Route, cause: &Value) -> Vec<Cmd> {
             }
         }
         Route::Command(l) if l == "Storage cleanup" || l == "Reclaim space" => model.pages.storage_busy = false,
-        Route::GitAction(_) => model.panel.git.busy = false,
-        Route::PullRequestAction { .. } | Route::PullRequestThread(_) => model.pages.pr_busy = None,
+        Route::GitAction(id) => {
+            model.panel.git.busy = false;
+            crate::pull_request_sheet::finish(model, id, Some(message.clone()));
+        }
+        Route::PullRequestAction { key, .. } => {
+            model.pages.pr_busy = None;
+            model.pages.pr_submission = Some((key.clone(), Some(message.clone())));
+        }
+        Route::PullRequestThread(_) => model.pages.pr_busy = None,
+        Route::PrReviewAction { .. } => model.pages.pr_review_busy = false,
+        Route::PrReview(_) | Route::PrReviewStream(_) | Route::FailoverStatus | Route::ProjectIndex(_) => return vec![],
         Route::SearchThreads(_) => model.search.searching = false,
         // Errors on these are already visible where they happen, or harmless.
         // A later snapshot or message asks again.
@@ -1284,7 +1514,30 @@ fn exit_failed(model: &mut Model, route: Route, cause: &Value) -> Vec<Cmd> {
             model.toast("success", format!("Started “{title}”."));
             return vec![];
         }
+        Route::Thread(tid)
+            if model.thread_windowed && message == "Unknown request tag: orchestration.subscribeThreadWindow" =>
+        {
+            model.supports_thread_windows = false;
+            model.thread_windowed = false;
+            model.thread_sequence = 0;
+            model.history_before = None;
+            model.invalidate_history_requests();
+            return vec![update::subscribe_thread(model, tid)];
+        }
         Route::Thread(_) => model.thread_loading = false,
+        Route::ThreadItemDetail { thread_id, generation, .. }
+            if model.selected_thread.as_deref() != Some(thread_id.as_str()) || model.history_generation != *generation => return vec![],
+        Route::ThreadHistory { thread_id, generation, find_revision } => {
+            if model.selected_thread.as_deref() != Some(thread_id.as_str())
+                || model.history_generation != *generation
+                || find_revision.is_some_and(|rev| !model.find.open || rev != model.find.revision)
+            {
+                return vec![];
+            }
+            if find_revision.is_none() {
+                model.history_loading = false;
+            }
+        }
         _ => {}
     }
     let label = match &route {
@@ -1467,4 +1720,24 @@ mod tests {
         assert_eq!(with(json!({ "status": "completed" })), "completed");
         assert_eq!(with(json!({ "status": "idle" })), "idle");
     }
+}
+
+fn current_pr(model: &Model, key: &str, revision: u32) -> bool {
+    model.pages.pr_selected.as_deref() == Some(key) && model.pages.pr_detail_revision == revision
+}
+
+
+#[derive(serde::Deserialize)]
+struct ChangedPullRequestFiles {
+    files: Vec<ChangedPullRequestFile>,
+    truncated: bool,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChangedPullRequestFile {
+    path: String,
+    old_path: Option<String>,
+    change: String,
+    patch: Option<String>,
 }

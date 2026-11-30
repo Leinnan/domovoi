@@ -38,6 +38,19 @@ pub struct Db {
     readers: Option<Arc<Readers>>,
 }
 
+/// Why a database did not open.
+#[derive(Debug, thiserror::Error)]
+pub enum OpenError {
+    #[error(transparent)]
+    Sqlite(#[from] rusqlite::Error),
+    /// A newer server wrote this database. Reading it with this build would
+    /// skip the records it cannot decode and write back less than it found.
+    #[error(
+        "the database is at schema {found} and this build of domovoi-server knows schema {known}: it was written by a newer version. Start that version, or restore a backup made before the update"
+    )]
+    Newer { found: i64, known: usize },
+}
+
 /// Idle read-only connections to the database file.
 struct Readers {
     path: std::path::PathBuf,
@@ -201,7 +214,7 @@ const MIGRATIONS: &[&str] = &[
     "CREATE TABLE thread_permission_rules (
         thread_id TEXT NOT NULL, provider TEXT NOT NULL, rule TEXT NOT NULL, added_at TEXT NOT NULL,
         PRIMARY KEY (thread_id, provider, rule));",
-    // 14: durable, versioned thread artifacts (MCP t3_artifact_* tools and
+    // 14: durable, versioned thread artifacts (MCP artifact_* tools and
     // captured Claude Code native Artifact calls).
     "CREATE TABLE artifacts (
         id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, project_id TEXT NOT NULL,
@@ -215,7 +228,7 @@ const MIGRATIONS: &[&str] = &[
         byte_length INTEGER NOT NULL, created_at TEXT NOT NULL,
         PRIMARY KEY (artifact_id, version));",
     // 15: which standalone issue tracker scope (Linear team) each project
-    // reads beside its git host's issues (t3code `issue_tracker_bindings`).
+    // reads beside its git host's issues.
     "CREATE TABLE IF NOT EXISTS issue_tracker_bindings (
         project_id TEXT PRIMARY KEY, tracker TEXT NOT NULL, scope TEXT NOT NULL, updated_at TEXT NOT NULL);",
     // 16: interactive terminal descriptors survive a server restart.
@@ -224,13 +237,127 @@ const MIGRATIONS: &[&str] = &[
         cwd TEXT NOT NULL, reported_cwd TEXT, shell TEXT NOT NULL, label TEXT NOT NULL, cols INTEGER NOT NULL, rows INTEGER NOT NULL,
         exit_code INTEGER, updated_at TEXT NOT NULL, screen TEXT,
         PRIMARY KEY (thread_id, terminal_id));",
+    // 17: the sessions of the web client, which signed in with a cookie. No
+    // request can present one any more.
+    "DELETE FROM auth_sessions WHERE method = 'browser-session-cookie';",
+    // 18: the MCP server is `domovoi` (was `t3`) and its tools lost their
+    // `t3_` prefix: what a thread was allowed for good is kept under the
+    // tool's new name.
+    "UPDATE OR REPLACE thread_permission_rules SET rule = 'mcp__domovoi__' || substr(rule, length('mcp__t3__t3_') + 1) WHERE substr(rule, 1, length('mcp__t3__t3_')) = 'mcp__t3__t3_';
+     UPDATE OR REPLACE thread_permission_rules SET rule = 'mcp__domovoi__' || substr(rule, length('mcp__t3__') + 1) WHERE substr(rule, 1, length('mcp__t3__')) = 'mcp__t3__';",
+    // 19: keyset reads of a thread's transcript in insertion order.
+    "CREATE INDEX thread_entities_history ON thread_entities (thread_id, first_sequence, entity_id)
+     WHERE kind = 'turnItems';
+     CREATE INDEX thread_entities_pending_items ON thread_entities (thread_id)
+     WHERE kind = 'turnItems' AND CASE WHEN json_valid(record) THEN
+       json_extract(record, '$.type') IN ('approval_request', 'user_input_request')
+       OR (json_extract(record, '$.type') = 'secret_request' AND json_extract(record, '$.secretStatus') = 'pending')
+     ELSE 0 END;",
+    // 20: local codebase index, evidence-checked AI PR reviews, and PR watcher state.
+    "CREATE TABLE repo_index_state (
+        project_id TEXT PRIMARY KEY,
+        base_ref TEXT NOT NULL,
+        commit_sha TEXT NOT NULL,
+        indexed_at TEXT NOT NULL,
+        file_count INTEGER NOT NULL,
+        package_count INTEGER NOT NULL,
+        edge_count INTEGER NOT NULL,
+        symbol_count INTEGER NOT NULL,
+        convention_paths_json TEXT NOT NULL
+    );
+    CREATE TABLE repo_index_files (
+        project_id TEXT NOT NULL,
+        path TEXT NOT NULL,
+        blob_sha TEXT NOT NULL,
+        size_bytes INTEGER NOT NULL,
+        language TEXT,
+        package_path TEXT,
+        is_test INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (project_id, path)
+    );
+    CREATE TABLE repo_index_edges (
+        project_id TEXT NOT NULL,
+        source_path TEXT NOT NULL,
+        target_path TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        PRIMARY KEY (project_id, source_path, target_path, kind)
+    );
+    CREATE INDEX idx_repo_index_edges_target ON repo_index_edges (project_id, target_path);
+    CREATE TABLE repo_index_symbols (
+        project_id TEXT NOT NULL,
+        path TEXT NOT NULL,
+        name TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        start_line INTEGER NOT NULL,
+        end_line INTEGER NOT NULL,
+        signature TEXT,
+        is_exported INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX idx_repo_index_symbols_name ON repo_index_symbols (project_id, name);
+    CREATE TABLE pr_review_runs (
+        id TEXT PRIMARY KEY,
+        pr_key TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        host TEXT NOT NULL,
+        repository TEXT NOT NULL,
+        number INTEGER NOT NULL,
+        head_sha TEXT NOT NULL,
+        base_ref TEXT NOT NULL,
+        base_sha TEXT NOT NULL,
+        merge_base_sha TEXT NOT NULL,
+        scope_mode TEXT NOT NULL,
+        source_run_id TEXT,
+        status TEXT NOT NULL,
+        phase TEXT NOT NULL,
+        risk_score INTEGER NOT NULL DEFAULT 0,
+        risk_drivers_json TEXT NOT NULL DEFAULT '[]',
+        summary_markdown TEXT,
+        model_selection_json TEXT,
+        published_review_id TEXT,
+        publish_lock_token TEXT,
+        error_detail TEXT,
+        usage_json TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    );
+    CREATE INDEX idx_pr_review_runs_pr ON pr_review_runs (pr_key, created_at DESC);
+    CREATE TABLE pr_review_findings (
+        id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL REFERENCES pr_review_runs (id) ON DELETE CASCADE,
+        kind TEXT NOT NULL,
+        severity TEXT NOT NULL,
+        title TEXT NOT NULL,
+        detail TEXT NOT NULL,
+        action TEXT NOT NULL,
+        path TEXT,
+        line INTEGER,
+        side TEXT,
+        evidence_json TEXT NOT NULL,
+        counter_evidence_json TEXT NOT NULL,
+        selected INTEGER NOT NULL DEFAULT 1,
+        source_stage TEXT NOT NULL
+    );
+    CREATE INDEX idx_pr_review_findings_run ON pr_review_findings (run_id);
+    CREATE TABLE pr_watcher_cursors (
+        project_id TEXT PRIMARY KEY,
+        last_polled_at TEXT NOT NULL,
+        comment_cursor_since TEXT NOT NULL
+    );
+    CREATE TABLE pr_comment_activations (
+        project_id TEXT NOT NULL,
+        comment_id TEXT NOT NULL,
+        pr_number INTEGER NOT NULL,
+        run_id TEXT,
+        processed_at TEXT NOT NULL,
+        PRIMARY KEY (project_id, comment_id)
+    );",
 ];
 
 impl Db {
     /// Opens the database at `path`, making it when missing. The file, its
     /// write-ahead log and its shared-memory file are this user's alone:
     /// SQLite gives the two it makes the mode of the database.
-    pub fn open(path: &Path) -> rusqlite::Result<Self> {
+    pub fn open(path: &Path) -> Result<Self, OpenError> {
         make_private(path);
         let conn = Connection::open(path)?;
         // NORMAL is safe with WAL: a crash of the server loses nothing; only a
@@ -247,7 +374,7 @@ impl Db {
     }
 
     #[cfg(test)]
-    pub fn open_in_memory() -> rusqlite::Result<Self> {
+    pub fn open_in_memory() -> Result<Self, OpenError> {
         let db = Db { writer: Arc::new(ReentrantMutex::new(Writer::new(Connection::open_in_memory()?))), readers: None };
         db.migrate()?;
         Ok(db)
@@ -290,10 +417,13 @@ impl Db {
         result
     }
 
-    fn migrate(&self) -> rusqlite::Result<()> {
+    fn migrate(&self) -> Result<(), OpenError> {
         let guard = self.writer.lock();
         let mut conn = guard.conn.borrow_mut();
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version > MIGRATIONS.len() as i64 {
+            return Err(OpenError::Newer { found: version, known: MIGRATIONS.len() });
+        }
         for (i, sql) in MIGRATIONS.iter().enumerate().skip(version as usize) {
             let tx = conn.transaction()?;
             tx.execute_batch(sql)?;
@@ -358,6 +488,21 @@ impl Db {
             }
         }
         f();
+    }
+
+    /// Writes a compact copy of the whole database to `to` (`VACUUM INTO`):
+    /// consistent as of one moment, without the write-ahead log, and readable
+    /// by this user only. `to` must not exist. Other writers wait meanwhile.
+    pub fn backup_to(&self, to: &Path) -> rusqlite::Result<()> {
+        if to.exists() {
+            return Err(rusqlite::Error::InvalidPath(to.to_owned()));
+        }
+        let Some(target) = to.to_str() else { return Err(rusqlite::Error::InvalidPath(to.to_owned())) };
+        self.with(|c| c.execute("VACUUM INTO ?1", params![target]).map(|_| ()))?;
+        if let Err(e) = crate::util::tighten(to) {
+            tracing::warn!("{} could not be made private: {e}", to.display());
+        }
+        Ok(())
     }
 
     pub fn meta_get(&self, key: &str) -> rusqlite::Result<Option<String>> {
@@ -429,6 +574,21 @@ impl Drop for OpenBatch<'_> {
 mod tests {
     use super::*;
 
+    /// Migration 18: what a thread was allowed for good follows its tools to
+    /// their new names; a rule for anything else is left as it is.
+    #[test]
+    fn allowed_tools_are_kept_under_the_tools_new_names() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(MIGRATIONS[12]).unwrap();
+        for rule in ["mcp__t3__t3_thread_read", "mcp__t3__html_render", "mcp__domovoi__html_render", "Bash(ls)", "mcp__other__t3_thing"] {
+            conn.execute("INSERT INTO thread_permission_rules VALUES ('t1', 'claudeAgent', ?1, 'now')", [rule]).unwrap();
+        }
+        conn.execute_batch(MIGRATIONS[17]).unwrap();
+        let mut rules: Vec<String> = conn.prepare("SELECT rule FROM thread_permission_rules").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+        rules.sort();
+        assert_eq!(rules, ["Bash(ls)", "mcp__domovoi__html_render", "mcp__domovoi__thread_read", "mcp__other__t3_thing"]);
+    }
+
     #[cfg(unix)]
     #[test]
     fn the_database_files_are_private_new_or_old() {
@@ -461,6 +621,43 @@ mod tests {
 
     fn meta(db: &Db) -> Option<String> {
         db.read(|c| c.query_row("SELECT value FROM meta WHERE key = 'k'", [], |r| r.get(0)).optional()).unwrap()
+    }
+
+    #[test]
+    fn a_database_from_a_newer_server_does_not_open() {
+        let dir = std::env::temp_dir().join(format!("domovoi-db-newer-{}", crate::util::new_uuid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("domovoi.sqlite");
+        drop(Db::open(&path).unwrap());
+        let newer = MIGRATIONS.len() as i64 + 1;
+        Connection::open(&path).unwrap().execute_batch(&format!("PRAGMA user_version = {newer}")).unwrap();
+        match Db::open(&path) {
+            Err(OpenError::Newer { found, known }) => assert_eq!((found, known), (newer, MIGRATIONS.len())),
+            other => panic!("opened a newer database: {:?}", other.err()),
+        }
+        // Nothing was changed: the version is still the newer one.
+        let version: i64 = Connection::open(&path).unwrap().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(version, newer);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_backup_is_a_whole_private_copy_and_never_replaces_a_file() {
+        let dir = std::env::temp_dir().join(format!("domovoi-db-backup-{}", crate::util::new_uuid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("domovoi.sqlite")).unwrap();
+        db.meta_set("k", "v").unwrap();
+        let copy = dir.join("copy.sqlite");
+        db.backup_to(&copy).unwrap();
+        db.meta_set("k", "later").unwrap();
+        assert_eq!(meta(&Db::open(&copy).unwrap()).as_deref(), Some("v"), "the copy is as of the backup");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&copy).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        assert!(db.backup_to(&copy).is_err(), "an existing file is not written over");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

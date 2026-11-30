@@ -45,14 +45,11 @@ use std::time::Duration;
 const UPDATE_TIMEOUT_MINUTES: u64 = 30;
 /// t3code `UPDATE_OUTPUT_MAX_BYTES`, per stream.
 const OUTPUT_MAX_BYTES: usize = 10_000;
-/// t3code `UPDATE_PROGRESS_INTERVAL`.
 const PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
-/// t3code `UPDATE_PROGRESS_MAX_LENGTH`.
 const PROGRESS_MAX_CHARS: usize = 200;
-/// t3code `UPDATE_PARTIAL_LINE_MAX_LENGTH`.
 const PARTIAL_LINE_MAX_CHARS: usize = 4_096;
 
-/// A provider's own updater (t3code `PackageManagedProviderMaintenanceDefinition.nativeUpdate`).
+/// A provider's own updater.
 struct Native {
     args: &'static [&'static str],
     /// The paths its installer puts the CLI at; `None`: anywhere.
@@ -63,7 +60,7 @@ struct Native {
     env: fn(&Path, &Path) -> Vec<(String, String)>,
 }
 
-/// How a driver's CLI is distributed (t3code `PackageManagedProviderMaintenanceDefinition`).
+/// How a driver's CLI is distributed.
 struct Definition {
     tool: Tool,
     npm_package: &'static str,
@@ -102,7 +99,6 @@ fn is_opencode_native(path: &str) -> bool {
     p.ends_with("/.opencode/bin/opencode") || p.ends_with("/.opencode/bin/opencode.exe")
 }
 
-/// t3code `openCodeNativeHome`.
 fn opencode_native_home(path: &str) -> Option<String> {
     let slashed = path.replace('\\', "/");
     let lower = slashed.to_lowercase();
@@ -117,8 +113,16 @@ fn opencode_env(resolved: &Path, real: &Path) -> Vec<(String, String)> {
 
 /// The drivers whose CLIs Domovoi updates.
 fn definition(driver: &str) -> Option<Definition> {
+    definition_with(driver, crate::claude_acp::active())
+}
+
+/// [`definition`], with whether Claude runs through its adapter.
+fn definition_with(driver: &str, claude_adapter: bool) -> Option<Definition> {
     use crate::providers::{CLAUDE, CODEX, OPENCODE, PI};
     Some(match driver {
+        // Through its adapter, Claude Code is the release this build installs
+        // (`crate::claude_acp::install`): there is no newer one to move to.
+        CLAUDE if claude_adapter => return None,
         CLAUDE => Definition {
             tool: crate::providers::CLAUDE_TOOL,
             npm_package: "@anthropic-ai/claude-code",
@@ -144,7 +148,7 @@ fn definition(driver: &str) -> Option<Definition> {
     })
 }
 
-/// A command that updates a CLI (t3code `ProviderMaintenanceCommandAction`).
+/// A command that updates a CLI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Action {
     pub executable: String,
@@ -155,14 +159,12 @@ pub struct Action {
 }
 
 impl Action {
-    /// t3code `describeCommand`.
     fn describe(&self) -> String {
         let name = self.executable.rsplit(['/', '\\']).next().filter(|n| !n.is_empty()).unwrap_or(&self.executable);
         std::iter::once(name.to_owned()).chain(self.args.iter().cloned()).collect::<Vec<_>>().join(" ")
     }
 }
 
-/// t3code `npmGlobalPrefixFromCommandPath`.
 pub fn npm_global_prefix(real: &str, package: &str) -> Option<String> {
     let slashed = real.replace('\\', "/");
     let lower = slashed.to_lowercase();
@@ -361,7 +363,7 @@ fn set_state(instance: &str, state: ServerProviderUpdateState) {
 }
 
 fn now() -> domovoi_model::typed::Timestamp {
-    domovoi_contracts::iso_now().into()
+    crate::time_fmt::iso_now().into()
 }
 
 fn update_state(status: ServerProviderUpdateStatus, started_at: Option<&domovoi_model::typed::Timestamp>, finished: bool, message: &str, output: Option<String>) -> ServerProviderUpdateState {
@@ -380,7 +382,7 @@ static TARGETS: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 static LOCKS: Mutex<Option<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = Mutex::new(None);
 
 /// Holds an instance's target for as long as its update runs; marks a run
-/// that is dropped before it finished as failed (t3code's `onInterrupt`).
+/// that is dropped before it finished as failed.
 struct Running {
     instance: String,
     started_at: Option<domovoi_model::typed::Timestamp>,
@@ -402,14 +404,13 @@ impl Drop for Running {
 // Running the command
 // ---------------------------------------------------------------------------
 
-/// t3code `ProviderMaintenanceCommandResult`.
 #[derive(Debug, Default)]
 struct CommandResult {
     stdout: String,
     stderr: String,
     exit_code: Option<i32>,
     timed_out: bool,
-    /// The command did not start (t3code's `ProviderMaintenanceCommandError`).
+    /// The command did not start.
     spawn_error: Option<String>,
 }
 
@@ -561,7 +562,6 @@ async fn run_command(action: &Action, on_progress: impl Fn(String)) -> CommandRe
     }
 }
 
-/// t3code `commandOutput`.
 fn command_output(result: &CommandResult) -> Option<String> {
     let joined = [result.stderr.as_str(), result.stdout.as_str()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n\n");
     let trimmed = joined.trim();
@@ -584,7 +584,6 @@ fn failure_reason(result: &CommandResult) -> Option<String> {
         .or_else(|| streams.iter().find_map(|lines| lines.last().cloned()))
 }
 
-/// t3code `failureMessage`.
 fn failure_message(result: &CommandResult) -> String {
     if result.timed_out {
         return format!("Update timed out after {UPDATE_TIMEOUT_MINUTES} minutes.");
@@ -599,8 +598,7 @@ fn failure_message(result: &CommandResult) -> String {
     }
 }
 
-/// The probe after the command says the CLI may not have been updated
-/// (t3code's `couldNotVerify`).
+/// The probe after the command says the CLI may not have been updated.
 fn could_not_verify(provider: Option<&ServerProvider>, target_version: Option<&str>) -> bool {
     let Some(p) = provider else { return true };
     // `installedVersion` when the snapshot has the key, else `version`.
@@ -690,7 +688,7 @@ pub async fn update(state: &crate::state::AppState, input: UpdateInput) -> Resul
     let refreshed = state.providers.refresh(Some(&instance)).await;
     let verified = refreshed.iter().find(|p| p.instance_id.as_str() == instance);
     let (status, message) = if could_not_verify(verified, None) {
-        (ServerProviderUpdateStatus::Unchanged, "Update command completed, but T3 Code could not verify the provider version.")
+        (ServerProviderUpdateStatus::Unchanged, "Update command completed, but Domovoi could not verify the provider version.")
     } else {
         (ServerProviderUpdateStatus::Succeeded, "Provider updated.")
     };
@@ -702,8 +700,15 @@ pub async fn update(state: &crate::state::AppState, input: UpdateInput) -> Resul
 mod tests {
     use super::*;
 
+    /// What updates `driver`'s CLI; Claude's as the stream-json driver runs it (the `claude` on the machine).
     fn action(driver: &str, resolved: &str, real: &str) -> Result<Action, bool> {
-        resolve(&definition(driver).unwrap(), Path::new(resolved), Path::new(real), |prefix| format!("{prefix}/bin/npm"))
+        resolve(&definition_with(driver, false).unwrap(), Path::new(resolved), Path::new(real), |prefix| format!("{prefix}/bin/npm"))
+    }
+
+    #[test]
+    fn claude_code_through_its_adapter_has_no_update_of_its_own() {
+        assert!(definition_with(crate::providers::CLAUDE, true).is_none());
+        assert!(definition_with(crate::providers::CLAUDE, false).is_some() && definition_with(crate::providers::CODEX, true).is_some());
     }
 
     #[test]
@@ -740,7 +745,7 @@ mod tests {
     }
 
     #[test]
-    fn package_paths_are_read_as_t3code_reads_them() {
+    fn package_paths_are_read() {
         assert_eq!(npm_global_prefix("/usr/local/lib/node_modules/@openai/codex/bin/codex.js", "@openai/codex").as_deref(), Some("/usr/local"));
         assert_eq!(npm_global_prefix("/lib/node_modules/@openai/codex/x", "@openai/codex").as_deref(), Some("/"));
         assert_eq!(npm_global_prefix("/a/node_modules/b/lib/node_modules/@openai/codex/x", "@openai/codex"), None, "nested in a package");
@@ -752,7 +757,7 @@ mod tests {
     }
 
     #[test]
-    fn progress_lines_and_failures_read_as_t3codes() {
+    fn progress_lines_and_failures_are_read() {
         let (lines, partial) = split_output_lines("dow", "nloading\r\n50%\r75%\x1b[1Gdone\npart");
         assert_eq!(lines, ["downloading", "50%", "75%", "done"]);
         assert_eq!(partial, "part");
@@ -770,7 +775,7 @@ mod tests {
     }
 
     #[test]
-    fn the_state_is_written_as_t3codes() {
+    fn the_state_is_written() {
         let started = domovoi_model::typed::Timestamp::from("2026-01-01T00:00:00.000Z");
         let state = update_state(ServerProviderUpdateStatus::Running, Some(&started), false, "Running npm install", None);
         assert_eq!(

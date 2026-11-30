@@ -250,6 +250,8 @@ pub struct PullRequestDetail {
     pub state: PullRequestState,
     pub is_draft: bool,
     pub mergeability: PullRequestMergeability,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merge_blocker: Option<&'static str>,
     pub additions: u64,
     pub deletions: u64,
     pub changed_files: u64,

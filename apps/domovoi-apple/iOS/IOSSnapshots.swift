@@ -36,6 +36,25 @@ enum IOSSnapshots {
         }
         #endif
         await wait(60) { core.view.connection.state == "connected" && !core.view.sidebar.projects.isEmpty }
+        if env["DOMOVOI_WALK_ISSUES"] == "1" {
+            guard let project = core.view.sidebar.projects.first(where: { !$0.isScratch }) else { return }
+            core.update(.newThread(projectId: project.id))
+            navigate.send([.newThread])
+            await wait(5) { core.view.composer.issueAvailable }
+            guard core.view.composer.issueAvailable else { return }
+            step("new-thread-issue-action")
+            await settle(pause)
+            core.update(.openIssuePicker(projectId: nil, fromDraft: false))
+            await wait(10) { !(core.view.composer.issuePicker?.issuePickerRows.isEmpty ?? true) }
+            guard let issue = core.view.composer.issuePicker?.issuePickerRows.first(where: { $0.linkedThreadId == nil }) else { return }
+            step("issue-picker")
+            await settle(pause)
+            core.update(.selectIssuePickerResult(issueId: issue.issueId))
+            await wait(5) { core.view.composer.issueChip != nil && core.view.composer.workspaceRequired }
+            guard core.view.composer.issueChip != nil, core.view.composer.workspaceRequired else { return }
+            step("issue-attached")
+            return
+        }
         if env["DOMOVOI_WALK_SIDEBAR_ONLY"] == "1" {
             core.update(.setSidebarGrouping(grouping: env["DOMOVOI_WALK_GROUPING"] ?? "status"))
             for section in core.view.sidebar.sections where !section.expanded { core.update(.toggleSection(section: section.kind)) }

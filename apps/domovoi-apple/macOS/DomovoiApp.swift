@@ -11,6 +11,7 @@ struct DomovoiApp: App {
         Window("Domovoi", id: "main") {
             ContentView(core: core)
                 .environment(\.core, core)
+                .modifier(AppAppearanceModifier())
                 // Room for the thread and the panel; `MainView` hides the
                 // sidebar when all three columns don't fit.
                 .frame(minWidth: 720, minHeight: 560)
@@ -98,6 +99,7 @@ struct DomovoiApp: App {
                 Button("Search in Project…") { openPalette("content") }
                     .keyboardShortcut("f", modifiers: [.command, .shift])
                 Divider()
+                Button("Issues") { core.update(.showRoute(route: "issues")) }
                 Button("Pull Requests") { core.update(.showRoute(route: "pull-requests")) }
                 Button("Usage") { core.update(.showRoute(route: "usage")) }
                 Divider()
@@ -107,6 +109,7 @@ struct DomovoiApp: App {
 
         Settings {
             SettingsWindow(core: core)
+                .modifier(AppAppearanceModifier())
         }
     }
 
@@ -139,7 +142,7 @@ struct ComposerCommandItems: View {
     /// The composer is on screen (a thread or a new thread).
     private var available: Bool {
         let c = core.view.connection.state
-        return (c == "connected" || c == "reconnecting") && !["pull-requests", "usage"].contains(core.view.route)
+        return (c == "connected" || c == "reconnecting") && !["issues", "pull-requests", "usage"].contains(core.view.route)
     }
 
     var body: some View {

@@ -1,17 +1,12 @@
-//! Client side of Effect RPC (JSON serialization) as t3code's client-runtime
-//! speaks it: numbered requests, chunk acknowledgements, interrupts, and
-//! frameParts reassembly.
+//! Client side of the RPC socket (`domovoi_rpc::message`): numbered requests,
+//! chunk acknowledgements and interrupts.
 
 #![expect(clippy::disallowed_types, clippy::disallowed_macros, reason = "the RPC framing: a frame is read as JSON and taken apart, and a failure's cause is kept for its message")]
 
-use effect_rpc::message::{FromServer, RequestId};
+use domovoi_rpc::message::FromServer;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-
-/// The most a frame sent in parts may hold (a long thread's history is a
-/// few megabytes).
-const MAX_FRAME_BYTES: usize = 256 * 1024 * 1024;
 
 /// Where a request's replies go.
 #[derive(Debug, Clone, PartialEq)]
@@ -34,6 +29,7 @@ pub enum Route {
     AuthAccess,
     DatabaseStorage,
     GitAction(String),
+    PrReviewStream(String),
     // Unary calls
     /// Fire-and-forget: a failure shows `label` with the server's message.
     Command(String),
@@ -54,6 +50,8 @@ pub enum Route {
     Browse(u32),
     SearchThreads(u32),
     FindInThread(u32),
+    ThreadHistory { thread_id: String, generation: u64, find_revision: Option<u32> },
+    ThreadItemDetail { thread_id: String, item_id: String, generation: u64 },
     Mention(u32),
     FileSearch(u32),
     /// A palette search (`files` or `content`), by its revision.
@@ -79,9 +77,25 @@ pub enum Route {
     Diagnostics,
     HostResources,
     CleanupReport,
-    PullRequests,
-    PullRequestDetail(String),
-    PullRequestChecks(String),
+    IssueTrackers,
+    IssueTrackerMutation,
+    Issues(u32, bool),
+    IssueDetail(u32),
+    IssueBrowserResolve(u32),
+    OlderIssueComments(u32),
+    IssuePickerList(u64, bool),
+    IssueResolve(u64),
+    PreparePullRequest(String, bool),
+    PullRequests(u32),
+    PullRequestDetail(String, u32),
+    PullRequestConversation(String, u32),
+    PullRequestLinkedThreads(String, u32),
+    PullRequestFiles(String, u32),
+    ProjectIntegration(String, u32),
+    PrReview(String),
+    PrReviewAction { key: String, done: String },
+    FailoverStatus,
+    ProjectIndex(String),
     /// Merge, close, review, comment…: `done` is the toast once it worked.
     PullRequestAction { key: String, done: String },
     /// A pull request checked out in a worktree for a new thread.
@@ -106,8 +120,8 @@ pub enum Route {
 #[derive(Debug, Default)]
 pub struct RpcClient {
     next_id: u64,
+    pub(crate) frame_bytes: usize,
     pending: HashMap<String, Route>,
-    parts: String,
 }
 
 /// A decoded server message with its request's purpose.
@@ -118,10 +132,6 @@ pub enum Reply {
     Defect(Value),
 }
 
-fn id_string(id: &RequestId) -> String {
-    id.to_string()
-}
-
 /// A `Request` frame: the payload is written straight into it.
 #[derive(Serialize)]
 struct RequestFrame<'a, P: ?Sized> {
@@ -130,7 +140,6 @@ struct RequestFrame<'a, P: ?Sized> {
     id: &'a str,
     tag: &'a str,
     payload: &'a P,
-    headers: [(); 0],
 }
 
 impl RpcClient {
@@ -140,7 +149,7 @@ impl RpcClient {
         self.next_id += 1;
         let id = self.next_id.to_string();
         self.pending.insert(id.clone(), route);
-        let frame = RequestFrame { frame: "Request", id: &id, tag, payload, headers: [] };
+        let frame = RequestFrame { frame: "Request", id: &id, tag, payload };
         let text = serde_json::to_string(&frame).expect("a request is plain data");
         (id, text)
     }
@@ -177,28 +186,16 @@ impl RpcClient {
 
     pub fn reset(&mut self) {
         self.pending.clear();
-        self.parts.clear();
     }
 
-    /// Decodes one WebSocket text frame (joining `frameParts` if present).
+    /// Decodes one WebSocket text frame, which may be a packed one
+    /// (`domovoi_rpc::packed`). A frame that cannot be read is left out, like
+    /// one that is not JSON.
     pub fn receive(&mut self, text: &str) -> Vec<Reply> {
-        let joined;
-        let whole = if let Some(part) = text.strip_prefix('\u{1e}') {
-            // A frame that never ends must not grow without bound: past the
-            // limit its parts are dropped (the request it answers times out).
-            if self.parts.len() + part.len() > MAX_FRAME_BYTES {
-                self.parts = String::new();
-                return vec![];
-            }
-            self.parts.push_str(part);
-            return vec![];
-        } else if self.parts.is_empty() {
-            text
-        } else {
-            joined = std::mem::take(&mut self.parts) + text;
-            &joined
-        };
-        let Ok(value) = serde_json::from_str::<Value>(whole) else { return vec![] };
+        let Ok(text) = domovoi_rpc::packed::unpack(text) else { return vec![] };
+        let text = &*text;
+        self.frame_bytes = text.len();
+        let Ok(value) = serde_json::from_str::<Value>(text) else { return vec![] };
         let messages: Vec<Value> = match value {
             Value::Array(a) => a,
             v => vec![v],
@@ -207,24 +204,23 @@ impl RpcClient {
             .into_iter()
             .filter_map(from_server)
             .filter_map(|m| match m {
-                FromServer::Chunk { request_id, values } => {
-                    let id = id_string(&request_id);
+                FromServer::Chunk { request_id: id, values } => {
                     let route = self.pending.get(&id)?.clone();
                     Some(Reply::Chunk { id, route, values })
                 }
                 FromServer::Exit { request_id, exit } => {
-                    let route = self.pending.remove(&id_string(&request_id))?;
+                    let route = self.pending.remove(&request_id)?;
                     // Interrupted by the server because the connection is
                     // closing (signed out, server stopping): nothing to report.
-                    if let effect_rpc::ExitEncoded::Failure { cause } = &exit
+                    if let domovoi_rpc::ExitEncoded::Failure { cause } = &exit
                         && let Ok(cause) = serde_json::to_value(cause)
                         && cause.as_array().is_some_and(|c| !c.is_empty() && c.iter().all(|e| e["_tag"] == "Interrupt"))
                     {
                         return None;
                     }
                     let (ok, value) = match exit {
-                        effect_rpc::ExitEncoded::Success { value } => (true, value),
-                        effect_rpc::ExitEncoded::Failure { cause } => (false, serde_json::to_value(cause).unwrap_or(Value::Null)),
+                        domovoi_rpc::ExitEncoded::Success { value } => (true, value),
+                        domovoi_rpc::ExitEncoded::Failure { cause } => (false, serde_json::to_value(cause).unwrap_or(Value::Null)),
                     };
                     Some(Reply::Exit { route, ok, value })
                 }
@@ -265,14 +261,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn routes_chunks_and_exits_and_joins_parts() {
+    fn routes_chunks_and_exits() {
         let mut c = RpcClient::default();
         let (id, frame) = c.request("orchestration.subscribeShell", &json!({}), Route::Shell);
-        assert_eq!(serde_json::from_str::<Value>(&frame).unwrap(), json!({ "_tag": "Request", "id": id, "tag": "orchestration.subscribeShell", "payload": {}, "headers": [] }));
+        assert_eq!(serde_json::from_str::<Value>(&frame).unwrap(), json!({ "_tag": "Request", "id": id, "tag": "orchestration.subscribeShell", "payload": {} }));
         let chunk = json!({ "_tag": "Chunk", "requestId": id, "values": [{ "kind": "synchronized" }] }).to_string();
-        let (a, b) = chunk.split_at(10);
-        assert!(c.receive(&format!("\u{1e}{a}")).is_empty());
-        match &c.receive(b)[..] {
+        match &c.receive(&chunk)[..] {
             [Reply::Chunk { route: Route::Shell, values, .. }] => assert_eq!(values[0]["kind"], "synchronized"),
             other => panic!("{other:?}"),
         }
@@ -287,6 +281,22 @@ mod tests {
         let (iid, _) = c.request("orchestration.subscribeShell", &json!({}), Route::Shell);
         let interrupted = json!({ "_tag": "Exit", "requestId": iid, "exit": { "_tag": "Failure", "cause": [{ "_tag": "Interrupt", "fiberId": 1 }] } });
         assert!(c.receive(&interrupted.to_string()).is_empty(), "no error for an interruption");
+    }
+
+    /// A frame the server packed is read as the frame it packs.
+    #[test]
+    fn a_packed_frame_is_read_as_the_frame_it_packs() {
+        let mut c = RpcClient::default();
+        let (id, _) = c.request("orchestration.subscribeThread", &json!({}), Route::Thread("t1".into()));
+        let text = "words ".repeat(2000);
+        let chunk = json!({ "_tag": "Chunk", "requestId": id, "values": [{ "kind": "append", "text": text }] }).to_string();
+        let packed = domovoi_rpc::packed::pack(chunk.clone());
+        assert!(packed.len() * 10 < chunk.len());
+        match &c.receive(&packed)[..] {
+            [Reply::Chunk { route: Route::Thread(thread), values, .. }] => assert_eq!((thread.as_str(), values[0]["text"].as_str()), ("t1", Some(text.as_str()))),
+            other => panic!("{other:?}"),
+        }
+        assert!(c.receive("\u{1f}not a packed frame").is_empty());
     }
 
     /// A chunk taken apart by hand is the chunk `FromServer` decodes, and what

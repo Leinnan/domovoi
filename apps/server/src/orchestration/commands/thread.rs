@@ -4,7 +4,7 @@
 
 use super::{DispatchResult, Effect, Orchestrator, Refusal, is_active, now};
 use serde_json::Number;
-use domovoi_contracts::time_fmt::{iso_from_millis, millis_from_iso, now_millis};
+use crate::time_fmt::{iso_from_millis, millis_from_iso, now_millis};
 use domovoi_model::typed::command::{
     ThreadAutoSettleSet, ThreadDelete, ThreadIssueLinkCommand, ThreadIssueUnlink, ThreadMarkUnread, ThreadMetadataUpdate, ThreadProjectAdoptFolder, ThreadSnooze, ThreadTagSet,
     ThreadTitleRegenerationComplete, ThreadUnsnooze, ThreadVisit,
@@ -228,7 +228,7 @@ impl Orchestrator {
     }
 
     /// `thread.issue.link`: adds the issue to the thread's links, unless the
-    /// same issue (t3code `threadIssueKeysEqual`) is linked already.
+    /// same issue is linked already.
     pub(super) fn issue_link(&self, c: &ThreadIssueLinkCommand) -> Result<DispatchResult, Refusal> {
         let mut thread = self.thread(&c.thread_id)?;
         let key = ThreadIssueKey { tracker: c.tracker.clone(), host: c.host.trim().to_lowercase(), scope: c.scope.trim().to_owned(), key: c.key.trim().to_owned() };
@@ -244,6 +244,7 @@ impl Orchestrator {
             linked_at: now(),
             display_key: c.display_key.clone(),
             title: c.title.clone(),
+            role: c.role.clone(),
         });
         thread.issues = Some(links);
         self.write_thread(&c.command_id, ThreadChange::IssueSynced, thread, true)

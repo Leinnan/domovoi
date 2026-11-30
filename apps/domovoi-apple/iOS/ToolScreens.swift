@@ -364,7 +364,7 @@ struct GitScreen: View {
                             Button("Commit & Push…") { confirming = "commit_push" }
                                 .disabled(git.busy || !hasMessage)
                             if git.pullRequest == nil {
-                                Button("Commit, Push & Open PR…") { confirming = "commit_push_pr" }
+                                Button("Commit, Push & Open PR…") { core.update(.gitAction(action: "commit_push_pr", message: message)) }
                                     .disabled(git.busy || !hasMessage)
                             }
                         }
@@ -383,7 +383,7 @@ struct GitScreen: View {
                         Button("Pull") { core.update(.gitPull) }
                             .disabled(git.busy || !git.hasUpstream || git.behind == 0)
                         if git.pullRequest == nil {
-                            Button("Create Pull Request…") { confirming = "create_pr" }
+                            Button("Create Pull Request…") { core.update(.preparePullRequest) }
                                 .disabled(git.busy || git.branch == nil)
                         }
                     }
@@ -419,7 +419,6 @@ struct GitScreen: View {
         } message: { action in
             switch action {
             case "push": Text("Pushes \(git.hasUpstream ? "^[\(Int(git.ahead)) commit](inflect: true)" : "the branch") to the remote.")
-            case "create_pr": Text("Pushes \(git.branch ?? "the branch") if needed and opens a pull request for it on GitHub.")
             default: Text("Commits ^[\(git.changedFiles.count) changed file](inflect: true) and pushes to the remote.")
             }
         }
@@ -461,16 +460,13 @@ struct GitScreen: View {
     private var confirmTitle: String {
         switch confirming {
         case "push": "Push \(git.branch ?? "the branch")?"
-        case "create_pr": "Open a pull request for \(git.branch ?? "the branch")?"
         default: "Commit and push to \(git.branch ?? "the branch")?"
         }
     }
 
     private func confirmButton(_ action: String) -> String {
         switch action {
-        case "commit_push_pr": "Commit, Push & Open PR"
         case "push": git.hasUpstream ? "Push" : "Publish"
-        case "create_pr": "Create Pull Request"
         default: "Commit & Push"
         }
     }
@@ -479,206 +475,6 @@ struct GitScreen: View {
         core.update(.gitAction(action: action, message: message))
         // The message stays until the commit has worked.
         if action.hasPrefix("commit") { committing = true }
-    }
-}
-
-struct PullRequestsScreen: View {
-    @ObservedObject var core: Core
-    @State private var showing = false
-
-    private var prs: PullRequestsView { core.view.pullRequests }
-
-    var body: some View {
-        List {
-            if let notice = prs.notice { Text(notice).font(.footnote).foregroundStyle(.secondary) }
-            if let error = prs.error { ErrorRow(error) }
-            ForEach(prs.items, id: \.key) { pr in
-                Button {
-                    core.update(.selectPullRequest(key: pr.key))
-                    showing = true
-                } label: {
-                    VStack(alignment: .leading, spacing: Space.xxs) {
-                        Text(pr.title).foregroundStyle(.primary).lineLimit(2)
-                        Text("\(pr.repository) #\(pr.number) · \(pr.author) · \(pr.age)").font(TypeRole.meta).foregroundStyle(.secondary)
-                        HStack(spacing: Space.tight) {
-                            Text(pr.draft ? "Draft" : pr.state.capitalized).font(TypeRole.metaSmall.bold())
-                            if !pr.checks.isEmpty { Text("Checks: \(pr.checks)").font(TypeRole.metaSmall).foregroundStyle(.secondary) }
-                        }
-                    }
-                }
-            }
-            if prs.loading, !prs.items.isEmpty { LoadingRow("Refreshing…") }
-        }
-        .overlay {
-            // Not over a notice (it says why there are none).
-            if prs.items.isEmpty, prs.error == nil, prs.notice == nil {
-                if prs.loading {
-                    ProgressView()
-                } else {
-                    ContentUnavailableView("No Pull Requests", systemImage: "arrow.triangle.pull", description: Text("Open pull requests on this project's repositories show up here."))
-                }
-            }
-        }
-        .navigationTitle("Pull Requests")
-        .navigationBarTitleDisplayMode(.inline)
-        .onAppear { core.update(.loadPullRequests) }
-        .refreshable { await core.refresh(.loadPullRequests) { core.view.pullRequests.loading } }
-        .sheet(isPresented: $showing) {
-            NavigationStack {
-                PullRequestDetailScreen(core: core, detail: prs.selected, busy: prs.busy)
-                    .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { showing = false } } }
-            }
-        }
-        // A thread from a pull request: its composer, in the PR's worktree.
-        .onChange(of: core.view.composer.prWorktree) { _, label in
-            guard !label.isEmpty else { return }
-            showing = false
-            IOSSnapshots.navigate.send([.newThread])
-        }
-    }
-}
-
-struct PullRequestDetailScreen: View {
-    @ObservedObject var core: Core
-    let detail: PullRequestDetailView?
-    let busy: Bool
-    @State private var merging: String?
-    @State private var closing = false
-    @State private var reviewing: String?
-    @State private var commenting = false
-    @State private var text = ""
-
-    private var open: Bool { detail?.state.lowercased() == "open" }
-
-    var body: some View {
-        List {
-            if let d = detail {
-                if d.loading { LoadingRow("Loading…") }
-                Section {
-                    Text(d.title).font(.headline)
-                    Text("\(d.draft ? "Draft" : d.state.capitalized) · \(d.changedFiles) files · +\(d.additions) −\(d.deletions)").font(TypeRole.meta).foregroundStyle(.secondary)
-                    if let url = URL(string: d.url) { Link("Open on GitHub", destination: url) }
-                }
-                Section {
-                    Button { core.update(.startPullRequestThread(key: d.key)) } label: {
-                        Label("Start a Thread on It", systemImage: "bubble.left.and.text.bubble.right")
-                    }
-                    if open, !d.draft {
-                        Menu {
-                            Button("Create a Merge Commit") { merging = "merge" }
-                            Button("Squash and Merge") { merging = "squash" }
-                            Button("Rebase and Merge") { merging = "rebase" }
-                        } label: { Label("Merge…", systemImage: "arrow.triangle.merge") }
-                    }
-                    if open {
-                        Menu {
-                            Button("Approve", systemImage: "checkmark.circle") { reviewing = "approve" }
-                            Button("Request Changes", systemImage: "exclamationmark.bubble") { reviewing = "request-changes" }
-                            Button("Comment", systemImage: "text.bubble") { reviewing = "comment" }
-                        } label: { Label("Review…", systemImage: "checkmark.seal") }
-                    }
-                    Button { commenting = true } label: { Label("Comment…", systemImage: "text.bubble") }
-                    if open, d.draft {
-                        Button { core.update(.pullRequestAction(key: d.key, action: "ready", mergeMethod: "")) } label: { Label("Ready for Review", systemImage: "eye") }
-                    }
-                    if open {
-                        Button(role: .destructive) { closing = true } label: { Label("Close…", systemImage: "xmark.circle") }
-                    } else if d.state.lowercased() == "closed" {
-                        Button { core.update(.pullRequestAction(key: d.key, action: "reopen", mergeMethod: "")) } label: { Label("Reopen", systemImage: "arrow.uturn.backward.circle") }
-                    }
-                } footer: {
-                    if busy { LoadingRow("Working on it…") }
-                }
-                .disabled(busy)
-                if !d.checks.isEmpty {
-                    Section("Checks") {
-                        ForEach(Array(d.checks.enumerated()), id: \.offset) { _, check in
-                            LabeledContent(check.name, value: check.status)
-                        }
-                    }
-                }
-                if !d.body.isEmpty {
-                    Section("Description") { MarkdownBlocks(blocks: d.body) }
-                }
-            }
-        }
-        .navigationTitle(detail.map { $0.number > 0 ? "#\($0.number)" : "Pull Request" } ?? "Pull Request")
-        .navigationBarTitleDisplayMode(.inline)
-        .confirmationDialog(
-            mergeTitle,
-            isPresented: Binding(get: { merging != nil }, set: { if !$0 { merging = nil } }),
-            titleVisibility: .visible,
-            presenting: merging
-        ) { method in
-            Button(mergeButton(method)) {
-                if let key = detail?.key { core.update(.pullRequestAction(key: key, action: "merge", mergeMethod: method)) }
-            }
-        } message: { _ in
-            Text("This merges \(detail.map { "#\($0.number)" } ?? "the pull request")\(detail.map { $0.base.isEmpty ? "" : " into \($0.base)" } ?? "") on GitHub.")
-        }
-        // Others see a closed pull request (and get told): ask first.
-        .confirmationDialog(
-            "Close \(detail.map { "#\($0.number)" } ?? "this pull request") without merging?",
-            isPresented: $closing,
-            titleVisibility: .visible
-        ) {
-            Button("Close Pull Request", role: .destructive) {
-                if let key = detail?.key { core.update(.pullRequestAction(key: key, action: "close", mergeMethod: "")) }
-            }
-        } message: {
-            Text("It can be reopened later.")
-        }
-        .sheet(isPresented: Binding(get: { reviewing != nil || commenting }, set: { if !$0 { reviewing = nil; commenting = false } })) {
-            NavigationStack {
-                Form {
-                    TextField(reviewing == "approve" ? "Summary (optional)" : (commenting ? "Comment" : "Summary"), text: $text, axis: .vertical)
-                        .lineLimit(4...12)
-                }
-                .navigationTitle(sheetTitle)
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) { Button("Cancel") { closeSheet() } }
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button(commenting ? "Post" : "Submit") {
-                            guard let key = detail?.key else { return }
-                            if commenting {
-                                core.update(.commentOnPullRequest(key: key, body: text))
-                            } else if let verdict = reviewing {
-                                core.update(.reviewPullRequest(key: key, verdict: verdict, body: text))
-                            }
-                            closeSheet()
-                        }
-                        .disabled(reviewing != "approve" && text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    }
-                }
-            }
-            .presentationDetents([.medium, .large])
-        }
-    }
-
-    private var mergeTitle: String { "Merge #\(detail?.number ?? 0)?" }
-
-    private func mergeButton(_ method: String) -> String {
-        switch method {
-        case "squash": "Squash and Merge"
-        case "rebase": "Rebase and Merge"
-        default: "Create a Merge Commit"
-        }
-    }
-
-    private var sheetTitle: String {
-        if commenting { return "Comment" }
-        switch reviewing {
-        case "approve": return "Approve"
-        case "request-changes": return "Request Changes"
-        default: return "Review"
-        }
-    }
-
-    private func closeSheet() {
-        reviewing = nil
-        commenting = false
-        text = ""
     }
 }
 
@@ -774,19 +570,19 @@ struct UsageScreen: View {
 struct SettingsScreen: View {
     @ObservedObject var core: Core
     @EnvironmentObject private var companion: CompanionBrain
+    @AppStorage(AppPreferenceKeys.appearance) private var rawAppearance = AppAppearance.system.rawValue
     @State private var adding = false
     @State private var renaming: EnvironmentView?
     @State private var newName = ""
     @State private var notifications: UNAuthorizationStatus?
-    @State private var pickingProjectIcon: ProjectSettingsView?
-    @State private var renamingProject: ProjectSettingsView?
-    @State private var projectName = ""
     @State private var forgetting: EnvironmentView?
-    @State private var removing: ProjectSettingsView?
     @Environment(\.scenePhase) private var scenePhase
 
     private var connection: ConnectionView { core.view.connection }
-    private var remoteAccess: RemoteAccessView { core.view.settings.remote }
+
+    private var deviceTitle: String {
+        UIDevice.current.userInterfaceIdiom == .pad ? "This iPad" : "This iPhone"
+    }
 
     private func readNotifications() async {
         notifications = await UNUserNotificationCenter.current().notificationSettings().authorizationStatus
@@ -801,44 +597,81 @@ struct SettingsScreen: View {
         }
     }
 
+    private func statusText(for env: EnvironmentView) -> (String, Color)? {
+        guard env.active else { return nil }
+        switch connection.state {
+        case "connected":
+            return ("Connected", Tint.success)
+        case "connecting", "pairing":
+            return ("Connecting…", Tint.caution)
+        case "reconnecting":
+            return ("Reconnecting…", Tint.caution)
+        default:
+            return ("Offline", .secondary)
+        }
+    }
+
+    private func detailLine(for env: EnvironmentView) -> String {
+        if env.active, connection.state == "connected", connection.remote, !connection.path.isEmpty {
+            return "\(connection.path.capitalized) · \(connection.rttMs) ms"
+        }
+        return env.detail
+    }
+
     var body: some View {
         Form {
-            Section("Connected server") {
-                LabeledContent("Name", value: connection.environmentLabel)
-                LabeledContent("State", value: connection.state.capitalized)
-                if connection.remote {
-                    LabeledContent("Route", value: connection.path.isEmpty ? "—" : "\(connection.path.capitalized), \(connection.rttMs) ms")
-                } else {
-                    LabeledContent("Address", value: connection.serverUrl)
-                }
-                LabeledContent("Server", value: "domovoi-server \(connection.serverVersion)")
-                LabeledContent("Platform", value: connection.platform)
-                if !connection.activeEnvironmentId.isEmpty {
-                    NavigationLink(value: Screen.companion(connection.activeEnvironmentId)) {
-                        SettingsRow(title: "Companion") {
-                            CompanionView(look: connection.companion.look, brain: companion, size: 26)
-                        }
-                    }
-                }
-            }
+            NavigationLink("Integrations", value: Screen.integrations)
             Section {
                 ForEach(connection.environments, id: \.id) { env in
-                    Button { core.update(.selectEnvironment(id: env.id)) } label: { EnvironmentRow(env: env) }
-                        .swipeActions {
-                            Button("Forget", role: .destructive) { forgetting = env }
-                            Button("Rename") {
-                                newName = env.label
-                                renaming = env
+                    NavigationLink(value: Screen.serverHub(env.id)) {
+                        HStack(spacing: Space.m) {
+                            if env.active {
+                                CompanionView(look: env.companion.look, brain: companion, size: 30)
+                            } else {
+                                CompanionStill(look: env.companion.look, size: 30, mood: .idle)
                             }
-                            .tint(.blue)
-                        }
-                        .contextMenu {
-                            Button("Rename…") {
-                                newName = env.label
-                                renaming = env
+                            VStack(alignment: .leading, spacing: Space.xxs) {
+                                HStack(spacing: Space.xs) {
+                                    Text(env.label)
+                                        .fontWeight(env.active ? .semibold : .regular)
+                                        .lineLimit(1)
+                                    if let badge = statusText(for: env) {
+                                        Text(badge.0)
+                                            .font(TypeRole.metaSmall.weight(.medium))
+                                            .foregroundStyle(badge.1)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 1)
+                                            .background(badge.1.opacity(0.14), in: Capsule())
+                                    }
+                                }
+                                Text(detailLine(for: env))
+                                    .font(TypeRole.meta)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
                             }
-                            Button("Forget", role: .destructive) { forgetting = env }
                         }
+                        .padding(.vertical, 2)
+                    }
+                    .swipeActions {
+                        Button("Forget", role: .destructive) { forgetting = env }
+                        Button("Rename") {
+                            newName = env.label
+                            renaming = env
+                        }
+                        .tint(.blue)
+                    }
+                    .contextMenu {
+                        if !env.active {
+                            Button("Switch to Server", systemImage: "arrow.left.arrow.right") {
+                                core.update(.selectEnvironment(id: env.id))
+                            }
+                        }
+                        Button("Rename on \(deviceTitle)…", systemImage: "pencil") {
+                            newName = env.label
+                            renaming = env
+                        }
+                        Button("Forget", systemImage: "trash", role: .destructive) { forgetting = env }
+                    }
                 }
                 .onMove { from, to in
                     // Indexes into the rows as drawn: the list may have changed since.
@@ -855,77 +688,17 @@ struct SettingsScreen: View {
                     Spacer()
                     if connection.environments.count > 1 { EditButton().font(TypeRole.meta) }
                 }
+            } footer: {
+                Text("Select a server to configure its settings, providers, projects, scheduled tasks, and access.")
             }
-            if connection.state == "connected" {
-                Section("This Server") {
-                    NavigationLink(value: Screen.serverSettings) { Label("Server Settings", systemImage: "gearshape.2") }
-                    NavigationLink(value: Screen.providers) { Label("Providers", systemImage: "cpu") }
-                    NavigationLink(value: Screen.scheduledTasks) { Label("Scheduled Tasks", systemImage: "calendar.badge.clock") }
-                    NavigationLink(value: Screen.access) { Label("Access & Devices", systemImage: "person.badge.key") }
-                    NavigationLink(value: Screen.maintenance) { Label("Maintenance", systemImage: "wrench.and.screwdriver") }
-                }
-            }
-            if connection.state == "connected" {
-                Section {
-                    ForEach(core.view.settings.projects, id: \.id) { project in
-                        // A settings row's layout, with the icon a button and the
-                        // path cut at its start.
-                        HStack(spacing: Space.m) {
-                            Button { pickingProjectIcon = project } label: {
-                                ProjectIconTile(icon: project.icon, size: Size.listIcon, core: core)
-                                    .tapTarget()
-                            }
-                            .buttonStyle(.borderless)
-                            .disabled(project.icon.saving)
-                            .accessibilityLabel("Change icon for \(project.title)")
-                            .iconColumn(Size.listIcon)
-                            VStack(alignment: .leading, spacing: Space.xxs) {
-                                Text(project.title)
-                                Text(project.workspaceRoot).font(TypeRole.meta).foregroundStyle(.secondary).lineLimit(1).truncationMode(.head)
-                            }
-                        }
-                        .swipeActions {
-                            Button("Remove", role: .destructive) { removing = project }
-                            Button("Rename") {
-                                projectName = project.title
-                                renamingProject = project
-                            }
-                            .tint(.blue)
-                        }
-                        .contextMenu {
-                            Button("Change Icon…") { pickingProjectIcon = project }.disabled(project.icon.saving)
-                            Button("Rename…") {
-                                projectName = project.title
-                                renamingProject = project
-                            }
-                            Button("Remove", role: .destructive) { removing = project }
-                        }
-                    }
-                    NavigationLink(value: Screen.importSessions) { Label("Import from Claude Code", systemImage: "square.and.arrow.down") }
-                    NavigationLink(value: Screen.browseFolders) { Label("Add Folder on Server", systemImage: "folder.badge.plus") }
-                } header: {
-                    Text("Projects")
-                } footer: {
-                    Text("Removing a project keeps its folder. A removed project is not imported again on its own.")
-                }
-            }
-            if connection.state == "connected", !core.view.settings.archived.isEmpty {
-                Section("Archived Threads") {
-                    ForEach(core.view.settings.archived, id: \.id) { thread in
-                        HStack {
-                            VStack(alignment: .leading, spacing: Space.xxs) {
-                                Text(thread.title).lineLimit(2)
-                                Text(thread.age).font(TypeRole.meta).foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            Button("Unarchive") { core.update(.archiveThread(threadId: thread.id, archived: false)) }
-                                .buttonStyle(.borderless)
-                        }
+
+            Section {
+                Picker("Appearance", selection: $rawAppearance) {
+                    ForEach(AppAppearance.allCases) { mode in
+                        Text(mode.label).tag(mode.rawValue)
                     }
                 }
-            }
-            Section("Notifications") {
-                LabeledContent("On this device", value: notificationsLine)
+                LabeledContent("Notifications", value: notificationsLine)
                 if notifications == .notDetermined {
                     Button("Turn On Notifications") {
                         AppDelegate.requestPush()
@@ -938,21 +711,13 @@ struct SettingsScreen: View {
                         }
                     }
                 }
-                if connection.state == "connected" {
-                    LabeledContent("From this server", value: remoteAccess.pushConfigured ? "On" : "Off (no APNs key on the server)")
-                }
                 if notifications == .denied, let url = URL(string: UIApplication.openSettingsURLString) {
-                    Link("Turn On in Settings", destination: url)
+                    Link("Turn On in iOS Settings", destination: url)
                 }
-            }
-            Section {
-                if connection.state == "connected" {
-                    Button("Disconnect") { core.update(.disconnect) }
-                } else {
-                    Button("Reconnect") { core.update(.reconnect) }
-                }
+            } header: {
+                Text(deviceTitle)
             } footer: {
-                Text("Forgetting the server in use also signs this device out there and stops its notifications. Forgetting another one only removes it here.")
+                Text("Saved on this device only. Applies across all servers.")
             }
         }
         .navigationTitle("Settings")
@@ -967,40 +732,21 @@ struct SettingsScreen: View {
         } message: { env in
             Text(env.id == connection.activeEnvironmentId ? "This device signs out there and stops getting its notifications. Pairing again needs a new code." : "It's only removed from this device.")
         }
-        .confirmationDialog(
-            "Remove \(removing?.title ?? "this project")?",
-            isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
-            titleVisibility: .visible,
-            presenting: removing
-        ) { project in
-            Button("Remove", role: .destructive) { core.update(.removeProject(projectId: project.id)) }
-        } message: { _ in
-            Text("Its folder stays on the server. Its threads go with it.")
-        }
-        .alert("Rename Project", isPresented: Binding(get: { renamingProject != nil }, set: { if !$0 { renamingProject = nil } })) {
-            TextField("Name", text: $projectName)
-            Button("Rename") {
-                if let project = renamingProject { core.update(.renameProject(projectId: project.id, title: projectName)) }
-            }
-            Button("Cancel", role: .cancel) {}
-        }
         .alert("Rename Server", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
             TextField("Name", text: $newName)
             Button("Rename") {
                 if let env = renaming { core.update(.renameEnvironment(id: env.id, label: newName)) }
             }
             Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Changes how this server is named on this device only.")
         }
         .task {
             await readNotifications()
-            if connection.state == "connected" { core.update(.loadRemoteAccess) }
         }
         // Back from Settings, where it may have changed.
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { Task { await readNotifications() } }
-        }
-        .sheet(isPresented: Binding(get: { pickingProjectIcon != nil }, set: { if !$0 { pickingProjectIcon = nil } })) {
-            if let project = pickingProjectIcon { ProjectIconPicker(project: project, core: core) }
         }
         .sheet(isPresented: $adding) {
             NavigationStack {

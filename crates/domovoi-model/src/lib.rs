@@ -17,6 +17,15 @@
 
 pub mod typed;
 
+/// The version of what the server and its clients send each other. It goes
+/// up with every change one side makes that the other must know about, so a
+/// server and a client of different versions say which of them needs
+/// updating instead of misreading each other. 2 was the last version shared
+/// with t3code; since 4 a reply is streamed as the text added
+/// (`ThreadStreamItem::Append`) and a client is not sent the records only
+/// the server works with.
+pub const PROTOCOL_VERSION: u32 = 4;
+
 /// `encodeURIComponent` for the id characters t3code uses (`:` and `%`).
 pub fn enc(s: &str) -> String {
     s.replace('%', "%25").replace(':', "%3A")
@@ -32,7 +41,7 @@ pub enum ProviderDriver {
     /// An agent speaking the Agent Client Protocol (t3code's `acpRegistry`
     /// driver): from the ACP registry, or a local command.
     AcpRegistry,
-    /// Google's Antigravity CLI over ACP (t3code's `antigravity` driver).
+    /// Google's Antigravity CLI over ACP.
     Antigravity,
     /// xAI's Grok CLI over ACP (`grok agent stdio`, t3code's `grok` driver).
     Grok,

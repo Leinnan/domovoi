@@ -1,4 +1,4 @@
-//! The agent MCP server (t3code `mcp/McpHttpServer` and its core toolkits):
+//! The agent MCP server:
 //! the agents Domovoi runs reach this server back over Streamable HTTP at
 //! `/mcp`, to read and message other threads of their project, delegate
 //! tasks to child agents, schedule tasks, look up their project, ask the
@@ -24,8 +24,16 @@ use domovoi_model::typed::command::MessageDispatch;
 use domovoi_model::typed::{Actor, AppThread, ConversationMessage, CreationSource, MessageRole, Run, RunStatus};
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// The MCP server's name as agents see it (Claude tools are `mcp__t3__*`).
-pub const SERVER_NAME: &str = "t3";
+/// The MCP server's name as agents see it (Claude tools are `mcp__domovoi__*`).
+pub const SERVER_NAME: &str = "domovoi";
+
+/// The name the tool `name` has now. Until the server was `domovoi` it was
+/// `t3`, and most of its tools `t3_…`: an agent resumed from then (or one
+/// reading its own old transcript) still calls them so.
+pub fn current_tool_name(name: &str) -> &str {
+    let name = name.strip_prefix("mcp__t3__").or_else(|| name.strip_prefix("mcp__domovoi__")).unwrap_or(name);
+    name.strip_prefix("t3_").unwrap_or(name)
+}
 
 /// `http://127.0.0.1:<port>/mcp`, once the server listens.
 pub static ENDPOINT: OnceLock<String> = OnceLock::new();
@@ -181,8 +189,25 @@ impl Call<'_> {
             None => format!("mcp-{kind}:{}", crate::util::new_uuid()),
         }
     }
-    /// Dispatches an orchestration command given as its wire JSON.
-    pub async fn dispatch(&self, command: Value) -> Result<Value, String> {
+    /// Whether a person is behind the caller's work: its thread's run at
+    /// work now is one they sent, or one an agent started for theirs
+    /// (`Run::attended`). What the agent starts in turn is attended alike.
+    pub fn attended(&self) -> bool {
+        let runs = self.store().records::<Run>(&self.caller.thread_id).unwrap_or_default();
+        let at_work = runs.iter().filter(|run| matches!(run.status, RunStatus::Preparing | RunStatus::Starting | RunStatus::Running | RunStatus::Waiting)).max_by_key(|run| run.ordinal);
+        at_work.is_some_and(|run| run.attended == Some(true))
+    }
+    /// Dispatches an orchestration command given as its wire JSON. A message
+    /// it sends is attended as the caller's own run is.
+    pub async fn dispatch(&self, mut command: Value) -> Result<Value, String> {
+        if command["type"] == "message.dispatch"
+            && let Some(fields) = command.as_object_mut()
+        {
+            fields.remove("attended");
+            if self.attended() {
+                fields.insert("attended".into(), Value::Bool(true));
+            }
+        }
         let done = crate::rpc::shell::dispatch_command(self.orch(), command).await.map_err(|e| e.to_string())?;
         Ok(serde_json::to_value(done).unwrap_or(Value::Null))
     }
@@ -306,7 +331,7 @@ pub async fn handle(state: &Arc<AppState>, token: &str, msg: &Value) -> Option<V
         "initialize" => ok(json!({
             "protocolVersion": msg["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
             "capabilities": { "tools": { "listChanged": false } },
-            "serverInfo": { "name": "domovoi-server", "title": "T3 Code (Domovoi)", "version": domovoi_contracts::environment::SERVER_VERSION },
+            "serverInfo": { "name": "domovoi-server", "title": "Domovoi", "version": crate::wire::environment::SERVER_VERSION },
             "instructions": crate::agent_instructions::MCP_SUMMARY,
         })),
         "ping" => ok(json!({})),
@@ -317,7 +342,7 @@ pub async fn handle(state: &Arc<AppState>, token: &str, msg: &Value) -> Option<V
                 return err(-32001, "This thread is gone.");
             };
             let caller = Caller { project_id: thread.project_id.as_str().to_owned(), thread_id, thread };
-            let name = msg["params"]["name"].as_str().unwrap_or_default();
+            let name = current_tool_name(msg["params"]["name"].as_str().unwrap_or_default());
             let args = msg["params"].get("arguments").cloned().unwrap_or(json!({}));
             ok(match call_tool(state, &caller, name, &args).await {
                 Ok(v) => finished(v),
@@ -364,6 +389,8 @@ pub async fn deliver_completion(orch: &Orchestrator, thread_id: &str, run_id: &s
     let mid = format!("message:delegated-completion:{}", crate::orchestration::events::enc(run_id));
     let mut report = MessageDispatch::new(format!("delegated-completion:{run_id}"), parent, mid, text, Actor::System, CreationSource::Server);
     report.sender_thread_id = Some(thread_id.into());
+    // The task was delegated for someone's run or for nobody's: its report continues that.
+    report.attended = runs.iter().find(|run| run.id.as_str() == run_id).and_then(|run| run.attended);
     if let Err(err) = orch.dispatch(report.into()).await {
         tracing::info!(%thread_id, "delegated task completion not delivered: {err}");
     }
@@ -388,7 +415,7 @@ mod tests {
                 assert!(t["inputSchema"]["properties"].get(r.as_str().unwrap()).is_some(), "{}: {r}", t["name"]);
             }
         }
-        for name in ["t3_thread_list", "t3_thread_read", "t3_thread_wait", "task_status", "t3_project_info", "orchestrator_capabilities", "t3_worktree_status", "list_scheduled_tasks"] {
+        for name in ["thread_list", "thread_read", "thread_wait", "task_status", "project_info", "orchestrator_capabilities", "worktree_status", "list_scheduled_tasks"] {
             assert!(read_only_tools().iter().any(|t| t == name), "{name}");
         }
         let m = completion_message("Fix tests", "t9", "result_available", Some("All green."));

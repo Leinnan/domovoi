@@ -8,16 +8,14 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
-use support::expand_record_ids;
 use domovoi_model::typed::{
     AppThread, Checkpoint, CheckpointScope, ContextHandoff, ContextTransfer, ConversationMessage, DomainEvent, EventBody,
-    ExecutionNode, PlanArtifact, ProjectedTurnItem, ProviderSession, ProviderThread, ProviderTurn, RecordKind, Run, RunAttempt,
+    ExecutionNode, PlanArtifact, ProviderSession, ProviderThread, ProviderTurn, RecordKind, Run, RunAttempt,
     RuntimeRequest, StoredEvent, Subagent, ThreadProjection, ThreadShell, ThreadStreamItem, TurnItem,
 };
 
-mod support;
 
-const FIXTURES: [&str; 2] = ["ts-session1", "ts-session2-boot"];
+const FIXTURES: [&str; 1] = ["session1"];
 
 /// The names of the fifteen collections of a thread's projection, in its order.
 fn collections() -> [&'static str; 15] {
@@ -27,14 +25,11 @@ fn collections() -> [&'static str; 15] {
 /// Record kinds beyond the fifteen projection collections.
 const THREAD: &str = "thread";
 const THREAD_SHELLS: &str = "threadShells";
-const VISIBLE_TURN_ITEMS: &str = "visibleTurnItems";
 
-/// Kinds the recorded sessions are known to contain. Checking none of one of
-/// these means the walk over the fixtures broke, not that the types are right.
-const KINDS_IN_FIXTURES: [&str; 14] = [
-    THREAD, THREAD_SHELLS, VISIBLE_TURN_ITEMS, "runs", "attempts", "nodes", "providerSessions", "providerThreads",
-    "providerTurns", "runtimeRequests", "messages", "turnItems", "checkpointScopes", "checkpoints",
-];
+/// Kinds the recorded session is known to contain: those a client is sent
+/// (the records only the server works with are not in it). Checking none of
+/// one of these means the walk over the fixture broke, not that the types are right.
+const KINDS_IN_FIXTURES: [&str; 8] = [THREAD, THREAD_SHELLS, "runs", "providerThreads", "runtimeRequests", "messages", "turnItems", "checkpoints"];
 
 /// Every `type` of `OrchestrationV2TurnItem`.
 const TURN_ITEM_TYPES: [&str; 25] = [
@@ -59,7 +54,7 @@ const EVENT_TYPES: [&str; 46] = [
 ];
 
 fn fixture(name: &str) -> Vec<Value> {
-    let path = format!("{}/../../fixtures/golden/{name}/wire.ndjson", env!("CARGO_MANIFEST_DIR"));
+    let path = format!("{}/../../fixtures/native/{name}/wire.ndjson", env!("CARGO_MANIFEST_DIR"));
     std::fs::read_to_string(&path).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect()
 }
 
@@ -89,8 +84,7 @@ fn streamed() -> Vec<(String, Value)> {
     items
 }
 
-/// Every orchestration record in the fixtures, by kind, as it was sent (with
-/// a snapshot's compact ids expanded, which is how any reader sees it).
+/// Every orchestration record in the fixtures, by kind, as it was sent.
 fn recorded() -> BTreeMap<&'static str, Vec<Value>> {
     let mut records: BTreeMap<&'static str, Vec<Value>> = BTreeMap::new();
     for (rpc, value) in streamed() {
@@ -103,25 +97,11 @@ fn recorded() -> BTreeMap<&'static str, Vec<Value>> {
     records
 }
 
-/// A `subscribeThread` item as any reader sees it: a snapshot's compact ids
-/// expanded and the `ids` table gone.
-fn expanded(item: &Value) -> Value {
-    let mut item = item.clone();
-    let fields = item.as_object_mut().unwrap();
-    if let Some(Value::Array(ids)) = fields.remove("ids") {
-        expand_record_ids(fields["projection"].as_object_mut().unwrap(), &ids);
-    }
-    item
-}
-
 fn collect_thread_item(item: &Value, records: &mut BTreeMap<&'static str, Vec<Value>>) {
     if item["kind"] == "snapshot" {
-        let mut projection = item["projection"].as_object().unwrap().clone();
-        if let Some(ids) = item.get("ids").and_then(Value::as_array) {
-            expand_record_ids(&mut projection, ids);
-        }
+        let projection = item["projection"].as_object().unwrap().clone();
         records.entry(THREAD).or_default().push(projection["thread"].clone());
-        for kind in collections().into_iter().chain([VISIBLE_TURN_ITEMS]) {
+        for kind in collections() {
             if let Some(list) = projection.get(kind).and_then(Value::as_array) {
                 records.entry(kind).or_default().extend(list.iter().cloned());
             }
@@ -221,7 +201,6 @@ fn round_trip_as(kind: &str, record: &Value) -> Result<(), String> {
     match kind {
         THREAD => round_trip::<AppThread>(record),
         THREAD_SHELLS => round_trip::<ThreadShell>(record),
-        VISIBLE_TURN_ITEMS => round_trip::<ProjectedTurnItem>(record),
         "runs" => round_trip::<Run>(record),
         "attempts" => round_trip::<RunAttempt>(record),
         "nodes" => round_trip::<ExecutionNode>(record),
@@ -249,7 +228,7 @@ fn record_id(record: &Value) -> &str {
 #[test]
 fn recorded_records_round_trip_through_their_types() {
     let records = recorded();
-    let all_kinds: Vec<&str> = [THREAD, THREAD_SHELLS].into_iter().chain(collections()).chain([VISIBLE_TURN_ITEMS]).collect();
+    let all_kinds: Vec<&str> = [THREAD, THREAD_SHELLS].into_iter().chain(collections()).collect();
 
     let mut checked: BTreeMap<&str, usize> = BTreeMap::new();
     let mut item_types: BTreeMap<String, usize> = BTreeMap::new();
@@ -258,8 +237,7 @@ fn recorded_records_round_trip_through_their_types() {
     for (kind, list) in &records {
         for record in list {
             *checked.entry(kind).or_default() += 1;
-            let item = if *kind == VISIBLE_TURN_ITEMS { &record["item"] } else { record };
-            if let (true, Some(item_type)) = (matches!(*kind, "turnItems" | VISIBLE_TURN_ITEMS), item["type"].as_str()) {
+            if let ("turnItems", Some(item_type)) = (*kind, record["type"].as_str()) {
                 *item_types.entry(item_type.to_owned()).or_default() += 1;
             }
             if let Err(why) = round_trip_as(kind, record) {
@@ -302,13 +280,11 @@ fn recorded_thread_streams_round_trip_through_their_types() {
     let items: Vec<Value> = streamed().into_iter().filter(|(rpc, _)| rpc == "orchestration.subscribeThread").map(|(_, item)| item).collect();
     let mut item_kinds: BTreeMap<String, usize> = BTreeMap::new();
     let mut event_types: BTreeMap<String, usize> = BTreeMap::new();
-    let mut compact_snapshots = 0;
     let mut failures: BTreeMap<String, usize> = BTreeMap::new();
     for item in &items {
         let kind = item["kind"].as_str().unwrap();
         *item_kinds.entry(kind.to_owned()).or_default() += 1;
-        compact_snapshots += usize::from(item.get("ids").is_some());
-        let sent = expanded(item);
+        let sent = item.clone();
         assert_eq!(ThreadStreamItem::from_value(sent.clone()).ok(), serde_json::from_value(sent.clone()).ok(), "taking parsed JSON apart gives the same item as reading it");
         if let Err(why) = round_trip::<ThreadStreamItem>(&sent) {
             *failures.entry(format!("stream item `{kind}` {why}")).or_default() += 1;
@@ -317,10 +293,6 @@ fn recorded_thread_streams_round_trip_through_their_types() {
             if let Err(why) = round_trip::<ThreadProjection>(&sent["projection"]) {
                 *failures.entry(format!("projection {why}")).or_default() += 1;
             }
-            // The compact form decodes to the same snapshot as the expanded one.
-            let compact: ThreadStreamItem = serde_json::from_value(item.clone()).unwrap();
-            assert_eq!(ThreadStreamItem::from_value(item.clone()).unwrap(), compact);
-            assert_eq!(serde_json::to_value(&compact).unwrap(), sent, "a snapshot's compact ids expand on decode");
         }
         if kind == "event" {
             let event = &item["event"];
@@ -342,7 +314,6 @@ fn recorded_thread_streams_round_trip_through_their_types() {
     for (kind, count) in &item_kinds {
         println!("  {kind:<34} {count}");
     }
-    println!("  (snapshots sent with a compact id table: {compact_snapshots})");
     println!("events checked, by type:");
     for (event_type, count) in &event_types {
         println!("  {event_type:<34} {count}");
@@ -355,7 +326,6 @@ fn recorded_thread_streams_round_trip_through_their_types() {
     for kind in ["snapshot", "event", "synchronized"] {
         assert!(item_kinds.get(kind).copied().unwrap_or(0) > 0, "the fixtures contain `{kind}` items, but none was checked");
     }
-    assert!(compact_snapshots > 0, "the fixtures contain snapshots with a compact id table");
     for event_type in event_types.keys() {
         assert!(EVENT_TYPES.contains(&event_type.as_str()), "the fixtures contain an event type the schema does not: {event_type}");
     }

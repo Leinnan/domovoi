@@ -45,33 +45,24 @@ default:
 build:
     cargo build --workspace
 
-# Check out the t3code release in conformance/t3code-pin under .reference/t3code and
-# install its packages: the schemas the conformance checks decode with (needs pnpm)
-reference:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    read -r tag commit < <(grep -v '^#' conformance/t3code-pin)
-    if [ ! -d .reference/t3code/.git ]; then
-      git clone -q --filter=blob:none https://github.com/pingdotgg/t3code.git .reference/t3code
-    fi
-    git -C .reference/t3code fetch -q --tags origin
-    git -C .reference/t3code checkout -q "$commit"
-    [ "$(git -C .reference/t3code rev-parse "$tag^{commit}")" = "$commit" ] || { echo "reference: $tag is not $commit" >&2; exit 1; }
-    (cd .reference/t3code && pnpm install --frozen-lockfile)
-
-# Every test; the schema checks also run when Node 26+ is on PATH (or in DOMOVOI_NODE)
+# Every test
 test:
-    DOMOVOI_NODE="${DOMOVOI_NODE:-$(command -v node || true)}" cargo test --workspace
+    cargo test --workspace
 
 # Every RPC method called for each answer and failure it can give, group by
-# group (conformance/rpc-groups); six to ten minutes. `just rpc-groups vcs-status,vcs-refs` runs some
+# group (apps/server/tests/cases/groups); six to ten minutes. `just rpc-groups vcs-status,vcs-refs` runs some
 rpc-groups groups="":
-    DOMOVOI_NODE="${DOMOVOI_NODE:-$(command -v node || true)}" {{ if groups == "" { "" } else { "DOMOVOI_GROUPS=" + groups } }} cargo test -p domovoi-server --test rpc_calls every_rpc_group_answers_as_recorded -- --ignored --nocapture
+    {{ if groups == "" { "" } else { "DOMOVOI_GROUPS=" + groups } }} cargo test -p domovoi-server --test rpc_calls every_rpc_group_answers_as_recorded -- --ignored --nocapture
 
 # Turns of the real agent CLIs (spends tokens): `just live claude`, `just live codex`,
 # `just live claude native_fork`, `just live antigravity`. Models: DOMOVOI_LIVE_CLAUDE_MODEL (default
-# claude-haiku-5-5), DOMOVOI_LIVE_CODEX_MODEL (default gpt-6-luna). Every frame is
-# recorded and decoded with t3code's schemas afterwards (Node 26+ in DOMOVOI_NODE).
+# claude-haiku-5-5), DOMOVOI_LIVE_CODEX_MODEL (default gpt-6-luna). What the tests'
+# calls sent and got is written to target/live-<provider>.ndjson (or DOMOVOI_WIRE_OUT).
+# Claude runs through the claude-agent-acp that DOMOVOI_CLAUDE_ACP_BINARY names (else the one
+# your own Domovoi installed). Signed in with a claude.ai subscription, its turns run only with
+# DOMOVOI_LIVE_CLAUDE_SUBSCRIPTION=attended (`always` for scheduled_run): docs/claude-code.md.
+# Codex signed in with a ChatGPT plan runs the turns the tests send; its scheduled_run needs
+# DOMOVOI_LIVE_CODEX_SUBSCRIPTION=always: docs/codex.md.
 live provider filter="":
     #!/usr/bin/env bash
     set -uo pipefail
@@ -87,12 +78,31 @@ live provider filter="":
     out="${DOMOVOI_WIRE_OUT:-target/live-{{provider}}.ndjson}"
     rm -f "$out"
     DOMOVOI_WIRE_OUT="$PWD/$out" cargo test -p domovoi-server --test provider_turns "live::{{ if provider == "both" { "a_thread_switched" } else if provider == "antigravity" { "antigravity::" + filter } else { provider + "::" + filter } }}" -- --test-threads="${LIVE_THREADS:-{{ if provider == "antigravity" { "1" } else { "3" } }}}" --nocapture
-    status=$?
-    node="${DOMOVOI_NODE:-$(command -v node || true)}"
-    if [ -n "$node" ] && [ -s "$out" ]; then
-      "$node" conformance/wire-check.ts "$out" || status=1
-    fi
-    exit $status
+    exit $?
+
+# Build this checkout's measurements (benches, `perf_*` tests, the server) and keep them
+# under .reference/perf/<label>, so they can be run again after the code has changed
+# (`--commit <rev>` builds that commit instead of the checkout as it is)
+perf-save label *args:
+    {{python}} tools/perf.py save {{label}} {{args}}
+
+# Run a kept build's measurements once (`--only bench|store|load|remote|real` runs one group)
+perf-run label *args:
+    {{python}} tools/perf.py run {{label}} {{args}}
+
+# Keep this checkout's measurements under <label> and run them once
+perf label: (perf-save label) (perf-run label)
+
+# Run two kept builds in alternation (`-n 3` pairs by default), then compare them:
+# the way to measure a change on a machine that is busy with other work
+perf-pairs before after *args:
+    {{python}} tools/perf.py pairs {{before}} {{after}} {{args}}
+    {{python}} tools/perf.py compare {{before}} {{after}}
+
+# The table of two kept builds' medians (`just perf-compare --self <label>`: one build
+# against itself, which shows the noise; `--changed` leaves out what is the same)
+perf-compare *args:
+    {{python}} tools/perf.py compare {{args}}
 
 # Every client uses every core event and view field, bar tools/parity-allowlist.toml (`--matrix` prints counts)
 parity *args:
@@ -164,7 +174,7 @@ check-windows:
     tools/cross/windows.sh
 
 # Build and test the server on Linux in Docker (the repo is mounted read-only)
-check-linux *args="test --no-fail-fast -p domovoi-server -p domovoi-remote -p domovoi-model -p effect-rpc":
+check-linux *args="test --no-fail-fast -p domovoi-server -p domovoi-remote -p domovoi-model -p domovoi-rpc":
     docker build -q -t domovoi-linux -f tools/cross/linux.Dockerfile tools/cross >/dev/null
     # No debug info: the build cache stays a few GB instead of filling Docker's disk.
     docker run --rm -e CARGO_PROFILE_DEV_DEBUG=0 -e CARGO_PROFILE_TEST_DEBUG=0 -v "$PWD":/src:ro -v domovoi-linux-target:/target -v domovoi-linux-cargo:/usr/local/cargo/registry domovoi-linux cargo {{args}}
@@ -613,7 +623,7 @@ windows-test:
 # The server's integration tests on Windows (all but the live ones, which need real agent CLIs)
 [windows]
 windows-test-server:
-    {{windows_test_env}} cargo test -p domovoi-server --test config_wire --test document_text --test golden_replay --test managed_policy --test ops --test pairing_permissions --test peer_links --test preview --test provider_turns --test push --test remote_access --test rpc_calls --test webpush
+    {{windows_test_env}} cargo test -p domovoi-server --test config_wire --test document_text --test managed_policy --test ops --test pairing_permissions --test peer_links --test preview --test provider_turns --test push --test remote_access --test rpc_calls --test webpush
 
 # Start the WinUI app against a running server with a fresh pairing code; fails unless it connects
 [windows]
@@ -669,3 +679,19 @@ windows-installer-cycle *args: lfs-check
 # Installers, ready to hand out
 [windows]
 package: windows-installers
+
+# Install dependencies for the GitHub Pages website & docs (site/)
+site-install:
+    npm --prefix site ci
+
+# Run the Astro website & docs dev server locally
+site-dev:
+    npm --prefix site run dev
+
+# Build the static website & offline Pagefind search index
+site-build:
+    npm --prefix site run build
+
+# Build and run the zero-telemetry privacy & link audit
+site-check:
+    npm --prefix site run build && npm --prefix site run audit

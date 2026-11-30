@@ -4,11 +4,11 @@
 use super::{Never, then_pending};
 use crate::settings::Settings;
 use crate::state::ConnCtx;
-use effect_rpc::Router;
+use domovoi_rpc::Router;
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use serde::de::IgnoredAny;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::sync::Arc;
 use domovoi_model::typed::{
     EnvironmentTheme, ServerConfigEnvironmentThemesUpdatedPayload, ServerConfigProviderStatusesPayload, ServerConfigSettingsUpdatedPayloadOf,
@@ -116,7 +116,7 @@ fn lifecycle_stream(ctx: Arc<ConnCtx>) -> BoxStream<'static, Result<ServerLifecy
         ServerLifecycleStreamEvent::Ready(Box::new(ServerLifecycleStreamReadyEvent {
             version: 1,
             sequence: 2,
-            payload: ServerLifecycleReadyPayload { at: domovoi_contracts::iso_now().into(), environment: (&s.environment).into(), update_outcome: None },
+            payload: ServerLifecycleReadyPayload { at: crate::time_fmt::iso_now().into(), environment: (&s.environment).into(), update_outcome: None },
         })),
     ])
 }
@@ -126,10 +126,6 @@ fn lifecycle_stream(ctx: Arc<ConnCtx>) -> BoxStream<'static, Result<ServerLifecy
 struct RefreshProvidersInput {
     instance_id: Option<String>,
 }
-
-/// The answer of `server.probe`: an empty record.
-#[derive(Serialize)]
-struct Probed {}
 
 async fn refresh_providers(ctx: Arc<ConnCtx>, input: RefreshProvidersInput) -> Result<ServerProviderUpdatedPayload, Never> {
     let all = ctx.state.providers.refresh(input.instance_id.as_deref()).await;
@@ -145,8 +141,6 @@ pub fn register(r: Router<ConnCtx>) -> Router<ConnCtx> {
     r.stream("subscribeServerConfig", |ctx, input: ConfigSubscription| config_stream(ctx, input))
         .stream("subscribeServerLifecycle", |ctx, _: IgnoredAny| lifecycle_stream(ctx))
         .unary("server.refreshProviders", refresh_providers)
-        .unary("server.probe", |_, _: IgnoredAny| async { Ok::<_, Never>(Probed {}) })
-        .unary("server.reportClientActivity", |_, _: IgnoredAny| async { Ok::<_, Never>(()) })
 }
 
 #[cfg(test)]
@@ -156,7 +150,7 @@ mod tests {
 
     /// The events after the snapshot, as t3code's `ServerConfigStreamEvent` spells them.
     #[test]
-    fn config_events_are_written_as_t3code_stream_events() {
+    fn config_events_are_written_as_stream_events() {
         assert_eq!(json!(no_sources_event()), json!({ "type": "usageLimitSourcesUpdated", "version": 1, "payload": { "sources": [] } }));
         assert_eq!(json!(no_themes_event()), json!({ "type": "environmentThemesUpdated", "version": 1, "payload": { "themes": [] } }));
         assert_eq!(json!(providers_event(vec![])), json!({ "type": "providerStatuses", "version": 1, "payload": { "providers": [] } }));

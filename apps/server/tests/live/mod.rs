@@ -9,10 +9,22 @@
 //! - `DOMOVOI_LIVE_CODEX_MODEL` for `codex`,
 //! - `DOMOVOI_LIVE_ANTIGRAVITY_MODEL` (e.g. `gemini-3.8-flash`) for `agy`,
 //!
-//! found on PATH, or named by `DOMOVOI_CLAUDE_BINARY` / `DOMOVOI_CODEX_BINARY`.
-//! The CLIs run as this user, signed in as they are. `just live claude` runs
-//! them with `DOMOVOI_WIRE_OUT` set and decodes every frame with t3code's
-//! schemas afterwards.
+//! found on PATH, or named by `DOMOVOI_CODEX_BINARY`. The CLIs run as this
+//! user, signed in as they are. `just live claude` runs them with
+//! `DOMOVOI_WIRE_OUT` set and decodes every frame with t3code's schemas
+//! afterwards.
+//!
+//! Claude runs through the real `claude-agent-acp` ([`adapter`]): the one
+//! `DOMOVOI_CLAUDE_ACP_BINARY` names, else the one this user's Domovoi
+//! installed. Signed in with a claude.ai subscription it runs only where
+//! `DOMOVOI_LIVE_CLAUDE_SUBSCRIPTION` allows (`attended`; `always` for the
+//! scheduled run). `DOMOVOI_CLAUDE_DRIVER=stream-json` runs the driver the
+//! adapter replaced instead, with the `claude` on PATH (or
+//! `DOMOVOI_CLAUDE_BINARY`).
+//!
+//! Codex signed in with a ChatGPT plan runs the turns these tests send; its
+//! scheduled run needs `DOMOVOI_LIVE_CODEX_SUBSCRIPTION=always` (or an API
+//! key signed in).
 //!
 //! A model decides for itself, so these ask for little and check what any
 //! correct answer has: an approval asked for, a command's output, a word
@@ -36,6 +48,24 @@ fn live(instance: &'static str) -> Option<Live> {
     };
     let model = std::env::var(var).ok().filter(|m| !m.is_empty())?;
     Some(Live { instance, model })
+}
+
+/// The real adapter for Claude's live turns: the one `DOMOVOI_CLAUDE_ACP_BINARY`
+/// names, else the one this user's Domovoi installed (under `~/.domovoi`). A
+/// test's server has a home of its own, and would otherwise download one
+/// (some 200 MB) for every test.
+pub fn adapter() -> Option<PathBuf> {
+    if let Some(named) = std::env::var_os("DOMOVOI_CLAUDE_ACP_BINARY").filter(|p| !p.is_empty()) {
+        return Some(PathBuf::from(named));
+    }
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })?;
+    let installs = PathBuf::from(home).join(".domovoi").join("userdata").join("tools").join("claude-acp");
+    // One folder per platform, whose `active.json` names the release in use.
+    std::fs::read_dir(installs).ok()?.flatten().find_map(|platform| {
+        let active: Value = serde_json::from_str(&std::fs::read_to_string(platform.path().join("active.json")).ok()?).ok()?;
+        let adapter = platform.path().join("versions").join(active["releaseId"].as_str()?).join(if cfg!(windows) { "claude-agent-acp.exe" } else { "claude-agent-acp" });
+        adapter.is_file().then_some(adapter)
+    })
 }
 
 /// The real CLI: named by `var`, else `name` on this process's PATH.
@@ -78,10 +108,29 @@ const TURN: Duration = Duration::from_secs(240);
 /// A signed-in socket on a live server whose provider is ready, with project
 /// `p1` ("Domovoi Live") in a git repository.
 async fn ready(server: &Server, p: &Live) -> (Ws, PathBuf) {
+    let stream_json = std::env::var("DOMOVOI_CLAUDE_DRIVER").is_ok_and(|driver| driver.trim().eq_ignore_ascii_case("stream-json"));
+    assert!(
+        p.instance != "claudeAgent" || stream_json || adapter().is_some(),
+        "no claude-agent-acp for Claude's live turns: name one with DOMOVOI_CLAUDE_ACP_BINARY, or install Claude's runtime in a Domovoi of your own (Settings > Providers)"
+    );
     let token = signed_in(server).await;
     let mut ws = socket(server, &token).await;
     if p.instance == "antigravity" {
         antigravity_signed_in(&mut ws).await;
+    }
+    // Claude signed in with a claude.ai subscription runs only where settings
+    // allow it: `DOMOVOI_LIVE_CLAUDE_SUBSCRIPTION=attended` (or `always`, for
+    // the scheduled run) says so for this test's server.
+    if let Some(allowed) = std::env::var("DOMOVOI_LIVE_CLAUDE_SUBSCRIPTION").ok().filter(|v| !v.is_empty() && p.instance == "claudeAgent") {
+        let r = call(&mut ws, &fresh_id("settings"), "server.updateSettings", json!({ "patch": { "claudeSubscriptionUse": allowed } })).await;
+        assert_eq!(r["exit"]["_tag"], "Success", "{r}");
+    }
+    // Codex signed in with a ChatGPT plan runs the turns someone sends; what
+    // the server starts by itself (the scheduled run) only with
+    // `DOMOVOI_LIVE_CODEX_SUBSCRIPTION=always`.
+    if let Some(allowed) = std::env::var("DOMOVOI_LIVE_CODEX_SUBSCRIPTION").ok().filter(|v| !v.is_empty() && p.instance == "codex") {
+        let r = call(&mut ws, &fresh_id("settings"), "server.updateSettings", json!({ "patch": { "codexSubscriptionUse": allowed } })).await;
+        assert_eq!(r["exit"]["_tag"], "Success", "{r}");
     }
     let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
     loop {
@@ -329,9 +378,9 @@ async fn subagent(p: Live) {
 async fn agent_tools(p: Live) {
     let server = start_live(&format!("tools-{}", p.instance));
     let (mut ws, _) = ready(&server, &p).await;
-    launch(&mut ws, &p, "t1", "Call the t3_project_info tool, then reply with the project's title and nothing else.", "full-access", "default").await;
+    launch(&mut ws, &p, "t1", "Call the project_info tool, then reply with the project's title and nothing else.", "full-access", "default").await;
     let (all, _) = settle(&mut ws, "t1", 1).await;
-    let called = all.iter().any(|e| e["type"] == "turn-item.updated" && e["payload"].to_string().contains("t3_project_info"));
+    let called = all.iter().any(|e| e["type"] == "turn-item.updated" && e["payload"].to_string().contains("project_info"));
     assert!(called, "the tool was called: {:?}", item_types(&all));
     assert!(reply(&all, "t1", 1).contains("Domovoi Live"), "{}", reply(&all, "t1", 1));
 }
@@ -340,7 +389,7 @@ async fn agent_tools(p: Live) {
 async fn delegated_task(p: Live) {
     let server = start_live(&format!("delegate-{}", p.instance));
     let (mut ws, _) = ready(&server, &p).await;
-    launch(&mut ws, &p, "t1", "Use the delegate_task tool to give another agent this task: reply with the word MANGO. Wait for it with t3_thread_wait, then tell me what it replied.", "full-access", "default").await;
+    launch(&mut ws, &p, "t1", "Use the delegate_task tool to give another agent this task: reply with the word MANGO. Wait for it with thread_wait, then tell me what it replied.", "full-access", "default").await;
     let (all, _) = settle(&mut ws, "t1", 1).await;
     assert!(reply(&all, "t1", 1).contains("MANGO"), "{}", reply(&all, "t1", 1));
     let r = call(&mut ws, &fresh_id("shell"), "orchestration.getThreadProjection", json!({ "threadId": "t1" })).await;
@@ -480,12 +529,12 @@ async fn a_thread_switched_to_another_provider_keeps_its_conversation() {
     assert!(reply(&all, "t1", 2).to_uppercase().contains("PAPAYA"), "Codex knows:\n{}", transcript(&all));
 }
 
-/// The agent moves its thread into a worktree with `t3_worktree_handoff`;
+/// The agent moves its thread into a worktree with `worktree_handoff`;
 /// the continuation runs there, in a new session that has the conversation.
 async fn worktree_handoff(p: Live) {
     let server = start_live(&format!("handoff-{}", p.instance));
     let (mut ws, _) = ready(&server, &p).await;
-    launch(&mut ws, &p, "t1", "Remember the codeword PAPAYA. Then call the t3_worktree_handoff tool with branch \"live-handoff\" and continuationPrompt \"Reply with the codeword I gave you, then run pwd.\". Then end your turn.", "full-access", "default").await;
+    launch(&mut ws, &p, "t1", "Remember the codeword PAPAYA. Then call the worktree_handoff tool with branch \"live-handoff\" and continuationPrompt \"Reply with the codeword I gave you, then run pwd.\". Then end your turn.", "full-access", "default").await;
     settle(&mut ws, "t1", 1).await;
     let (all, _) = settle(&mut ws, "t1", 2).await;
     assert!(reply(&all, "t1", 2).to_uppercase().contains("PAPAYA"), "the conversation went along:\n{}", transcript(&all));
@@ -565,6 +614,25 @@ async fn antigravity_signed_in(ws: &mut Ws) {
         panic!("Google needs a browser sign-in: open {} (or run `agy` and sign in), then run again", done["authorizationUrl"]);
     }
     assert_eq!(done["phase"], "succeeded", "{done}");
+}
+
+/// Keeps what a live server and Claude's adapter said to each other, under
+/// `target/live-claude-acp-logs/<name>` as the server ends, passed or failed:
+/// to compare with the adapter's scripted stand-in.
+pub fn keep_claude_acp_logs_of(dir: &std::path::Path, name: &str) {
+    let logs = dir.join("home/userdata/logs/provider");
+    let kept: Vec<_> = std::fs::read_dir(&logs).into_iter().flatten().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("acp-claudeAgent-")).collect();
+    if !dir.join("live").exists() || kept.is_empty() {
+        return;
+    }
+    let to = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/live-claude-acp-logs").join(name);
+    let _ = std::fs::remove_dir_all(&to);
+    if std::fs::create_dir_all(&to).is_err() {
+        return;
+    }
+    for e in kept {
+        let _ = std::fs::copy(e.path(), to.join(e.file_name()));
+    }
 }
 
 /// Keeps a live server's protocol logs of Antigravity, and the agent's own
