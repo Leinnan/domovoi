@@ -8,7 +8,9 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.os.Build
 import android.os.VibrationEffect
+import android.os.Vibrator
 import android.os.VibratorManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
@@ -138,7 +140,11 @@ class Notifier(private val context: Context) {
 
     /** In the foreground, a tap of the phone says the same. */
     private fun haptic(body: String) {
-        val vibrator = context.getSystemService(VibratorManager::class.java)?.defaultVibrator ?: return
+        // VibratorManager is Android 12 (API 31) and later; minSdk is 29.
+        val vibrator = (
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) context.getSystemService(VibratorManager::class.java)?.defaultVibrator
+            else context.getSystemService(Vibrator::class.java)
+        ) ?: return
         val effect = when (body) {
             "Failed" -> VibrationEffect.EFFECT_DOUBLE_CLICK
             "Finished" -> VibrationEffect.EFFECT_TICK

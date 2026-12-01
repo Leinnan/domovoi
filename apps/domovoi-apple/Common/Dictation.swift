@@ -16,6 +16,9 @@ final class Dictation: ObservableObject {
     /// A start is under way (asking for access, starting the engine): a
     /// second tap meanwhile must not start another session on the mic.
     private var starting = false
+    /// Bumped by `stop`: a start that was waiting (on the permission
+    /// prompt) when it changed must not open the mic afterwards.
+    private var generation = 0
 
     func toggle(onText: @escaping @MainActor (String) -> Void) {
         if listening { stop() } else { Task { await start(onText: onText) } }
@@ -27,7 +30,10 @@ final class Dictation: ObservableObject {
         defer { starting = false }
         error = nil
         needsSettings = false
-        guard await Self.authorized() else {
+        let started = generation
+        let allowed = await Self.authorized()
+        guard generation == started else { return }
+        guard allowed else {
             error = "Dictation needs microphone and speech recognition access."
             needsSettings = true
             return
@@ -60,6 +66,7 @@ final class Dictation: ObservableObject {
     }
 
     func stop() {
+        generation &+= 1
         session?.stop()
         finish()
     }
@@ -70,9 +77,22 @@ final class Dictation: ObservableObject {
         listening = false
     }
 
-    private static func authorized() async -> Bool {
-        let speech: Bool = await withCheckedContinuation { done in
-            SFSpeechRecognizer.requestAuthorization { done.resume(returning: $0 == .authorized) }
+    /// Nonisolated, with `@Sendable` handlers: Speech calls its handler on a
+    /// queue of its own, and a closure formed on the main actor would carry
+    /// that isolation, which Swift 6 checks on entry and traps on.
+    private nonisolated static func authorized() async -> Bool {
+        let speech: Bool
+        switch SFSpeechRecognizer.authorizationStatus() {
+        case .authorized:
+            speech = true
+        case .notDetermined:
+            speech = await withCheckedContinuation { (done: CheckedContinuation<Bool, Never>) in
+                SFSpeechRecognizer.requestAuthorization { @Sendable status in
+                    done.resume(returning: status == .authorized)
+                }
+            }
+        default:
+            speech = false
         }
         guard speech else { return false }
         return await AVAudioApplication.requestRecordPermission()
@@ -117,7 +137,7 @@ private final class SpeechSession: @unchecked Sendable {
         }
         engine.prepare()
         try engine.start()
-        task = recognizer.recognitionTask(with: request) { [weak self] result, error in
+        let task = recognizer.recognitionTask(with: request) { [weak self] result, error in
             if let result {
                 onText(result.bestTranscription.formattedString)
                 if result.isFinal {
@@ -133,6 +153,10 @@ private final class SpeechSession: @unchecked Sendable {
                 onEnd(quiet ? nil : "Dictation stopped: \(error.localizedDescription)")
             }
         }
+        // `stop` reads it under the lock, from the recognition thread too.
+        lock.lock()
+        defer { lock.unlock() }
+        if stopped { task.cancel() } else { self.task = task }
     }
 
     func stop() {

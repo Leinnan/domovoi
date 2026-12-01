@@ -390,6 +390,10 @@ android-build abi="all": android-generate
 android-test: android-generate
     cd {{droid}} && JAVA_HOME="{{android_jdk}}" ./gradlew -q :app:testDebugUnitTest
 
+# Android lint (assembleDebug runs none: calls above minSdk, `NewApi`, only show up here)
+android-lint: android-generate
+    cd {{droid}} && JAVA_HOME="{{android_jdk}}" ./gradlew -q :app:lintDebug
+
 # Build, install and launch on the emulator `avd` (booted when needed)
 android-run avd=avd: android-build
     {{adb}} get-state >/dev/null 2>&1 || ({{android_sdk}}/emulator/emulator -avd {{avd}} -no-snapshot-save >/dev/null 2>&1 &)
