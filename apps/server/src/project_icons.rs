@@ -129,6 +129,7 @@ async fn checked_asset(
         source_path: Some(relative.into()),
         image_dimensions: None,
         file_revision: Some(revision),
+        thumbnail_url: None,
     })
 }
 

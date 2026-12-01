@@ -165,6 +165,7 @@ fun Composer(core: Core, modifier: Modifier = Modifier) {
     val dictation = remember { Dictation(context) }
     var dictationBase by remember { mutableStateOf("") }
     val planning = composer.interactionMode == "plan"
+    val uploadPolicy = UploadPolicy.of(composer.uploadPolicy)
     val tints = LocalTints.current
 
     // The core's draft comes back on a new revision or another thread.
@@ -186,7 +187,7 @@ fun Composer(core: Core, modifier: Modifier = Modifier) {
     }
     fun attach(images: List<PreparedImage?>) {
         val failed = images.count { it == null }
-        images.filterNotNull().forEach { core.update(Event.AddAttachment(it.name, "image/jpeg", it.sizeBytes.toULong(), it.dataUrl)) }
+        images.filterNotNull().forEach { core.update(it.attachEvent()) }
         if (failed > 0) attachError = if (failed == 1) "A photo couldn't be attached." else "$failed photos couldn't be attached."
     }
     fun finishSend(event: Event) {
@@ -202,13 +203,13 @@ fun Composer(core: Core, modifier: Modifier = Modifier) {
 
     val pickPhotos = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(4)) { uris ->
         if (uris.isNotEmpty()) scope.launch {
-            attach(withContext(Dispatchers.IO) { uris.map { Images.prepare(context, it) } })
+            attach(withContext(Dispatchers.IO) { uris.map { Images.prepare(context, it, uploadPolicy) } })
         }
     }
     var cameraUri by remember { mutableStateOf<Uri?>(null) }
     val takePhoto = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
         val uri = cameraUri
-        if (ok && uri != null) scope.launch { attach(withContext(Dispatchers.IO) { listOf(Images.prepare(context, uri)) }) }
+        if (ok && uri != null) scope.launch { attach(withContext(Dispatchers.IO) { listOf(Images.prepare(context, uri, uploadPolicy)) }) }
     }
     val askMic = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) {
@@ -384,7 +385,7 @@ fun Composer(core: Core, modifier: Modifier = Modifier) {
                                 val clip = context.getSystemService(ClipboardManager::class.java)?.primaryClip
                                 val uri = clip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
                                 if (uri == null) attachError = "The clipboard has no image."
-                                else scope.launch { attach(withContext(Dispatchers.IO) { listOf(Images.prepare(context, uri)) }) }
+                                else scope.launch { attach(withContext(Dispatchers.IO) { listOf(Images.prepare(context, uri, uploadPolicy)) }) }
                             })
                             HorizontalDivider()
                             DropdownMenuItem(

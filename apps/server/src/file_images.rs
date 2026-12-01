@@ -3,8 +3,8 @@
 //! PNG, JPEG, GIF and WebP are served as they are; SVG, ICO, BMP and TIFF
 //! are drawn as PNG here, so every client can show them.
 
-use crate::{attachments, lfs, util::sha256_hex, workspace::sniff_mime};
-use domovoi_model::typed::LfsObjectState;
+use crate::{attachments, blobs, lfs, util::sha256_hex, workspace::sniff_mime};
+use domovoi_model::typed::{AssetCreateUrlResult, LfsObjectState};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -89,30 +89,46 @@ pub async fn issue(
     }))
 }
 
-/// How long a link to an image an agent looked at keeps working: as long
-/// as a chat attachment's (the file's digest is in it, so a changed file
-/// stops matching).
-const MEDIA_TTL_MS: i64 = 7 * 24 * 60 * 60_000;
-
 /// A URL for an image file anywhere on this machine that an agent looked at
 /// (`media-file`): an absolute local path to a supported image, at most 20 MiB.
-/// `None` when it is gone or is no image.
-pub async fn issue_media(userdata: &Path, path: &str) -> Result<Option<(String, i64)>, String> {
+/// It is served from the image store (`crate::blobs`), with a thumbnail; an
+/// SVG, ICO, BMP or TIFF is drawn as PNG first. The client asks again after
+/// [`TTL_MS`], so a file that changed is shown as it is now. `None` when it
+/// is gone or is no image.
+pub async fn issue_media(userdata: &Path, path: &str) -> Result<Option<AssetCreateUrlResult>, String> {
     let given = Path::new(path);
     // A network path (`//host/share`) is never read on a link's behalf.
     if !given.is_absolute() || path.starts_with("//") || path.starts_with("\\\\") || image_extension(given).is_none() {
         return Ok(None);
     }
     let Ok(resolved) = fs::canonicalize(given).await else { return Ok(None) };
-    let (Some(root), Some(name)) = (resolved.parent(), resolved.file_name().and_then(|n| n.to_str())) else { return Ok(None) };
+    let Some(name) = resolved.file_name().and_then(|n| n.to_str()).map(str::to_owned) else { return Ok(None) };
     if !fs::metadata(&resolved).await.is_ok_and(|m| m.is_file()) {
         return Ok(None);
     }
-    let Some(image) = load(&resolved, Path::new(name), false).await.map_err(ImageError::message)? else { return Ok(None) };
-    let expires_at = crate::time_fmt::now_millis() + MEDIA_TTL_MS;
-    let claims = Claims { kind: KIND.into(), root: root.to_owned(), relative_path: name.into(), digest: image.digest, expires_at, icon: false };
-    let token = attachments::sign_asset_claims(userdata, &claims).map_err(|_| "Could not open an image preview.")?;
-    Ok(Some((format!("{ROUTE_PREFIX}/{token}"), expires_at)))
+    let refresh_at = crate::time_fmt::now_millis() + TTL_MS;
+    let answer = |blob: blobs::Blob| blobs::asset(userdata, &blob, Some(refresh_at), Some(path.to_owned())).map(Some).map_err(|_| "Could not open an image preview.".to_owned());
+    // A PNG, JPEG, GIF or WebP stored before and unchanged since is not read again.
+    if let Some(mime) = image_extension(&resolved).and_then(blobs::web_mime) {
+        let (userdata, file) = (userdata.to_owned(), resolved.clone());
+        if let Ok(Ok(blob)) = tokio::task::spawn_blocking(move || blobs::put_file(&userdata, &file, mime)).await {
+            return answer(blob);
+        }
+    }
+    let Some(image) = load(&resolved, Path::new(&name), false).await.map_err(ImageError::message)? else { return Ok(None) };
+    let owned = userdata.to_owned();
+    let blob = tokio::task::spawn_blocking(move || {
+        if drawn_as_png(image.mime) {
+            blobs::put(&owned, &raster_png(&image, None)?, "image/png").ok()
+        } else {
+            blobs::put(&owned, &image.bytes, image.mime).ok()
+        }
+    })
+    .await
+    .ok()
+    .flatten()
+    .ok_or(BAD_IMAGE)?;
+    answer(blob)
 }
 
 pub async fn issue_icon(
@@ -346,15 +362,19 @@ mod tests {
         let shot = dir.join("shot.svg");
         std::fs::write(&shot, r#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#).unwrap();
         std::fs::write(dir.join("notes.txt"), "text").unwrap();
-        let (url, _) = issue_media(&dir, shot.to_str().unwrap()).await.unwrap().expect("a link");
-        let token = url.strip_prefix(&format!("{ROUTE_PREFIX}/")).unwrap();
-        assert_eq!(read(&dir, token).await.map(|(mime, _)| mime), Some("image/png"), "drawn as PNG");
+        let asset = issue_media(&dir, shot.to_str().unwrap()).await.unwrap().expect("a link");
+        let token = asset.relative_url.strip_prefix(&format!("{}/", blobs::ROUTE_PREFIX)).unwrap().strip_suffix("/display").unwrap();
+        let (_, mime, sha) = blobs::read(&dir, token, blobs::Variant::Display).expect("served from the image store");
+        assert_eq!(mime, "image/png", "drawn as PNG");
+        assert_eq!(asset.file_revision.as_deref(), Some(sha.as_str()));
+        assert!(asset.expires_at.as_i64().unwrap() <= crate::time_fmt::now_millis() + TTL_MS, "asked for again soon: the file may change");
         assert!(issue_media(&dir, dir.join("notes.txt").to_str().unwrap()).await.unwrap().is_none(), "not an image");
         assert!(issue_media(&dir, "shot.svg").await.unwrap().is_none(), "not an absolute path");
         assert!(issue_media(&dir, dir.join("gone.png").to_str().unwrap()).await.unwrap().is_none());
-        // The file changed: the link no longer matches it.
+        // The file changed: asked for again, it is another image.
         std::fs::write(&shot, r#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"/>"#).unwrap();
-        assert!(read(&dir, token).await.is_none());
+        let changed = issue_media(&dir, shot.to_str().unwrap()).await.unwrap().expect("a link");
+        assert_ne!(changed.file_revision, asset.file_revision);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

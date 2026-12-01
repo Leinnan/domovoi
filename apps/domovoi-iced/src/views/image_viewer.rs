@@ -31,13 +31,13 @@ pub fn tile_image<'a>(app: &'a App, url: &str) -> TileImage<'a> {
 /// retries a failed one), a right-click offers what can be done with it.
 pub fn thumb<'a>(app: &'a App, images: &'a [ImageView], index: usize, width: f32, height: f32, more: Option<usize>) -> Element<'a, Message> {
     let img = &images[index];
-    let state = tile_image(app, &img.url);
+    let state = tile_image(app, img.tile_url());
     let (on_press, on_right_press) = match state {
         TileImage::Loaded(_) => (
             Some(Message::OpenImages { images: images.to_vec(), index }),
             Some(Message::Overlay(Some(Overlay::ImageMenu { images: images.to_vec(), index }))),
         ),
-        TileImage::Failed => (Some(Message::RetryImage(img.url.clone())), None),
+        TileImage::Failed => (Some(Message::RetryImage(img.tile_url().to_owned())), None),
         // Opens once loaded; the viewer waits for it.
         TileImage::Loading => (Some(Message::OpenImages { images: images.to_vec(), index }), None),
     };

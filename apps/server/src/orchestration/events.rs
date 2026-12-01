@@ -401,7 +401,8 @@ pub const EVENT_LOG_KEEPS: u64 = 20_000;
 
 impl Store {
     /// Appends an event built from typed records.
-    pub fn append_event(&self, thread_id: &str, body: EventBody, origin: &Origin) -> Result<Arc<StoredEvent>, StoreError> {
+    pub fn append_event(&self, thread_id: &str, mut body: EventBody, origin: &Origin) -> Result<Arc<StoredEvent>, StoreError> {
+        self.externalize_images(&mut body);
         self.commit(thread_id, Written::new(event_now(thread_id, body, origin), origin)?)
     }
 
@@ -409,7 +410,9 @@ impl Store {
     /// (`grew_from` bytes long before): stored whole like any event, and sent
     /// to subscribers as the text added.
     pub fn append_grown_item(&self, thread_id: &str, item: TurnItem, grew_from: usize, origin: &Origin) -> Result<Arc<StoredEvent>, StoreError> {
-        let mut written = Written::new(event_now(thread_id, EventBody::TurnItemUpdated(item), origin), origin)?;
+        let mut body = EventBody::TurnItemUpdated(item);
+        self.externalize_images(&mut body);
+        let mut written = Written::new(event_now(thread_id, body, origin), origin)?;
         written.grew_from = Some(grew_from);
         self.commit(thread_id, written)
     }
@@ -418,7 +421,8 @@ impl Store {
     /// If one cannot be written none is.
     pub fn append_events(&self, thread_id: &str, events: Vec<(EventBody, Origin)>) -> Result<(), StoreError> {
         let mut written = Vec::with_capacity(events.len());
-        for (body, origin) in events {
+        for (mut body, origin) in events {
+            self.externalize_images(&mut body);
             written.push(Written::new(event_now(thread_id, body, &origin), &origin)?);
         }
         self.db().with(|c| {

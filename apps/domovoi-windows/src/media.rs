@@ -29,7 +29,16 @@ pub struct Media {
     icon_loads: HashSet<(String, String)>,
     /// The icon picker's pictures the core was already asked for a link to (`revision:path`).
     thumbnail_loads: HashSet<String>,
+    /// The cache key of each picture link that has one: the host keeps
+    /// those on disk, so a picture shown again needs no network.
+    keys: HashMap<String, String>,
+    /// The pictures loaded last, newest last: kept in memory a while after
+    /// they are no longer shown, so scrolling back shows them at once.
+    recent: std::collections::VecDeque<String>,
 }
+
+/// How many pictures stay in memory once no longer shown.
+const KEPT_UNSHOWN: usize = 48;
 
 /// What a view of the sidebar needs from the server.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -97,8 +106,11 @@ impl Media {
                 core.send(Event::LoadProjectIconThumbnail { project_id, path });
             }
         }
-        let shown: HashSet<&str> = wanted.icons.iter().map(|(url, _)| url.as_str()).collect();
+        let mut shown: HashSet<&str> = wanted.icons.iter().map(|(url, _)| url.as_str()).collect();
+        let recent: Vec<String> = self.recent.iter().rev().take(KEPT_UNSHOWN).cloned().collect();
+        shown.extend(recent.iter().map(String::as_str));
         self.images.retain(|url, _| shown.contains(url.as_str()));
+        self.recent.retain(|url| self.images.contains_key(url));
         self.failed.retain(|url| shown.contains(url.as_str()));
         self.icon_of.retain(|url, _| shown.contains(url.as_str()));
         for (url, project) in wanted.icons {
@@ -108,12 +120,22 @@ impl Media {
             if !project.is_empty() {
                 self.icon_of.insert(url.clone(), project);
             }
-            core.fetch_image(url);
+            match self.keys.get(&url) {
+                Some(key) => core.fetch_cached_image(url, key.clone()),
+                None => core.fetch_image(url),
+            }
         }
+    }
+
+    /// The cache keys of the picture links shown now (see `keys`).
+    pub fn set_keys(&mut self, keys: HashMap<String, String>) {
+        self.keys = keys;
     }
 
     pub fn loaded(&mut self, url: String, bytes: Vec<u8>) {
         self.asked.remove(&url);
+        self.recent.retain(|u| *u != url);
+        self.recent.push_back(url.clone());
         let image = EncodedImage::new(bytes);
         if let Some(project) = self.icon_of.get(&url) {
             self.last_icon.insert(project.clone(), image.clone());

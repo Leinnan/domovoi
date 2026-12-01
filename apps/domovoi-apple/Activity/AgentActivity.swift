@@ -127,15 +127,16 @@ struct SharedDraft: Codable {
 
     private static var inbox: URL? { AppGroup.container?.appendingPathComponent("inbox", isDirectory: true) }
 
-    /// Saves a draft with its images (JPEG data).
-    static func save(text: String, images: [Data], projectId: String? = nil) throws {
+    /// Saves a draft with its images (ready to upload; the extension names
+    /// their kind: `jpg`, `png` or `gif`).
+    static func save(text: String, images: [(data: Data, fileExtension: String)], projectId: String? = nil) throws {
         guard let inbox else { throw CocoaError(.fileNoSuchFile) }
         let folder = inbox.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         var names: [String] = []
-        for (i, data) in images.enumerated() {
-            let name = "image-\(i + 1).jpg"
-            try data.write(to: folder.appendingPathComponent(name))
+        for (i, image) in images.enumerated() {
+            let name = "image-\(i + 1).\(image.fileExtension)"
+            try image.data.write(to: folder.appendingPathComponent(name))
             names.append(name)
         }
         let draft = SharedDraft(text: text, images: names, createdAt: .now, projectId: projectId)

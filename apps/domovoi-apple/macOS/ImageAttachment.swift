@@ -1,10 +1,9 @@
 import AppKit
 import ImageIO
-import UniformTypeIdentifiers
 
-/// An image made ready to attach: small PNG, JPEG, GIF and WebP files go as
-/// they are; anything larger (or another format, such as HEIC or TIFF)
-/// becomes a JPEG at most 2048 pixels on its long side, as on iPhone.
+/// An image made ready to attach by the core's upload policy
+/// (`ImagePreparation`, as on iPhone): at most `maxEdge` pixels on its long
+/// side, JPEG, or PNG when it has transparency; an animated GIF as it is.
 struct ImageAttachment: Sendable {
     let name: String
     let mimeType: String
@@ -12,35 +11,19 @@ struct ImageAttachment: Sendable {
     /// A small picture for the composer's chip.
     let thumbnail: CGImage?
 
-    static let maxPixels = 2048
-    static let maxBytes = 4_000_000
-
-    /// Nil when the data isn't an image.
-    static func prepare(_ data: Data, name: String) -> ImageAttachment? {
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil), CGImageSourceGetCount(source) > 0 else { return nil }
-        let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] ?? [:]
-        let width = properties[kCGImagePropertyPixelWidth] as? Int ?? 0
-        let height = properties[kCGImagePropertyPixelHeight] as? Int ?? 0
-        guard width > 0, height > 0 else { return nil }
-        let thumbnail = scaled(source, to: 96)
-        let type = (CGImageSourceGetType(source) as String?).flatMap(UTType.init)
-        let passThrough: [UTType] = [.png, .jpeg, .gif, .webP]
-        if let type, passThrough.contains(type), max(width, height) <= maxPixels, data.count <= maxBytes {
-            return ImageAttachment(name: name, mimeType: type.preferredMIMEType ?? "image/png", data: data, thumbnail: thumbnail)
+    static func prepare(_ data: Data, name: String, policy: ImageUploadPolicy) -> Result<ImageAttachment, ImagePreparationError> {
+        do {
+            let prepared = try ImagePreparation.prepare(data, policy: policy)
+            return .success(ImageAttachment(
+                name: prepared.fileName(name.isEmpty ? "image" : name),
+                mimeType: prepared.mimeType,
+                data: prepared.data,
+                thumbnail: ImagePreparation.thumbnail(prepared.data, pixels: 96)
+            ))
+        } catch let error as ImagePreparationError {
+            return .failure(error)
+        } catch {
+            return .failure(.notAnImage)
         }
-        guard let image = scaled(source, to: maxPixels) else { return nil }
-        let rep = NSBitmapImageRep(cgImage: image)
-        guard let jpeg = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.85]) else { return nil }
-        let stem = (name as NSString).deletingPathExtension
-        return ImageAttachment(name: (stem.isEmpty ? "image" : stem) + ".jpg", mimeType: "image/jpeg", data: jpeg, thumbnail: thumbnail)
-    }
-
-    private static func scaled(_ source: CGImageSource, to pixels: Int) -> CGImage? {
-        let options: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: pixels,
-        ]
-        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
     }
 }

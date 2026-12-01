@@ -1130,10 +1130,10 @@ fn a_dropped_socket_mid_upload_lets_the_message_be_sent_again() {
     let (mut model, _) = connected();
     model.selected_thread = Some("t1".into());
     model.route = "thread".into();
-    let _ = run(&mut model, Event::AddAttachment { name: "shot.png".into(), mime_type: "image/png".into(), size_bytes: 3, data_url: "data:image/png;base64,AAAA".into() });
+    let _ = run(&mut model, Event::AddAttachment { name: "shot.png".into(), mime_type: "image/png".into(), size_bytes: 3, bytes: vec![0, 0, 0] });
     let _ = run(&mut model, Event::SetDraft { text: "see this".into() });
     let sent = sent_requests(&run(&mut model, Event::Send));
-    assert!(sent.iter().any(|r| r["tag"] == "assets.persistChatAttachments"));
+    assert!(sent.iter().any(|r| r["tag"] == "attachments.createUploadUrl"));
     assert!(DomovoiApp.view(&model).composer.sending);
 
     let _ = sock(&mut model, SocketEvent::Closed { reason: "gone".into() });
@@ -1148,19 +1148,33 @@ fn an_upload_that_finishes_after_switching_threads_sends_where_it_was_asked() {
     let (mut model, _) = connected();
     model.selected_thread = Some("t1".into());
     model.route = "thread".into();
-    let _ = run(&mut model, Event::AddAttachment { name: "shot.png".into(), mime_type: "image/png".into(), size_bytes: 3, data_url: "data:image/png;base64,AAAA".into() });
+    let _ = run(&mut model, Event::AddAttachment { name: "shot.png".into(), mime_type: "image/png".into(), size_bytes: 3, bytes: vec![0, 0, 0] });
     let _ = run(&mut model, Event::SetDraft { text: "for t1".into() });
     let sent = sent_requests(&run(&mut model, Event::Send));
-    let upload = sent.iter().find(|r| r["tag"] == "assets.persistChatAttachments").expect("the upload").clone();
+    let ask = sent.iter().find(|r| r["tag"] == "attachments.createUploadUrl").expect("where to upload").clone();
+    assert_eq!(ask["payload"], json!({ "type": "image", "name": "shot.png", "mimeType": "image/png", "sizeBytes": 3 }));
 
     // Another thread opens, with its own draft, before the upload is done.
     model.selected_thread = Some("t2".into());
     let _ = run(&mut model, Event::SetDraft { text: "t2's draft".into() });
-    let sent = sent_requests(&sock(&mut model, exit_ok(upload["id"].as_str().unwrap(),
-        json!({ "attachments": [{ "type": "image", "id": "t1-new", "name": "shot.png", "mimeType": "image/png", "sizeBytes": 3 }] }))));
+    let effects = sock(&mut model, exit_ok(ask["id"].as_str().unwrap(),
+        json!({ "attachmentId": "pending-1", "relativeUrl": "/api/attachments/upload/tok", "expiresAt": 1 })));
+    let upload = effects.iter().find_map(|e| match e { Effect::Http(r) => Some(r.operation.clone()), _ => None }).expect("the bytes go over HTTP");
+    assert_eq!((upload.method.as_str(), upload.url.as_str(), upload.body.as_slice()), ("POST", "http://127.0.0.1:1/api/attachments/upload/tok", &[0u8, 0, 0][..]));
+    assert!(sent_requests(&effects).is_empty(), "nothing goes over the socket meanwhile");
+
+    let local_id = model.composer.attachments[0].local_id.clone();
+    let done = |attachment_id: &str| Event::AttachmentUploaded {
+        local_id: local_id.clone(),
+        attachment_id: attachment_id.into(),
+        res: Ok(crux_http::testing::ResponseBuilder::with_status(204).body(Vec::new()).build()),
+    };
+    assert!(sent_requests(&run(&mut model, done("pending-other"))).is_empty(), "an answer for another upload is dropped");
+    let sent = sent_requests(&run(&mut model, done("pending-1")));
     let dispatch = sent.iter().find(|r| r["payload"]["type"] == "message.dispatch").expect("the message goes");
     assert_eq!(dispatch["payload"]["threadId"], "t1");
     assert_eq!(dispatch["payload"]["text"], "for t1");
+    assert_eq!(dispatch["payload"]["attachments"], json!([{ "type": "image", "id": "pending-1", "name": "shot.png", "mimeType": "image/png", "sizeBytes": 3 }]));
     assert_eq!(DomovoiApp.view(&model).composer.draft, "t2's draft", "the open thread's draft is untouched");
 }
 
@@ -3087,6 +3101,38 @@ fn a_messages_images_load_through_signed_urls() {
     assert_eq!(page.items[0].images.len(), 1);
     assert_eq!(page.items[0].images[0].url, "http://127.0.0.1:1/api/assets/attachment/tok");
     assert_eq!(page.items[0].images[0].name, "shot.png");
+}
+
+/// An image from the server's image store comes with a thumbnail, the key
+/// its bytes are cached under and its size; while its URL is asked for again
+/// (it expired) the image stays shown.
+#[test]
+fn an_image_store_answer_gives_a_thumbnail_a_cache_key_and_a_size() {
+    let (mut model, _) = connected();
+    let sent = sent_requests(&run(&mut model, Event::SelectThread { thread_id: "t1".into() }));
+    let sub = sent.iter().find(|r| r["tag"] == "orchestration.subscribeThread").unwrap()["id"].as_str().unwrap().to_owned();
+    let snapshot = records::snapshot(1, json!({
+        "thread": { "id": "t1" }, "runs": [],
+        "messages": [{ "id": "m1", "role": "user", "text": "look", "attachments": [
+            { "type": "image", "id": "t1-abc", "name": "shot.png", "mimeType": "image/png", "sizeBytes": 3 }] }],
+        "turnItems": [{ "id": "iu", "threadId": "t1", "runId": "r1", "type": "user_message", "messageId": "m1", "ordinal": 1, "status": "completed" }],
+    }));
+    let sent = sent_requests(&sock(&mut model, chunk(&sub, &[snapshot])));
+    let ask = sent.iter().find(|r| r["tag"] == "assets.createUrl").unwrap()["id"].as_str().unwrap().to_owned();
+    let expires_at = model.now_ms + 60_000;
+    let _ = sock(&mut model, exit_ok(&ask, json!({
+        "relativeUrl": "/api/blob/tok/display", "thumbnailUrl": "/api/blob/tok/thumb", "expiresAt": expires_at,
+        "fileRevision": "abc123", "imageDimensions": { "width": 2560, "height": 1600 },
+    })));
+    let image = DomovoiApp.view(&model).thread.unwrap().items[0].images[0].clone();
+    assert_eq!(
+        (image.url.as_str(), image.thumb_url.as_str(), image.cache_key.as_str(), image.width, image.height),
+        ("http://127.0.0.1:1/api/blob/tok/display", "http://127.0.0.1:1/api/blob/tok/thumb", "abc123", 2560, 1600)
+    );
+    let sent = sent_requests(&run(&mut model, Event::Tick { now_ms: expires_at }));
+    assert!(sent.iter().any(|r| r["tag"] == "assets.createUrl"), "asked again");
+    let shown = DomovoiApp.view(&model).thread.unwrap().items[0].images.clone();
+    assert_eq!(shown.iter().map(|i| i.cache_key.as_str()).collect::<Vec<_>>(), ["abc123"], "still shown meanwhile");
 }
 
 /// Images an agent looked at (a Claude `Read` of a PNG, Codex's
@@ -5092,10 +5138,11 @@ fn every_request_the_core_sends_is_as_recorded() {
     s.go("send a message", Event::Send);
     s.set(Event::SetDraft { text: "now".into() });
     s.go("send a message into the turn", Event::Steer);
-    s.set(Event::AddAttachment { name: "shot.png".into(), mime_type: "image/png".into(), size_bytes: 3, data_url: "data:image/png;base64,AAAA".into() });
+    s.set(Event::AddAttachment { name: "shot.png".into(), mime_type: "image/png".into(), size_bytes: 3, bytes: vec![0, 0, 0] });
     s.set(Event::SetDraft { text: "see this".into() });
     s.go("send a message with an image: the image first", Event::Send);
-    s.answer("assets.persistChatAttachments", json!({ "attachments": [{ "type": "image", "id": "t1-new", "name": "shot.png", "mimeType": "image/png", "sizeBytes": 3 }] }));
+    s.shell.routes.insert("/api/attachments/upload/tok-shot".into(), (204, json!({})));
+    s.answer("attachments.createUploadUrl", json!({ "attachmentId": "pending-shot", "relativeUrl": "/api/attachments/upload/tok-shot", "expiresAt": 1 }));
     // In plan mode a plan is implemented out of it.
     let shell_stream = s.id("orchestration.subscribeShell");
     let in_plan_mode = sends_shells(json!({ "interactionMode": "plan" }))[0].clone();
@@ -5175,10 +5222,11 @@ fn every_request_the_core_sends_is_as_recorded() {
     s.set(Event::SetRuntimeMode { mode: "full-access".into() });
     s.set(Event::SetInteractionMode { mode: "plan".into() });
     s.set(Event::SelectModel { instance_id: "codex".into(), model: "gpt-6".into() });
-    s.set(Event::AddAttachment { name: "plan.png".into(), mime_type: "image/png".into(), size_bytes: 4, data_url: "data:image/png;base64,BBBB".into() });
+    s.set(Event::AddAttachment { name: "plan.png".into(), mime_type: "image/png".into(), size_bytes: 4, bytes: vec![4, 16, 65, 4] });
     s.set(Event::SetDraft { text: "In a worktree of main".into() });
     s.go("start a thread with an image: the image first", Event::Send);
-    s.answer("assets.persistChatAttachments", json!({ "attachments": [{ "type": "image", "id": "new-img", "name": "plan.png", "mimeType": "image/png", "sizeBytes": 4 }] }));
+    s.shell.routes.insert("/api/attachments/upload/tok-plan".into(), (204, json!({})));
+    s.answer("attachments.createUploadUrl", json!({ "attachmentId": "pending-plan", "relativeUrl": "/api/attachments/upload/tok-plan", "expiresAt": 1 }));
     s.answer("orchestration.launchThread", json!({ "threadId": "t-new" }));
     s.go("a scheduled task", Event::CreateScheduled { name: "Nightly".into(), prompt: "Run the tests".into(), project_id: "p1".into(), interval_minutes: 90 });
 

@@ -48,6 +48,10 @@ pub struct Store {
     /// Each thread's shell as the last snapshot of all threads read it, with
     /// the sequence of the thread's last event then.
     snapshot_shells: Arc<SnapshotShells>,
+    /// The userdata folder whose image store (`crate::blobs`) the bytes of a
+    /// tool result's images are moved into before the item is written.
+    /// Without one (a test's store) they stay inline.
+    blobs: Option<Arc<std::path::PathBuf>>,
 }
 
 type SnapshotShells = std::sync::Mutex<std::collections::HashMap<String, (u64, Arc<ThreadShell>)>>;
@@ -63,7 +67,23 @@ pub enum StoreError {
 impl Store {
     pub fn new(db: Db) -> Self {
         let (tx, _) = broadcast::channel(4096);
-        Store { db, tx, threads: Arc::default(), snapshot_shells: Arc::default() }
+        Store { db, tx, threads: Arc::default(), snapshot_shells: Arc::default(), blobs: None }
+    }
+
+    /// The store, moving tool results' images into `userdata`'s image store.
+    pub fn with_blobs(mut self, userdata: &std::path::Path) -> Self {
+        self.blobs = Some(Arc::new(userdata.to_owned()));
+        self
+    }
+
+    /// Moves the bytes of the images in a turn item's tool result into the
+    /// image store, when the store has one.
+    pub(crate) fn externalize_images(&self, body: &mut domovoi_model::typed::EventBody) {
+        if let (Some(userdata), domovoi_model::typed::EventBody::TurnItemUpdated(item)) = (&self.blobs, body)
+            && item.has_inline_images()
+        {
+            crate::blobs::externalize(userdata, item);
+        }
     }
 
     pub(crate) fn thread_cache(&self) -> &crate::orchestration::thread_cache::ThreadCache {

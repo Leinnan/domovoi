@@ -158,6 +158,7 @@ mod tests {
             source_path: None,
             image_dimensions: None,
             file_revision: None,
+            thumbnail_url: None,
         }));
         let shown = view(&model);
         assert_eq!(shown[0].url.as_deref(), Some("http://127.0.0.1:1/api/assets/diagram/token"));

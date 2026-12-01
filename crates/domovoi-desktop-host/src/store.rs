@@ -170,6 +170,12 @@ impl SecureStore {
         self.data_dir.join("store.json")
     }
 
+    /// Where fetched images are kept by their cache key (`ImageView::cache_key`);
+    /// `None` for a store kept in memory only.
+    pub(crate) fn image_cache_dir(&self) -> Option<PathBuf> {
+        (!self.cache_dir.as_os_str().is_empty()).then(|| self.cache_dir.join("images"))
+    }
+
     fn cache_file(&self, key: &str) -> Option<PathBuf> {
         let rest = key.strip_prefix("cache:")?;
         let sanitized: String = rest.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();

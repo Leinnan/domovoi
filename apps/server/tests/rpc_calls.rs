@@ -290,12 +290,26 @@ async fn mermaid_diagrams(transport: Transport) {
     for (id, theme) in [(1, "light"), (2, "dark")] {
         let asset = icon_call(&mut ws, id, "assets.createUrl", diagram("flowchart LR\nA[Request] --> B[Response]", theme)).await;
         let url = asset["relativeUrl"].as_str().expect("relative URL");
-        assert!(url.starts_with("/api/assets/diagram/"), "{asset}");
+        // Kept in the image store: one URL all day, cached by clients for good.
+        assert!(url.starts_with("/api/blob/") && url.ends_with("/display"), "{asset}");
+        let sha = asset["fileRevision"].as_str().expect("the image's SHA-256");
+        assert!(asset["imageDimensions"]["width"].as_u64().unwrap() > 0 && asset["thumbnailUrl"].is_string(), "{asset}");
         let response = http.get(format!("{base}{url}")).send().await.unwrap();
         assert_eq!(response.status(), 200);
         assert_eq!(response.headers()["content-type"], "image/png");
-        assert!(imagesize::blob_size(&response.bytes().await.unwrap()).unwrap().width > 0);
+        assert!(response.headers()["cache-control"].to_str().unwrap().contains("immutable"));
+        let etag = response.headers()["etag"].to_str().unwrap().to_owned();
+        assert_eq!(etag, format!("\"{sha}-display\""));
+        let bytes = response.bytes().await.unwrap();
+        assert!(imagesize::blob_size(&bytes).unwrap().width > 0);
+        let again = http.get(format!("{base}{url}")).header("If-None-Match", &etag).send().await.unwrap();
+        assert_eq!(again.status(), 304, "the client has it");
+        let thumb = http.get(format!("{base}{}", asset["thumbnailUrl"].as_str().unwrap())).send().await.unwrap();
+        assert_eq!(thumb.status(), 200);
+        let same = icon_call(&mut ws, id + 10, "assets.createUrl", diagram("flowchart LR\nA[Request] --> B[Response]", theme)).await;
+        assert_eq!(same["relativeUrl"], asset["relativeUrl"], "asked again, the same URL");
     }
+    assert_eq!(http.get(format!("{base}/api/blob/forged.token/display")).send().await.unwrap().status(), 404);
     for (id, source) in [(3, "not a Mermaid diagram".to_owned()), (4, "a".repeat(50_001))] {
         let exit = call(&mut ws, id, "assets.createUrl", &diagram(&source, "light")).await.unwrap()["exit"].clone();
         assert_eq!(exit["_tag"], "Failure", "{exit}");

@@ -1226,7 +1226,7 @@ struct MessageImages: View {
         let more = images.count - tiles.count
         HStack(spacing: Space.s) {
             ForEach(Array(tiles.enumerated()), id: \.offset) { i, image in
-                ImageTile(image: image, side: images.count == 1 ? single : 96, more: i == tiles.count - 1 ? more : 0) {
+                ImageTile(image: image, side: images.count == 1 ? single : 96, more: i == tiles.count - 1 ? more : 0, fitsAspect: images.count == 1) {
                     let shown = ImageGallery(images: images, start: i)
                     if let showImages { showImages(shown) } else { gallery = shown }
                 }

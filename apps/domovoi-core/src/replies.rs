@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use domovoi_model::typed::{
     AgentSessionImportResult, AgentSessionScanResult, Applied, ArchivedShellSnapshot, AssetCreateUrlResult, AuthAccessSnapshot,
     AuthAccessStreamEvent, DatabaseStorageItem, EventBody, FilesystemBrowseResult, FindInThreadResult, ForwardList, GitActionProgressEvent,
-    GitPreparePullRequestThreadResult, HostResourcesSnapshot, MessageRole, PersistChatAttachmentsResult, Project, ProjectCreateNewResult,
+    GitPreparePullRequestThreadResult, HostResourcesSnapshot, MessageRole, Project, ProjectCreateNewResult,
     ProjectEnsureScratchResult, ProjectEntriesResult, ProjectReadFileResult, ProjectShell, PullRequestListResult,
     RecordRef, ReviewDiffPreviewResult, RuntimeRequestKind, ScheduledTaskList, SearchThreadsResult,
     ServerAuthSessionMethod, ServerConfigStreamEvent, ServerLifecycleStreamEvent, ServerProcessDiagnosticsResult, ServerSettings,
@@ -673,7 +673,60 @@ fn attachments_lost(model: &mut Model) {
     model.composer.pending_send = None;
     for a in model.composer.attachments.iter_mut() {
         a.uploading = false;
+        a.upload_id = None;
     }
+}
+
+/// The server answered the upload of a picked image: once every image of
+/// the message being sent is uploaded, the message goes. An answer for an
+/// upload no longer under way (the socket dropped, the image was removed) is
+/// dropped.
+pub fn attachment_uploaded(model: &mut Model, local_id: &str, attachment_id: String, res: http::HttpResult) -> Cmd {
+    let Some(image) = model
+        .composer
+        .attachments
+        .iter_mut()
+        .find(|a| a.local_id == local_id && a.uploading && a.upload_id.as_deref() == Some(attachment_id.as_str()))
+    else {
+        return Command::done();
+    };
+    match http::answer(res) {
+        http::Answer::Ok(_) => {
+            image.uploading = false;
+            image.id = Some(attachment_id);
+        }
+        http::Answer::Rejected(code, body) => {
+            let message = format!("{} could not be uploaded: {}", image.name, http::rejection_message(code, &body));
+            attachments_lost(model);
+            model.toast("error", message);
+            return crux_core::render::render();
+        }
+        http::Answer::Unreachable(why) => {
+            let message = format!("{} could not be uploaded: {why}", image.name);
+            attachments_lost(model);
+            model.toast("error", message);
+            return crux_core::render::render();
+        }
+    }
+    if model.composer.attachments.iter().any(|a| a.id.is_none()) || model.composer.pending_send.is_none() {
+        return crux_core::render::render();
+    }
+    let ctx = std::mem::take(&mut model.composer.upload_target);
+    let text = model.composer.pending_send.take().unwrap_or_default();
+    let target = update::SendTarget::from_route(&ctx).unwrap_or_else(|| update::SendTarget::now(model));
+    let [thread_id, message_id, new_thread, ..] = ctx.as_slice() else {
+        attachments_lost(model);
+        return crux_core::render::render();
+    };
+    let attachments = model
+        .composer
+        .attachments
+        .iter()
+        .filter_map(|a| {
+            Some(domovoi_model::typed::ChatAttachment::Image(domovoi_model::typed::ImageAttachment { id: a.id.clone()?, name: a.name.clone(), mime_type: a.mime_type.clone(), size_bytes: a.size_bytes, source: None }))
+        })
+        .collect();
+    update::finish_send(model, thread_id, message_id, new_thread == "true", text, attachments, target)
 }
 
 fn exit_ok(model: &mut Model, route: Route, value: Value) -> Vec<Cmd> {
@@ -850,11 +903,21 @@ fn exit_ok(model: &mut Model, route: Route, value: Value) -> Vec<Cmd> {
                     if let Some(expires) = asset.expires_at.as_i64().filter(|expires| *expires > model.now_ms) {
                         model.asset_url_expiries.insert(id.clone(), expires);
                     }
+                    let (width, height) = asset.image_dimensions.as_ref().map_or((0, 0), |size| (size.width as u32, size.height as u32));
+                    let detail = crate::model::AssetDetail {
+                        url: asset.relative_url.clone(),
+                        thumbnail_url: asset.thumbnail_url.unwrap_or_default(),
+                        cache_key: asset.file_revision.unwrap_or_default(),
+                        width,
+                        height,
+                    };
+                    model.asset_details.insert(id.clone(), detail);
                     model.asset_urls.insert(id, asset.relative_url);
                     vec![render()]
                 }
                 None => {
                     model.asset_urls.remove(&id);
+                    model.asset_details.remove(&id);
                     vec![]
                 }
             }
@@ -1001,19 +1064,29 @@ fn exit_ok(model: &mut Model, route: Route, value: Value) -> Vec<Cmd> {
             }
             vec![]
         }
-        Route::Attachments(ctx) => {
-            let Some(saved) = read::<PersistChatAttachmentsResult>(model, "the attachments as saved", value) else {
+        Route::UploadUrl(local_id) => {
+            #[derive(serde::Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct UploadUrl {
+                attachment_id: String,
+                relative_url: String,
+            }
+            let Some(upload) = read::<UploadUrl>(model, "where to upload an image", value) else {
                 attachments_lost(model);
                 return vec![];
             };
-            let text = model.composer.pending_send.take().unwrap_or_default();
-            let new_thread = ctx.get(2).is_some_and(|s| s == "true");
-            let target = update::SendTarget::from_route(&ctx).unwrap_or_else(|| update::SendTarget::now(model));
-            let [thread_id, message_id, ..] = ctx.as_slice() else {
-                attachments_lost(model);
-                return vec![];
-            };
-            vec![update::finish_send(model, thread_id, message_id, new_thread, text, saved.attachments, target)]
+            let server_url = model.server_url.clone();
+            let token = model.token.clone();
+            let Some(image) = model.composer.attachments.iter_mut().find(|a| a.local_id == local_id && a.uploading) else { return vec![] };
+            image.upload_id = Some(upload.attachment_id.clone());
+            let mut request = crux_http::command::Http::post(format!("{server_url}{}", upload.relative_url))
+                .header("Content-Type", image.mime_type.as_str())
+                .body_bytes(&image.bytes);
+            if let Some(token) = token {
+                request = request.header("Authorization", format!("Bearer {token}").as_str());
+            }
+            let attachment_id = upload.attachment_id;
+            vec![request.build().then_send(move |res| crate::app::Event::AttachmentUploaded { local_id, attachment_id, res })]
         }
         Route::Settings => {
             model.settings_before = None;
@@ -1374,7 +1447,7 @@ fn exit_failed(model: &mut Model, route: Route, cause: &Value) -> Vec<Cmd> {
                 model.set_settings(before);
             }
         }
-        Route::Attachments(_) => attachments_lost(model),
+        Route::UploadUrl(_) => attachments_lost(model),
         Route::Diff { source, of } => {
             if *source != model.panel.diff.source || *of != update::diff_owner(model, source) {
                 return vec![];
@@ -1546,7 +1619,7 @@ fn exit_failed(model: &mut Model, route: Route, cause: &Value) -> Vec<Cmd> {
         Route::Send(_) => "Send message".into(),
         Route::ProjectCreated => "Add project".into(),
         Route::ProjectIconChanged(_) => "Change project icon".into(),
-        Route::Attachments(_) => "Attach images".into(),
+        Route::UploadUrl(_) => "Attach images".into(),
         Route::PullRequestAction { .. } => "Pull request".into(),
         Route::PullRequestThread(_) => "Check out the pull request".into(),
         Route::Settings => "Save setting".into(),

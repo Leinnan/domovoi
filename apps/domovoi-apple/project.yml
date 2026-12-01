@@ -200,6 +200,8 @@ targets:
       - path: ShareExtension
         excludes: [Info.plist, DomovoiShare.entitlements]
       - path: Activity
+      # Images are made ready to upload as the app does.
+      - path: Common/ImagePreparation.swift
     entitlements:
       path: ShareExtension/DomovoiShare.entitlements
       properties:
@@ -221,6 +223,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.crayen.domovoi.share
+        # No core here: Common/ImagePreparation.swift leaves out its App parts.
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) DOMOVOI_SHARE_EXTENSION"
         DEVELOPMENT_TEAM: ${DEVELOPMENT_TEAM}
         CODE_SIGN_STYLE: Automatic
         # Item providers hand back untyped values; the strict checks of

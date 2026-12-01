@@ -11,6 +11,7 @@ mod agent_sessions;
 mod agent_sync;
 mod auth;
 mod autostart;
+mod blobs;
 mod checkpoint;
 mod claude_acp;
 mod codex_account;
@@ -595,7 +596,7 @@ async fn serve(args: &Args, paths: state::Paths, base: Base, shutdown: tokio_uti
     if let Some(upgraded) = data_format::upgrade(&db, &paths.userdata.join("backups"))? {
         tracing::info!("{upgraded}");
     }
-    let store = store::Store::new(db);
+    let store = store::Store::new(db).with_blobs(&paths.userdata);
     review::publish::log_dangling_locks(store.db());
     let (orchestrator, effects) = orchestration::commands::Orchestrator::new(store.clone());
     let orchestrator = Arc::new(orchestrator);

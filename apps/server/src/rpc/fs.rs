@@ -263,19 +263,27 @@ struct AssetResource {
 /// An unresolved icon uses the existing missing asset response.
 async fn create_asset_url(ctx: Arc<ConnCtx>, RecordOrNot(input): RecordOrNot<CreateAssetUrlInput>) -> Result<AssetCreateUrlResult, crate::attachments::Failure> {
     let RecordOrNot(resource) = input.resource;
+    let userdata = ctx.state.paths.userdata.clone();
     if resource.tag == "attachment" {
-        return crate::attachments::issue_asset_url(&ctx.state.paths.userdata, &resource.attachment_id);
+        let id = resource.attachment_id;
+        return tokio::task::spawn_blocking(move || crate::attachments::issue_asset_url(&userdata, &id))
+            .await
+            .unwrap_or_else(|_| Err(crate::attachments::Failure::AssetUrl { message: "Could not read the attachment.".into() }));
     }
     // An image an agent looked at, anywhere on this machine.
     if resource.tag == "media-file"
-        && let Some((relative_url, expires_at)) = crate::file_images::issue_media(&ctx.state.paths.userdata, &resource.path)
+        && let Some(asset) = crate::file_images::issue_media(&userdata, &resource.path)
             .await
             .map_err(|message| crate::attachments::Failure::AssetUrl { message })?
     {
-        return Ok(AssetCreateUrlResult { relative_url, expires_at: expires_at.into(), source_path: Some(resource.path), image_dimensions: None, file_revision: None });
+        return Ok(asset);
     }
     if resource.tag == "tool-output-image" {
-        return crate::tool_images::issue(&ctx.state.paths.userdata, &ctx.state.store, &resource.thread_id, &resource.item_id, resource.index);
+        let store = ctx.state.store.clone();
+        let (thread_id, item_id, index) = (resource.thread_id, resource.item_id, resource.index);
+        return tokio::task::spawn_blocking(move || crate::tool_images::issue(&userdata, &store, &thread_id, &item_id, index))
+            .await
+            .unwrap_or_else(|_| Err(crate::attachments::Failure::AssetUrl { message: "Tool output image was not found.".into() }));
     }
     if resource.tag == "mermaid-diagram" {
         return crate::diagrams::issue(&ctx.state.paths.userdata, &resource.source, resource.theme == "dark").await;
@@ -307,6 +315,7 @@ async fn create_asset_url(ctx: Arc<ConnCtx>, RecordOrNot(input): RecordOrNot<Cre
         source_path: None,
         image_dimensions: None,
         file_revision: None,
+        thumbnail_url: None,
     })
 }
 

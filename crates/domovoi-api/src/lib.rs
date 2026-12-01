@@ -74,7 +74,8 @@ pub mod kept {
     pub const THREAD_READS: &str = "reading parts of a thread without subscribing to it";
     pub const ARTIFACTS: &str = "a thread's artifacts";
     pub const WORKTREE_SETUP: &str = "a worktree's setup script";
-    pub const FILES: &str = "files: ignored files, a path's metadata, and attachments uploaded over HTTP (the agent tools hand out the same upload URL)";
+    pub const FILES: &str = "files: ignored files, a path's metadata, and deleting an upload no message took";
+    pub const INLINE_UPLOADS: &str = "images sent inline as base64 data URLs, as apps did before they uploaded over HTTP";
     pub const VERSION_CONTROL: &str = "version control: a new repository, the branch alone, a branch's commits, a diff's files, a pull request by its URL";
     pub const ADMINISTRATION: &str = "administration: the configuration read once (the API cases read it back after a change), a keybinding added, text generator models, issue triage, usage rates, a provider CLI's update, a secret source checked";
     pub const SINGLE_CALLS: &str = "a terminal opened by itself, one webhook delivery, signing a provider instance out";
@@ -100,8 +101,8 @@ methods! {
     "artifacts.list" => Unary, ORCHESTRATION_READ, Kept(kept::ARTIFACTS);
     "artifacts.read" => Unary, ORCHESTRATION_READ, Kept(kept::ARTIFACTS);
     "assets.createUrl" => Unary, ORCHESTRATION_READ, Client;
-    "assets.persistChatAttachments" => Unary, ORCHESTRATION_OPERATE, Client;
-    "attachments.createUploadUrl" => Unary, ORCHESTRATION_OPERATE, Kept(kept::FILES);
+    "assets.persistChatAttachments" => Unary, ORCHESTRATION_OPERATE, Kept(kept::INLINE_UPLOADS);
+    "attachments.createUploadUrl" => Unary, ORCHESTRATION_OPERATE, Client;
     "attachments.delete" => Unary, ORCHESTRATION_OPERATE, Kept(kept::FILES);
     "domovoi.terminals.rename" => Unary, TERMINAL_OPERATE, Client;
     "domovoi.terminals.reopen" => Unary, TERMINAL_OPERATE, Client;

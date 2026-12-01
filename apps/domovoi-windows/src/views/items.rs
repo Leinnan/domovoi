@@ -83,7 +83,7 @@ fn turn_footer(item: &ItemView) -> View {
 /// Pictures as thumbnails; pressed, one opens in the viewer.
 pub fn pictures(images: &[ImageView], side: f64, draw: &Draw<'_>) -> View {
     let thumbnails = images.iter().enumerate().map(|(at, image)| {
-        let content: View = match draw.media.image(&image.url) {
+        let content: View = match draw.media.image(image.tile_url()) {
             Some(picture) => Image::new().source_data(picture).stretch(Stretch::UniformToFill).width(side).height(side * 0.75).into(),
             None => Border::new().width(side).height(side * 0.75).background(theme::code()).content(theme::glyph("\u{EB9F}", 20.0).opacity(0.4).horizontal_alignment(HorizontalAlignment::Center)).into(),
         };

@@ -692,43 +692,41 @@
     "sent": [
       {
         "payload": {
-          "attachments": [
-            {
-              "dataUrl": "data:image/png;base64,AAAA",
-              "mimeType": "image/png",
-              "name": "shot.png",
-              "sizeBytes": 3,
-              "type": "image"
-            }
-          ],
-          "messageId": "made-36",
-          "threadId": "t1"
+          "mimeType": "image/png",
+          "name": "shot.png",
+          "sizeBytes": 3,
+          "type": "image"
         },
-        "rpc": "assets.persistChatAttachments"
+        "rpc": "attachments.createUploadUrl"
       }
     ]
   },
   {
-    "step": "assets.persistChatAttachments answered",
+    "step": "attachments.createUploadUrl answered",
     "sent": [
+      {
+        "body": "\u0000\u0000\u0000",
+        "http": "POST",
+        "path": "/api/attachments/upload/tok-shot"
+      },
       {
         "payload": {
           "attachments": [
             {
-              "id": "t1-new",
+              "id": "pending-shot",
               "mimeType": "image/png",
               "name": "shot.png",
               "sizeBytes": 3,
               "type": "image"
             }
           ],
-          "commandId": "made-37",
+          "commandId": "made-36",
           "createdBy": "user",
           "creationSource": "web",
           "dispatchMode": {
             "type": "queue_after_active"
           },
-          "messageId": "made-36",
+          "messageId": "made-37",
           "modelSelection": {
             "instanceId": "claudeAgent",
             "model": "claude-haiku-5-5",
@@ -1569,41 +1567,39 @@
     "sent": [
       {
         "payload": {
-          "attachments": [
-            {
-              "dataUrl": "data:image/png;base64,BBBB",
-              "mimeType": "image/png",
-              "name": "plan.png",
-              "sizeBytes": 4,
-              "type": "image"
-            }
-          ],
-          "messageId": "made-70",
-          "threadId": "made-71"
+          "mimeType": "image/png",
+          "name": "plan.png",
+          "sizeBytes": 4,
+          "type": "image"
         },
-        "rpc": "assets.persistChatAttachments"
+        "rpc": "attachments.createUploadUrl"
       }
     ]
   },
   {
-    "step": "assets.persistChatAttachments answered",
+    "step": "attachments.createUploadUrl answered",
     "sent": [
       {
+        "body": "\u0004\u0010A\u0004",
+        "http": "POST",
+        "path": "/api/attachments/upload/tok-plan"
+      },
+      {
         "payload": {
-          "commandId": "made-72",
+          "commandId": "made-70",
           "creationSource": "web",
           "generateTitle": true,
           "initialMessage": {
             "attachments": [
               {
-                "id": "new-img",
+                "id": "pending-plan",
                 "mimeType": "image/png",
                 "name": "plan.png",
                 "sizeBytes": 4,
                 "type": "image"
               }
             ],
-            "messageId": "made-70",
+            "messageId": "made-71",
             "text": "In a worktree of main"
           },
           "interactionMode": "plan",
@@ -1613,7 +1609,7 @@
           },
           "projectId": "p1",
           "runtimeMode": "full-access",
-          "threadId": "made-71",
+          "threadId": "made-72",
           "title": "In a worktree of main",
           "workspaceStrategy": {
             "baseRef": "main",
@@ -1631,7 +1627,7 @@
         "payload": {
           "commandId": "made-73",
           "opened": true,
-          "threadId": "made-71",
+          "threadId": "made-72",
           "type": "thread.visit",
           "visitedAt": "2026-11-18T11:06:40.000Z"
         },
@@ -1640,7 +1636,7 @@
       {
         "payload": {
           "requestCompletionMarker": true,
-          "threadId": "made-71"
+          "threadId": "made-72"
         },
         "rpc": "orchestration.subscribeThread"
       }

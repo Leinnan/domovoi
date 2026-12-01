@@ -119,7 +119,7 @@ fn opened(core: &CoreLink, preview: &FilePreviewView, shown: &Shown<'_>) -> View
         }
         match &preview.image_url {
             Some(url) => {
-                let picture = ImageView { name: file_name(&preview.path).to_owned(), url: url.clone() };
+                let picture = ImageView { name: file_name(&preview.path).to_owned(), url: url.clone(), ..Default::default() };
                 actions.push(does_icon(shown.on_act, "\u{E7B3}", "View the picture full size", Act::View(picture)).tooltip("View full size"));
                 actions.push(does_icon(shown.on_act, "\u{E71B}", "Copy the file's path", Act::Copy(preview.path.clone())).tooltip("Copy the path"));
             }

@@ -625,7 +625,7 @@ fn loaded(app: &mut App, url: &str, rgb: [u8; 3]) {
 }
 
 fn shot(n: usize) -> ImageView {
-    ImageView { name: format!("shot-{n}.png"), url: format!("http://127.0.0.1:13773/api/assets/tok/shot-{n}.png") }
+    ImageView { name: format!("shot-{n}.png"), url: format!("http://127.0.0.1:13773/api/assets/tok/shot-{n}.png"), ..Default::default() }
 }
 
 fn viewer_index(app: &App) -> Option<usize> {

@@ -36,10 +36,10 @@ struct FileImagePreview: View {
             loaded = nil
             file.wrappedValue = nil
             failed = false
-            guard let url = URL(string: address) else { failed = true; return }
+            guard let source = ImageSource(address: address) else { failed = true; return }
             do {
-                let bytes = try await ImageStore.shared.file(url)
-                picture = try await ImageStore.shared.picture(url)
+                let bytes = try await ImageStore.shared.file(source)
+                picture = try await ImageStore.shared.picture(source)
                 loaded = bytes
                 file.wrappedValue = bytes
             } catch {
@@ -81,7 +81,7 @@ struct FileImagePreview: View {
     }
 
     private func openFull() {
-        gallery = ImageGallery(images: [ImageView(name: name, url: address)], start: 0)
+        gallery = ImageGallery(images: [ImageView(name: name, url: address, thumbUrl: "", cacheKey: "", width: 0, height: 0)], start: 0)
     }
 
     private var failure: some View {

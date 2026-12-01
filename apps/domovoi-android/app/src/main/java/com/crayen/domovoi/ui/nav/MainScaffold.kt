@@ -166,7 +166,7 @@ fun MainScaffold(core: Core) {
                 AppRequests.take()
                 core.update(Event.NewThread(sidebar.selectedProjectId ?: sidebar.projects.firstOrNull()?.id))
                 if (r.text.isNotEmpty()) core.update(Event.SetDraft(r.text))
-                r.images.forEach { core.update(Event.AddAttachment(it.name, "image/jpeg", it.sizeBytes.toULong(), it.dataUrl)) }
+                r.images.forEach { core.update(it.attachEvent()) }
                 threadsNav.show(Screen.NewThread)
             }
         }

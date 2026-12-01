@@ -50,30 +50,56 @@ extension ImageStore {
     static func thumbnailPixels(_ side: CGFloat) -> CGFloat { max(side * 3, 512) }
 }
 
-/// One image as a square tile: a thumbnail made for its size, a tap that
-/// shows it full size (or loads it again after a failure), and Share, Copy
-/// and Save on a long press.
+extension ImageView {
+    /// The full-size image.
+    var source: ImageSource? { ImageSource(address: url, cacheKey: cacheKey) }
+    /// What a tile shows: the smaller rendering when there is one.
+    var thumbSource: ImageSource? {
+        thumbUrl.isEmpty ? source : ImageSource(address: thumbUrl, cacheKey: cacheKey, thumbnail: true)
+    }
+    /// Width over height; nil when the size isn't known.
+    var aspectRatio: CGFloat? { width > 0 && height > 0 ? CGFloat(width) / CGFloat(height) : nil }
+}
+
+/// One image as a tile: a thumbnail made for its size, a tap that shows it
+/// full size (or loads it again after a failure), and Share, Copy and Save
+/// on a long press. Square, unless `fitsAspect` and its size is known: then
+/// its own shape within `side` (no taller or wider than 2:1), from before
+/// the bytes come.
 struct ImageTile: View {
     let image: ImageView
     let side: CGFloat
     /// More images than the row shows: "+N" over this one.
     var more = 0
+    var fitsAspect = false
     let open: () -> Void
     @State private var thumbnail: PlatformImage?
+    /// The full image's bytes, for Share, Copy and Save: what the tile
+    /// loaded, or (with a thumbnail of its own) once something loaded them.
     @State private var file: ImageFile?
     @State private var failed = false
     @State private var attempt = 0
+    @Environment(\.notice) private var notice
 
-    init(image: ImageView, side: CGFloat, more: Int = 0, open: @escaping () -> Void) {
+    init(image: ImageView, side: CGFloat, more: Int = 0, fitsAspect: Bool = false, open: @escaping () -> Void) {
         self.image = image
         self.side = side
         self.more = more
+        self.fitsAspect = fitsAspect
         self.open = open
         // Drawn at once when it was loaded before (a row scrolled back in).
-        if let url = URL(string: image.url) {
-            _thumbnail = State(initialValue: ImageStore.shared.cachedThumbnail(url, pixels: ImageStore.thumbnailPixels(side)))
-            _file = State(initialValue: ImageStore.shared.cachedFile(url))
+        if let thumb = image.thumbSource {
+            _thumbnail = State(initialValue: ImageStore.shared.cachedThumbnail(thumb, pixels: ImageStore.thumbnailPixels(side)))
         }
+        if let full = image.source {
+            _file = State(initialValue: ImageStore.shared.cachedFile(full))
+        }
+    }
+
+    private var size: CGSize {
+        guard fitsAspect, let ratio = image.aspectRatio else { return CGSize(width: side, height: side) }
+        let clamped = min(2, max(0.5, ratio))
+        return clamped >= 1 ? CGSize(width: side, height: (side / clamped).rounded()) : CGSize(width: (side * clamped).rounded(), height: side)
     }
 
     var body: some View {
@@ -94,7 +120,7 @@ struct ImageTile: View {
                     ProgressView()
                 }
             }
-            .frame(width: side, height: side)
+            .frame(width: size.width, height: size.height)
             .background(.quaternary.opacity(0.4))
             .overlay {
                 if more > 0 {
@@ -110,6 +136,34 @@ struct ImageTile: View {
         .contextMenu {
             if let file {
                 ImageActionItems(file: file, name: image.name, preview: thumbnail)
+            } else if thumbnail != nil, let full = image.source {
+                // Only the thumbnail is here: Copy and Save fetch the full
+                // image first; Share is in the viewer.
+                Button("Show Full Size", systemImage: "arrow.up.left.and.arrow.down.right", action: open)
+                Button("Copy Image", systemImage: "doc.on.doc") {
+                    Task {
+                        guard let loaded = try? await ImageStore.shared.file(full) else { return notice(.error("Couldn’t load the image.")) }
+                        file = loaded
+                        notice(ImageActions.copy(loaded))
+                    }
+                }
+                #if os(iOS)
+                Button("Save to Photos", systemImage: "square.and.arrow.down") {
+                    Task {
+                        guard let loaded = try? await ImageStore.shared.file(full) else { return notice(.error("Couldn’t load the image.")) }
+                        file = loaded
+                        notice(await ImageActions.saveToPhotos(loaded))
+                    }
+                }
+                #else
+                Button("Save As…", systemImage: "square.and.arrow.down") {
+                    Task {
+                        guard let loaded = try? await ImageStore.shared.file(full) else { return notice(.error("Couldn’t load the image.")) }
+                        file = loaded
+                        if let saved = await ImageActions.saveAs(loaded, name: image.name) { notice(saved) }
+                    }
+                }
+                #endif
             }
         } preview: {
             if let thumbnail {
@@ -118,12 +172,15 @@ struct ImageTile: View {
         }
         .accessibilityLabel(failed ? "Couldn’t load image \(image.name)" : more > 0 ? "Image \(image.name), and \(more) more" : "Image \(image.name)")
         .accessibilityHint(failed ? "Loads it again" : "Shows it full size")
-        .task(id: "\(image.url)\u{0}\(attempt)") {
-            guard thumbnail == nil || file == nil else { return }
-            guard let url = URL(string: image.url) else { failed = true; return }
+        .task(id: "\(image.thumbUrl)\u{0}\(image.url)\u{0}\(attempt)") {
+            guard let thumb = image.thumbSource, let full = image.source else { failed = true; return }
+            // With no thumbnail of its own, the tile's bytes are the image's.
+            let separate = thumb != full
+            guard thumbnail == nil || (file == nil && !separate) else { return }
             do {
-                file = try await ImageStore.shared.file(url)
-                thumbnail = try await ImageStore.shared.thumbnail(url, pixels: ImageStore.thumbnailPixels(side))
+                if !separate { file = try await ImageStore.shared.file(full) }
+                thumbnail = try await ImageStore.shared.thumbnail(thumb, pixels: ImageStore.thumbnailPixels(side))
+                if separate, file == nil { file = ImageStore.shared.cachedFile(full) }
             } catch {
                 if !Task.isCancelled { failed = true }
             }
@@ -133,7 +190,7 @@ struct ImageTile: View {
 
 /// A small thumbnail, for the gallery's strip.
 private struct ThumbnailImage: View {
-    let url: String
+    let image: ImageView
     let side: CGFloat
     @State private var thumbnail: PlatformImage?
 
@@ -147,9 +204,9 @@ private struct ThumbnailImage: View {
         }
         .frame(width: side, height: side)
         .clipShape(RoundedRectangle(cornerRadius: Radius.chip / 2, style: .continuous))
-        .task(id: url) {
-            guard let address = URL(string: url) else { return }
-            thumbnail = try? await ImageStore.shared.thumbnail(address, pixels: ImageStore.thumbnailPixels(side))
+        .task(id: "\(image.thumbUrl)\u{0}\(image.url)") {
+            guard let source = image.thumbSource else { return }
+            thumbnail = try? await ImageStore.shared.thumbnail(source, pixels: ImageStore.thumbnailPixels(side))
         }
     }
 }
@@ -182,8 +239,8 @@ struct ImageGalleryView: View {
         let start = min(max(0, gallery.start), max(0, gallery.images.count - 1))
         _index = State(initialValue: start)
         var pages: [Int: GalleryPage] = [:]
-        if gallery.images.indices.contains(start), let url = URL(string: gallery.images[start].url),
-           let file = ImageStore.shared.cachedFile(url), let picture = ImageStore.shared.cachedPicture(url) {
+        if gallery.images.indices.contains(start), let source = gallery.images[start].source,
+           let file = ImageStore.shared.cachedFile(source), let picture = ImageStore.shared.cachedPicture(source) {
             pages[start] = .ready(file, picture)
         }
         _pages = State(initialValue: pages)
@@ -385,7 +442,7 @@ struct ImageGalleryView: View {
                         Button {
                             withAnimation(.snappy) { index = i }
                         } label: {
-                            ThumbnailImage(url: images[i].url, side: 40)
+                            ThumbnailImage(image: images[i], side: 40)
                                 .opacity(i == index ? 1 : 0.55)
                                 .overlay {
                                     if i == index {
@@ -418,10 +475,10 @@ struct ImageGalleryView: View {
     private func load(around i: Int) async {
         for j in [i, i + 1, i - 1] where images.indices.contains(j) {
             if pages[j] != nil { continue }
-            guard let url = URL(string: images[j].url) else { pages[j] = .failed; continue }
+            guard let source = images[j].source else { pages[j] = .failed; continue }
             do {
-                let file = try await ImageStore.shared.file(url)
-                let picture = try await ImageStore.shared.picture(url)
+                let file = try await ImageStore.shared.file(source)
+                let picture = try await ImageStore.shared.picture(source)
                 pages[j] = .ready(file, picture)
             } catch {
                 if Task.isCancelled { return }

@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -1311,9 +1312,10 @@ private fun EmptyThreadHint(thread: ThreadPageView) {
 private fun MessageImages(images: List<ImageView>, size: Dp = 96.dp) {
     var shown by remember { mutableStateOf<ImageView?>(null) }
     Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(Space.s)) {
+        val context = LocalContext.current
         images.forEach { image ->
             AsyncImage(
-                model = image.url, contentDescription = image.name, contentScale = ContentScale.Crop,
+                model = remember(image) { Images.tileRequest(context, image) }, contentDescription = image.name, contentScale = ContentScale.Crop,
                 modifier = Modifier.size(size).clip(MaterialTheme.shapes.small).clickable { shown = image },
             )
         }
@@ -1325,16 +1327,20 @@ private fun MessageImages(images: List<ImageView>, size: Dp = 96.dp) {
         // What saving or sharing came to, in the app's toast.
         fun tell(kind: String, message: String) { core?.update(Event.ShowNotice(kind, message)) }
         ModalBottomSheet(onDismissRequest = { shown = null }) {
-            AsyncImage(model = image.url, contentDescription = image.name, contentScale = ContentScale.Fit, modifier = Modifier.fillMaxWidth().padding(Space.l))
+            AsyncImage(
+                model = remember(image) { Images.fullRequest(context, image) }, contentDescription = image.name, contentScale = ContentScale.Fit,
+                // Framed at the image's shape before its bytes come, when the server said what that is.
+                modifier = Modifier.fillMaxWidth().padding(Space.l).let { m -> Images.aspectRatio(image)?.let { m.aspectRatio(it) } ?: m },
+            )
             Row(Modifier.fillMaxWidth().padding(horizontal = Space.l), horizontalArrangement = Arrangement.spacedBy(Space.s, Alignment.End)) {
                 OutlinedButton(onClick = {
                     scope.launch {
-                        Images.share(context, image.url, image.name).onFailure { tell("error", "Couldn't share the image: ${it.message ?: "it didn't download."}") }
+                        Images.share(context, image).onFailure { tell("error", "Couldn't share the image: ${it.message ?: "it didn't download."}") }
                     }
                 }) { Icon(Icons.Outlined.Share, null, modifier = Modifier.size(18.dp)); Spacer(Modifier.width(Space.xs)); Text("Share") }
                 FilledTonalButton(onClick = {
                     scope.launch {
-                        Images.save(context, image.url, image.name).fold(
+                        Images.save(context, image).fold(
                             // Closed, so the toast that says where it went shows.
                             onSuccess = { shown = null; tell("success", it) },
                             onFailure = { tell("error", "Couldn't save the image: ${it.message ?: "it didn't download."}") },

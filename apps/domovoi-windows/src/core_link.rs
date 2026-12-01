@@ -114,6 +114,12 @@ impl CoreLink {
         self.handle.fetch_image(url);
     }
 
+    /// As [`Self::fetch_image`], for a picture whose bytes stay the same
+    /// under `cache_key`: the host keeps it on disk under that key.
+    pub fn fetch_cached_image(&self, url: String, cache_key: String) {
+        self.handle.fetch_cached_image(url, cache_key);
+    }
+
     /// Makes a picture ready for a message away from the UI thread (reading a
     /// file, encoding the clipboard's bitmap); the window is woken to take it.
     pub fn attach(&self, read: impl FnOnce() -> Result<Attachment, String> + Send + 'static) {

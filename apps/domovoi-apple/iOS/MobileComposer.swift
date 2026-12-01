@@ -124,8 +124,8 @@ struct MobileComposer: View {
             for url in urls {
                 let scoped = url.startAccessingSecurityScopedResource()
                 defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                if let data = try? Data(contentsOf: url), let image = UIImage(data: data) {
-                    add(image, name: url.deletingPathExtension().lastPathComponent)
+                if let data = try? Data(contentsOf: url) {
+                    Task { await add(.data(data), name: url.deletingPathExtension().lastPathComponent) }
                 } else {
                     failed += 1
                 }
@@ -136,7 +136,7 @@ struct MobileComposer: View {
             thumbnails = thumbnails.filter { names.contains($0.key) }
         }
         .fullScreenCover(isPresented: $takingPhoto) {
-            CameraPicker { image in if let image { add(image) } }
+            CameraPicker { image in if let image { Task { await add(.picture(image)) } } }
                 .ignoresSafeArea()
         }
         .sheet(item: $options) { focus in ComposerOptionsSheet(core: core, focus: focus) }
@@ -533,50 +533,81 @@ struct MobileComposer: View {
     }
 
     private func pasteImage() {
-        guard let image = UIPasteboard.general.image else {
+        let board = UIPasteboard.general
+        // The clipboard's own bytes when it has them (an animated GIF stays
+        // animated, a PNG keeps its transparency); else the picture.
+        let kinds: [UTType] = [.gif, .png, .jpeg, .heic, .webP, .tiff]
+        // `contains` doesn't read the clipboard (no paste prompt); one read does.
+        if let kind = kinds.first(where: { board.contains(pasteboardTypes: [$0.identifier]) }),
+           let data = board.data(forPasteboardType: kind.identifier) {
+            Task { await add(.data(data)) }
+        } else if let image = board.image {
+            Task { await add(.picture(image)) }
+        } else {
             attachError = "The clipboard has no image."
-            return
         }
-        add(image)
     }
 
     private func attach(_ items: [PhotosPickerItem]) async {
         var failed = 0
         for item in items {
-            guard let data = try? await item.loadTransferable(type: Data.self), let image = UIImage(data: data) else {
+            guard let data = try? await item.loadTransferable(type: Data.self) else {
                 failed += 1
                 continue
             }
-            add(image)
+            await add(.data(data))
         }
         photos = []
         if failed > 0 { attachError = failed == 1 ? "A photo couldn't be attached." : "\(failed) photos couldn't be attached." }
     }
 
-    /// Photos go out as JPEG (HEIC is not something every model reads),
-    /// scaled to at most 2048 points on the long side. Named after the file,
-    /// or "Photo 2" and so on, so several can be told apart.
-    private func add(_ image: UIImage, name base: String? = nil) {
-        let longest = max(image.size.width, image.size.height)
-        let scale = min(1, 2048 / max(longest, 1))
-        let size = CGSize(width: (image.size.width * scale).rounded(), height: (image.size.height * scale).rounded())
-        let format = UIGraphicsImageRendererFormat.default()
-        format.scale = 1
-        let resized = UIGraphicsImageRenderer(size: size, format: format).image { _ in image.draw(in: CGRect(origin: .zero, size: size)) }
-        guard let jpeg = resized.jpegData(compressionQuality: 0.85) else {
-            attachError = "That image couldn't be attached."
+    /// An image to attach: a file's bytes, or a picture (camera, clipboard).
+    enum PickedImage: @unchecked Sendable {
+        case data(Data)
+        case picture(UIImage)
+    }
+
+    /// Made ready by the core's upload policy, away from the main thread:
+    /// at most `maxEdge` pixels on the long side, JPEG (HEIC is not
+    /// something every model reads), PNG when it has transparency, an
+    /// animated GIF as it is. Named after the file, or "Photo 2" and so on,
+    /// so several can be told apart.
+    private func add(_ picked: PickedImage, name base: String? = nil) async {
+        let policy = ImageUploadPolicy(composer.uploadPolicy)
+        let result = await Task.detached(priority: .userInitiated) { () -> Result<(PreparedImage, UIImage?), ImagePreparationError> in
+            do {
+                let prepared: PreparedImage
+                switch picked {
+                case .data(let data): prepared = try ImagePreparation.prepare(data, policy: policy)
+                case .picture(let image): prepared = try ImagePreparation.prepare(image, policy: policy)
+                }
+                let thumbnail = ImagePreparation.thumbnail(prepared.data, pixels: 90).map { UIImage(cgImage: $0) }
+                return .success((prepared, thumbnail))
+            } catch let error as ImagePreparationError {
+                return .failure(error)
+            } catch {
+                return .failure(.notAnImage)
+            }
+        }.value
+        let prepared: PreparedImage
+        let thumbnail: UIImage?
+        switch result {
+        case .success(let ready): (prepared, thumbnail) = ready
+        case .failure(let error):
+            attachError = "That image \(error.message)"
             return
         }
-        let dataUrl = "data:image/jpeg;base64,\(jpeg.base64EncodedString())"
-        let taken = Set(composer.attachments.map(\.name))
+        // Thumbnails are kept by name: one being added counts as taken.
+        let taken = Set(composer.attachments.map(\.name)).union(thumbnails.keys)
         var number = composer.attachments.count + 1
-        var name = "\(base ?? "Photo \(number)").jpg"
+        let ext = prepared.fileExtension
+        var name = "\(base ?? "Photo \(number)").\(ext)"
         while taken.contains(name) {
             number += 1
-            name = "\(base.map { "\($0) \(number)" } ?? "Photo \(number)").jpg"
+            name = "\(base.map { "\($0) \(number)" } ?? "Photo \(number)").\(ext)"
         }
-        thumbnails[name] = resized.preparingThumbnail(of: CGSize(width: 90, height: 90)) ?? resized
-        core.update(.addAttachment(name: name, mimeType: "image/jpeg", sizeBytes: UInt64(jpeg.count), dataUrl: dataUrl))
+        thumbnails[name] = thumbnail
+        core.update(.addAttachment(name: name, mimeType: prepared.mimeType, sizeBytes: UInt64(prepared.data.count), bytes: [UInt8](prepared.data)))
     }
 }
 

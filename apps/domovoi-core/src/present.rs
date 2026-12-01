@@ -729,8 +729,7 @@ fn step_images(model: &Model, item: &TurnItem, cwd: &str) -> Vec<ImageView> {
     tools::image_sources(item, cwd)
         .into_iter()
         .filter_map(|source| {
-            let url = model.asset_urls.get(&source.key(id)).filter(|u| !u.is_empty() && !u.contains("/api/assets/none/"))?;
-            Some(ImageView { name: source.name(), url: format!("{}{url}", model.server_url) })
+            image_view(model, &source.key(id), source.name()).filter(|image| !image.url.contains("/api/assets/none/"))
         })
         .collect()
 }
@@ -769,10 +768,27 @@ fn images(model: &Model, message: &ConversationMessage) -> Vec<ImageView> {
         .iter()
         .filter_map(|attachment| {
             let ChatAttachment::Image(image) = attachment else { return None };
-            let url = model.asset_urls.get(&image.id).filter(|u| !u.is_empty())?;
-            Some(ImageView { name: image.name.clone(), url: format!("{}{url}", model.server_url) })
+            image_view(model, &image.id, image.name.clone())
         })
         .collect()
+}
+
+/// The image whose URL is `asset_urls[key]`, once it has come. While it is
+/// asked for again the last answer's stays shown: a shell that holds the
+/// bytes under `cache_key` does not need the URL to work.
+fn image_view(model: &Model, key: &str, name: String) -> Option<ImageView> {
+    let detail = model.asset_details.get(key);
+    let url = model.asset_urls.get(key).filter(|url| !url.is_empty()).or_else(|| detail.map(|d| &d.url).filter(|url| !url.is_empty()))?;
+    let absolute = |relative: &str| if relative.is_empty() { String::new() } else { format!("{}{relative}", model.server_url) };
+    let fresh = detail.filter(|d| d.url == *url);
+    Some(ImageView {
+        name,
+        url: absolute(url),
+        thumb_url: fresh.map(|d| absolute(&d.thumbnail_url)).unwrap_or_default(),
+        cache_key: detail.map(|d| d.cache_key.clone()).unwrap_or_default(),
+        width: detail.map_or(0, |d| d.width),
+        height: detail.map_or(0, |d| d.height),
+    })
 }
 
 /// The request a turn item asks the user to answer.
@@ -2123,6 +2139,7 @@ pub(crate) fn composer(model: &Model) -> ComposerView {
         },
         queues_offline: model.connection != Connection::Connected && can_queue(model),
         blocked_reason: blocked,
+        upload_policy: crate::view::UploadPolicyView::default(),
     }
 }
 

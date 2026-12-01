@@ -1,6 +1,7 @@
 import ActivityKit
 import App
 import SwiftUI
+import UniformTypeIdentifiers
 import WidgetKit
 
 /// Keeps what iOS shows outside the app in step with the thread list: Live
@@ -188,8 +189,11 @@ final class SystemSurfaces {
         core.update(.newThread(projectId: picked ?? core.view.sidebar.selectedProjectId ?? projects.first?.id))
         core.update(.setDraft(text: draft.text))
         for image in draft.images {
-            let dataUrl = "data:image/jpeg;base64,\(image.data.base64EncodedString())"
-            core.update(.addAttachment(name: image.name, mimeType: "image/jpeg", sizeBytes: UInt64(image.data.count), dataUrl: dataUrl))
+            // Made ready by the share extension; its name says what kind
+            // (drafts kept before that were all JPEG).
+            let ext = (image.name as NSString).pathExtension
+            let mimeType = UTType(filenameExtension: ext)?.preferredMIMEType ?? "image/jpeg"
+            core.update(.addAttachment(name: image.name, mimeType: mimeType, sizeBytes: UInt64(image.data.count), bytes: [UInt8](image.data)))
         }
         IOSSnapshots.navigate.send([.newThread])
     }

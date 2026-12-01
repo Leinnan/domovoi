@@ -315,6 +315,7 @@ pub fn issue_bundle(userdata: &Path, cwd: &str, relative_path: &str) -> Result<A
         source_path: Some(relative_path.to_owned()),
         image_dimensions: None,
         file_revision: None,
+        thumbnail_url: None,
     })
 }
 
@@ -452,6 +453,7 @@ pub fn issue_react_preview(userdata: &Path, source: &str, dark: bool) -> Result<
         source_path: None,
         image_dimensions: None,
         file_revision: None,
+        thumbnail_url: None,
     })
 }
 

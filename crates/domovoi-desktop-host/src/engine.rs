@@ -131,7 +131,15 @@ impl HostHandle {
     }
 
     pub fn fetch_image(&self, url: String) {
-        let _ = self.tx.try_send(HostCmd::FetchImage { url });
+        let _ = self.tx.try_send(HostCmd::FetchImage { url, cache_key: None });
+    }
+
+    /// Fetches an image whose bytes stay the same under `cache_key`
+    /// (`ImageView::cache_key`, with `-thumb` for its thumbnail): kept on disk
+    /// under it, so it is shown again without the network, whatever its URL.
+    pub fn fetch_cached_image(&self, url: String, cache_key: String) {
+        let cache_key = (!cache_key.is_empty()).then_some(cache_key);
+        let _ = self.tx.try_send(HostCmd::FetchImage { url, cache_key });
     }
 
     pub fn set_focus_context(&self, focused: bool, thread_id: Option<String>) {
@@ -146,7 +154,7 @@ impl HostHandle {
 enum HostCmd {
     ProbeTerminals { environment_id: String },
     Event(Box<Event>),
-    FetchImage { url: String },
+    FetchImage { url: String, cache_key: Option<String> },
     FocusContext { focused: bool, thread_id: Option<String> },
     Shutdown,
 }
@@ -803,26 +811,38 @@ impl Engine {
         serde_json::from_slice(&body).map(TerminalProbe::Current).unwrap_or(TerminalProbe::Unavailable)
     }
 
-    async fn fetch_image(self: &Arc<Self>, url: String) {
+    async fn fetch_image(self: &Arc<Self>, url: String, cache_key: Option<String>) {
         if url.is_empty() || !self.fetching_images.lock().await.insert(url.clone()) {
             return;
         }
         let client = self.http.clone();
         let ui_tx = self.ui_tx.clone();
         let fetching = Arc::clone(&self.fetching_images);
+        let cached = cache_key.filter(|key| image_cache::valid_key(key)).and_then(|key| Some(self.store.image_cache_dir()?.join(key)));
         tokio::spawn(async move {
             let loaded = async {
+                if let Some(path) = &cached
+                    && let Some(bytes) = image_cache::read(path).await
+                {
+                    return Some(bytes);
+                }
                 let resp = client.get(&url).send().await.ok()?;
                 if !resp.status().is_success() {
                     return None;
                 }
-                let bytes = resp.bytes().await.ok()?;
-                (!bytes.is_empty()).then_some(bytes)
+                let bytes = resp.bytes().await.ok()?.to_vec();
+                if bytes.is_empty() {
+                    return None;
+                }
+                if let Some(path) = cached {
+                    image_cache::write(path, bytes.clone()).await;
+                }
+                Some(bytes)
             }
             .await;
             fetching.lock().await.remove(&url);
             let msg = match loaded {
-                Some(bytes) => HostEvent::ImageLoaded { url, bytes: bytes.to_vec() },
+                Some(bytes) => HostEvent::ImageLoaded { url, bytes },
                 None => HostEvent::ImageFailed { url },
             };
             let _ = ui_tx.send(msg).await;
@@ -922,7 +942,7 @@ pub fn start(store: Arc<SecureStore>, config: HostConfig) -> (HostHandle, mpsc::
             match cmd {
                 HostCmd::Event(ev) => engine.process_event(*ev),
                 HostCmd::ProbeTerminals { environment_id } => engine.probe_terminals(environment_id),
-                HostCmd::FetchImage { url } => engine.fetch_image(url).await,
+                HostCmd::FetchImage { url, cache_key } => engine.fetch_image(url, cache_key).await,
                 HostCmd::FocusContext { focused, thread_id } => {
                     let mut ctx = engine.focus.lock().await;
                     ctx.focused = focused;
@@ -940,4 +960,86 @@ pub fn start(store: Arc<SecureStore>, config: HostConfig) -> (HostHandle, mpsc::
     });
 
     (HostHandle { tx: cmd_tx }, ui_rx)
+}
+
+/// Images kept on disk by their cache key (the image's SHA-256), the
+/// oldest dropped once the folder passes [`image_cache::KEEP_BYTES`].
+mod image_cache {
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    pub const KEEP_BYTES: u64 = 512 * 1024 * 1024;
+    /// The folder is pruned once in this many writes.
+    const PRUNE_EVERY: u32 = 32;
+    static WRITES: AtomicU32 = AtomicU32::new(0);
+
+    /// A key that is safe as a file name: lowercase hex and dashes.
+    pub fn valid_key(key: &str) -> bool {
+        (8..=96).contains(&key.len()) && key.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'z').contains(&b) || b == b'-')
+    }
+
+    pub async fn read(path: &Path) -> Option<Vec<u8>> {
+        let bytes = tokio::fs::read(path).await.ok().filter(|bytes| !bytes.is_empty())?;
+        // Used now: the last to be pruned.
+        let touched = path.to_owned();
+        tokio::task::spawn_blocking(move || std::fs::File::options().write(true).open(&touched).and_then(|file| file.set_modified(std::time::SystemTime::now())));
+        Some(bytes)
+    }
+
+    pub async fn write(path: PathBuf, bytes: Vec<u8>) {
+        let _ = tokio::task::spawn_blocking(move || {
+            let dir = path.parent()?.to_owned();
+            std::fs::create_dir_all(&dir).ok()?;
+            let part = path.with_extension("part");
+            std::fs::write(&part, &bytes).and_then(|()| std::fs::rename(&part, &path)).ok()?;
+            if WRITES.fetch_add(1, Ordering::Relaxed) % PRUNE_EVERY == 0 {
+                prune(&dir, KEEP_BYTES);
+            }
+            Some(())
+        })
+        .await;
+    }
+
+    /// Deletes the least recently used files until the folder holds at most `keep` bytes.
+    pub fn prune(dir: &Path, keep: u64) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let meta = entry.metadata().ok()?;
+                meta.is_file().then(|| (meta.modified().unwrap_or(std::time::UNIX_EPOCH), meta.len(), entry.path()))
+            })
+            .collect();
+        let mut total: u64 = files.iter().map(|(_, len, _)| len).sum();
+        files.sort();
+        for (_, len, path) in files {
+            if total <= keep {
+                break;
+            }
+            if std::fs::remove_file(&path).is_ok() {
+                total -= len;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn keys_are_file_names_and_the_oldest_go_first() {
+            assert!(valid_key(&"ab".repeat(32)) && valid_key(&format!("{}-thumb", "ab".repeat(32))));
+            assert!(!valid_key("../etc/passwd") && !valid_key("short") && !valid_key("ABCDEF0123"));
+            let dir = tempfile::tempdir().unwrap();
+            for (name, age) in [("old", 30), ("mid", 20), ("new", 10)] {
+                let path = dir.path().join(name);
+                std::fs::write(&path, [0u8; 100]).unwrap();
+                let file = std::fs::File::options().write(true).open(&path).unwrap();
+                file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(age)).unwrap();
+            }
+            prune(dir.path(), 200);
+            let left: Vec<bool> = ["old", "mid", "new"].iter().map(|name| dir.path().join(name).exists()).collect();
+            assert_eq!(left, [false, true, true]);
+        }
+    }
 }

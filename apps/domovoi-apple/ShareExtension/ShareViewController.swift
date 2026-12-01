@@ -30,7 +30,9 @@ private struct ShareView: View {
     @State private var instructions = ""
     /// The text or link that was shared, kept apart from the instructions.
     @State private var shared = ""
-    @State private var images: [UIImage] = []
+    /// Made ready to upload as they came in (`ImagePreparation`), with a
+    /// small picture for the sheet.
+    @State private var images: [ShareImage] = []
     @State private var loading = true
     @State private var error: String?
     /// The app's last list: the server and its projects (nil before pairing).
@@ -62,7 +64,7 @@ private struct ShareView: View {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack {
                                 ForEach(images.indices, id: \.self) { i in
-                                    Image(uiImage: images[i]).resizable().scaledToFill().frame(width: 72, height: 72).clipShape(RoundedRectangle(cornerRadius: 8))
+                                    Image(uiImage: images[i].preview).resizable().scaledToFill().frame(width: 72, height: 72).clipShape(RoundedRectangle(cornerRadius: 8))
                                 }
                             }
                         }
@@ -100,8 +102,8 @@ private struct ShareView: View {
 
     private func save() {
         do {
-            let data = images.prefix(4).compactMap { ShareView.jpeg($0) }
-            try SharedDraft.save(text: message, images: data, projectId: projectId.isEmpty ? nil : projectId)
+            let files = images.prefix(4).map { (data: $0.prepared.data, fileExtension: $0.prepared.fileExtension) }
+            try SharedDraft.save(text: message, images: files, projectId: projectId.isEmpty ? nil : projectId)
             done()
         } catch {
             self.error = "Couldn't keep it for Domovoi: \(error.localizedDescription)"
@@ -110,11 +112,18 @@ private struct ShareView: View {
 
     private func load() async {
         var parts: [String] = []
+        var problems: [ImagePreparationError] = []
         for provider in items.flatMap({ $0.attachments ?? [] }) {
             if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
                 // Four are kept: more decoded photos only use up the
                 // extension's small memory limit (iOS stops it past that).
-                if images.count < 4, let image = await loadImage(provider) { images.append(image) }
+                if images.count < 4 {
+                    switch await loadImage(provider) {
+                    case .success(let image)?: images.append(image)
+                    case .failure(let problem)?: problems.append(problem)
+                    case nil: problems.append(.notAnImage)
+                    }
+                }
             } else if provider.hasItemConformingToTypeIdentifier(UTType.url.identifier),
                       let url = try? await provider.loadItem(forTypeIdentifier: UTType.url.identifier) as? URL {
                 parts.append(url.absoluteString)
@@ -124,36 +133,57 @@ private struct ShareView: View {
             }
         }
         if shared.isEmpty { shared = parts.joined(separator: "\n\n") }
+        if let problem = problems.first {
+            error = problems.count == 1 ? "An image was left out: it \(problem.message)" : "\(problems.count) images were left out: one \(problem.message)"
+        }
         loading = false
     }
 
-    private func loadImage(_ provider: NSItemProvider) async -> UIImage? {
-        if let image = try? await provider.loadItem(forTypeIdentifier: UTType.image.identifier) {
-            if let image = image as? UIImage { return image }
-            // Decoded straight to at most 2048 px, never at full size.
-            if let url = image as? URL, let source = CGImageSourceCreateWithURL(url as CFURL, nil) { return Self.downsampled(source) }
-            if let data = image as? Data, let source = CGImageSourceCreateWithData(data as CFData, nil) { return Self.downsampled(source) }
+    /// The image made ready to upload (`ImagePreparation`, as the app does)
+    /// off the main thread; nil when the provider handed back nothing usable.
+    private func loadImage(_ provider: NSItemProvider) async -> Result<ShareImage, ImagePreparationError>? {
+        guard let item = try? await provider.loadItem(forTypeIdentifier: UTType.image.identifier) else { return nil }
+        let picked: ShareImage.Picked
+        if let image = item as? UIImage {
+            picked = .picture(image)
+        } else if let url = item as? URL {
+            picked = .file(url)
+        } else if let data = item as? Data {
+            picked = .data(data)
+        } else {
+            return nil
         }
-        return nil
+        return await Task.detached(priority: .userInitiated) { ShareImage.make(picked) }.value
+    }
+}
+
+/// A shared image, ready to upload, and a small picture of it.
+private struct ShareImage {
+    let prepared: PreparedImage
+    let preview: UIImage
+
+    enum Picked {
+        case picture(UIImage)
+        case file(URL)
+        case data(Data)
     }
 
-    /// The image at most 2048 px on its long side, decoded at that size.
-    private static func downsampled(_ source: CGImageSource) -> UIImage? {
-        let options: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceShouldCacheImmediately: true,
-            kCGImageSourceThumbnailMaxPixelSize: 2048,
-        ]
-        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary).map { UIImage(cgImage: $0) }
-    }
-
-    /// A JPEG at most 2048 px on its long side, as the app sends photos.
-    static func jpeg(_ image: UIImage) -> Data? {
-        let longest = max(image.size.width, image.size.height)
-        let scale = longest > 2048 ? 2048 / longest : 1
-        let size = CGSize(width: image.size.width * scale, height: image.size.height * scale)
-        let resized = UIGraphicsImageRenderer(size: size).image { _ in image.draw(in: CGRect(origin: .zero, size: size)) }
-        return resized.jpegData(compressionQuality: 0.85)
+    /// One at a time: an extension has little memory, and a large photo
+    /// decodes to tens of megabytes.
+    static func make(_ picked: Picked) -> Result<ShareImage, ImagePreparationError> {
+        do {
+            let prepared: PreparedImage
+            switch picked {
+            case .picture(let image): prepared = try ImagePreparation.prepare(image, policy: .standard)
+            case .file(let url): prepared = try ImagePreparation.prepare(contentsOf: url, policy: .standard)
+            case .data(let data): prepared = try ImagePreparation.prepare(data, policy: .standard)
+            }
+            guard let preview = ImagePreparation.thumbnail(prepared.data, pixels: 216) else { return .failure(.notAnImage) }
+            return .success(ShareImage(prepared: prepared, preview: UIImage(cgImage: preview)))
+        } catch let error as ImagePreparationError {
+            return .failure(error)
+        } catch {
+            return .failure(.notAnImage)
+        }
     }
 }

@@ -265,7 +265,7 @@ fn file_row<'a>(entry: &'a FileEntryView, show_path: bool, selected_path: Option
 /// A previewed image file, as the viewer and the image actions take it.
 fn file_image(preview: &FilePreviewView, url: &str) -> ImageView {
     let name = preview.path.rsplit(['/', '\\']).next().filter(|n| !n.is_empty()).unwrap_or(&preview.path);
-    ImageView { name: name.to_owned(), url: url.to_owned() }
+    ImageView { name: name.to_owned(), url: url.to_owned(), ..Default::default() }
 }
 
 /// A stable key for a file's path (keyed widgets want a plain value).

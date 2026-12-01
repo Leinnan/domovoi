@@ -18,6 +18,7 @@ import com.crayen.domovoi.core.Notifier
 import com.crayen.domovoi.system.AppRequest
 import com.crayen.domovoi.system.AppRequests
 import com.crayen.domovoi.ui.thread.Images
+import com.crayen.domovoi.ui.thread.UploadPolicy
 import androidx.core.content.IntentCompat
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
@@ -84,7 +85,8 @@ class MainActivity : ComponentActivity() {
             IntentCompat.getParcelableArrayListExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)?.let { addAll(it) }
         }.distinct().take(4)
         lifecycleScope.launch {
-            val images = withContext(Dispatchers.IO) { uris.mapNotNull { Images.prepare(this@MainActivity, it) } }
+            val policy = UploadPolicy.of(core.view.composer.value.uploadPolicy)
+            val images = withContext(Dispatchers.IO) { uris.mapNotNull { Images.prepare(this@MainActivity, it, policy) } }
             AppRequests.post(AppRequest.NewThread(text, images))
         }
     }

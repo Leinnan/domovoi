@@ -113,8 +113,14 @@ struct TurnItemAnswer {
     item: Option<TurnItem>,
 }
 
+/// The item as a client is sent it: the bytes of its tool result's images
+/// are loaded through their own URL (`tool-output-image`).
 fn turn_item(state: &AppState, thread_id: &str, item_id: &str) -> Result<Option<TurnItem>, Failure> {
-    state.store.record::<TurnItem>(thread_id, item_id).map_err(|e| Failure::projection(thread_id, e))
+    let mut item = state.store.record::<TurnItem>(thread_id, item_id).map_err(|e| Failure::projection(thread_id, e))?;
+    if let Some(item) = &mut item {
+        item.strip_inline_images();
+    }
+    Ok(item)
 }
 
 // ---- find in thread ----

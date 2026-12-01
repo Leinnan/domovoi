@@ -4,7 +4,6 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use base64::Engine as _;
 use domovoi_core::app::QuestionAnswer;
 use domovoi_core::companion::CompanionLook;
 use domovoi_core::view::{ImageView, ViewModel};
@@ -441,7 +440,7 @@ pub enum Message {
     ComposerPopover(Option<ComposerPopover>),
     SetPermissionsRequested(String),
     PickAttachment,
-    AttachmentLoaded(Result<(String, String, u64, String), String>),
+    AttachmentLoaded(Result<domovoi_desktop_host::attach::Attachment, String>),
     PasteClipboardImage,
     ClearAttachmentError,
     // Side panel: Diff / Terminal / Files / Git / Artifacts
@@ -1092,9 +1091,9 @@ impl App {
                     Message::AttachmentLoaded,
                 );
             }
-            Message::AttachmentLoaded(Ok((name, mime_type, size_bytes, data_url))) => {
+            Message::AttachmentLoaded(Ok(picture)) => {
                 self.attachment_error = None;
-                self.send_core(Event::AddAttachment { name, mime_type, size_bytes, data_url });
+                self.send_core(Event::AddAttachment { name: picture.name, mime_type: picture.mime_type, size_bytes: picture.size_bytes, bytes: picture.bytes });
             }
             Message::AttachmentLoaded(Err(err)) => {
                 if !err.is_empty() {
@@ -1465,7 +1464,10 @@ impl App {
             Message::RetryImage(url) => {
                 self.failed_images.remove(&url);
                 if let Some(host) = &self.host {
-                    host.fetch_image(url);
+                    match self.media_keys().remove(&url) {
+                        Some(key) => host.fetch_cached_image(url, key),
+                        None => host.fetch_image(url),
+                    }
                 }
             }
             Message::Image { action, image } => {
@@ -1707,11 +1709,39 @@ impl App {
                 host.send(Event::LoadProjectIcon { project_id: proj.id.clone() });
             }
         }
+        let keys = self.media_keys();
         for url in self.wanted_media() {
             if !self.images.contains_key(&url) && !self.failed_images.contains(&url) {
-                host.fetch_image(url);
+                match keys.get(&url) {
+                    Some(key) => host.fetch_cached_image(url, key.clone()),
+                    None => host.fetch_image(url),
+                }
             }
         }
+    }
+
+    /// The cache key of each image URL shown (`ImageView::cache_key`, with
+    /// `-thumb` for a thumbnail's), for the ones the server gives one.
+    fn media_keys(&self) -> HashMap<String, String> {
+        let mut keys = HashMap::new();
+        let mut add = |images: &[ImageView]| {
+            for image in images.iter().filter(|image| !image.cache_key.is_empty()) {
+                keys.insert(image.url.clone(), image.cache_key.clone());
+                if !image.thumb_url.is_empty() && image.thumb_url != image.url {
+                    keys.insert(image.thumb_url.clone(), format!("{}-thumb", image.cache_key));
+                }
+            }
+        };
+        if let Some(thread) = &self.vm.thread {
+            for item in &thread.items {
+                add(&item.images);
+                add(&item.group_images);
+            }
+        }
+        if let Some(Overlay::ImageViewer { images, .. } | Overlay::ImageMenu { images, .. }) = &self.overlay {
+            add(images);
+        }
+        keys
     }
 
     /// Every server image URL something on screen (or the open viewer) shows.
@@ -1726,9 +1756,10 @@ impl App {
             }
         }
         if let Some(thread) = &self.vm.thread {
+            // Tiles show the thumbnail; the viewer (below) the full image.
             for item in &thread.items {
-                urls.extend(item.images.iter().map(|i| i.url.as_str()));
-                urls.extend(item.group_images.iter().map(|i| i.url.as_str()));
+                urls.extend(item.images.iter().map(ImageView::tile_url));
+                urls.extend(item.group_images.iter().map(ImageView::tile_url));
             }
         }
         if let Some(Overlay::ImageViewer { images, .. } | Overlay::ImageMenu { images, .. }) = &self.overlay {
@@ -1952,42 +1983,18 @@ fn copy_to_clipboard(text: &str) {
     crate::image_actions::copy_text(text.to_owned());
 }
 
-/// Reads a bitmap from the clipboard and encodes it as a PNG attachment.
-/// `Err("")` means "no image on the clipboard" and is ignored by the UI.
-fn clipboard_image_attachment() -> Result<(String, String, u64, String), String> {
+/// Reads a bitmap from the clipboard and makes it ready to send
+/// (`domovoi_desktop_host::attach`). `Err("")` means "no image on the
+/// clipboard" and is ignored by the UI.
+fn clipboard_image_attachment() -> Result<domovoi_desktop_host::attach::Attachment, String> {
     let mut cb = arboard::Clipboard::new().map_err(|_| String::new())?;
     let img = cb.get_image().map_err(|_| String::new())?;
-    let (w, h) = (u32::try_from(img.width).map_err(|_| String::new())?, u32::try_from(img.height).map_err(|_| String::new())?);
-    let mut bytes = Vec::new();
-    {
-        let mut enc = png::Encoder::new(&mut bytes, w, h);
-        enc.set_color(png::ColorType::Rgba);
-        enc.set_depth(png::BitDepth::Eight);
-        let mut writer = enc.write_header().map_err(|e| format!("Could not encode pasted image: {e}"))?;
-        writer.write_image_data(&img.bytes).map_err(|e| format!("Could not encode pasted image: {e}"))?;
-    }
-    if bytes.len() > 20 * 1024 * 1024 {
-        return Err("Pasted image is larger than 20 MB.".into());
-    }
-    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-    Ok(("pasted-image.png".to_owned(), "image/png".to_owned(), bytes.len() as u64, format!("data:image/png;base64,{b64}")))
+    domovoi_desktop_host::attach::from_rgba("pasted-image.png", img.width, img.height, &img.bytes)
 }
 
-async fn load_image_attachment(path: PathBuf) -> Result<(String, String, u64, String), String> {
-    let bytes = tokio::fs::read(&path).await.map_err(|e| format!("Could not read image: {e}"))?;
-    if bytes.len() > 20 * 1024 * 1024 {
-        return Err("Image is larger than 20 MB.".into());
-    }
-    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
-    let mime = match ext.as_str() {
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        _ => return Err("Only PNG, JPEG, GIF, and WebP images can be attached.".into()),
-    };
-    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("image.png").to_owned();
-    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-    let data_url = format!("data:{mime};base64,{b64}");
-    Ok((name, mime.to_owned(), bytes.len() as u64, data_url))
+/// A picked or dropped picture file, made ready to send (`domovoi_desktop_host::attach`).
+async fn load_image_attachment(path: PathBuf) -> Result<domovoi_desktop_host::attach::Attachment, String> {
+    tokio::task::spawn_blocking(move || domovoi_desktop_host::attach::from_file(&path))
+        .await
+        .unwrap_or_else(|_| Err("The picture could not be read.".into()))
 }

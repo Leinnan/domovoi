@@ -398,8 +398,9 @@ async fn snapshot(c: &Call<'_>) -> Result<Value, String> {
     }
     let snap = invoke(c, "snapshot", input, DEFAULT_TIMEOUT).await.map_err(|e| format!("Preview snapshot failed: {e}"))?;
     let url = snap["url"].as_str().unwrap_or_default().to_owned();
+    let mime = snap["screenshot"]["mimeType"].as_str().unwrap_or("image/png").to_owned();
     let png = if include_image || save {
-        let data = snap["screenshot"]["data"].as_str().ok_or_else(|| invalid("Preview snapshot did not contain requested PNG pixels."))?;
+        let data = snap["screenshot"]["data"].as_str().ok_or_else(|| invalid("Preview snapshot did not contain requested pixels."))?;
         Some(data.to_owned())
     } else {
         None
@@ -421,7 +422,7 @@ async fn snapshot(c: &Call<'_>) -> Result<Value, String> {
     }
     let mut page = snap.as_object().cloned().unwrap_or_default();
     page.remove("fullScreenshot");
-    page.insert("screenshot".into(), json!({ "mimeType": "image/png", "width": snap["screenshot"]["width"], "height": snap["screenshot"]["height"] }));
+    page.insert("screenshot".into(), json!({ "mimeType": mime, "width": snap["screenshot"]["width"], "height": snap["screenshot"]["height"] }));
     if let Some(path) = &saved_path {
         page.insert("screenshotPath".into(), json!(path));
     }
@@ -435,7 +436,7 @@ async fn snapshot(c: &Call<'_>) -> Result<Value, String> {
         content.push(json!({ "type": "text", "text": format!("Snapshot text was bounded. Omitted: {}.", omitted.join("; ")) }));
     }
     if let (true, Some(png)) = (include_image, png) {
-        content.push(json!({ "type": "image", "data": png, "mimeType": "image/png" }));
+        content.push(json!({ "type": "image", "data": png, "mimeType": mime }));
     }
     Ok(json!({ FULL_RESULT: { "isError": false, "structuredContent": structured, "content": content } }))
 }

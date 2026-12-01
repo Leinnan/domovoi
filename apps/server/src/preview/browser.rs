@@ -64,8 +64,15 @@ const DEFAULT_TIMEOUT_MS: u64 = 15_000;
 const MAX_EVALUATION_BYTES: usize = 64_000;
 const MAX_VISIBLE_TEXT: usize = 20_000;
 const MAX_ELEMENTS: usize = 300;
-/// The widest screenshot an agent is sent; a saved one keeps the full size.
-const MAX_SCREENSHOT_WIDTH: u32 = 1280;
+/// The longest side of a screenshot an agent is sent (a 1280-wide viewport at
+/// 2x is scaled to it); a saved one keeps the full size.
+const MAX_SCREENSHOT_EDGE: u32 = 2048;
+/// The JPEG quality of a screenshot an agent is sent, and of `html_preview`'s.
+const SCREENSHOT_QUALITY: u8 = 90;
+/// The scale `html_preview` draws at, as a Retina screen does.
+const HTML_RENDER_SCALE: f64 = 2.0;
+/// The longest side of an `html_preview` image, in pixels; a taller page is drawn smaller.
+const HTML_MAX_PIXELS: f64 = 4096.0;
 const SCREENCAST_ACK_PACE: Duration = Duration::from_millis(100);
 const VIEWER_OUTPUT: usize = 64;
 const WAIT_POLL: Duration = Duration::from_millis(100);
@@ -1719,13 +1726,26 @@ impl ServerBrowser {
             out["screenshot"] = json!({ "width": w, "height": h });
             return Ok(out);
         }
+        // What fits is captured as JPEG at once; a larger one (or one to be
+        // saved, which stays lossless) is captured as PNG and scaled here.
+        if !full && capped(device) == device {
+            let shot = tab.call("Page.captureScreenshot", json!({ "format": "jpeg", "quality": SCREENSHOT_QUALITY })).await?;
+            let data = shot["data"].as_str().unwrap_or_default().to_owned();
+            let bytes = base64::engine::general_purpose::STANDARD.decode(&data).map_err(|e| OpError::execution(e.to_string()))?;
+            let size = imagesize::blob_size(&bytes).map(|s| (s.width as u32, s.height as u32)).unwrap_or(device);
+            if capped(size) == size {
+                out["screenshot"] = json!({ "mimeType": "image/jpeg", "data": data, "width": size.0, "height": size.1 });
+                return Ok(out);
+            }
+        }
         let shot = tab.call("Page.captureScreenshot", json!({ "format": "png" })).await?;
         let data = shot["data"].as_str().unwrap_or_default().to_owned();
         let bytes = base64::engine::general_purpose::STANDARD.decode(&data).map_err(|e| OpError::execution(e.to_string()))?;
         let size = imagesize::blob_size(&bytes).map(|s| (s.width as u32, s.height as u32)).unwrap_or(device);
-        let (agent_png, agent_size) = if size.0 > MAX_SCREENSHOT_WIDTH { shrink(&bytes).unwrap_or((data.clone(), size)) } else { (data.clone(), size) };
-        out["screenshot"] = json!({ "mimeType": "image/png", "data": agent_png, "width": agent_size.0, "height": agent_size.1 });
-        if full && agent_size != size {
+        let shrunk = tokio::task::spawn_blocking(move || shrink(&bytes)).await.ok().flatten();
+        let (agent, agent_size) = shrunk.ok_or_else(|| OpError::execution("the screenshot could not be encoded".to_owned()))?;
+        out["screenshot"] = json!({ "mimeType": "image/jpeg", "data": agent, "width": agent_size.0, "height": agent_size.1 });
+        if full {
             out["fullScreenshot"] = json!({ "data": data, "width": size.0, "height": size.1 });
         }
         Ok(out)
@@ -2038,7 +2058,10 @@ async fn capture_html(cdp: &Arc<Cdp>, ctx: &str, html: String, width: u32, dark:
         session.call(method, json!({})).await.map_err(e)?;
     }
     session.call("Fetch.enable", json!({ "patterns": [{ "urlPattern": "*" }] })).await.map_err(e)?;
-    session.call("Emulation.setDeviceMetricsOverride", json!({ "width": width, "height": HTML_VIEWPORT_HEIGHT, "deviceScaleFactor": 1, "mobile": false })).await.map_err(e)?;
+    session
+        .call("Emulation.setDeviceMetricsOverride", json!({ "width": width, "height": HTML_VIEWPORT_HEIGHT, "deviceScaleFactor": HTML_RENDER_SCALE, "mobile": false }))
+        .await
+        .map_err(e)?;
     session
         .call("Emulation.setEmulatedMedia", json!({ "features": [{ "name": "prefers-color-scheme", "value": if dark { "dark" } else { "light" } }] }))
         .await
@@ -2127,8 +2150,12 @@ async fn capture_html(cdp: &Arc<Cdp>, ctx: &str, html: String, width: u32, dark:
     let measured = session.call("Runtime.evaluate", json!({ "expression": measure, "returnByValue": true })).await.map_err(e)?;
     let content_height = measured["result"]["value"].as_f64().unwrap_or(0.0).ceil().max(0.0) as u64;
     let captured_height = content_height.clamp(1, HTML_MAX_CAPTURE_HEIGHT);
+    // Drawn at 2x, then scaled down when the long side would pass HTML_MAX_PIXELS.
+    let scale = (HTML_MAX_PIXELS / (f64::from(width).max(captured_height as f64) * HTML_RENDER_SCALE)).min(1.0);
+    let pixels = ((f64::from(width) * HTML_RENDER_SCALE * scale).round() as u32, (captured_height as f64 * HTML_RENDER_SCALE * scale).round() as u32);
+    let clip = json!({ "x": 0, "y": 0, "width": width, "height": captured_height, "scale": scale });
     let shot = session
-        .call("Page.captureScreenshot", json!({ "format": "png", "captureBeyondViewport": true, "clip": { "x": 0, "y": 0, "width": width, "height": captured_height, "scale": 1 } }))
+        .call("Page.captureScreenshot", json!({ "format": "jpeg", "quality": SCREENSHOT_QUALITY, "captureBeyondViewport": true, "clip": clip }))
         .await
         .map_err(e)?;
     pump.abort();
@@ -2137,7 +2164,13 @@ async fn capture_html(cdp: &Arc<Cdp>, ctx: &str, html: String, width: u32, dark:
     if omitted > 0 {
         messages.push(("warning".into(), format!("{omitted} more console messages were omitted.")));
     }
-    Ok(HtmlShot { png: shot["data"].as_str().unwrap_or_default().to_owned(), content_height, captured_height, console: messages })
+    let image = shot["data"].as_str().unwrap_or_default().to_owned();
+    let pixels = base64::engine::general_purpose::STANDARD
+        .decode(&image)
+        .ok()
+        .and_then(|bytes| imagesize::blob_size(&bytes).ok())
+        .map_or(pixels, |size| (size.width as u32, size.height as u32));
+    Ok(HtmlShot { image, pixels, content_height, captured_height, console: messages })
 }
 
 impl Viewer {
@@ -2195,20 +2228,23 @@ fn point_of(answer: &Value) -> (f64, f64) {
 }
 
 fn capped((w, h): (u32, u32)) -> (u32, u32) {
-    if w <= MAX_SCREENSHOT_WIDTH {
+    let long = w.max(h);
+    if long <= MAX_SCREENSHOT_EDGE {
         (w, h)
     } else {
-        (MAX_SCREENSHOT_WIDTH, ((h as f64) * MAX_SCREENSHOT_WIDTH as f64 / w as f64).round() as u32)
+        let scale = f64::from(MAX_SCREENSHOT_EDGE) / f64::from(long);
+        (((f64::from(w) * scale).round() as u32).max(1), ((f64::from(h) * scale).round() as u32).max(1))
     }
 }
 
-/// The PNG scaled to `MAX_SCREENSHOT_WIDTH`, as base64.
+/// The PNG scaled to fit `MAX_SCREENSHOT_EDGE` and encoded as JPEG, as base64.
 fn shrink(png: &[u8]) -> Option<(String, (u32, u32))> {
     let image = image::load_from_memory_with_format(png, image::ImageFormat::Png).ok()?;
     let (w, h) = capped((image.width(), image.height()));
-    let small = image.resize_exact(w, h, image::imageops::FilterType::Triangle);
+    let small = if (image.width(), image.height()) == (w, h) { image } else { image.resize_exact(w, h, image::imageops::FilterType::Lanczos3) };
     let mut out = std::io::Cursor::new(Vec::new());
-    small.write_to(&mut out, image::ImageFormat::Png).ok()?;
+    let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, SCREENSHOT_QUALITY);
+    small.to_rgb8().write_with_encoder(encoder).ok()?;
     Some((base64::engine::general_purpose::STANDARD.encode(out.into_inner()), (w, h)))
 }
 
@@ -2288,7 +2324,22 @@ mod tests {
         assert_eq!(fixed_size(&free), Some((800, 600)));
         assert!(resize_setting(&json!({ "mode": "freeform", "width": 100, "height": 600 })).is_err());
         assert!(resize_setting(&json!({ "mode": "preset", "preset": "nope" })).is_err());
-        assert_eq!(capped((2560, 1600)), (1280, 800));
+        assert_eq!(capped((2560, 1600)), (2048, 1280), "a 1280-wide viewport at 2x");
+        assert_eq!(capped((1280, 800)), (1280, 800));
+        assert_eq!(capped((750, 3000)), (512, 2048), "the long side is capped, tall or wide");
+    }
+
+    #[test]
+    fn a_large_screenshot_is_scaled_and_sent_as_jpeg() {
+        use base64::Engine;
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(2560, 1600, image::Rgb([200, 30, 30]))).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let (data, size) = shrink(png.get_ref()).unwrap();
+        assert_eq!(size, (2048, 1280));
+        let bytes = base64::engine::general_purpose::STANDARD.decode(data).unwrap();
+        assert!(bytes.starts_with(&[0xFF, 0xD8]), "JPEG");
+        let read = imagesize::blob_size(&bytes).unwrap();
+        assert_eq!((read.width, read.height), (2048, 1280));
     }
 
     #[test]

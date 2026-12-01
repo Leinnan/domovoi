@@ -52,7 +52,14 @@ impl ThreadProjection {
     /// server works with (attempts, execution nodes, provider sessions and
     /// turns, checkpoint scopes, context handoffs and transfers). A client
     /// shows none of them, and for a long thread they are thousands of records.
+    /// Images inside tool results are left out too: a client loads them
+    /// through their own URL (`tool-output-image`).
     pub fn for_client(mut self) -> Self {
+        for item in &mut self.turn_items {
+            if item.has_inline_images() {
+                Arc::make_mut(item).strip_inline_images();
+            }
+        }
         self.attempts = Vec::new();
         self.nodes = Vec::new();
         self.provider_sessions = Vec::new();

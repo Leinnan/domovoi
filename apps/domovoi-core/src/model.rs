@@ -79,6 +79,20 @@ pub struct TunnelState {
     pub error: String,
 }
 
+/// An image's URLs and what else `assets.createUrl` said of it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AssetDetail {
+    /// Relative to the server, like `Model::asset_urls`.
+    pub url: String,
+    /// A smaller rendering for a tile (relative); empty for none.
+    pub thumbnail_url: String,
+    /// What the image's bytes may be cached under across URLs (its SHA-256);
+    /// empty when the server gives none.
+    pub cache_key: String,
+    pub width: u32,
+    pub height: u32,
+}
+
 #[derive(Default)]
 pub struct Model {
     pub now_ms: i64,
@@ -240,6 +254,10 @@ pub struct Model {
     /// asked for are in `asset_urls` as empty until the answer comes.
     pub asset_urls: HashMap<String, String>,
     pub asset_url_expiries: HashMap<String, i64>,
+    /// What the last answer for each of `asset_urls` said about the image:
+    /// kept while a URL is asked for again, so the image stays shown (a
+    /// shell holds its bytes under `cache_key`).
+    pub asset_details: HashMap<String, AssetDetail>,
     pub project_icons: crate::project_icons::State,
     /// Mermaid diagrams the server draws, by the shells' keys.
     pub diagrams: crate::diagrams::State,
@@ -506,10 +524,13 @@ pub struct Attachment {
     pub name: String,
     pub mime_type: String,
     pub size_bytes: u64,
-    pub data_url: String,
-    /// The server's id once persisted.
+    /// The image as the shell prepared it, sent as it is.
+    pub bytes: Vec<u8>,
+    /// The server's id once uploaded.
     pub id: Option<String>,
     pub uploading: bool,
+    /// The id the server gave the upload under way.
+    pub upload_id: Option<String>,
 }
 
 #[derive(Default)]
@@ -542,8 +563,10 @@ pub struct Composer {
     /// after it doesn't open the list again until a new `@` starts.
     pub mention_dismissed_at: Option<usize>,
     pub sending: bool,
-    /// A message waiting for its attachments to persist.
+    /// A message waiting for its attachments to upload.
     pub pending_send: Option<String>,
+    /// Where that message goes (`SendTarget::route`), fixed when it was sent.
+    pub upload_target: Vec<String>,
     /// The message being sent goes into the turn under way (`Steer`).
     pub steer_next: bool,
     /// Messages and new threads sent but not yet answered. A dropped

@@ -199,7 +199,7 @@ mod tests {
 
     #[test]
     fn the_viewer_stays_within_its_pictures() {
-        let picture = |name: &str| ImageView { name: name.into(), url: format!("http://s/{name}") };
+        let picture = |name: &str| ImageView { name: name.into(), url: format!("http://s/{name}"), ..Default::default() };
         let mut state = State { viewer: Some((vec![picture("a"), picture("b")], 0)), ..State::default() };
         state.viewer(Some(-1));
         assert_eq!(state.viewer.as_ref().map(|(_, at)| *at), Some(0));

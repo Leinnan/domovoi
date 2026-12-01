@@ -11,6 +11,7 @@ use crate::view::ViewModel;
 use crux_core::{App, Command, macros::effect, render::RenderOperation};
 use crux_http::protocol::HttpRequest;
 use facet::Facet;
+use facet_generate_attrs as typegen;
 use serde::{Deserialize, Serialize};
 
 /// The answer to one question: its id and the options chosen (or text typed).
@@ -275,7 +276,16 @@ pub enum Event {
     /// `local` | `worktree`
     SetWorkspaceMode { mode: String },
     SetBaseBranch { branch: String },
-    AddAttachment { name: String, mime_type: String, size_bytes: u64, data_url: String },
+    /// An image picked for the message: its bytes as the shell prepared them
+    /// (`ComposerView::upload_policy`), sent to the server as they are.
+    AddAttachment {
+        name: String,
+        mime_type: String,
+        size_bytes: u64,
+        #[serde(with = "serde_bytes")]
+        #[facet(typegen::bytes)]
+        bytes: Vec<u8>,
+    },
     RemoveAttachment { id: String },
     MoveMention { delta: i32 },
     PickMention { path: String },
@@ -494,6 +504,15 @@ pub enum Event {
     TokenIssued {
         attempt: u64,
         environment_id: String,
+        #[facet(opaque)]
+        res: crux_http::Result<crux_http::Response<Vec<u8>>>,
+    },
+    /// The server answered the upload of a picked image's bytes.
+    #[serde(skip)]
+    #[facet(skip)]
+    AttachmentUploaded {
+        local_id: String,
+        attachment_id: String,
         #[facet(opaque)]
         res: crux_http::Result<crux_http::Response<Vec<u8>>>,
     },

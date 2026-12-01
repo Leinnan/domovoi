@@ -92,6 +92,7 @@ pub fn router(state: SharedState) -> Router {
         .route(&format!("{}/{{token}}", crate::artifacts::ROUTE_PREFIX_REACT), get(artifact_react))
         .route(&format!("{}/{{file}}", crate::artifacts::ROUTE_PREFIX_RUNTIME), get(artifact_runtime))
         .route(&format!("{}/{{token}}", crate::tool_images::ROUTE_PREFIX), get(tool_image))
+        .route(&format!("{}/{{token}}/{{variant}}", crate::blobs::ROUTE_PREFIX), get(blob_image))
         .route("/api/assets/{*rest}", get(|| async { StatusCode::NOT_FOUND }))
         // PROVIDER_SEND_TURN_MAX_FILE_BYTES (50 MiB); axum's default cap is 2 MiB.
         .route(
@@ -482,8 +483,52 @@ async fn project_image(State(state): State<SharedState>, axum::extract::Path(tok
     ).into_response()
 }
 
+/// An image from the store (`crate::blobs`). What a token names never
+/// changes, so a client keeps it for as long as the token works, and asks
+/// again with `If-None-Match` for a 304.
+async fn blob_image(
+    State(state): State<SharedState>,
+    axum::extract::Path((token, variant)): axum::extract::Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    use axum::http::header;
+    let Some(which) = crate::blobs::Variant::parse(&variant) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let userdata = state.paths.userdata.clone();
+    let Ok(Some((path, mime, sha))) = tokio::task::spawn_blocking(move || crate::blobs::read(&userdata, &token, which)).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let etag = format!("\"{sha}-{}\"", which.name());
+    const CACHE: &str = "private, max-age=691200, immutable";
+    let matches = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.split(',').any(|tag| tag.trim().trim_start_matches("W/") == etag));
+    if matches {
+        return (StatusCode::NOT_MODIFIED, [(header::ETAG, etag), (header::CACHE_CONTROL, CACHE.to_owned())]).into_response();
+    }
+    let Ok(file) = tokio::fs::File::open(&path).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let length = file.metadata().await.map(|meta| meta.len()).unwrap_or_default();
+    (
+        [
+            (header::CONTENT_TYPE, mime.to_owned()),
+            (header::CONTENT_LENGTH, length.to_string()),
+            (header::CONTENT_DISPOSITION, "inline".to_owned()),
+            (header::CACHE_CONTROL, CACHE.to_owned()),
+            (header::ETAG, etag),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_owned()),
+        ],
+        axum::body::Body::from_stream(tokio_util::io::ReaderStream::new(file)),
+    )
+        .into_response()
+}
+
 async fn tool_image(State(state): State<SharedState>, axum::extract::Path(token): axum::extract::Path<String>) -> Response {
-    let Some((mime, bytes)) = crate::tool_images::read(&state.paths.userdata, &state.store, &token) else {
+    let (userdata, store) = (state.paths.userdata.clone(), state.store.clone());
+    let Ok(Some((mime, bytes))) = tokio::task::spawn_blocking(move || crate::tool_images::read(&userdata, &store, &token)).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
     (

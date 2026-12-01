@@ -223,20 +223,49 @@ impl TurnItem {
         }
     }
 
-    /// Keeps MCP image descriptors while removing data fetched through an asset URL.
-    pub fn strip_inline_images(&mut self) {
+    /// The image parts (MCP `{type: "image", data, mimeType}`) of a tool
+    /// call's result, in order, whether or not they still carry their bytes.
+    pub fn image_parts(&self) -> impl Iterator<Item = &Map<String, Value>> {
+        let output = match self {
+            Self::DynamicTool(tool) => tool.output.as_ref(),
+            Self::Other(item) if item.item_type() == "mcp_tool_call" => item.record.get("output"),
+            _ => None,
+        };
+        output
+            .and_then(|output| output.get("content"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_object)
+            .filter(|part| part.get("type").and_then(Value::as_str) == Some("image"))
+    }
+
+    /// The image parts of a tool call's result that still carry their bytes
+    /// inline (`data`, base64), to be moved out or left out.
+    pub fn inline_image_parts_mut(&mut self) -> impl Iterator<Item = &mut Map<String, Value>> {
         let output = match self {
             Self::DynamicTool(tool) => tool.output.as_mut(),
             Self::Other(item) if item.item_type() == "mcp_tool_call" => item.record.get_mut("output"),
             _ => None,
         };
-        let Some(parts) = output.and_then(|output| output.get_mut("content")).and_then(Value::as_array_mut) else { return };
-        for part in parts {
-            if part.get("type").and_then(Value::as_str) == Some("image")
-                && let Some(descriptor) = part.as_object_mut()
-            {
-                descriptor.remove("data");
-            }
+        output
+            .and_then(|output| output.get_mut("content"))
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_object_mut)
+            .filter(|part| part.get("type").and_then(Value::as_str) == Some("image") && part.contains_key("data"))
+    }
+
+    /// Whether a tool call's result still carries an image's bytes inline.
+    pub fn has_inline_images(&self) -> bool {
+        self.image_parts().any(|part| part.contains_key("data"))
+    }
+
+    /// Keeps MCP image descriptors while removing data fetched through an asset URL.
+    pub fn strip_inline_images(&mut self) {
+        for descriptor in self.inline_image_parts_mut() {
+            descriptor.remove("data");
         }
     }
 

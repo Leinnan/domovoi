@@ -666,19 +666,23 @@ struct ComposerPane: View {
 
     /// Reads and scales the image away from the main thread, then adds it.
     private func attach(_ load: @escaping @Sendable () -> Data?, name: String) async {
-        let prepared = await Task.detached(priority: .userInitiated) {
-            load().flatMap { ImageAttachment.prepare($0, name: name) }
+        let policy = ImageUploadPolicy(composer.uploadPolicy)
+        let result = await Task.detached(priority: .userInitiated) {
+            guard let data = load() else { return Result<ImageAttachment, ImagePreparationError>.failure(.notAnImage) }
+            return ImageAttachment.prepare(data, name: name, policy: policy)
         }.value
-        guard let prepared else {
-            attachError = "“\(name)” isn't an image that can be attached."
+        let prepared: ImageAttachment
+        switch result {
+        case .success(let ready): prepared = ready
+        case .failure(let error):
+            attachError = "“\(name)” \(error.message)"
             return
         }
         let unique = uniqueName(prepared.name)
         if let thumbnail = prepared.thumbnail {
             thumbnails[unique] = NSImage(cgImage: thumbnail, size: .zero)
         }
-        let dataUrl = "data:\(prepared.mimeType);base64,\(prepared.data.base64EncodedString())"
-        core.update(.addAttachment(name: unique, mimeType: prepared.mimeType, sizeBytes: UInt64(prepared.data.count), dataUrl: dataUrl))
+        core.update(.addAttachment(name: unique, mimeType: prepared.mimeType, sizeBytes: UInt64(prepared.data.count), bytes: [UInt8](prepared.data)))
     }
 
     /// The name, numbered when an attachment already has it (thumbnails

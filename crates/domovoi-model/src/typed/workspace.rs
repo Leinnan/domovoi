@@ -544,9 +544,15 @@ pub struct AssetCreateUrlResult {
     pub source_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_dimensions: Option<AssetImageDimensions>,
-    /// Changes only when the file's contents or identity change.
+    /// Changes only when the file's contents or identity change. For an
+    /// image served from the content-addressed store, its SHA-256: a key a
+    /// client can cache the bytes under across URLs and launches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_revision: Option<String>,
+    /// A smaller rendering of the image for a tile (relative, like
+    /// `relative_url`); the same URL when the image is small already.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail_url: Option<String>,
 }
 
 /// The result of `assets.persistChatAttachments` (`PersistChatAttachmentsResult`):

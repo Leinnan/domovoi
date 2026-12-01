@@ -1,6 +1,6 @@
 //! `html_preview` and `html_render`. `html_preview`
 //! loads the page in the server's headless browser (`crate::preview::host`)
-//! at a private origin, in a fresh browser context, and answers its PNG
+//! at a private origin, in a fresh browser context, and answers a JPEG drawn at 2x
 //! (image content), content height, captured height (at most 4,000 px) and
 //! console output, as t3code's `HtmlRender.preview`. `html_render` shows a
 //! finished page in the caller's thread: Domovoi publishes it as an `html`
@@ -31,7 +31,7 @@ const MAX_PREVIEW_WIDTH: u64 = 1_600;
 pub fn tools() -> Vec<Value> {
     vec![tool(
         "html_preview",
-        "Check an HTML page before html_render. Returns PNG, contentHeight, and console output. Self-contained: inline <style> and <script>. Remote URLs load as-is. Theme and layout rules are in html_render.",
+        "Check an HTML page before html_render. Returns a screenshot, contentHeight, and console output. Self-contained: inline <style> and <script>. Remote URLs load as-is. Theme and layout rules are in html_render.",
         json!({
             "path": s("Absolute .html file path (full-access threads only)."),
             "html": s("Inline HTML."),
@@ -91,7 +91,7 @@ fn page(c: &Call<'_>) -> Result<String, String> {
     Ok(text)
 }
 
-/// `html_preview`: metadata as JSON text, then the PNG as image content.
+/// `html_preview`: metadata as JSON text, then the screenshot (JPEG, drawn at 2x) as image content.
 async fn preview(c: &Call<'_>) -> Result<Value, String> {
     let html = page(c)?;
     let width = c.args["width"].as_f64().map_or(COLUMN_WIDTH, |w| (w.round().max(0.0) as u64).clamp(MIN_PREVIEW_WIDTH, MAX_PREVIEW_WIDTH));
@@ -103,12 +103,12 @@ async fn preview(c: &Call<'_>) -> Result<Value, String> {
         "contentHeight": shot.content_height,
         "capturedHeight": shot.captured_height,
         "consoleMessages": shot.console.iter().map(|(level, text)| json!({ "level": level, "text": text })).collect::<Vec<_>>(),
-        "screenshot": { "mimeType": "image/png", "width": width, "height": shot.captured_height },
+        "screenshot": { "mimeType": crate::preview::host::HtmlShot::MIME, "width": shot.pixels.0, "height": shot.pixels.1 },
     });
     Ok(json!({ FULL_RESULT: {
         "isError": false,
         "structuredContent": metadata,
-        "content": [{ "type": "text", "text": metadata.to_string() }, { "type": "image", "data": shot.png, "mimeType": "image/png" }],
+        "content": [{ "type": "text", "text": metadata.to_string() }, { "type": "image", "data": shot.image, "mimeType": crate::preview::host::HtmlShot::MIME }],
     } }))
 }
 

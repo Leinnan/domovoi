@@ -5922,10 +5922,13 @@ async fn agents_drive_the_server_browser() {
     let invalid = tool("preview_act", json!({ "action": "click", "selector": "button[", "timeoutMs": 1000 })).await;
     assert!(invalid["content"][0]["text"].as_str().unwrap().starts_with("PreviewAutomationInvalidSelectorError"), "{invalid}");
 
-    // Pixels when asked: image content, or a PNG saved for the user.
+    // Pixels when asked: image content (JPEG, at the page's 2x scale), or a
+    // lossless PNG saved for the user.
     let seen = tool("preview_snapshot", json!({ "includeImage": true })).await;
     let image = seen["content"].as_array().unwrap().iter().find(|c| c["type"] == "image").expect("image content");
-    assert_eq!(image["mimeType"], "image/png");
+    assert_eq!(image["mimeType"], "image/jpeg");
+    let pixels = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, image["data"].as_str().unwrap()).unwrap();
+    assert!(pixels.starts_with(&[0xFF, 0xD8]), "a JPEG");
     let saved = ok(&tool("preview_snapshot", json!({ "save": true })).await);
     let path = saved["screenshotPath"].as_str().expect("a path");
     assert!(std::fs::read(path).unwrap().starts_with(b"\x89PNG"), "{saved}");
@@ -5964,7 +5967,12 @@ async fn agents_drive_the_server_browser() {
     let meta = ok(&checked);
     assert_eq!((meta["width"].clone(), meta["contentHeight"].clone(), meta["capturedHeight"].clone()), (json!(400), json!(1200), json!(1200)), "{meta}");
     assert_eq!(meta["consoleMessages"], json!([{ "level": "warning", "text": "careful" }]), "{meta}");
-    assert!(checked["content"].as_array().unwrap().iter().any(|c| c["type"] == "image"), "{checked}");
+    let shot = checked["content"].as_array().unwrap().iter().find(|c| c["type"] == "image").expect("the page's image");
+    assert_eq!(shot["mimeType"], "image/jpeg");
+    let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, shot["data"].as_str().unwrap()).unwrap();
+    let size = imagesize::blob_size(&bytes).unwrap();
+    assert_eq!((size.width, size.height), (800, 2400), "drawn at 2x, as a Retina screen shows it");
+    assert_eq!((meta["screenshot"]["width"].clone(), meta["screenshot"]["height"].clone()), (json!(800), json!(2400)), "{meta}");
 
     // With "Agent browser access" off the tools say so.
     let r = call(&mut ws, "3", "server.updateSettings", json!({ "patch": { "enableAgentBrowserAccess": false } })).await;

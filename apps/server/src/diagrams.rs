@@ -63,32 +63,31 @@ fn remember(digest: String, png: Vec<u8>) {
     cache.push_back(Cached { digest, png });
 }
 
-/// A URL for `source` drawn in the `dark` or light theme, or why there is none.
+/// A URL for `source` drawn in the `dark` or light theme, or why there is
+/// none: the image store's (`crate::blobs`), where the drawing is kept, so
+/// it is drawn once and its URL stays the same.
 pub async fn issue(userdata: &Path, source: &str, dark: bool) -> Result<AssetCreateUrlResult, attachments::Failure> {
     let err = |message: &str| attachments::Failure::AssetUrl { message: message.to_owned() };
     if source.trim().is_empty() || source.len() > SOURCE_LIMIT {
         return Err(err("This diagram is empty or too long to draw."));
     }
     let digest = sha256_hex(format!("{}\0{source}", if dark { "dark" } else { "light" }).as_bytes());
-    if cached(&digest).is_none() {
-        let owned = source.to_owned();
-        let png = tokio::task::spawn_blocking(move || std::panic::catch_unwind(|| render(&owned, dark)).ok().flatten())
-            .await
-            .ok()
-            .flatten()
-            .ok_or_else(|| err("This diagram couldn’t be rendered."))?;
-        remember(digest.clone(), png);
-    }
-    let expires_at = crate::time_fmt::now_millis() + TTL_MS;
-    let claims = Claims { kind: KIND.into(), digest, expires_at };
-    let token = attachments::sign_asset_claims(userdata, &claims).map_err(|_| err("Could not sign the URL."))?;
-    Ok(AssetCreateUrlResult {
-        relative_url: format!("{ROUTE_PREFIX}/{token}"),
-        expires_at: expires_at.into(),
-        source_path: None,
-        image_dimensions: None,
-        file_revision: None,
+    let (owned, userdata_owned) = (source.to_owned(), userdata.to_owned());
+    let blob = tokio::task::spawn_blocking(move || {
+        if let Some(blob) = crate::blobs::keyed(&userdata_owned, &digest) {
+            return Some(blob);
+        }
+        let png = std::panic::catch_unwind(|| render(&owned, dark)).ok().flatten()?;
+        let blob = crate::blobs::put(&userdata_owned, &png, "image/png").ok()?;
+        let _ = crate::blobs::remember_key(&userdata_owned, &digest, &blob);
+        remember(digest, png);
+        Some(blob)
     })
+    .await
+    .ok()
+    .flatten()
+    .ok_or_else(|| err("This diagram couldn’t be rendered."))?;
+    crate::blobs::asset(userdata, &blob, None, None).map_err(|_| err("Could not sign the URL."))
 }
 
 /// The PNG behind a URL `issue` handed out, while it is valid and kept.
@@ -125,6 +124,7 @@ pub async fn issue_svg(userdata: &Path, source: &str, dark: bool) -> Result<Asse
         source_path: None,
         image_dimensions: None,
         file_revision: None,
+        thumbnail_url: None,
     })
 }
 
@@ -208,9 +208,15 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("domovoi-diagrams-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("temp dir");
         let asset = issue(&dir, "flowchart LR\nA --> B", true).await.expect("rendered");
-        let token = asset.relative_url.strip_prefix(&format!("{ROUTE_PREFIX}/")).expect("diagram route");
-        assert!(read(&dir, token).is_some_and(|png| png.starts_with(b"\x89PNG")));
-        assert!(read(&dir, &format!("{token}x")).is_none());
+        let token = asset.relative_url.strip_prefix(&format!("{}/", crate::blobs::ROUTE_PREFIX)).and_then(|t| t.strip_suffix("/display")).expect("image store route");
+        let (path, mime, sha) = crate::blobs::read(&dir, token, crate::blobs::Variant::Display).expect("served");
+        assert_eq!(mime, "image/png");
+        assert!(std::fs::read(path).unwrap().starts_with(b"\x89PNG"));
+        assert!(crate::blobs::read(&dir, &format!("{token}x"), crate::blobs::Variant::Display).is_none());
+        // Kept: drawn once, the same image after a restart.
+        cache().clear();
+        let again = issue(&dir, "flowchart LR\nA --> B", true).await.expect("kept");
+        assert_eq!((again.file_revision.as_deref(), again.relative_url), (Some(sha.as_str()), asset.relative_url));
         let svg_asset = issue_svg(&dir, "flowchart LR\nA --> B", false).await.expect("svg rendered");
         let svg_token = svg_asset.relative_url.strip_prefix(&format!("{ROUTE_PREFIX_SVG}/")).expect("svg route");
         assert!(read_svg(&dir, svg_token).is_some_and(|svg| String::from_utf8_lossy(&svg).contains("<svg")));

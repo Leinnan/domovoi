@@ -126,12 +126,18 @@ pub enum AttachError {
 /// What `html_preview` captured.
 #[derive(Debug, Clone)]
 pub struct HtmlShot {
-    /// Base64 PNG.
-    pub png: String,
+    /// Base64 JPEG ([`HtmlShot::MIME`]), at twice the CSS size or less.
+    pub image: String,
+    /// The image's size in pixels.
+    pub pixels: (u32, u32),
     pub content_height: u64,
     pub captured_height: u64,
     /// `(level, text)`.
     pub console: Vec<(String, String)>,
+}
+
+impl HtmlShot {
+    pub const MIME: &str = "image/jpeg";
 }
 
 #[cfg(feature = "preview-browser")]

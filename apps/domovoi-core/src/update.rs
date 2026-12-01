@@ -1114,15 +1114,19 @@ fn send_message(model: &mut Model) -> Cmd {
         return render();
     }
     model.composer.sending = true;
-    let pending: Vec<&Attachment> = model.composer.attachments.iter().filter(|a| a.id.is_none()).collect();
+    // Each picked image is uploaded as it is, over HTTP; the message goes
+    // once every one is (`attachment_uploaded`).
+    let pending: Vec<(String, Request)> =
+        model.composer.attachments.iter().filter(|a| a.id.is_none()).map(|a| (a.local_id.clone(), requests::attachments_create_upload_url(a))).collect();
     if !pending.is_empty() {
-        let request = requests::assets_persist_chat_attachments(&thread_id.as_str().into(), &message_id.as_str().into(), &pending);
         for a in model.composer.attachments.iter_mut().filter(|a| a.id.is_none()) {
             a.uploading = true;
+            a.upload_id = None;
         }
         model.composer.pending_send = Some(text);
-        let route = Route::Attachments(SendTarget::now(model).route(&thread_id, &message_id, new_thread));
-        return call(model, request, route).and(render());
+        model.composer.upload_target = SendTarget::now(model).route(&thread_id, &message_id, new_thread);
+        let cmds: Vec<Cmd> = pending.into_iter().map(|(local_id, request)| call(model, request, Route::UploadUrl(local_id))).collect();
+        return Command::all(cmds).and(render());
     }
     let target = SendTarget::now(model);
     finish_send(model, &thread_id, &message_id, new_thread, text, vec![], target)
@@ -1833,6 +1837,7 @@ pub fn update(event: Event, model: &mut Model) -> Cmd {
                 model.composer.sending = false;
                 for a in model.composer.attachments.iter_mut() {
                     a.uploading = false;
+                    a.upload_id = None;
                 }
                 let key = model.draft_key();
                 let draft = model.composer.drafts.entry(key).or_default();
@@ -2544,18 +2549,21 @@ pub fn update(event: Event, model: &mut Model) -> Cmd {
             model.composer.base_branch = Some(branch);
             render()
         }
-        Event::AddAttachment { name, mime_type, size_bytes, data_url } => {
+        Event::AddAttachment { name, mime_type, size_bytes, bytes } => {
             if !mime_type.starts_with("image/") {
                 model.toast("error", format!("{name} is not an image."));
                 return render();
             }
-            if size_bytes > 10 * 1024 * 1024 {
-                model.toast("error", format!("{name} is larger than 10 MB."));
+            let limit = crate::view::UploadPolicyView::MAX_BYTES;
+            if bytes.len() as u64 > limit {
+                model.toast("error", format!("{name} is larger than {} MB.", limit / (1024 * 1024)));
                 return render();
             }
-            model.composer.attachments.push(Attachment { local_id: uuid(), name, mime_type, size_bytes, data_url, id: None, uploading: false });
+            let size_bytes = if size_bytes == bytes.len() as u64 { size_bytes } else { bytes.len() as u64 };
+            model.composer.attachments.push(Attachment { local_id: uuid(), name, mime_type, size_bytes, bytes, ..Default::default() });
             render()
         }
+        Event::AttachmentUploaded { local_id, attachment_id, res } => crate::replies::attachment_uploaded(model, &local_id, attachment_id, res),
         Event::RemoveAttachment { id } => {
             model.composer.attachments.retain(|a| a.local_id != id);
             render()

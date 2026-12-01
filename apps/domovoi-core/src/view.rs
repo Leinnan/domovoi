@@ -796,7 +796,26 @@ pub struct LinkView {
 #[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct ImageView {
     pub name: String,
+    /// The full-size image (absolute).
     pub url: String,
+    /// A smaller rendering for a tile (absolute); empty when there is none,
+    /// in which case `url` serves for both.
+    pub thumb_url: String,
+    /// What a shell caches the bytes under (with `-thumb` for the
+    /// thumbnail's): the image's SHA-256, the same across URLs and launches.
+    /// Empty when the server gives none; then cache by URL.
+    pub cache_key: String,
+    /// The image's size in pixels, so its frame is laid out before the bytes
+    /// come; 0 when not known.
+    pub width: u32,
+    pub height: u32,
+}
+
+impl ImageView {
+    /// What a tile loads: the thumbnail, or the image itself when it has none.
+    pub fn tile_url(&self) -> &str {
+        if self.thumb_url.is_empty() { &self.url } else { &self.thumb_url }
+    }
 }
 
 #[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
@@ -919,8 +938,34 @@ pub struct FindView {
 
 // ---- composer ----
 
+/// How every shell prepares a picked image before `AddAttachment`, so all
+/// of them send the same: scaled to fit `max_edge` and encoded as JPEG at
+/// `jpeg_quality` (percent). An image that is see-through anywhere stays
+/// PNG (scaled the same), and an animated GIF is sent as it is. Bytes over
+/// `max_bytes` are refused.
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct UploadPolicyView {
+    pub max_edge: u32,
+    pub jpeg_quality: u8,
+    pub max_bytes: u64,
+}
+
+impl UploadPolicyView {
+    pub const MAX_EDGE: u32 = 4096;
+    pub const JPEG_QUALITY: u8 = 92;
+    pub const MAX_BYTES: u64 = 20 * 1024 * 1024;
+}
+
+impl Default for UploadPolicyView {
+    fn default() -> Self {
+        Self { max_edge: Self::MAX_EDGE, jpeg_quality: Self::JPEG_QUALITY, max_bytes: Self::MAX_BYTES }
+    }
+}
+
 #[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct ComposerView {
+    /// How a picked image is prepared before `AddAttachment`.
+    pub upload_policy: UploadPolicyView,
     pub issue_chip: Option<String>,
     pub issue_available: bool,
     pub issue_picker: Option<IssuePickerView>,

@@ -15,7 +15,7 @@ use crate::settings::Typed;
 use serde::{Serialize, Serializer};
 use serde_json::{Map, Value, json};
 use domovoi_model::typed::{
-    Command, CreationSource, GitStackedAction, ImageAttachment, InteractionMode, MessageId, ModelSelection, ProjectId, ProviderInstanceId,
+    Command, CreationSource, GitStackedAction, ImageAttachment, InteractionMode, ModelSelection, ProjectId, ProviderInstanceId,
     PullRequestAction, PullRequestListEntry, PullRequestMergeMethod, RuntimeMode, ScheduledTaskId, ScheduledTaskSchedule, ServerSettings,
     ThreadFindMatch, ThreadId, ThreadLaunchInput, WorkspaceStrategy,
 };
@@ -502,11 +502,10 @@ pub(crate) fn assets_create_url_for(source: &crate::tools::ImageSource, thread_i
     built("assets.createUrl", json!({ "resource": resource }))
 }
 
-/// The images picked for the message `message`, for the server to keep.
-pub fn assets_persist_chat_attachments(thread: &ThreadId, message: &MessageId, images: &[&Attachment]) -> Request {
-    let attachments: Vec<Value> =
-        images.iter().map(|a| json!({ "type": "image", "name": a.name, "mimeType": a.mime_type, "sizeBytes": a.size_bytes, "dataUrl": a.data_url })).collect();
-    built("assets.persistChatAttachments", json!({ "threadId": thread, "messageId": message, "attachments": attachments }))
+/// Where to send a picked image's bytes (`POST` to the URL answered, as
+/// they are: no base64, nothing else on the socket meanwhile).
+pub fn attachments_create_upload_url(image: &Attachment) -> Request {
+    built("attachments.createUploadUrl", json!({ "type": "image", "name": image.name, "mimeType": image.mime_type, "sizeBytes": image.size_bytes }))
 }
 
 // ---- diffs, git and pull requests ----

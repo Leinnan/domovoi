@@ -69,7 +69,8 @@ pub enum Route {
     /// an answer for a thread or checkout since left is not shown.
     Diff { source: String, of: String },
     ListRefs(String),
-    Attachments(Vec<String>),
+    /// `attachments.createUploadUrl` for a picked image, by its local id.
+    UploadUrl(String),
     /// `assets.createUrl` for an attachment, by attachment id.
     AssetUrl(String),
     Settings,

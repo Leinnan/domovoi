@@ -77,11 +77,29 @@ impl Serialize for Sent {
             Sent::Item(item) => item.serialize(serializer),
             Sent::Live(stored) => match (appended(stored), &stored.thread_event) {
                 (Some(append), _) => append.serialize(serializer),
-                (None, Some(event)) => EventItem { sequence: stored.sequence, event }.serialize(serializer),
+                (None, Some(event)) => match without_inline_images(event) {
+                    Some(stripped) => EventItem { sequence: stored.sequence, event: &stripped }.serialize(serializer),
+                    None => EventItem { sequence: stored.sequence, event }.serialize(serializer),
+                },
                 (None, None) => Err(serde::ser::Error::custom("not a thread's event")),
             },
         }
     }
+}
+
+/// The event without the bytes of its tool result's images, when it carries
+/// any: a client loads them through their own URL (`tool-output-image`), and
+/// inline they would be sent base64 to every subscriber of the thread.
+fn without_inline_images(event: &DomainEvent) -> Option<DomainEvent> {
+    let EventBody::TurnItemUpdated(item) = &event.body else { return None };
+    if !item.has_inline_images() {
+        return None;
+    }
+    let mut event = event.clone();
+    if let EventBody::TurnItemUpdated(item) = &mut event.body {
+        item.strip_inline_images();
+    }
+    Some(event)
 }
 
 impl Sent {
@@ -143,7 +161,10 @@ fn replay_items(events: Vec<StoredEvent>, all_records: bool) -> impl Iterator<It
     events.into_iter()
         .filter_map(|e| e.thread_event.map(|event| (e.sequence, event)))
         .filter(move |(_, event)| all_records || !event.body.for_the_server_only())
-        .map(|(sequence, event)| ThreadStreamItem::Event { sequence, event: Box::new(event) })
+        .map(|(sequence, event)| {
+            let event = without_inline_images(&event).unwrap_or(event);
+            ThreadStreamItem::Event { sequence, event: Box::new(event) }
+        })
 }
 
 const REPLAY_EVENTS: i64 = 128;
@@ -380,5 +401,54 @@ mod tests {
         let snapshot = first(3).await;
         assert_eq!((snapshot["kind"].as_str(), snapshot["snapshotSequence"].as_u64()), (Some("snapshot"), Some(7)));
         assert_eq!(snapshot["projection"]["messages"].as_array().map(Vec::len), Some(6), "the records are whole: only the log was cut");
+    }
+
+    /// A tool result's image, base64 in the item as a store without an image store keeps it.
+    fn shot(thread_id: &str) -> Value {
+        crate::test_records::written_as::<domovoi_model::typed::TurnItem>(json!({
+            "id": "shot", "threadId": thread_id, "ordinal": 2, "status": "completed", "startedAt": crate::test_records::AT, "updatedAt": crate::test_records::AT,
+            "type": "dynamic_tool", "toolName": "mcp__x__shot", "input": {},
+            "output": { "content": [{ "type": "text", "text": "ok" }, { "type": "image", "mimeType": "image/png", "data": "aGk=" }] },
+        }))
+    }
+
+    #[tokio::test]
+    async fn a_tool_results_image_bytes_are_never_sent_to_a_client() {
+        use crate::test_records::{append, thread};
+        let store = Store::new(crate::db::Db::open_in_memory().unwrap());
+        let o = crate::orchestration::events::Origin::default();
+        append(&store, "t1", "thread.created", thread("t1", "p"), &o).unwrap();
+        let live = append(&store, "t1", "turn-item.updated", shot("t1"), &o).unwrap();
+        let image = |item: &Value| item["output"]["content"][1].clone();
+
+        let sent: Value = serde_json::from_str(domovoi_rpc::encoded(&Sent::Live(live)).unwrap().get()).unwrap();
+        assert_eq!(image(&sent["event"]["payload"]), json!({ "type": "image", "mimeType": "image/png" }), "live: {sent}");
+        let replayed = json!(replay(&store, "t1", 0, store.latest_sequence().unwrap(), false).unwrap());
+        assert_eq!(image(&replayed[1]["event"]["payload"]), json!({ "type": "image", "mimeType": "image/png" }), "replayed");
+        let client = json!(snapshot(&store, "t1", false).unwrap());
+        assert_eq!(image(&client["projection"]["turnItems"][0]), json!({ "type": "image", "mimeType": "image/png" }), "snapshot");
+        let all = json!(snapshot(&store, "t1", true).unwrap());
+        assert_eq!(image(&all["projection"]["turnItems"][0])["data"], "aGk=", "a tool inspecting the records sees them whole");
+        assert_eq!(image(&crate::test_records::stored(&store, "t1", domovoi_model::typed::RecordKind::TurnItem, "shot"))["data"], "aGk=", "kept");
+    }
+
+    #[test]
+    fn a_store_with_an_image_store_moves_the_bytes_there() {
+        use crate::test_records::{append, thread};
+        let dir = std::env::temp_dir().join(format!("domovoi-stream-blobs-{}", crate::util::new_uuid()));
+        let store = Store::new(crate::db::Db::open_in_memory().unwrap()).with_blobs(&dir);
+        let o = crate::orchestration::events::Origin::default();
+        append(&store, "t1", "thread.created", thread("t1", "p"), &o).unwrap();
+        // A real (1×1) PNG: the store keeps only images it can read.
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        let mut item = shot("t1");
+        item["output"]["content"][1]["data"] = json!(png);
+        append(&store, "t1", "turn-item.updated", item, &o).unwrap();
+        let stored = crate::test_records::stored(&store, "t1", domovoi_model::typed::RecordKind::TurnItem, "shot");
+        let part = &stored["output"]["content"][1];
+        assert!(part.get("data").is_none(), "{part}");
+        assert_eq!((part["width"].as_u64(), part["height"].as_u64()), (Some(1), Some(1)));
+        assert!(crate::blobs::find(&dir, part["blob"].as_str().unwrap()).is_some());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

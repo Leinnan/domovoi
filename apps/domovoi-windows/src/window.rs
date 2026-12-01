@@ -8,7 +8,7 @@
 //! of them, applies the deltas and acts on the rest.
 
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -309,6 +309,7 @@ impl MainWindow {
         }
         if sidebar_changed || settings_changed || thread_changed || panel_changed {
             let pictures = self.thread_pictures();
+            self.media.set_keys(self.thread_picture_keys());
             self.media.refresh(&core, &self.store.sidebar, &self.store.settings, &pictures);
         }
         if settings_changed {
@@ -351,7 +352,7 @@ impl MainWindow {
         // Pictures read for the message: to the core, or why one could not be.
         for read in core.take_attachments() {
             match read {
-                Ok(picture) => core.send(Event::AddAttachment { name: picture.name, mime_type: picture.mime_type, size_bytes: picture.size_bytes, data_url: picture.data_url }),
+                Ok(picture) => core.send(Event::AddAttachment { name: picture.name, mime_type: picture.mime_type, size_bytes: picture.size_bytes, bytes: picture.bytes }),
                 // Nothing to say: the clipboard held no picture.
                 Err(why) if why.is_empty() => {}
                 Err(why) => core.send(Event::ShowNotice { kind: "error".into(), message: why }),
@@ -452,6 +453,30 @@ impl MainWindow {
     }
 
     /// The links of the pictures the open thread's page shows: its rows', its diagrams', the viewer's.
+    /// The cache key of each picture link of the open thread that has one
+    /// (`ImageView::cache_key`, with `-thumb` for a thumbnail's).
+    fn thread_picture_keys(&self) -> HashMap<String, String> {
+        let mut keys = HashMap::new();
+        let mut add = |image: &domovoi_core::view::ImageView| {
+            if image.cache_key.is_empty() {
+                return;
+            }
+            keys.insert(image.url.clone(), image.cache_key.clone());
+            if !image.thumb_url.is_empty() && image.thumb_url != image.url {
+                keys.insert(image.thumb_url.clone(), format!("{}-thumb", image.cache_key));
+            }
+        };
+        if let Some(thread) = &self.store.thread {
+            for row in &thread.rows {
+                row.images.iter().chain(&row.group_images).for_each(&mut add);
+            }
+        }
+        if let Some((pictures, _)) = &self.transcript.viewer {
+            pictures.iter().for_each(&mut add);
+        }
+        keys
+    }
+
     fn thread_pictures(&self) -> Vec<String> {
         let mut urls: Vec<String> = Vec::new();
         if let Some(thread) = &self.store.thread {
@@ -462,8 +487,9 @@ impl MainWindow {
                     transcript::Entry::Row(row) => vec![*row],
                     transcript::Entry::Group(steps) => steps.iter().map(|s| &**s).collect(),
                 };
+                // A thumbnail shows the picture's smaller rendering; the viewer (below) the picture.
                 for row in rows {
-                    urls.extend(row.images.iter().chain(&row.group_images).map(|image| image.url.clone()));
+                    urls.extend(row.images.iter().chain(&row.group_images).map(|image| image.tile_url().to_owned()));
                 }
             }
             urls.extend(self.store.diagrams.iter().filter_map(|d| d.url.clone()));
@@ -590,6 +616,7 @@ impl MainWindow {
     fn refresh_pictures(&mut self) {
         if let Some(core) = self.core.clone() {
             let pictures = self.thread_pictures();
+            self.media.set_keys(self.thread_picture_keys());
             self.media.refresh(&core, &self.store.sidebar, &self.store.settings, &pictures);
         }
     }

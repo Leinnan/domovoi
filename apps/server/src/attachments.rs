@@ -256,21 +256,46 @@ pub const ASSET_ROUTE_PREFIX: &str = "/api/assets/attachment";
 /// How long an attachment's URL works (it is signed; nothing else guards it).
 const ASSET_URL_TTL_MS: i64 = 7 * 24 * 60 * 60_000;
 
+/// The extensions attachments are usually stored with, tried before the folder is listed.
+const LIKELY_EXTENSIONS: [&str; 9] = ["png", "jpg", "jpeg", "gif", "webp", "heic", "pdf", "md", "txt"];
+
 /// The stored file of an attachment id (`<id><ext>`), if any.
 pub fn stored_file(userdata: &Path, attachment_id: &str) -> Option<PathBuf> {
     if attachment_id.is_empty() || attachment_id.contains(['/', '\\', '.']) {
         return None;
     }
-    std::fs::read_dir(dir(userdata)).ok()?.flatten().map(|e| e.path()).find(|p| {
+    let dir = dir(userdata);
+    if let Some(found) = LIKELY_EXTENSIONS.iter().map(|ext| dir.join(format!("{attachment_id}.{ext}"))).find(|p| p.is_file()) {
+        return Some(found);
+    }
+    std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find(|p| {
         p.is_file() && p.file_stem().is_some_and(|s| s == attachment_id) && p.extension().is_some_and(|e| e != "part")
     })
 }
 
-/// `assets.createUrl` for an `attachment` resource: a signed URL that serves
-/// the stored file until it expires.
+/// The type every client draws an attachment file as, when it is such an image.
+fn web_image(file: &Path) -> Option<&'static str> {
+    match file.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        _ => None,
+    }
+}
+
+/// `assets.createUrl` for an `attachment` resource. An image every client
+/// draws is served from the image store (`crate::blobs`), with a thumbnail;
+/// anything else by a signed URL that serves the stored file until it
+/// expires. Reads and may copy the file: run it off the async threads.
 pub fn issue_asset_url(userdata: &Path, attachment_id: &str) -> Result<AssetCreateUrlResult, Failure> {
     let err = |m: &str| Failure::AssetUrl { message: m.to_owned() };
-    stored_file(userdata, attachment_id).ok_or_else(|| err("Attachment not found."))?;
+    let file = stored_file(userdata, attachment_id).ok_or_else(|| err("Attachment not found."))?;
+    if let Some(mime) = web_image(&file)
+        && let Ok(blob) = crate::blobs::put_file(userdata, &file, mime)
+    {
+        return crate::blobs::asset(userdata, &blob, None, None).map_err(|_| err("Could not sign the URL."));
+    }
     let expires_at = crate::time_fmt::now_millis() + ASSET_URL_TTL_MS;
     let claims = ReadClaims { version: 1, kind: "attachment-read".into(), attachment_id: attachment_id.to_owned(), expires_at };
     let token = sign_asset_claims(userdata, &claims).map_err(|_| err("Could not sign the URL."))?;
@@ -280,6 +305,7 @@ pub fn issue_asset_url(userdata: &Path, attachment_id: &str) -> Result<AssetCrea
         source_path: None,
         image_dimensions: None,
         file_revision: None,
+        thumbnail_url: None,
     })
 }
 
