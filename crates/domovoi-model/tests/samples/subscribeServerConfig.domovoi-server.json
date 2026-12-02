@@ -3236,7 +3236,7 @@
         },
         "threadTitleInstructions": "",
         "branchNamingMode": "static",
-        "branchNamePrefix": "t3",
+        "branchNamePrefix": "dev",
         "branchNameInstructions": "",
         "removeAgentCreditsOnMerge": false,
         "sourceControlWritingStyle": {
@@ -4797,7 +4797,7 @@
         },
         "threadTitleInstructions": "",
         "branchNamingMode": "static",
-        "branchNamePrefix": "t3",
+        "branchNamePrefix": "dev",
         "branchNameInstructions": "",
         "removeAgentCreditsOnMerge": false,
         "sourceControlWritingStyle": {

@@ -95,7 +95,7 @@ impl Orchestrator {
                     // A thread started on an issue works on a branch named for it: nothing is generated.
                     (None, Some((_, read))) => {
                         let mode = settings.branch_naming_mode.as_ref().map_or("static", |mode| mode.as_str());
-                        let prefix = settings.branch_name_prefix.as_deref().unwrap_or("domovoi");
+                        let prefix = settings.branch_name_prefix.as_deref().unwrap_or("dev");
                         BranchRequest::Derived(crate::orchestration::naming::issue_branch(&read.card.display_key, &read.card.title, mode, prefix))
                     }
                     (None, None) => BranchRequest::Temporary,

@@ -1141,7 +1141,7 @@ async fn prepare_pull_request(orchestrator: &Orchestrator, input: PullRequestPre
 fn issue_branch_of(settings: &ServerSettings, thread: &ThreadContext) -> Option<String> {
     let issue = thread.focus.first()?;
     let mode = settings.branch_naming_mode.as_ref().map_or("static", |mode| mode.as_str());
-    Some(crate::orchestration::naming::issue_branch(&issue.display_key, &issue.title, mode, settings.branch_name_prefix.as_deref().unwrap_or("domovoi")))
+    Some(crate::orchestration::naming::issue_branch(&issue.display_key, &issue.title, mode, settings.branch_name_prefix.as_deref().unwrap_or("dev")))
 }
 
 /// What the pull request step takes from the action it is a step of.
