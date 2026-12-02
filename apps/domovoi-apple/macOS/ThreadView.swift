@@ -200,16 +200,19 @@ struct ThreadView: View {
     }
 }
 
-/// The open thread's find bar, transcript and approvals: the part of the
-/// thread view that follows its rows.
+/// The open thread's find bar, transcript and approvals: reads `threadChrome`
+/// so streaming tokens into existing rows never redraw these strips.
 private struct ThreadContent: View {
     @ObservedObject var core: Core
     let artifactJump: String?
     let onInspectTask: (ThreadScheduledTaskView) -> Void
     let onEditTask: (ScheduledTaskView) -> Void
+    @State private var showLoadingSpinner = false
 
     var body: some View {
-        if let thread = core.view.thread {
+        if let thread = core.view.threadChrome {
+            let isColdLoading = thread.loading && thread.itemsEmpty && thread.pendingSends.isEmpty && thread.queued.isEmpty
+                && !thread.working && thread.backgroundTasks.isEmpty
             if let find = thread.find {
                 FindBar(core: core, find: find)
                 Divider()
@@ -224,14 +227,20 @@ private struct ThreadContent: View {
                 onOpenTask: onInspectTask,
                 onEditTask: onEditTask
             )
-            if thread.loading, thread.items.isEmpty, thread.pendingSends.isEmpty, thread.queued.isEmpty,
-               !thread.working, thread.backgroundTasks.isEmpty {
-                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                Transcript(core: core, thread: thread, artifactJump: artifactJump)
-                    .id(thread.id)
-                    .transition(.identity)
-            }
+            // Persistent AppKit virtualized transcript: never torn down across thread switches.
+            MacTranscriptView(core: core, thread: thread, artifactJump: artifactJump)
+                .overlay {
+                    if isColdLoading, showLoadingSpinner {
+                        ProgressView()
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                }
+                .task(id: "\(thread.id)|\(isColdLoading)") {
+                    showLoadingSpinner = false
+                    guard isColdLoading else { return }
+                    try? await Task.sleep(for: .milliseconds(150))
+                    if !Task.isCancelled { showLoadingSpinner = true }
+                }
             ApprovalArea(core: core)
         }
     }

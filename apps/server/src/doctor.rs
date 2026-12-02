@@ -175,6 +175,9 @@ pub async fn run(home: &Path, host: &str, port: u16, relays: &[String], json: bo
 async fn checks(home: &Path, host: &str, port: u16, relays: &[String]) -> Vec<Check> {
     let database = home.join("userdata").join("domovoi.sqlite");
     let mut out = vec![check_home(home)];
+    if let Some((soft, hard)) = crate::process::descriptor_limits() {
+        out.push(Check::new("file descriptors", if soft < 4096 { Status::Warn } else { Status::Ok }, format!("this process: soft {soft}, hard {hard}")));
+    }
     let (db_check, environment_id) = {
         let database = database.clone();
         tokio::task::spawn_blocking(move || check_database(&database)).await.unwrap_or_else(|e| (Check::new("database", Status::Fail, e.to_string()), None))

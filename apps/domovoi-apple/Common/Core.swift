@@ -816,7 +816,10 @@ final class CoreEngine: @unchecked Sendable {
     private var firstSwitchView = false
     private var switchResumesStream = false
     private var lastSocketReceived: UInt64?
+    private var activeEnvironmentId = ""
     private var viewScheduled = false
+    private var scheduledGeneration: UInt64 = 0
+    private var pendingImmediate = false
     private var perform: (@MainActor @Sendable (Unchecked<Request>) -> Void)?
     private var show: (@MainActor @Sendable (Unchecked<ViewUpdate>) -> Void)?
     private var relaunch: (@MainActor @Sendable () -> Void)?
@@ -856,6 +859,7 @@ final class CoreEngine: @unchecked Sendable {
                 self.firstSwitchView = true
                 self.switchResumesStream = false
                 self.lastSocketReceived = nil
+                self.pendingImmediate = true
                 selection.mark("thread core dequeued")
             }
             let effects = self.ffi.update(data: Data(event))
@@ -871,7 +875,11 @@ final class CoreEngine: @unchecked Sendable {
     /// once the answer has been applied.
     func resolve(_ id: UInt32, _ output: [UInt8], socketReceived: UInt64? = nil, then: (@Sendable () -> Void)? = nil) {
         queue.async {
-            if self.threadSwitch != nil, let socketReceived { self.lastSocketReceived = socketReceived }
+            if self.threadSwitch != nil, let socketReceived {
+                self.lastSocketReceived = socketReceived
+                // The thread snapshot arriving for a pending switch renders immediately.
+                self.pendingImmediate = true
+            }
             let effects = self.ffi.resolve(id: id, data: Data(output))
             self.checkReset()
             self.process(effects)
@@ -893,7 +901,9 @@ final class CoreEngine: @unchecked Sendable {
             }
             switch request.effect {
             case .render:
-                scheduleView()
+                let immediate = pendingImmediate
+                pendingImmediate = false
+                scheduleView(immediate: immediate)
             case .store(let op):
                 let value: String?
                 switch op {
@@ -949,10 +959,27 @@ final class CoreEngine: @unchecked Sendable {
 
     /// A burst of renders (a streaming reply, a batch of replies) is read
     /// once: after what is already queued, and at most every 8 ms.
-    private func scheduleView() {
+    /// User-initiated thread switches and their arriving snapshots bypass the
+    /// 8 ms coalescing delay so chat switches feel instant.
+    private func scheduleView(immediate: Bool = false) {
+        if immediate {
+            viewScheduled = true
+            scheduledGeneration &+= 1
+            let generation = scheduledGeneration
+            queue.async {
+                guard self.scheduledGeneration == generation, self.viewScheduled else { return }
+                self.deliverView()
+            }
+            return
+        }
         guard !viewScheduled else { return }
         viewScheduled = true
-        queue.asyncAfter(deadline: .now() + .milliseconds(8)) { self.deliverView() }
+        scheduledGeneration &+= 1
+        let generation = scheduledGeneration
+        queue.asyncAfter(deadline: .now() + .milliseconds(8)) {
+            guard self.scheduledGeneration == generation, self.viewScheduled else { return }
+            self.deliverView()
+        }
     }
 
     private func deliverView() {
@@ -990,9 +1017,13 @@ final class CoreEngine: @unchecked Sendable {
         // swiftlint:disable:next force_try
         let delta: ViewDelta = try! .bincodeDeserialize(input: [UInt8](bytes))
         let decoded = Perf.now()
+        if let envId = delta.connection?.activeEnvironmentId, envId != activeEnvironmentId {
+            activeEnvironmentId = envId
+            page.clearCache()
+        }
         let wasLoading = page.page?.loading ?? false
-        let page: ThreadPageView?? = delta.thread.map { self.page.apply($0) }
-        var update = ViewUpdate(delta, thread: page)
+        let applied: (page: ThreadPageView?, lines: [PreparedTranscriptLine]?)? = delta.thread.map { self.page.apply($0) }
+        var update = ViewUpdate(delta, thread: applied.map(\.page), lines: applied?.lines)
         if let trace = threadSwitch, let current = self.page.page, current.id == trace.threadID {
             if firstSwitchView || wasLoading && !current.loading {
                 update.threadSwitch = trace
@@ -1031,8 +1062,8 @@ final class LiveView {
     /// lines when this moves, instead of comparing every row each pass.
     private(set) var rowsVersion = 0
     /// The thread's rows as the transcript lays them out (steps of a turn
-    /// folded into groups).
-    private(set) var lines: [TranscriptLine]
+    /// folded into groups, with precomputed markdown/code/timestamps).
+    private(set) var lines: [PreparedTranscriptLine]
     private(set) var composer: ComposerView
     private(set) var panel: PanelView
     private(set) var palette: PaletteView?
@@ -1050,6 +1081,9 @@ final class LiveView {
     // (the composer).
     /// The open thread's title, toolbar and menu state, without its rows.
     private(set) var header: ThreadHeader?
+    /// The open thread's non-row chrome (find bar, links, PR controls, loading/working/live status):
+    /// unchanged when a streamed token only grows an existing row's text.
+    private(set) var threadChrome: ThreadChrome?
     /// The open thread's approvals and questions waiting for an answer.
     private(set) var pendingRequests: [RequestView] = []
     /// The open thread's secret requests waiting for an answer.
@@ -1073,7 +1107,7 @@ final class LiveView {
         self.route = route
         self.thread = thread
         threadId = thread?.id
-        lines = first.lines ?? TranscriptLine.lines(thread?.items ?? [])
+        lines = first.lines ?? []
         self.composer = composer
         retryBlocked = !composer.blockedReason.isEmpty
         self.panel = panel
@@ -1094,6 +1128,8 @@ final class LiveView {
     private func narrowThread(_ thread: ThreadPageView?) {
         let header = thread.map(ThreadHeader.init)
         if self.header != header { self.header = header }
+        let chrome = thread.map(ThreadChrome.init)
+        if self.threadChrome != chrome { self.threadChrome = chrome }
         let requests = thread?.pendingRequests ?? []
         if pendingRequests != requests { pendingRequests = requests }
         let secrets = thread?.secretRequests ?? []
@@ -1209,6 +1245,71 @@ struct ThreadHeader: Equatable {
     }
 }
 
+/// The open thread's non-row chrome and live footer state, separated from `items`
+/// so streaming tokens into existing rows never force strips, banners, or PR
+/// controls to redraw.
+struct ThreadChrome: Equatable {
+    let id: String
+    let title: String
+    let projectTitle: String
+    let branch: String?
+    let modelLabel: String
+    let interactionMode: String
+    let status: String
+    let working: Bool
+    let loading: Bool
+    let hasEarlier: Bool
+    let loadingEarlier: Bool
+    let itemsEmpty: Bool
+    let find: FindView?
+    let parent: ThreadLinkView?
+    let canMergeBack: Bool
+    let pendingSends: [PendingSendView]
+    let workingSinceMs: Int64
+    let workingActivity: WorkingActivityView?
+    let queued: [QueuedMessageView]
+    let queueHeld: Bool
+    let backgroundTasks: [BackgroundTaskView]
+    let limitResets: String
+    let limitPlan: String
+    let links: [WorkLinkView]
+    let scheduledTasks: [ThreadScheduledTaskView]
+    let canCreatePullRequest: Bool
+    let pullRequestSheet: PullRequestSheetView?
+    let pullRequestStatus: PullRequestStatusView?
+
+    init(_ thread: ThreadPageView) {
+        id = thread.id
+        title = thread.title
+        projectTitle = thread.projectTitle
+        branch = thread.branch
+        modelLabel = thread.modelLabel
+        interactionMode = thread.interactionMode
+        status = thread.status
+        working = thread.working
+        loading = thread.loading
+        hasEarlier = thread.hasEarlier
+        loadingEarlier = thread.loadingEarlier
+        itemsEmpty = thread.items.isEmpty
+        find = thread.find
+        parent = thread.parent
+        canMergeBack = thread.canMergeBack
+        pendingSends = thread.pendingSends
+        workingSinceMs = thread.workingSinceMs
+        workingActivity = thread.workingActivity
+        queued = thread.queued
+        queueHeld = thread.queueHeld
+        backgroundTasks = thread.backgroundTasks
+        limitResets = thread.limitResets
+        limitPlan = thread.limitPlan
+        links = thread.links
+        scheduledTasks = thread.scheduledTasks
+        canCreatePullRequest = thread.canCreatePullRequest
+        pullRequestSheet = thread.pullRequestSheet
+        pullRequestStatus = thread.pullRequestStatus
+    }
+}
+
 /// What the menu bar's composer items need, apart from the draft.
 struct ComposerMenu: Equatable {
     var interactionMode = ""
@@ -1265,7 +1366,7 @@ struct ViewUpdate {
     var threadSwitch: ThreadSwitchTrace? = nil
     /// The transcript's lines, when the rows changed: built with the page,
     /// off the main thread.
-    var lines: [TranscriptLine]?
+    var lines: [PreparedTranscriptLine]?
 
     /// This update with a later one on top: each part is the later one's
     /// where it changed again.
@@ -1297,7 +1398,7 @@ struct ViewUpdate {
 
     /// The core's delta, with the thread page it brings the transcript to
     /// (`nil`: the page did not change).
-    init(_ delta: ViewDelta, thread: ThreadPageView??) {
+    init(_ delta: ViewDelta, thread: ThreadPageView??, lines: [PreparedTranscriptLine]?) {
         connection = delta.connection
         toast = delta.toast.map(\.toast)
         sidebar = delta.sidebar
@@ -1308,7 +1409,7 @@ struct ViewUpdate {
         case .page(let patch): rowsChanged = patch.order != nil || !patch.rows.isEmpty
         case nil: rowsChanged = false
         }
-        if rowsChanged, let page = thread { lines = TranscriptLine.lines(page?.items ?? []) }
+        self.lines = lines
         composer = delta.composer
         panel = delta.panel
         palette = delta.palette.map(\.palette)
@@ -1323,83 +1424,159 @@ struct ViewUpdate {
 }
 
 /// The thread page as the core's deltas have built it: the header and rows
-/// last sent, and where each row is.
+/// last sent, where each row is, precomputed render lines, and a Swift-side
+/// LRU cache of recently viewed threads' `PreparedItem`s so switching back
+/// reuses prebuilt `AttributedString`s and `renderVersion`s in O(1).
 struct ThreadPageState {
+    private static let maxCachedThreads = 24
+
+    private struct CachedThread {
+        var preparedById: [String: PreparedItem]
+    }
+
     private(set) var page: ThreadPageView?
     private var index: [String: Int] = [:]
+    private var preparedItems: [PreparedItem] = []
+    private var lines: [PreparedTranscriptLine] = []
+    private var itemToLine: [String: Int] = [:]
+    private var nextVersion: UInt64 = 1
+    private var recentCache: [String: CachedThread] = [:]
+    private var recentOrder: [String] = []
 
-    /// Applies a change and returns the page it leads to.
-    mutating func apply(_ change: ThreadChange) -> ThreadPageView? {
+    mutating func clearCache() {
+        recentCache.removeAll()
+        recentOrder.removeAll()
+    }
+
+    private mutating func allocateVersion() -> UInt64 {
+        let v = nextVersion
+        nextVersion &+= 1
+        return v
+    }
+
+    private mutating func parkCurrentIfLoaded() {
+        guard let current = page, !current.loading, !preparedItems.isEmpty else { return }
+        let byId = Dictionary(preparedItems.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+        recentCache[current.id] = CachedThread(preparedById: byId)
+        recentOrder.removeAll { $0 == current.id }
+        recentOrder.append(current.id)
+        while recentOrder.count > Self.maxCachedThreads {
+            let evicted = recentOrder.removeFirst()
+            recentCache.removeValue(forKey: evicted)
+        }
+    }
+
+    /// Applies a change and returns the resulting page and updated transcript lines
+    /// (`lines` is non-nil only when the rows actually changed).
+    mutating func apply(_ change: ThreadChange) -> (page: ThreadPageView?, lines: [PreparedTranscriptLine]?) {
         switch change {
         case .closed:
+            parkCurrentIfLoaded()
             page = nil
             index = [:]
+            preparedItems = []
+            lines = []
+            itemToLine = [:]
+            return (nil, [])
         case .page(let patch):
             // The core sends a new page with its header; without one there is
             // nothing to patch, and the page stays as it is.
             guard var next = patch.header ?? page else {
                 print("domovoi: a thread patch came without a page to patch; kept the page")
-                return page
+                return (page, nil)
             }
-            var items = page?.id == next.id ? page?.items ?? [] : []
+            let sameThread = page?.id == next.id
+            if !sameThread {
+                parkCurrentIfLoaded()
+            }
+            var items = sameThread ? (page?.items ?? []) : []
+            var prepared = sameThread ? preparedItems : []
+            var rowsModified = false
+
             if let order = patch.order {
-                var byId = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-                for row in patch.rows { byId[row.id] = row }
+                rowsModified = true
+                let cachedById: [String: PreparedItem]
+                if sameThread {
+                    cachedById = Dictionary(prepared.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+                } else {
+                    cachedById = recentCache[next.id]?.preparedById ?? [:]
+                }
+                var rawById = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+                var patchById: [String: ItemView] = [:]
+                patchById.reserveCapacity(patch.rows.count)
+                for row in patch.rows {
+                    rawById[row.id] = row
+                    patchById[row.id] = row
+                }
                 // Each id once, as the core keeps them: the transcript's lazy
                 // stack draws rows with the same id on top of each other.
                 var seen = Set<String>()
-                items = order.compactMap { id in seen.insert(id).inserted ? byId[id] : nil }
+                seen.reserveCapacity(order.count)
+                var nextItems: [ItemView] = []
+                nextItems.reserveCapacity(order.count)
+                var nextPrepared: [PreparedItem] = []
+                nextPrepared.reserveCapacity(order.count)
+
+                for id in order {
+                    guard seen.insert(id).inserted, let row = rawById[id] else { continue }
+                    nextItems.append(row)
+                    if let existing = cachedById[id], patchById[id] == nil || existing.item == row {
+                        nextPrepared.append(existing)
+                    } else {
+                        nextPrepared.append(PreparedItem(item: row, renderVersion: allocateVersion()))
+                    }
+                }
+                items = nextItems
+                prepared = nextPrepared
                 index = Dictionary(items.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { first, _ in first })
-            } else {
+                let (builtLines, map) = PreparedTranscriptLine.lines(prepared) { allocateVersion() }
+                lines = builtLines
+                itemToLine = map
+            } else if !patch.rows.isEmpty {
+                rowsModified = true
+                var groupRebuildNeeded = false
                 for row in patch.rows {
-                    if let i = index[row.id] { items[i] = row }
+                    guard let i = index[row.id] else { continue }
+                    let oldGroup = items[i].group
+                    let oldSummary = items[i].groupSummary
+                    items[i] = row
+                    let updatedPrepared = PreparedItem(item: row, renderVersion: allocateVersion())
+                    prepared[i] = updatedPrepared
+                    if oldGroup != row.group || oldSummary != row.groupSummary {
+                        groupRebuildNeeded = true
+                    } else if let lineIdx = itemToLine[row.id], lines.indices.contains(lineIdx) {
+                        switch lines[lineIdx] {
+                        case .item:
+                            lines[lineIdx] = .item(updatedPrepared)
+                        case .group(let existingGroup):
+                            var members = existingGroup.items
+                            if let memberIdx = members.firstIndex(where: { $0.id == row.id }) {
+                                members[memberIdx] = updatedPrepared
+                                lines[lineIdx] = .group(PreparedStepGroup(
+                                    id: existingGroup.id,
+                                    summary: existingGroup.summary,
+                                    items: members,
+                                    renderVersion: allocateVersion()
+                                ))
+                            } else {
+                                groupRebuildNeeded = true
+                            }
+                        }
+                    } else {
+                        groupRebuildNeeded = true
+                    }
+                }
+                if groupRebuildNeeded {
+                    let (builtLines, map) = PreparedTranscriptLine.lines(prepared) { allocateVersion() }
+                    lines = builtLines
+                    itemToLine = map
                 }
             }
             next.items = items
             page = next
+            preparedItems = prepared
+            return (page, rowsModified ? lines : nil)
         }
-        return page
-    }
-}
-
-/// A line of the transcript: a row on its own, or a turn's steps folded
-/// under one summary.
-enum TranscriptLine: Identifiable {
-    case item(ItemView)
-    case group(id: String, summary: String, items: [ItemView])
-
-    var id: String {
-        switch self {
-        case .item(let item): return item.id
-        case .group(let id, _, _): return "group-\(id)"
-        }
-    }
-
-    func contains(_ itemID: String) -> Bool {
-        switch self {
-        case .item(let item): return item.id == itemID
-        case .group(let id, _, let items): return "group-\(id)" == itemID || items.contains { $0.id == itemID }
-        }
-    }
-
-    static func lines(_ items: [ItemView]) -> [TranscriptLine] {
-        var out: [TranscriptLine] = []
-        var i = 0
-        while i < items.count {
-            let group = items[i].group
-            if group.isEmpty {
-                out.append(.item(items[i]))
-                i += 1
-                continue
-            }
-            var members: [ItemView] = []
-            while i < items.count, items[i].group == group {
-                members.append(items[i])
-                i += 1
-            }
-            out.append(.group(id: group, summary: members.first?.groupSummary ?? "", items: members))
-        }
-        return out
     }
 }
 

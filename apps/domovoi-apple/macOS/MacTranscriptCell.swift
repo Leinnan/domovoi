@@ -1,0 +1,689 @@
+import App
+import AppKit
+import SwiftUI
+
+/// Flattened row entries displayed inside the macOS virtualized `NSTableView`.
+enum MacTranscriptEntry: Identifiable {
+    case parent(ThreadLinkView, canMergeBack: Bool)
+    case loadingEarlier(loading: Bool)
+    case emptyHint(ThreadChrome)
+    case line(PreparedTranscriptLine)
+    case pendingSend(PendingSendView)
+    case queued([QueuedMessageView], held: Bool)
+    case working(status: String, since: Int64, activity: WorkingActivityView?, backgroundTasks: [BackgroundTaskView], threadId: String)
+    case stopped(retryBlocked: Bool)
+    case limitBanner(resets: String, plan: String)
+
+    var id: String {
+        switch self {
+        case .parent: return "parent"
+        case .loadingEarlier: return "earlier"
+        case .emptyHint: return "empty"
+        case .line(let line): return line.id
+        case .pendingSend(let pending): return "pending-\(pending.id)"
+        case .queued: return "queued"
+        case .working: return "working"
+        case .stopped: return "stopped"
+        case .limitBanner: return "limit"
+        }
+    }
+
+    /// Version token used to invalidate cached heights and determine whether a visible cell needs reconfiguration.
+    var cacheToken: UInt64 {
+        switch self {
+        case .line(let line): return line.renderVersion
+        case .parent(let link, let canMerge):
+            var h = Hasher()
+            h.combine(link.threadId); h.combine(link.title); h.combine(link.relation); h.combine(canMerge)
+            return UInt64(bitPattern: Int64(h.finalize()))
+        case .loadingEarlier(let loading): return loading ? 1 : 0
+        case .emptyHint(let chrome):
+            var h = Hasher()
+            h.combine(chrome.id); h.combine(chrome.projectTitle); h.combine(chrome.branch); h.combine(chrome.modelLabel); h.combine(chrome.interactionMode)
+            return UInt64(bitPattern: Int64(h.finalize()))
+        case .pendingSend(let p):
+            var h = Hasher()
+            h.combine(p.id); h.combine(p.text); h.combine(p.state)
+            return UInt64(bitPattern: Int64(h.finalize()))
+        case .queued(let items, let held):
+            var h = Hasher()
+            h.combine(held); h.combine(items.count)
+            for item in items { h.combine(item.runId); h.combine(item.text); h.combine(item.canSteer) }
+            return UInt64(bitPattern: Int64(h.finalize()))
+        case .working(let status, let since, let activity, let tasks, let threadId):
+            var h = Hasher()
+            h.combine(status); h.combine(since); h.combine(activity?.kind); h.combine(activity?.stepItemId); h.combine(tasks.count); h.combine(threadId)
+            for t in tasks { h.combine(t.id); h.combine(t.status); h.combine(t.progress); h.combine(t.label) }
+            return UInt64(bitPattern: Int64(h.finalize()))
+        case .stopped(let blocked): return blocked ? 1 : 0
+        case .limitBanner(let resets, let plan):
+            var h = Hasher()
+            h.combine(resets); h.combine(plan)
+            return UInt64(bitPattern: Int64(h.finalize()))
+        }
+    }
+
+    func containsItem(_ itemId: String) -> Bool {
+        if id == itemId { return true }
+        if case .line(let line) = self { return line.contains(itemId) }
+        return false
+    }
+
+    /// Whether this entry qualifies for the fast native AppKit `NSTextView` prose cell.
+    var isNativeProseEligible: Bool {
+        guard case .line(.item(let prepared)) = self else { return false }
+        let item = prepared.item
+        guard item.kind == "assistant", !item.streaming, item.findMatches == 0, prepared.isPureProseAssistant else {
+            return false
+        }
+        return item.blocks.allSatisfy { block in
+            switch block.kind {
+            case "paragraph", "heading":
+                return true
+            case "list_item":
+                return block.taskChecked == nil && block.quoteDepth == 0
+            default:
+                return false
+            }
+        }
+    }
+
+    /// Whether this entry qualifies for the fast native AppKit user-bubble cell.
+    var isNativeUserEligible: Bool {
+        guard case .line(.item(let prepared)) = self else { return false }
+        let item = prepared.item
+        return item.kind == "user"
+            && item.findMatches == 0
+            && item.images.isEmpty
+            && item.attachments.isEmpty
+            && item.issueCard == nil
+            && !item.text.isEmpty
+    }
+}
+
+/// Shared offscreen TextKit 1 layout engine for exact subpixel height measurement
+/// matching `NativeProseCellView` and `NativeUserBubbleCellView`.
+@MainActor
+enum MacTranscriptMeasure {
+    private static let storage = NSTextStorage()
+    private static let layoutManager: NSLayoutManager = {
+        let lm = NSLayoutManager()
+        lm.addTextContainer(container)
+        storage.addLayoutManager(lm)
+        return lm
+    }()
+    private static let container: NSTextContainer = {
+        let c = NSTextContainer(size: NSSize(width: Space.readable, height: .greatestFiniteMagnitude))
+        c.lineFragmentPadding = 0
+        return c
+    }()
+
+    static func height(for attributed: NSAttributedString, width: CGFloat) -> CGFloat {
+        guard attributed.length > 0 else { return 20 }
+        storage.setAttributedString(attributed)
+        container.containerSize = NSSize(width: max(1, width), height: .greatestFiniteMagnitude)
+        layoutManager.ensureLayout(for: container)
+        return ceil(layoutManager.usedRect(for: container).height)
+    }
+}
+
+/// Scales AppKit typography to match the user's `TranscriptTextScale` preference.
+enum MacTranscriptTypography {
+    static func scaleFactor(for scale: TranscriptTextScale) -> CGFloat {
+        switch scale {
+        case .small: return 0.90
+        case .default: return 1.00
+        case .large: return 1.12
+        case .extraLarge: return 1.26
+        }
+    }
+
+    static func bodyFont(scale: CGFloat) -> NSFont {
+        NSFont.systemFont(ofSize: round(NSFont.systemFontSize * scale))
+    }
+
+    static func headingFont(level: UInt32, scale: CGFloat) -> NSFont {
+        let base: CGFloat = level <= 1 ? 18 : level == 2 ? 15.5 : 14
+        return NSFont.systemFont(ofSize: round(base * scale), weight: .bold)
+    }
+
+    static func monoFont(scale: CGFloat) -> NSFont {
+        NSFont.monospacedSystemFont(ofSize: round(NSFont.systemFontSize * 0.92 * scale), weight: .regular)
+    }
+
+    static func metaSmallFont(scale: CGFloat) -> NSFont {
+        NSFont.systemFont(ofSize: round(NSFont.smallSystemFontSize * 0.92 * scale))
+    }
+
+    /// Converts a pure-prose `PreparedItem` into a single `NSAttributedString` for fast
+    /// TextKit layout and native macOS selection.
+    static func attributedString(for prepared: PreparedItem, scale: CGFloat) -> NSAttributedString {
+        let result = NSMutableAttributedString()
+        let body = bodyFont(scale: scale)
+        let mono = monoFont(scale: scale)
+        let blocks = prepared.item.blocks
+
+        for (index, block) in blocks.enumerated() {
+            let isLast = index == blocks.count - 1
+            let paragraph = NSMutableParagraphStyle()
+            paragraph.lineBreakMode = .byWordWrapping
+            paragraph.lineSpacing = 2.5
+            paragraph.paragraphSpacing = isLast ? 0 : Space.m
+
+            let baseFont: NSFont
+            switch block.kind {
+            case "heading":
+                baseFont = headingFont(level: block.level, scale: scale)
+                paragraph.paragraphSpacingBefore = index == 0 ? 0 : Space.xs
+            case "list_item":
+                baseFont = body
+                let indent = CGFloat(min(Int(block.level), 6)) * Space.l
+                paragraph.firstLineHeadIndent = indent
+                paragraph.headIndent = indent + 20
+                paragraph.paragraphSpacing = isLast ? 0 : Space.s
+                let bullet = block.continuation ? "    " : block.ordered ? "\(block.number). " : "•  "
+                result.append(NSAttributedString(string: bullet, attributes: [
+                    .font: baseFont,
+                    .foregroundColor: NSColor.secondaryLabelColor,
+                    .paragraphStyle: paragraph,
+                ]))
+            default:
+                baseFont = body
+            }
+
+            if block.runs.isEmpty {
+                result.append(NSAttributedString(string: block.text, attributes: [
+                    .font: baseFont,
+                    .foregroundColor: NSColor.labelColor,
+                    .paragraphStyle: paragraph,
+                ]))
+            } else {
+                for run in block.runs {
+                    var font = run.code ? mono : baseFont
+                    if !run.code {
+                        var traits: NSFontTraitMask = []
+                        if run.bold { traits.insert(.boldFontMask) }
+                        if run.italic { traits.insert(.italicFontMask) }
+                        if !traits.isEmpty {
+                            font = NSFontManager.shared.convert(font, toHaveTrait: traits)
+                        }
+                    }
+                    var attrs: [NSAttributedString.Key: Any] = [
+                        .font: font,
+                        .foregroundColor: NSColor.labelColor,
+                        .paragraphStyle: paragraph,
+                    ]
+                    if run.strike {
+                        attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
+                    }
+                    if let link = run.link, let url = URL(string: link) {
+                        attrs[.link] = url
+                    } else if let wsPath = run.workspaceLink,
+                              let encoded = wsPath.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+                              let url = URL(string: "domovoi-artifact://workspace?path=\(encoded)") {
+                        attrs[.link] = url
+                    }
+                    result.append(NSAttributedString(string: run.text, attributes: attrs))
+                }
+            }
+
+            if !isLast {
+                result.append(NSAttributedString(string: "\n", attributes: [
+                    .font: baseFont,
+                    .paragraphStyle: paragraph,
+                ]))
+            }
+        }
+        return result
+    }
+
+    static func userAttributedString(for text: String, scale: CGFloat) -> NSAttributedString {
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineBreakMode = .byWordWrapping
+        paragraph.lineSpacing = 2
+        return NSAttributedString(string: text, attributes: [
+            .font: bodyFont(scale: scale),
+            .foregroundColor: NSColor.labelColor,
+            .paragraphStyle: paragraph,
+        ])
+    }
+}
+
+/// Read-only non-scrolling `NSTextView` that forwards scroll wheel events cleanly
+/// to the enclosing transcript `NSScrollView` and handles workspace artifact links.
+final class TranscriptNSTextView: NSTextView {
+    var onOpenWorkspacePath: ((String) -> Void)?
+
+    override func scrollWheel(with event: NSEvent) {
+        nextResponder?.scrollWheel(with: event)
+    }
+
+    override func clicked(onLink link: Any, at charIndex: Int) {
+        if let url = link as? URL, url.scheme == "domovoi-artifact",
+           let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+           let path = comps.queryItems?.first(where: { $0.name == "path" })?.value {
+            onOpenWorkspacePath?(path)
+            return
+        }
+        super.clicked(onLink: link, at: charIndex)
+    }
+}
+
+/// Lightweight AppKit hover pill (Copy / Edit / Fork) shown on mouseover without
+/// touching SwiftUI state or triggering row relayout.
+final class HoverPillView: NSVisualEffectView {
+    private let stack = NSStackView()
+    private let copyButton = NSButton()
+    private let editButton = NSButton()
+    private let forkButton = NSButton()
+
+    var onCopy: (() -> Void)?
+    var onEdit: (() -> Void)?
+    var onFork: (() -> Void)?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        material = .hudWindow
+        blendingMode = .withinWindow
+        state = .active
+        wantsLayer = true
+        layer?.cornerRadius = 11
+        layer?.borderWidth = 0.5
+        layer?.borderColor = NSColor.separatorColor.cgColor
+
+        stack.orientation = .horizontal
+        stack.spacing = 4
+        stack.edgeInsets = NSEdgeInsets(top: 3, left: 7, bottom: 3, right: 7)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor),
+            stack.topAnchor.constraint(equalTo: topAnchor),
+            stack.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
+
+        configure(copyButton, symbol: "doc.on.doc", tooltip: "Copy", action: #selector(didTapCopy))
+        configure(editButton, symbol: "pencil", tooltip: "Edit and Send Again", action: #selector(didTapEdit))
+        configure(forkButton, symbol: "arrow.triangle.branch", tooltip: "Fork from Here", action: #selector(didTapFork))
+        stack.addArrangedSubview(copyButton)
+        stack.addArrangedSubview(editButton)
+        stack.addArrangedSubview(forkButton)
+        isHidden = true
+    }
+
+    required init?(coder: NSCoder) { fatalError("built in code") }
+
+    private func configure(_ button: NSButton, symbol: String, tooltip: String, action: Selector) {
+        button.isBordered = false
+        button.bezelStyle = .inline
+        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: tooltip)
+        button.imagePosition = .imageOnly
+        button.contentTintColor = .secondaryLabelColor
+        button.toolTip = tooltip
+        button.target = self
+        button.action = action
+        button.setButtonType(.momentaryChange)
+    }
+
+    func update(showEdit: Bool, showFork: Bool) {
+        editButton.isHidden = !showEdit
+        forkButton.isHidden = !showFork
+    }
+
+    @objc private func didTapCopy() { onCopy?() }
+    @objc private func didTapEdit() { onEdit?() }
+    @objc private func didTapFork() { onFork?() }
+}
+
+/// Fast native AppKit cell for pure-prose assistant messages.
+final class NativeProseCellView: NSTableCellView {
+    static let reuseId = NSUserInterfaceItemIdentifier("MacTranscript.NativeProse")
+
+    private let textView: TranscriptNSTextView
+    private let footerLabel = NSTextField(labelWithString: "")
+    private let hoverPill = HoverPillView()
+    private var trackingAreaRef: NSTrackingArea?
+
+    private var boundItemId: String = ""
+    private var boundVersion: UInt64 = 0
+    private var boundScale: CGFloat = 0
+    private var copyText: String = ""
+    private var canFork = false
+    private var onFork: ((String) -> Void)?
+
+    override init(frame frameRect: NSRect) {
+        let storage = NSTextStorage()
+        let layout = NSLayoutManager()
+        let container = NSTextContainer(size: NSSize(width: Space.readable, height: CGFloat.greatestFiniteMagnitude))
+        container.lineFragmentPadding = 0
+        layout.addTextContainer(container)
+        storage.addLayoutManager(layout)
+        textView = TranscriptNSTextView(frame: .zero, textContainer: container)
+
+        super.init(frame: frameRect)
+        textView.isEditable = false
+        textView.isSelectable = true
+        textView.drawsBackground = false
+        textView.textContainerInset = .zero
+        textView.isVerticallyResizable = false
+        textView.isHorizontallyResizable = false
+        textView.linkTextAttributes = [
+            .foregroundColor: NSColor.linkColor,
+            .cursor: NSCursor.pointingHand,
+        ]
+        addSubview(textView)
+
+        footerLabel.textColor = .tertiaryLabelColor
+        footerLabel.isHidden = true
+        addSubview(footerLabel)
+        addSubview(hoverPill)
+
+        hoverPill.onCopy = { [weak self] in
+            if let text = self?.copyText { Platform.copy(text) }
+        }
+        hoverPill.onFork = { [weak self] in
+            guard let self, self.canFork else { return }
+            self.onFork?(self.boundItemId)
+        }
+    }
+
+    required init?(coder: NSCoder) { fatalError("built in code") }
+
+    func configure(
+        prepared: PreparedItem,
+        scale: CGFloat,
+        onOpenWorkspacePath: @escaping (String) -> Void,
+        onFork: @escaping (String) -> Void
+    ) {
+        self.onFork = onFork
+        textView.onOpenWorkspacePath = onOpenWorkspacePath
+        copyText = prepared.item.text
+        canFork = prepared.item.canForkHere
+        hoverPill.update(showEdit: false, showFork: canFork)
+
+        let needsTextUpdate = boundItemId != prepared.id || boundVersion != prepared.renderVersion || boundScale != scale
+        if needsTextUpdate {
+            boundItemId = prepared.id
+            boundVersion = prepared.renderVersion
+            boundScale = scale
+            let attr = MacTranscriptTypography.attributedString(for: prepared, scale: scale)
+            textView.textStorage?.setAttributedString(attr)
+            if let footer = prepared.turnFooter {
+                footerLabel.font = MacTranscriptTypography.metaSmallFont(scale: scale)
+                footerLabel.stringValue = footer
+                footerLabel.isHidden = false
+            } else {
+                footerLabel.isHidden = true
+            }
+            needsLayout = true
+        }
+    }
+
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        hoverPill.isHidden = true
+        textView.setSelectedRange(NSRange(location: 0, length: 0))
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingAreaRef { removeTrackingArea(existing) }
+        let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self, userInfo: nil)
+        addTrackingArea(area)
+        trackingAreaRef = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        hoverPill.isHidden = false
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        hoverPill.isHidden = true
+    }
+
+    override func layout() {
+        super.layout()
+        let columnWidth = min(bounds.width, Space.column)
+        let columnX = floor((bounds.width - columnWidth) / 2)
+        let contentX = columnX + Space.gutter
+        let contentWidth = max(1, columnWidth - Space.gutter * 2)
+        let proseWidth = min(contentWidth, Space.readable)
+
+        textView.textContainer?.containerSize = NSSize(width: proseWidth, height: .greatestFiniteMagnitude)
+        let textHeight: CGFloat
+        if let layoutManager = textView.layoutManager, let container = textView.textContainer {
+            layoutManager.ensureLayout(for: container)
+            textHeight = ceil(layoutManager.usedRect(for: container).height)
+        } else {
+            textHeight = 20
+        }
+
+        if footerLabel.isHidden {
+            textView.frame = NSRect(x: contentX, y: 0, width: proseWidth, height: textHeight)
+        } else {
+            let footerHeight = ceil(footerLabel.intrinsicContentSize.height)
+            footerLabel.frame = NSRect(x: contentX, y: 0, width: contentWidth, height: footerHeight)
+            textView.frame = NSRect(x: contentX, y: footerHeight + Space.xs, width: proseWidth, height: textHeight)
+        }
+
+        let pillSize = hoverPill.fittingSize
+        let pillX = contentX + contentWidth - pillSize.width
+        let pillY = max(0, bounds.height - pillSize.height)
+        hoverPill.frame = NSRect(x: pillX, y: pillY, width: pillSize.width, height: pillSize.height)
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let menu = NSMenu()
+        let copyItem = NSMenuItem(title: "Copy Markdown", action: #selector(contextCopy), keyEquivalent: "")
+        copyItem.target = self
+        menu.addItem(copyItem)
+        if canFork {
+            let forkItem = NSMenuItem(title: "Fork from Here", action: #selector(contextFork), keyEquivalent: "")
+            forkItem.target = self
+            menu.addItem(forkItem)
+        }
+        return menu
+    }
+
+    @objc private func contextCopy() { Platform.copy(copyText) }
+    @objc private func contextFork() { onFork?(boundItemId) }
+
+    /// Exact synchronous height measurement for `NSTableViewDelegate.heightOfRow`.
+    static func measureHeight(prepared: PreparedItem, columnWidth: CGFloat, scale: CGFloat) -> CGFloat {
+        let contentWidth = max(1, min(columnWidth, Space.column) - Space.gutter * 2)
+        let proseWidth = min(contentWidth, Space.readable)
+        let attr = MacTranscriptTypography.attributedString(for: prepared, scale: scale)
+        var height = MacTranscriptMeasure.height(for: attr, width: proseWidth)
+        if prepared.turnFooter != nil {
+            let footerFont = MacTranscriptTypography.metaSmallFont(scale: scale)
+            height += Space.xs + ceil(footerFont.ascender - footerFont.descender + footerFont.leading + 2)
+        }
+        return max(20, height)
+    }
+}
+
+/// Fast native AppKit cell for plain user message bubbles.
+final class NativeUserBubbleCellView: NSTableCellView {
+    static let reuseId = NSUserInterfaceItemIdentifier("MacTranscript.NativeUser")
+
+    private let bubbleView = NSView()
+    private let textView: TranscriptNSTextView
+    private let hoverPill = HoverPillView()
+    private var trackingAreaRef: NSTrackingArea?
+
+    private var boundItemId: String = ""
+    private var boundVersion: UInt64 = 0
+    private var boundScale: CGFloat = 0
+    private var copyText: String = ""
+    private var onEdit: ((String) -> Void)?
+
+    override init(frame frameRect: NSRect) {
+        let storage = NSTextStorage()
+        let layout = NSLayoutManager()
+        let container = NSTextContainer(size: NSSize(width: 500, height: CGFloat.greatestFiniteMagnitude))
+        container.lineFragmentPadding = 0
+        layout.addTextContainer(container)
+        storage.addLayoutManager(layout)
+        textView = TranscriptNSTextView(frame: .zero, textContainer: container)
+
+        super.init(frame: frameRect)
+        bubbleView.wantsLayer = true
+        bubbleView.layer?.cornerRadius = Radius.bubble
+        bubbleView.layer?.cornerCurve = .continuous
+        addSubview(bubbleView)
+
+        textView.isEditable = false
+        textView.isSelectable = true
+        textView.drawsBackground = false
+        textView.textContainerInset = .zero
+        textView.isVerticallyResizable = false
+        textView.isHorizontallyResizable = false
+        bubbleView.addSubview(textView)
+
+        addSubview(hoverPill)
+        hoverPill.update(showEdit: true, showFork: false)
+        hoverPill.onCopy = { [weak self] in
+            if let text = self?.copyText { Platform.copy(text) }
+        }
+        hoverPill.onEdit = { [weak self] in
+            if let text = self?.copyText { self?.onEdit?(text) }
+        }
+    }
+
+    required init?(coder: NSCoder) { fatalError("built in code") }
+
+    func configure(prepared: PreparedItem, scale: CGFloat, onEdit: @escaping (String) -> Void) {
+        self.onEdit = onEdit
+        copyText = prepared.item.text
+        bubbleView.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.14).cgColor
+
+        if boundItemId != prepared.id || boundVersion != prepared.renderVersion || boundScale != scale {
+            boundItemId = prepared.id
+            boundVersion = prepared.renderVersion
+            boundScale = scale
+            textView.textStorage?.setAttributedString(MacTranscriptTypography.userAttributedString(for: prepared.item.text, scale: scale))
+            needsLayout = true
+        }
+    }
+
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        hoverPill.isHidden = true
+        textView.setSelectedRange(NSRange(location: 0, length: 0))
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        bubbleView.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.14).cgColor
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingAreaRef { removeTrackingArea(existing) }
+        let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self, userInfo: nil)
+        addTrackingArea(area)
+        trackingAreaRef = area
+    }
+
+    override func mouseEntered(with event: NSEvent) { hoverPill.isHidden = false }
+    override func mouseExited(with event: NSEvent) { hoverPill.isHidden = true }
+
+    override func layout() {
+        super.layout()
+        let columnWidth = min(bounds.width, Space.column)
+        let columnX = floor((bounds.width - columnWidth) / 2)
+        let contentX = columnX + Space.gutter
+        let contentWidth = max(1, columnWidth - Space.gutter * 2)
+        let maxBubbleWidth = max(120, contentWidth - Space.xxl * 1.5)
+        let maxTextWidth = max(40, maxBubbleWidth - Space.l * 2)
+
+        let tightRect = textView.attributedString().boundingRect(
+            with: NSSize(width: maxTextWidth, height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading]
+        )
+        let textWidth = min(maxTextWidth, ceil(tightRect.width) + 2)
+        textView.textContainer?.containerSize = NSSize(width: textWidth, height: .greatestFiniteMagnitude)
+        let textHeight: CGFloat
+        if let layoutManager = textView.layoutManager, let container = textView.textContainer {
+            layoutManager.ensureLayout(for: container)
+            textHeight = max(ceil(tightRect.height), ceil(layoutManager.usedRect(for: container).height))
+        } else {
+            textHeight = ceil(tightRect.height)
+        }
+
+        let bubbleWidth = min(maxBubbleWidth, textWidth + Space.l * 2)
+        let bubbleHeight = textHeight + Space.m * 2
+        let bubbleX = contentX + contentWidth - bubbleWidth
+        bubbleView.frame = NSRect(x: bubbleX, y: 0, width: bubbleWidth, height: bubbleHeight)
+        textView.frame = NSRect(x: Space.l, y: Space.m, width: textWidth, height: textHeight)
+
+        let pillSize = hoverPill.fittingSize
+        let pillX = max(contentX, bubbleX - Space.s - pillSize.width)
+        let pillY = floor((bubbleHeight - pillSize.height) / 2)
+        hoverPill.frame = NSRect(x: pillX, y: pillY, width: pillSize.width, height: pillSize.height)
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let menu = NSMenu()
+        let copyItem = NSMenuItem(title: "Copy", action: #selector(contextCopy), keyEquivalent: "")
+        copyItem.target = self
+        menu.addItem(copyItem)
+        let editItem = NSMenuItem(title: "Edit and Send Again", action: #selector(contextEdit), keyEquivalent: "")
+        editItem.target = self
+        menu.addItem(editItem)
+        return menu
+    }
+
+    @objc private func contextCopy() { Platform.copy(copyText) }
+    @objc private func contextEdit() { onEdit?(copyText) }
+
+    static func measureHeight(prepared: PreparedItem, columnWidth: CGFloat, scale: CGFloat) -> CGFloat {
+        let contentWidth = max(1, min(columnWidth, Space.column) - Space.gutter * 2)
+        let maxBubbleWidth = max(120, contentWidth - Space.xxl * 1.5)
+        let maxTextWidth = max(40, maxBubbleWidth - Space.l * 2)
+        let attr = MacTranscriptTypography.userAttributedString(for: prepared.item.text, scale: scale)
+        let textHeight = MacTranscriptMeasure.height(for: attr, width: maxTextWidth)
+        // Includes top turn gap `Space.m` + bubble vertical padding `Space.m * 2`.
+        return max(36, textHeight + Space.m * 3)
+    }
+}
+
+/// Recycled `NSTableCellView` wrapping a single persistent `NSHostingView<AnyView>`
+/// for interactive SwiftUI cards (`StepGroup`, `StepRow`, code blocks, tables, plans, diffs, live rows).
+final class HostedTranscriptCellView: NSTableCellView {
+    static let reuseId = NSUserInterfaceItemIdentifier("MacTranscript.Hosted")
+
+    private let hostingView: NSHostingView<AnyView>
+    private var boundEntryId: String = ""
+    private var boundToken: UInt64 = 0
+    private var boundEpoch: UInt64 = 0
+
+    override init(frame frameRect: NSRect) {
+        hostingView = NSHostingView(rootView: AnyView(EmptyView()))
+        hostingView.sizingOptions = []
+        super.init(frame: frameRect)
+        addSubview(hostingView)
+    }
+
+    required init?(coder: NSCoder) { fatalError("built in code") }
+
+    func configure(entryId: String, token: UInt64, epoch: UInt64, force: Bool = false, content: () -> AnyView) {
+        if force || boundEntryId != entryId || boundToken != token || boundEpoch != epoch {
+            boundEntryId = entryId
+            boundToken = token
+            boundEpoch = epoch
+            hostingView.rootView = content()
+            needsLayout = true
+        }
+    }
+
+    override func layout() {
+        super.layout()
+        let columnWidth = min(bounds.width, Space.column)
+        let columnX = floor((bounds.width - columnWidth) / 2)
+        let contentX = columnX + Space.gutter
+        let contentWidth = max(1, columnWidth - Space.gutter * 2)
+        hostingView.frame = NSRect(x: contentX, y: 0, width: contentWidth, height: bounds.height)
+    }
+}

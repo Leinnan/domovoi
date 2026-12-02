@@ -85,6 +85,7 @@ pub struct Host {
     /// Threads whose Claude conversation was rewound: next turn starts a new CLI session.
     fresh_claude: Mutex<HashSet<String>>,
     active: ActiveTurns,
+    idle_since: Mutex<HashMap<String, std::time::Instant>>,
     /// The turns' tasks, and what ends them when the server stops.
     turns: tokio_util::task::TaskTracker,
     stopping: tokio_util::sync::CancellationToken,
@@ -156,11 +157,77 @@ impl Drop for Registration<'_> {
 impl Host {
     pub fn new(orch: Arc<Orchestrator>, userdata: PathBuf, log_dir: PathBuf) -> Arc<Self> {
         let _ = std::fs::create_dir_all(&log_dir);
-        Arc::new(Host {
+        let host = Arc::new(Host {
             orch, userdata, log_dir, codex: Mutex::new(None), opencode: Mutex::new(None), claude: Mutex::new(HashMap::new()), pi: Mutex::new(HashMap::new()), acp: Mutex::new(HashMap::new()),
-            fresh_claude: Mutex::new(HashSet::new()), active: ActiveTurns::default(), turns: tokio_util::task::TaskTracker::new(),
+            fresh_claude: Mutex::new(HashSet::new()), idle_since: Mutex::new(HashMap::new()), active: ActiveTurns::default(), turns: tokio_util::task::TaskTracker::new(),
             stopping: tokio_util::sync::CancellationToken::new(),
-        })
+        });
+        let weak = Arc::downgrade(&host);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
+            loop {
+                tick.tick().await;
+                let Some(host) = weak.upgrade() else { break };
+                if host.stopping.is_cancelled() { break; }
+                host.evict_idle().await;
+            }
+        });
+        host
+    }
+
+    /// Reclaim resumable idle processes. Locks protect removal against reuse;
+    /// process shutdown always runs outside the registry locks.
+    async fn evict_idle(&self) { self.reclaim_idle(false).await; }
+
+    async fn reclaim_idle(&self, pressure: bool) {
+        let mut claude = self.claude.lock().await;
+        let mut pi = self.pi.lock().await;
+        let mut acp = self.acp.lock().await;
+        let mut idle = self.idle_since.lock().await;
+        idle.retain(|id, _| claude.contains_key(id) || pi.contains_key(id) || acp.contains_key(id));
+        let mut candidates: Vec<_> = idle.iter().filter(|(id, _)| {
+            !self.active.lock().contains_key(*id)
+                && (claude.contains_key(*id) || pi.contains_key(*id) || acp.get(*id).is_some_and(|s| s.can_resume()))
+                && self.orch.store().records::<ProviderThread>(id).is_ok_and(|threads| {
+                    threads.iter().all(|pt| pt.pending_background_tasks.as_ref().is_none_or(|tasks| tasks.is_empty()))
+                })
+        }).map(|(id, at)| (id.clone(), *at)).collect();
+        if claude.len() + pi.len() + acp.len() > 16 && candidates.is_empty() {
+            tracing::debug!(claude = claude.len(), pi = pi.len(), acp = acp.len(), "agent sessions protected from idle eviction");
+        }
+        candidates.sort_by_key(|(_, at)| *at);
+        let idle_count = idle.keys().filter(|id| !self.active.lock().contains_key(*id)).count();
+        let excess = idle_count.saturating_sub(16);
+        let mut cs = Vec::new();
+        let mut ps = Vec::new();
+        let mut agents = Vec::new();
+        for (index, (id, at)) in candidates.into_iter().enumerate() {
+            let closed = self.orch.store().app_thread(&id).is_ok_and(|thread| thread.is_none_or(|thread| thread.archived_at.is_some() || thread.deleted_at.is_some()));
+            if !pressure && !closed && index >= excess && at.elapsed() < std::time::Duration::from_secs(600) { continue; }
+            if let Some(s) = claude.remove(&id) { cs.push(s); }
+            if let Some(s) = pi.remove(&id) { ps.push(s); }
+            if let Some(s) = acp.remove(&id) { agents.push(s); }
+            idle.remove(&id);
+            tracing::info!(thread = %id, "evicted idle agent process");
+        }
+        drop(idle);
+        drop(acp);
+        drop(pi);
+        drop(claude);
+        futures::future::join_all(cs.iter().map(|s| s.close())).await;
+        futures::future::join_all(ps.iter().map(|s| s.kill())).await;
+        futures::future::join_all(agents.iter().map(|s| s.kill())).await;
+    }
+
+    async fn start_agent<T, F, Fut>(&self, mut start: F) -> Result<T, String>
+    where F: FnMut() -> Fut, Fut: Future<Output = Result<T, String>> {
+        let (result, exhausted) = crate::process::agent_start_attempt(&mut start).await;
+        if result.is_ok() || !exhausted { return result; }
+        let idle = self.idle_since.lock().await.len();
+        tracing::warn!(active = self.live_turns(), idle, limits = ?crate::process::descriptor_limits(), "agent spawn exhausted descriptors; reclaiming eligible idle sessions and retrying once");
+        self.reclaim_idle(true).await;
+        let (result, _) = crate::process::agent_start_attempt(&mut start).await;
+        result
     }
 
     /// Force stop: ends the thread's own agent process. Claude runs one CLI per
@@ -205,7 +272,9 @@ impl Host {
             };
             match ended {
                 Ok(()) => {
+                    self.idle_since.lock().await.insert(thread_id.clone(), std::time::Instant::now());
                     self.active.finish(&thread_id, &run_id);
+                    self.evict_idle().await;
                     finalize_run(&self.orch, &thread_id, &run_id).await;
                 }
                 Err(panic) => {
@@ -318,21 +387,21 @@ impl Host {
         if tokio::time::timeout(TURNS_END, self.turns.wait()).await.is_err() {
             tracing::warn!("turns were still ending when their agents were stopped");
         }
-        if let Some(s) = self.opencode.lock().await.take() {
-            s.kill().await;
-        }
+        let opencode = self.opencode.lock().await.take();
+        let codex = self.codex.lock().await.take();
+        let claudes: Vec<_> = self.claude.lock().await.drain().map(|(_, s)| s).collect();
         let pis: Vec<_> = self.pi.lock().await.drain().map(|(_, s)| s).collect();
-        for s in pis {
-            s.kill().await;
-        }
-        // Codex's app-server ends when its input closes; it is given the
-        // time to, since it may be renewing its sign-in.
-        if let Some(c) = self.codex.lock().await.take() {
-            c.close().await;
-        }
-        // Together: Claude's adapter is given a while to end by itself.
         let agents: Vec<_> = self.acp.lock().await.drain().map(|(_, s)| s).collect();
-        futures::future::join_all(agents.iter().map(|s| s.kill())).await;
+        self.idle_since.lock().await.clear();
+        // Independent processes close together; per-agent grace periods do
+        // not accumulate as the number of visited threads grows.
+        tokio::join!(
+            async { if let Some(s) = opencode { s.kill().await; } },
+            async { if let Some(s) = codex { s.close().await; } },
+            futures::future::join_all(claudes.iter().map(|s| s.close())),
+            futures::future::join_all(pis.iter().map(|s| s.kill())),
+            futures::future::join_all(agents.iter().map(|s| s.kill())),
+        );
     }
 
     /// The shared `opencode serve`, started (again) when needed.
@@ -439,7 +508,7 @@ impl Host {
             self.pi.lock().await.remove(thread_id);
             s.kill().await;
         }
-        let s = pi::PiSession::start(input, turn.native_thread_id(), &self.userdata, self.log_dir.clone()).await?;
+        let s = self.start_agent(|| pi::PiSession::start(input, turn.native_thread_id(), &self.userdata, self.log_dir.clone())).await?;
         self.pi.lock().await.insert(thread_id.to_owned(), s.clone());
         Ok(s)
     }
@@ -460,7 +529,8 @@ impl Host {
             self.acp.lock().await.remove(thread_id);
             s.kill().await;
         }
-        let s = acp::AcpSession::start(input, turn.native_thread_id(), turn.conversation_head(), self.log_dir.clone(), &crate::attachments::dir(&self.userdata)).await?;
+        let attachments = crate::attachments::dir(&self.userdata);
+        let s = self.start_agent(|| acp::AcpSession::start(input, turn.native_thread_id(), turn.conversation_head(), self.log_dir.clone(), &attachments)).await?;
         self.acp.lock().await.insert(thread_id.to_owned(), s.clone());
         Ok(s)
     }
@@ -489,7 +559,7 @@ impl Host {
             (Some((_, at)), false) => at.clone(),
             (None, false) => None,
         };
-        let s = claude::ClaudeSession::start(input, &session_id, resume, resume_at, self.log_dir.clone()).await?;
+        let s = self.start_agent(|| claude::ClaudeSession::start(input, &session_id, resume, resume_at.clone(), self.log_dir.clone())).await?;
         self.claude.lock().await.insert(thread_id.to_owned(), s.clone());
         Ok(s)
     }
@@ -957,6 +1027,111 @@ mod tests {
         turn.turn_started("pending:1");
         let host = super::Host::new(std::sync::Arc::new(orchestrator), dir.join("userdata"), dir.join("logs"));
         (host, store, run)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn descriptor_exhaustion_retries_exactly_once() {
+        if std::env::var_os("DOMOVOI_RECOVERY_TEST").is_none() {
+            let status = crate::process::command(std::env::current_exe().expect("test executable"))
+                .args(["--exact", "adapters::tests::descriptor_exhaustion_retries_exactly_once"])
+                .env("DOMOVOI_RECOVERY_TEST", "1").status().await.expect("isolated test");
+            assert!(status.success());
+            return;
+        }
+        let (host, _, _) = host_with_a_running_turn().await;
+        let (_, hard) = crate::process::descriptor_limits().expect("limits");
+        let limit = libc::rlimit { rlim_cur: hard.min(256) as _, rlim_max: hard as _ };
+        // SAFETY: this test is isolated from the parent test runner.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+        let mut files = Vec::new();
+        while let Ok(file) = std::fs::File::open("/dev/null") { files.push(file); }
+        let files = std::sync::Mutex::new(files);
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let result = host.start_agent(|| {
+            attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let result = crate::process::spawn_agent(crate::process::command("/usr/bin/true").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()));
+            // Make headroom after the injected spawn failure, as idle cleanup does.
+            if result.is_err() { crate::util::locked(&files).clear(); }
+            async move {
+                let mut child = result.map_err(|error| error.to_string())?;
+                child.wait().await.map(|_| ()).map_err(|error| error.to_string())
+            }
+        }).await;
+        assert!(result.is_ok());
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+        host.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn initialization_errors_are_not_retried() {
+        let (host, _, _) = host_with_a_running_turn().await;
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let result = host.start_agent(|| {
+            attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async { Err::<(), _>("authentication failed".to_owned()) }
+        }).await;
+        assert!(result.is_err());
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        host.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn idle_agents_expire_but_active_turns_survive_and_shutdown_drains_claude() {
+        use domovoi_model::typed::Run;
+        use std::os::unix::fs::PermissionsExt;
+        let (host, store, run) = host_with_a_running_turn().await;
+        let run = store.record::<Run>("t1", &run).expect("run").expect("present");
+        let mut input = host.input_for("t1", &run).expect("input");
+        let script = std::path::Path::new(&input.cwd).join("fake-claude.py");
+        std::fs::write(&script, r#"#!/usr/bin/env python3
+import json,sys
+for line in sys.stdin:
+    m=json.loads(line)
+    if m.get('type')=='control_request':
+        print(json.dumps({'type':'control_response','response':{'request_id':m['request_id'],'subtype':'success','response':{}}}),flush=True)
+"#).expect("script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).expect("permissions");
+        input.claude_binary = script.to_string_lossy().into_owned();
+        let session = super::claude::ClaudeSession::start(&input, "fake", false, None, host.log_dir.clone()).await.expect("session");
+        let weak = std::sync::Arc::downgrade(&session);
+        session.start_idle_drain();
+        host.claude.lock().await.insert("t1".into(), session);
+        host.idle_since.lock().await.insert("t1".into(), std::time::Instant::now() - std::time::Duration::from_secs(601));
+        host.active.register("t1", run.id.as_str(), tokio::sync::mpsc::unbounded_channel().0).hand_over();
+        host.evict_idle().await;
+        assert!(host.claude.lock().await.contains_key("t1"), "active process survives");
+        host.active.finish("t1", run.id.as_str());
+        let mut turn = super::turn::Turn::begin(store.clone(), "t1", run.id.as_str()).expect("turn");
+        turn.background_tasks(vec![serde_json::from_value(serde_json::json!({"taskId":"background"})).expect("task")]);
+        host.evict_idle().await;
+        assert!(host.claude.lock().await.contains_key("t1"), "background work survives");
+        turn.background_tasks(vec![]);
+        host.evict_idle().await;
+        assert!(host.claude.lock().await.is_empty(), "expired process evicted");
+        assert!(weak.upgrade().is_none(), "idle reader must not retain session");
+        // A sweep retains only the sixteen most recently used idle sessions.
+        for index in 0..18 {
+            let id = format!("cache-{index}");
+            host.orch.launch_thread(crate::test_records::launch(&format!("launch-{index}"), &id, "p", "antigravity", "hello")).await.expect("thread");
+            let session = super::claude::ClaudeSession::start(&input, &id, false, None, host.log_dir.clone()).await.expect("session");
+            session.start_idle_drain();
+            host.claude.lock().await.insert(id.clone(), session);
+            host.idle_since.lock().await.insert(id, std::time::Instant::now());
+        }
+        host.evict_idle().await;
+        assert_eq!(host.claude.lock().await.len(), 16);
+        assert!(!host.claude.lock().await.contains_key("cache-0"));
+        assert!(host.claude.lock().await.contains_key("cache-17"));
+        let session = super::claude::ClaudeSession::start(&input, "fake2", false, None, host.log_dir.clone()).await.expect("session");
+        session.start_idle_drain();
+        let weak = std::sync::Arc::downgrade(&session);
+        host.claude.lock().await.insert("t1".into(), session);
+        host.shutdown().await;
+        assert!(host.claude.lock().await.is_empty());
+        assert!(weak.upgrade().is_none(), "shutdown releases native Claude");
+        std::fs::remove_file(script).expect("cleanup");
     }
 
     #[tokio::test]

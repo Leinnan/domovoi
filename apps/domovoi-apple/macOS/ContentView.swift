@@ -61,6 +61,9 @@ struct ContentView: View {
         .onChange(of: connection.state) { _, state in
             if state == "connected" { addingServer = false }
         }
+        .onChange(of: connection.activeEnvironmentId) { _, _ in
+            ThreadHistory.shared.reset()
+        }
     }
 }
 

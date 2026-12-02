@@ -21,7 +21,7 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 
 pub struct ClaudeSession {
     cli: Arc<ClaudeCli>,
-    events: Mutex<mpsc::UnboundedReceiver<CliEvent>>,
+    events: Arc<Mutex<mpsc::UnboundedReceiver<CliEvent>>>,
     pub session_id: String,
     /// The folder the CLI runs in: a thread that moved needs a new process.
     pub cwd: String,
@@ -325,13 +325,13 @@ impl ClaudeSession {
         };
         let log_path = log_dir.join(format!("claude-{session_id}.ndjson"));
         let log = crate::logging::protocol_log(log_path);
-        let (cli, events) = ClaudeCli::spawn(&opts, log).map_err(|e| format!("could not start claude: {e}"))?;
+        let (cli, events) = ClaudeCli::spawn(&opts, log).map_err(|e| format!("could not start claude: {}", crate::process::io_detail(&e)))?;
         let initialized = cli.initialize().await.map_err(|e| format!("claude initialize failed: {e}"))?;
         crate::skills::remember_descriptions(&initialized);
         // The account's limits now, before a turn reports any.
         crate::claude_limits::read_from(cli.clone(), input.model_selection.instance_id.as_str());
         Ok(Arc::new(ClaudeSession {
-            cli, events: Mutex::new(events), session_id: session_id.to_owned(), cwd: input.cwd.clone(), permission_mode: Mutex::new(mode),
+            cli, events: Arc::new(Mutex::new(events)), session_id: session_id.to_owned(), cwd: input.cwd.clone(), permission_mode: Mutex::new(mode),
             plans_directory: plans_directory(Path::new(&input.cwd)).await, plan_file: Default::default(), tasks: Default::default(),
             reported_window: Default::default(), idle: Default::default(), broken: AtomicBool::new(false), echoes: AtomicBool::new(false),
             granted: std::sync::Mutex::new(granted),
@@ -349,13 +349,16 @@ impl ClaudeSession {
     /// words never land in the next turn. The next `run_turn` stops this.
     pub fn start_idle_drain(self: &Arc<Self>) {
         let (stop, mut stopped) = oneshot::channel();
-        let me = self.clone();
+        let weak = Arc::downgrade(self);
+        let receiver = self.events.clone();
         let task = tokio::spawn(async move {
-            let mut events = me.events.lock().await;
+            let mut events = receiver.lock().await;
             loop {
                 tokio::select! {
                     _ = &mut stopped => break,
-                    ev = events.recv() => match ev {
+                    ev = events.recv() => {
+                        let Some(me) = weak.upgrade() else { break };
+                        match ev {
                         None | Some(CliEvent::Exited) => {
                             me.broken.store(true, Ordering::SeqCst);
                             break;
@@ -367,7 +370,7 @@ impl ClaudeSession {
                             tracing::warn!(session = %me.session_id, "Claude started a turn of its own after its run ended; the thread does not record it");
                         }
                         Some(CliEvent::Message(_)) => {}
-                    },
+                    }},
                 }
             }
         });
@@ -378,6 +381,7 @@ impl ClaudeSession {
         let running = crate::util::locked(&self.idle).take();
         if let Some((stop, task)) = running {
             let _ = stop.send(());
+            task.abort();
             let _ = task.await;
         }
     }
@@ -419,7 +423,13 @@ impl ClaudeSession {
         }
     }
 
+    pub async fn close(&self) {
+        self.stop_idle_drain().await;
+        self.cli.close(crate::claude_acp::CLOSE_GRACE).await;
+    }
+
     pub async fn kill(&self) {
+        self.stop_idle_drain().await;
         self.cli.kill().await;
     }
 

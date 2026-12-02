@@ -44,7 +44,7 @@ struct SidebarPane: View {
             }
             if !sidebar.searchQuery.isEmpty, !sidebar.searchResults.isEmpty {
                 Section("Messages") {
-                    ForEach(sidebar.searchResults, id: \.self) { hit in
+                    ForEach(Array(sidebar.searchResults.enumerated()), id: \.offset) { _, hit in
                         VStack(alignment: .leading, spacing: Space.xxs) {
                             Text(hit.title).lineLimit(1)
                             Text(hit.snippet).font(.caption).foregroundStyle(.secondary).lineLimit(2)
@@ -126,6 +126,12 @@ struct SidebarPane: View {
             // Settled threads show under their project ("Earlier sessions").
         }
         .listStyle(.sidebar)
+        // Pressing Return on a selected sidebar row moves focus to the message composer.
+        .onKeyPress(.return) {
+            guard SidebarFocus.isSidebarListFirstResponder else { return .ignored }
+            ComposerCommands.shared.focus()
+            return .handled
+        }
         // The core reorders and relabels rows every few seconds while threads
         // run; those changes land without animation, so no row is left
         // mid-slide when the next one comes.
@@ -365,7 +371,7 @@ struct SidebarPane: View {
 
 struct ProjectHeader: View {
     let project: SidebarProjectView
-    @ObservedObject var core: Core
+    let core: Core
     @State private var renaming = false
     @State private var title = ""
     @State private var removing = false
@@ -432,7 +438,7 @@ struct ProjectHeader: View {
 /// A status section's header: a chevron, its title and how many threads it holds.
 struct SectionHeader: View {
     let section: SidebarSectionView
-    @ObservedObject var core: Core
+    let core: Core
 
     var body: some View {
         Button { core.update(.toggleSection(section: section.kind)) } label: {

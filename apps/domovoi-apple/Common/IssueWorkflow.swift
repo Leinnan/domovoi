@@ -421,7 +421,7 @@ struct ThreadPullRequestControls: View {
     var showSheet = true
 
     var body: some View {
-        let thread = core.view.thread
+        let thread = core.view.threadChrome
         Group {
             if !showStatus {
                 Color.clear.frame(width: 0, height: 0)
@@ -441,10 +441,10 @@ struct ThreadPullRequestControls: View {
             }
         }
         .sheet(isPresented: Binding(
-            get: { showSheet && core.view.thread?.pullRequestSheet != nil },
+            get: { showSheet && core.view.threadChrome?.pullRequestSheet != nil },
             set: { if !$0 { core.update(.closePullRequestSheet) } }
         )) {
-            if let sheet = core.view.thread?.pullRequestSheet {
+            if let sheet = core.view.threadChrome?.pullRequestSheet {
                 VStack(alignment: .leading) {
                     Text("Create pull request").font(.headline)
                     Form {

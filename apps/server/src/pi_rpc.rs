@@ -301,7 +301,8 @@ pub fn environment(runtime_mode: &str, mcp: Option<(String, String)>) -> Vec<(St
 }
 
 pub struct PiRpc {
-    stdin: Mutex<ChildStdin>,
+    stdin: Mutex<Option<ChildStdin>>,
+    reader: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     child: Mutex<Child>,
     /// Pi and what it starts (Windows; Unix signals the process group).
     tree: crate::process::Tree,
@@ -337,16 +338,16 @@ impl PiRpc {
         let interruptible = crate::process::interruptible(&mut cmd);
         #[cfg(not(windows))]
         let interruptible = false;
-        let mut child = cmd.spawn()?;
+        let mut child = crate::process::spawn_agent(&mut cmd)?;
         let stdin = child.stdin.take().expect("piped stdin");
         let mut stdout = child.stdout.take().expect("piped stdout");
         #[expect(clippy::disallowed_methods, reason = "the reader also delivers the answers a turn waits for: made to wait for room here, it could never read the answer that frees the turn")]
         let (tx, rx) = mpsc::unbounded_channel();
-        let tree = crate::process::Tree::of(child.id());
-        let rpc = Arc::new(PiRpc { stdin: Mutex::new(stdin), child: Mutex::new(child), tree, interruptible, pending: Mutex::default(), next: AtomicU64::new(1), exited: AtomicBool::new(false) });
+        let tree = crate::process::Tree::isolated(child.id());
+        let rpc = Arc::new(PiRpc { reader: Default::default(), stdin: Mutex::new(Some(stdin)), child: Mutex::new(child), tree, interruptible, pending: Mutex::default(), next: AtomicU64::new(1), exited: AtomicBool::new(false) });
         let weak: Weak<PiRpc> = Arc::downgrade(&rpc);
         let log: Box<Log> = Box::new(log);
-        tokio::spawn(async move {
+        let reader = tokio::spawn(async move {
             let (mut buf, mut dropping) = (Vec::with_capacity(64 * 1024), false);
             let mut chunk = vec![0u8; 64 * 1024];
             loop {
@@ -387,6 +388,7 @@ impl PiRpc {
             };
             let _ = tx.send(PiEvent::Exited(code));
         });
+        *crate::util::locked(&rpc.reader) = Some(reader);
         Ok((rpc, rx))
     }
 
@@ -399,6 +401,7 @@ impl PiRpc {
         let mut line = serde_json::to_vec(record).expect("serializable");
         line.push(b'\n');
         let mut s = self.stdin.lock().await;
+        let s = s.as_mut().ok_or_else(|| RpcError::Gone("Pi is closed.".into()))?;
         s.write_all(&line).await.map_err(|e| RpcError::Gone(format!("Pi is not running ({e}).")))?;
         s.flush().await.map_err(|e| RpcError::Gone(format!("Pi is not running ({e}).")))
     }
@@ -439,6 +442,15 @@ impl PiRpc {
     /// SIGTERM to the process group, then SIGKILL after a grace period. A
     /// process already reaped is never signalled (its pid may be reused).
     pub async fn terminate(&self) {
+        self.terminate_child().await;
+        drop(self.stdin.lock().await.take());
+        let reader = crate::util::locked(&self.reader).take();
+        if let Some(reader) = reader { reader.abort(); let _ = reader.await; }
+        self.pending.lock().await.clear();
+        self.exited.store(true, Ordering::SeqCst);
+    }
+
+    async fn terminate_child(&self) {
         let mut child = self.child.lock().await;
         if child.try_wait().ok().flatten().is_some() {
             return;
@@ -587,5 +599,13 @@ mod tests {
         assert!(matches!(rpc.request(json!({ "type": "get_state" }), DEFAULT_TIMEOUT).await, Err(RpcError::Gone(_))));
         rpc.terminate().await;
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+impl Drop for PiRpc {
+    fn drop(&mut self) {
+        if let Ok(mut child) = self.child.try_lock()
+            && child.try_wait().ok().flatten().is_none() { self.tree.kill(); }
+        if let Some(reader) = crate::util::locked(&self.reader).take() { reader.abort(); }
     }
 }

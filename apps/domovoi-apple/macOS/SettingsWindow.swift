@@ -96,24 +96,34 @@ struct SettingsWindow: View {
         return chosen
     }
 
+    /// Where the open section's settings live, under the toolbar title.
+    private var scopeSubtitle: String {
+        guard currentSection.isServerScoped, let server = activeServer else {
+            return "Saved on this Mac · all servers"
+        }
+        return currentSection == .companion
+            ? "How \(server.label) appears on this Mac"
+            : "Stored on \(server.label) · all devices"
+    }
+
     var body: some View {
         NavigationSplitView {
             sidebar
                 .navigationSplitViewColumnWidth(min: 215, ideal: 236, max: 270)
         } detail: {
-            VStack(spacing: 0) {
-                SettingsDetailHeader(
-                    core: core,
-                    section: currentSection,
-                    server: activeServer
-                )
-                Divider()
-                detailBody
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
+            detailBody
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .navigationTitle(currentSection.title)
+                .navigationSubtitle(scopeSubtitle)
+                .toolbar {
+                    ToolbarItem(placement: .primaryAction) {
+                        SettingsScopeStatus(core: core, section: currentSection)
+                    }
+                }
         }
         .navigationSplitViewStyle(.balanced)
         .frame(minWidth: 760, idealWidth: 860, minHeight: 520, idealHeight: 620)
+        .background(UnifiedToolbarWindow())
         .sheet(isPresented: $addingServer) {
             ConnectView(core: core, cancel: { addingServer = false })
                 .frame(minWidth: 560, minHeight: 480)
@@ -161,7 +171,7 @@ struct SettingsWindow: View {
                         addServer: { addingServer = true },
                         manageServers: { tab.selection = SettingsSectionKind.servers.rawValue }
                     )
-                    .listRowInsets(EdgeInsets(top: 2, leading: 6, bottom: 6, trailing: 6))
+                    .listRowInsets(EdgeInsets(top: 4, leading: 4, bottom: 8, trailing: 4))
 
                     ForEach(SettingsSectionKind.serverSections) { sec in
                         HStack(spacing: Space.xs) {
@@ -259,6 +269,29 @@ struct SettingsWindow: View {
     }
 }
 
+/// Gives the Settings window one compact title-and-toolbar row. The Settings
+/// scene asks for the tall preference style and ignores
+/// `windowToolbarStyle`, so this sets it on the window itself.
+private struct UnifiedToolbarWindow: NSViewRepresentable {
+    func makeNSView(context: Context) -> WindowView { WindowView() }
+
+    func updateNSView(_ view: WindowView, context: Context) { view.apply() }
+
+    final class WindowView: NSView {
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            apply()
+            // SwiftUI installs its toolbar after the view joins the window.
+            DispatchQueue.main.async { [weak self] in self?.apply() }
+        }
+
+        func apply() {
+            guard let window, window.toolbarStyle != .unified else { return }
+            window.toolbarStyle = .unified
+        }
+    }
+}
+
 /// Inline server switcher at the top of the Server Settings sidebar section.
 private struct ServerSwitcherControl: View {
     @ObservedObject var core: Core
@@ -330,88 +363,49 @@ private struct ServerSwitcherControl: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, Space.s)
             .padding(.vertical, Space.tight)
             .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: Radius.chip))
             .contentShape(Rectangle())
         }
-        .menuStyle(.borderlessButton)
+        // A plain button-style menu keeps the whole custom label; the
+        // borderless style flattened it to text plus a second chevron.
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
         .help("Choose which server to configure")
     }
 }
 
-/// Top context header in the detail pane showing section title, scope pill, and live server state.
-private struct SettingsDetailHeader: View {
+/// The toolbar's trailing status: where the section is stored and, for
+/// server sections, the live connection (Reconnect when it's down).
+private struct SettingsScopeStatus: View {
     @ObservedObject var core: Core
     let section: SettingsSectionKind
-    let server: EnvironmentView?
 
     private var connection: ConnectionView { core.view.connection }
-
-    private var scopeLabel: String {
-        if !section.isServerScoped { return "This Mac" }
-        if section == .companion { return "Saved on this Mac" }
-        return "Server setting"
-    }
-
-    private var scopeSymbol: String {
-        if !section.isServerScoped || section == .companion { return "laptopcomputer" }
-        return "server.rack"
-    }
-
-    private var scopeTint: Color {
-        if !section.isServerScoped || section == .companion { return .secondary }
-        return .accentColor
-    }
+    private var onThisMac: Bool { !section.isServerScoped || section == .companion }
 
     var body: some View {
-        HStack(spacing: Space.m) {
-            if section.isServerScoped, let server {
-                CompanionStill(look: server.companion.look, size: 28, mood: connection.state == "connected" ? .idle : .offline)
-            } else {
-                Image(systemName: section.symbol)
-                    .font(.title3)
-                    .foregroundStyle(.secondary)
-                    .frame(width: 28, height: 28)
-            }
-
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: Space.s) {
-                    Text(section.title)
-                        .font(.headline)
-                    Label(scopeLabel, systemImage: scopeSymbol)
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(scopeTint)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(scopeTint.opacity(0.12), in: Capsule())
-                }
-                if section.isServerScoped, let server {
-                    Text(section == .companion
-                         ? "Customizes how \(server.label) appears on this Mac only."
-                         : "Applies on \(server.label) across all connected devices.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else {
-                    Text("Saved on this Mac only. Applies across all servers.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            Spacer()
-
+        HStack(spacing: Space.s) {
+            Label(onThisMac ? "This Mac" : "Server setting", systemImage: onThisMac ? "laptopcomputer" : "server.rack")
+                .labelStyle(.titleAndIcon)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(onThisMac ? Color.secondary : Color.accentColor)
+                .padding(.horizontal, Space.s)
+                .padding(.vertical, 3)
+                .background((onThisMac ? Color.secondary : Color.accentColor).opacity(0.12), in: Capsule())
+                .help(onThisMac ? "Saved on this Mac only" : "Stored on the server and shared by every device connected to it")
             if section.isServerScoped {
-                connectionPill
+                connectionStatus
             }
         }
-        .padding(.horizontal, Space.l)
-        .padding(.vertical, Space.m)
-        .background(.bar)
+        .fixedSize()
     }
 
     @ViewBuilder
-    private var connectionPill: some View {
+    private var connectionStatus: some View {
         switch connection.state {
         case "connected":
             HStack(spacing: 5) {
@@ -423,7 +417,7 @@ private struct SettingsDetailHeader: View {
                     .foregroundStyle(.secondary)
             }
             .padding(.horizontal, Space.s)
-            .padding(.vertical, 4)
+            .padding(.vertical, 3)
             .background(.quaternary.opacity(0.5), in: Capsule())
         case "connecting", "reconnecting", "pairing":
             HStack(spacing: 6) {
@@ -700,23 +694,33 @@ struct ProvidersSettings: View {
             ForEach(core.view.settings.providers, id: \.instanceId) { p in
                 Section {
                     LabeledContent("Status") {
-                        Label(p.status.capitalized, systemImage: p.status == "ready" ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                            .foregroundStyle(p.status == "ready" ? Tint.success : Tint.caution)
+                        HStack(spacing: Space.xs) {
+                            Image(systemName: p.status == "ready" ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                .foregroundStyle(p.status == "ready" ? Tint.success : Tint.caution)
+                            Text(p.status.capitalized)
+                        }
                     }
-                    if !p.version.isEmpty { LabeledContent("Version", value: p.version) }
                     if !p.auth.isEmpty { LabeledContent("Account", value: p.auth) }
                     LabeledContent("Models", value: "\(p.modelCount)")
-                    if !p.limits.isEmpty { LabeledContent("Limits", value: p.limits) }
-                    if !p.message.isEmpty { Text(p.message).font(.caption).foregroundStyle(.secondary) }
+                    limitsRow(p)
                     ProviderSetupRows(provider: p, update: { core.update($0) }, edit: { editing = $0 })
                 } header: {
-                    Text(p.name.isEmpty ? p.instanceId : p.name)
+                    HStack(alignment: .firstTextBaseline) {
+                        Text(p.name.isEmpty ? p.instanceId : p.name)
+                        Spacer()
+                        if !p.version.isEmpty {
+                            Text(p.version)
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                } footer: {
+                    if !p.message.isEmpty { Text(p.message) }
                 }
             }
-            HStack {
-                Button("Check Again") { core.update(.refreshProviders) }
-                if core.view.settings.canAddAntigravity {
-                    Button("Add Antigravity Account…") { editing = .newAntigravity() }
+            if core.view.settings.canAddAntigravity {
+                Section {
+                    Button("Add Antigravity Account…", systemImage: "plus") { editing = .newAntigravity() }
                 }
             }
             Section("Failover Pools & Availability") {
@@ -724,6 +728,12 @@ struct ProvidersSettings: View {
             }
         }
         .formStyle(.grouped)
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button("Check Again", systemImage: "arrow.clockwise") { core.update(.refreshProviders) }
+                    .help("Check providers again")
+            }
+        }
         .sheet(item: $editing) { draft in
             NavigationStack {
                 ProviderInstanceEditor(editing: draft, update: { core.update($0) }) { editing = nil }
@@ -732,6 +742,32 @@ struct ProvidersSettings: View {
             .frame(minWidth: 480, minHeight: 380)
         }
         .onAppear { core.update(.loadSettings(section: "providers")) }
+    }
+
+    /// The account's usage windows as bars when the provider reports them,
+    /// else the one-line summary (or why there's none).
+    @ViewBuilder
+    private func limitsRow(_ p: ProviderView) -> some View {
+        let limits = core.view.usage.limits.first { $0.instanceId == p.instanceId }
+        if let limits, !limits.windows.isEmpty {
+            VStack(alignment: .leading, spacing: Space.s) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("Limits")
+                    Spacer()
+                    if !limits.checked.isEmpty {
+                        Text(limits.checked == "now" ? "Updated now" : "Updated \(limits.checked) ago")
+                            .font(TypeRole.meta)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                LimitWindowsList(windows: limits.windows)
+            }
+            .padding(.vertical, Space.xxs)
+        } else if !p.limits.isEmpty {
+            LabeledContent("Limits", value: p.limits)
+        } else if let limits, !limits.notice.isEmpty {
+            LabeledContent("Limits", value: limits.notice)
+        }
     }
 }
 
@@ -758,7 +794,6 @@ struct KeybindingsSettings: View {
                 Button("Remove Shortcut…") { removing = binding }
             }
         }
-        .padding()
         .confirmationDialog(
             removing.map { "Remove \($0.shortcut) for “\($0.command)”?" } ?? "",
             isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
@@ -994,19 +1029,21 @@ struct ArchivedSettings: View {
 
     var body: some View {
         Form {
-            if core.view.settings.archived.isEmpty {
-                Text("No archived threads.").foregroundStyle(.secondary)
-            }
-            ForEach(core.view.settings.archived, id: \.id) { thread in
-                HStack {
-                    Text(thread.title)
-                    Spacer()
-                    Text(thread.age).foregroundStyle(.secondary)
-                    Button("Unarchive") { core.update(.archiveThread(threadId: thread.id, archived: false)) }
-                    Button(role: .destructive) { deleting = thread } label: { Image(systemName: "trash") }
-                        .buttonStyle(.borderless)
-                        .help("Delete this thread")
-                        .accessibilityLabel("Delete \(thread.title)")
+            Section {
+                if core.view.settings.archived.isEmpty {
+                    Text("No archived threads.").foregroundStyle(.secondary)
+                }
+                ForEach(core.view.settings.archived, id: \.id) { thread in
+                    HStack {
+                        Text(thread.title)
+                        Spacer()
+                        Text(thread.age).foregroundStyle(.secondary)
+                        Button("Unarchive") { core.update(.archiveThread(threadId: thread.id, archived: false)) }
+                        Button(role: .destructive) { deleting = thread } label: { Image(systemName: "trash") }
+                            .buttonStyle(.borderless)
+                            .help("Delete this thread")
+                            .accessibilityLabel("Delete \(thread.title)")
+                    }
                 }
             }
         }
@@ -1029,33 +1066,35 @@ struct ProjectsSettings: View {
     var body: some View {
         Form {
             LinearProjectSettings(core: core)
-            ForEach(core.view.settings.projects, id: \.id) { p in
-                VStack(alignment: .leading, spacing: Space.xs) {
-                    HStack(spacing: Space.s) {
-                        ProjectIconTile(icon: p.icon, size: 24, core: core)
-                        VStack(alignment: .leading) {
-                            Text(p.title)
-                            Text(p.workspaceRoot).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.head)
+            Section("Projects") {
+                ForEach(core.view.settings.projects, id: \.id) { p in
+                    VStack(alignment: .leading, spacing: Space.xs) {
+                        HStack(spacing: Space.s) {
+                            ProjectIconTile(icon: p.icon, size: 24, core: core)
+                            VStack(alignment: .leading) {
+                                Text(p.title)
+                                Text(p.workspaceRoot).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.head)
+                            }
+                            Spacer(minLength: Space.xs)
+                            Text("\(p.threadCount) threads").foregroundStyle(.secondary).fixedSize()
+                            if core.view.connection.isOnThisMac {
+                                Button { NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: p.workspaceRoot) } label: { Image(systemName: "folder") }
+                                    .buttonStyle(.borderless)
+                                    .help("Reveal in Finder")
+                                    .accessibilityLabel("Reveal \(p.title) in Finder")
+                            }
+                            Button("Change Icon…") { pickingIcon = p }
+                                .disabled(p.icon.saving || core.view.connection.state != "connected")
+                                .accessibilityLabel("Change icon for \(p.title)")
+                            Button("Rename…") {
+                                title = p.title
+                                renaming = p
+                            }
+                            Button("Remove…", role: .destructive) { removing = p }
                         }
-                        Spacer(minLength: Space.xs)
-                        Text("\(p.threadCount) threads").foregroundStyle(.secondary).fixedSize()
-                        if core.view.connection.isOnThisMac {
-                            Button { NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: p.workspaceRoot) } label: { Image(systemName: "folder") }
-                                .buttonStyle(.borderless)
-                                .help("Reveal in Finder")
-                                .accessibilityLabel("Reveal \(p.title) in Finder")
+                        if !p.isScratch {
+                            ProjectIndexRow(core: core, project: p)
                         }
-                        Button("Change Icon…") { pickingIcon = p }
-                            .disabled(p.icon.saving || core.view.connection.state != "connected")
-                            .accessibilityLabel("Change icon for \(p.title)")
-                        Button("Rename…") {
-                            title = p.title
-                            renaming = p
-                        }
-                        Button("Remove…", role: .destructive) { removing = p }
-                    }
-                    if !p.isScratch {
-                        ProjectIndexRow(core: core, project: p)
                     }
                 }
             }

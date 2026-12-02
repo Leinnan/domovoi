@@ -24,7 +24,7 @@ pub enum Incoming {
 
 #[derive(Debug, thiserror::Error)]
 pub enum RpcError {
-    #[error("process I/O: {0}")]
+    #[error("process I/O: {}", crate::process::io_detail(.0))]
     Io(#[from] std::io::Error),
     #[error("remote error: {0}")]
     Remote(Value),
@@ -61,6 +61,7 @@ pub struct RpcClient {
     pending: Pending,
     #[cfg_attr(not(test), allow(dead_code))]
     child: Mutex<Child>,
+    readers: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
     /// What the agent starts ends with it (Windows: a `.cmd` shim's `node`).
     _tree: crate::process::Tree,
     /// The diagnostics log, for what this side answers and notifies.
@@ -119,25 +120,28 @@ impl RpcClient {
         if let Some(c) = cwd {
             cmd.current_dir(c);
         }
-        let mut child = cmd.spawn()?;
+        #[cfg(unix)]
+        cmd.process_group(0);
+        let mut child = crate::process::spawn_agent(&mut cmd)?;
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
+        let mut readers = Vec::new();
         if let (Some(on_line), Some(err)) = (stderr, child.stderr.take()) {
-            tokio::spawn(async move {
+            readers.push(tokio::spawn(async move {
                 let mut lines = BufReader::new(err).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
                     on_line(&line);
                 }
-            });
+            }));
         }
         #[expect(clippy::disallowed_methods, reason = "the reader also delivers the answers callers wait for: made to wait for room here, it could never read the answer that frees them")]
         let (tx, rx) = mpsc::unbounded_channel();
         let pending: Pending = Arc::default();
         let log: Arc<dyn Fn(&str, &Value) + Send + Sync> = Arc::new(log);
-        let tree = crate::process::Tree::of(child.id());
-        let client = Arc::new(RpcClient { stdin: Mutex::new(Some(stdin)), jsonrpc2, next_id: AtomicI64::new(1), pending: pending.clone(), child: Mutex::new(child), _tree: tree, log: log.clone() });
+        let tree = crate::process::Tree::isolated(child.id());
+        let client = Arc::new(RpcClient { readers: std::sync::Mutex::new(readers), stdin: Mutex::new(Some(stdin)), jsonrpc2, next_id: AtomicI64::new(1), pending: pending.clone(), child: Mutex::new(child), _tree: tree, log: log.clone() });
         let log_in = log;
-        tokio::spawn(async move {
+        let reader = tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 if stdout_line.as_ref().is_some_and(|keep| !keep(&line)) {
@@ -171,6 +175,7 @@ impl RpcClient {
             pending.lock().await.clear();
             let _ = tx.send(Incoming::Closed);
         });
+        crate::util::locked(&client.readers).push(reader);
         Ok((client, rx))
     }
 
@@ -197,7 +202,10 @@ impl RpcClient {
             shown["params"] = params.clone();
         }
         (self.log)("outgoing", &shown);
-        self.send(&json!({ "id": id, "method": method, "params": params })).await?;
+        if let Err(error) = self.send(&json!({ "id": id, "method": method, "params": params })).await {
+            self.pending.lock().await.remove(&id);
+            return Err(error);
+        }
         match rx.await {
             Ok(Ok(v)) => Ok(v),
             Ok(Err(e)) => Err(RpcError::Remote(e)),
@@ -230,24 +238,97 @@ impl RpcClient {
     }
 
     pub async fn kill(&self) {
-        let _ = self.child.lock().await.kill().await;
+        let mut child = self.child.lock().await;
+        if child.try_wait().ok().flatten().is_none() { self._tree.kill(); }
+        let _ = child.kill().await;
+        drop(child);
+        drop(self.stdin.lock().await.take());
+        self.finish_readers().await;
     }
 
     /// Ends the child by closing its input, for one that exits when its
     /// client goes: it gets `grace` to finish what it is in the middle of
     /// (a credential it is renewing, a file it is writing) before it is killed.
     pub async fn close(&self, grace: std::time::Duration) {
-        drop(self.stdin.lock().await.take());
+        if let Ok(mut stdin) = tokio::time::timeout(grace, self.stdin.lock()).await {
+            drop(stdin.take());
+        } else {
+            self.kill().await;
+            return;
+        }
         let mut child = self.child.lock().await;
-        if tokio::time::timeout(grace, child.wait()).await.is_err() {
+        if !matches!(tokio::time::timeout(grace, child.wait()).await, Ok(Ok(_))) {
+            self._tree.kill();
             let _ = child.kill().await;
         }
+        drop(child);
+        self.finish_readers().await;
+    }
+
+    async fn finish_readers(&self) {
+        let readers = std::mem::take(&mut *crate::util::locked(&self.readers));
+        for reader in readers { reader.abort(); let _ = reader.await; }
+        self.pending.lock().await.clear();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn closing_releases_readers_and_pending_requests() {
+        let (client, mut events) = RpcClient::spawn(
+            if cfg!(windows) { "python" } else { "python3" },
+            &["-c", "import sys,time; print('ready', flush=True); time.sleep(60)"],
+            None, |_, _| {},
+        ).expect("fake agent");
+        let request = tokio::spawn({
+            let client = client.clone();
+            async move { client.request("never", json!({})).await }
+        });
+        tokio::task::yield_now().await;
+        client.kill().await;
+        assert!(tokio::time::timeout(std::time::Duration::from_secs(2), request).await.expect("request completed").expect("task").is_err());
+        assert!(crate::util::locked(&client.readers).is_empty());
+        assert!(client.stdin.lock().await.is_none());
+        assert!(client.pending.lock().await.is_empty());
+        client.kill().await; // idempotent
+        while events.try_recv().is_ok() {}
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn repeated_launch_and_close_releases_descriptors() {
+        if std::env::var_os("DOMOVOI_FD_REGRESSION").is_none() {
+            let status = crate::process::command(std::env::current_exe().expect("test executable"))
+                .args(["--exact", "jsonrpc::tests::repeated_launch_and_close_releases_descriptors", "--test-threads=1"])
+                .env("DOMOVOI_FD_REGRESSION", "1").status().await.expect("isolated test");
+            assert!(status.success());
+            return;
+        }
+        let count = || std::fs::read_dir("/dev/fd").expect("descriptors").count();
+        let before = count();
+        for _ in 0..30 {
+            let (client, _events) = RpcClient::spawn("python3", &["-c", "import time; time.sleep(60)"], None, |_, _| {}).expect("fake agent");
+            client.kill().await;
+        }
+        // This subprocess runs only this test, so other tests cannot affect the count.
+        assert!(count() <= before + 4, "descriptors did not return to baseline");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn killing_agent_also_ends_its_background_children() {
+        let marker = std::env::temp_dir().join(format!("domovoi-agent-child-{}", crate::util::new_uuid()));
+        let child_script = format!("import pathlib,time; time.sleep(1); pathlib.Path({:?}).touch()", marker.to_string_lossy());
+        let script = format!("import subprocess,sys,json,time; subprocess.Popen([sys.executable,'-c',{}]); print(json.dumps({{'method':'ready','params':{{}}}}),flush=True); time.sleep(60)", serde_json::to_string(&child_script).expect("script literal"));
+        let (client, mut events) = RpcClient::spawn("python3", &["-c", &script], None, |_, _| {}).expect("fake agent");
+        assert!(matches!(tokio::time::timeout(std::time::Duration::from_secs(3), events.recv()).await.expect("ready"), Some(Incoming::Notification { .. })));
+        client.kill().await;
+        tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+        assert!(!marker.exists(), "agent descendant outlived its process group");
+    }
 
     /// A tiny echo server in Python standing in for an app-server: answers
     /// requests, emits a notification, and issues one server request.
@@ -319,5 +400,13 @@ for line in sys.stdin:
                 break;
             }
         }
+    }
+}
+
+impl Drop for RpcClient {
+    fn drop(&mut self) {
+        if let Ok(mut child) = self.child.try_lock()
+            && child.try_wait().ok().flatten().is_none() { self._tree.kill(); }
+        for reader in crate::util::locked(&self.readers).drain(..) { reader.abort(); }
     }
 }

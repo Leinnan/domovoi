@@ -92,10 +92,15 @@ struct ComposerPane: View {
             if value != composer.draft { core.update(.setDraft(text: value)) }
         }
         .onChange(of: composer.draftRevision) { _, _ in reload() }
-        .onChange(of: core.view.threadId) { _, _ in
+        .onChange(of: core.view.threadId) { _, newId in
             dictation.stop()
             reload()
-            commands.focus()
+            if let newId { ThreadHistory.shared.record(newId) }
+            // Keep keyboard focus in the sidebar while browsing chats with arrow keys or clicks;
+            // Return or ⌘L moves focus to the composer.
+            if !SidebarFocus.isSidebarFirstResponder {
+                commands.focus()
+            }
         }
         .onDisappear { dictation.stop() }
         .background { ProjectWatcher(core: core, changed: reload) }

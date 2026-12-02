@@ -348,9 +348,9 @@ pub struct RecentThread {
 }
 
 /// At most this many threads are kept once left ...
-pub const RECENT_THREADS: usize = 8;
+pub const RECENT_THREADS: usize = 24;
 /// Budget for the wire payload retained by recent threads and their built rows.
-const RECENT_THREAD_BYTES: usize = 16 * 1024 * 1024;
+const RECENT_THREAD_BYTES: usize = 48 * 1024 * 1024;
 
 impl Model {
     /// Keeps the open thread, with its rows, among the recent ones, before

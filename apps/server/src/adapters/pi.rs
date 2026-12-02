@@ -197,7 +197,7 @@ pub async fn rollback_file(source: &str, cwd: &str, before: &str) -> Result<Stri
 
 pub struct PiSession {
     rpc: Arc<PiRpc>,
-    events: Mutex<mpsc::UnboundedReceiver<PiEvent>>,
+    events: Arc<Mutex<mpsc::UnboundedReceiver<PiEvent>>>,
     pub runtime_mode: String,
     pub cwd: String,
     session_file: std::sync::Mutex<String>,
@@ -258,7 +258,7 @@ impl PiSession {
         };
         Ok(Arc::new(PiSession {
             rpc,
-            events: Mutex::new(events),
+            events: Arc::new(Mutex::new(events)),
             runtime_mode: input.runtime_mode.clone(),
             cwd: input.cwd.clone(),
             session_file: std::sync::Mutex::new(file),
@@ -290,19 +290,22 @@ impl PiSession {
     /// would run tools nobody sees, so it is stopped; a dialog is cancelled.
     pub fn start_idle_drain(self: &Arc<Self>) {
         let (stop, mut stopped) = oneshot::channel();
-        let me = self.clone();
+        let weak = Arc::downgrade(self);
+        let receiver = self.events.clone();
         let task = tokio::spawn(async move {
-            let mut events = me.events.lock().await;
+            let mut events = receiver.lock().await;
             loop {
                 tokio::select! {
                     _ = &mut stopped => break,
-                    ev = events.recv() => match ev {
+                    ev = events.recv() => {
+                        let Some(me) = weak.upgrade() else { break };
+                        match ev {
                         None | Some(PiEvent::Exited(_)) => {
                             me.broken.store(true, Ordering::SeqCst);
                             break;
                         }
                         Some(PiEvent::Record(r)) => me.idle_record(&r).await,
-                    },
+                    }},
                 }
             }
         });
@@ -329,6 +332,7 @@ impl PiSession {
         let running = crate::util::locked(&self.idle).take();
         if let Some((stop, task)) = running {
             let _ = stop.send(());
+            task.abort();
             let _ = task.await;
         }
     }

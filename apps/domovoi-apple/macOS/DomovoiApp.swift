@@ -94,6 +94,13 @@ struct DomovoiApp: App {
             // Nothing here prints: ⌘P is Go to File, as in editors.
             CommandGroup(replacing: .printItem) {}
             CommandMenu("Go") {
+                Button("Back") { ThreadHistory.shared.goBack(core: core) }
+                    .keyboardShortcut(.leftArrow, modifiers: [.command, .option])
+                    .disabled(!ThreadHistory.shared.canGoBack)
+                Button("Forward") { ThreadHistory.shared.goForward(core: core) }
+                    .keyboardShortcut(.rightArrow, modifiers: [.command, .option])
+                    .disabled(!ThreadHistory.shared.canGoForward)
+                Divider()
                 Button("Go to File…") { openPalette("files") }
                     .keyboardShortcut("p")
                 Button("Search in Project…") { openPalette("content") }

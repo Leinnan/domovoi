@@ -86,6 +86,8 @@ targets:
     sources:
       - path: Smoke
       - path: Common/Core.swift
+      - path: Common/CodeHighlight.swift
+      - path: Common/TranscriptRenderModel.swift
       - path: Common/SecureStore.swift
       - path: Common/TunnelWorker.swift
     dependencies:

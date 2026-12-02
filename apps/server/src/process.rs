@@ -178,15 +178,24 @@ pub fn shim_target(program: &Path) -> Option<Shim> {
 
 /// A child's process tree: on Windows a job object holding the child and
 /// everything it starts, ended when the `Tree` is dropped or killed (and
-/// when this server exits, however it exits). On Unix the callers that need
-/// a tree give the child a process group and signal it themselves.
+/// when this server exits, however it exits). On Unix, isolated transports
+/// give the child a dedicated process group and retain it with `isolated`.
 #[derive(Default)]
 pub struct Tree {
+    #[cfg(unix)]
+    group: Option<u32>,
     #[cfg(windows)]
     job: Option<crate::win::Job>,
 }
 
 impl Tree {
+    pub fn isolated(pid: Option<u32>) -> Tree {
+        #[allow(unused_mut)]
+        let mut tree = Self::of(pid);
+        #[cfg(unix)] { tree.group = pid; }
+        tree
+    }
+
     /// The tree of the child `pid` (from `Child::id`; `None` once it exited).
     pub fn of(pid: Option<u32>) -> Tree {
         #[cfg(windows)]
@@ -203,12 +212,17 @@ impl Tree {
         #[cfg(not(windows))]
         {
             let _ = pid;
-            Tree {}
+            Tree::default()
         }
     }
 
-    /// Ends the whole tree now (Windows; elsewhere nothing).
+    /// Ends a Windows job or an explicitly isolated Unix process group.
     pub fn kill(&self) {
+        #[cfg(unix)]
+        if let Some(pid) = self.group {
+            // SAFETY: this is a dedicated child process group, never ours.
+            unsafe { libc::kill(-(pid as i32), libc::SIGKILL); }
+        }
         #[cfg(windows)]
         if let Some(job) = &self.job {
             job.terminate();
@@ -414,4 +428,108 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(1500)).await;
         assert!(!marker.exists(), "the child did not live to finish");
     }
+}
+
+/// Give GUI-launched servers headroom without changing machine-wide limits.
+pub fn configure_descriptor_limit() {
+    // SAFETY: the initialized structure is passed only to getrlimit/setrlimit.
+    #[cfg(unix)]
+    unsafe {
+        let mut limit = std::mem::zeroed::<libc::rlimit>();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) != 0 { return; }
+        let target = limit.rlim_max.min(4096);
+        if limit.rlim_cur < target {
+            limit.rlim_cur = target;
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) != 0 {
+                eprintln!("could not raise file descriptor limit: {}", std::io::Error::last_os_error());
+            }
+        }
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0 {
+            tracing::info!(soft = limit.rlim_cur, hard = limit.rlim_max, "file descriptor limits");
+        }
+    }
+}
+
+/// Current process limits, also used by doctor and launch errors.
+pub fn descriptor_limits() -> Option<(u64, u64)> {
+    #[cfg(unix)] {
+        let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
+        // SAFETY: getrlimit initializes the structure on success.
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, limit.as_mut_ptr()) } == 0 {
+            let limit = unsafe { limit.assume_init() };
+            return Some((limit.rlim_cur as u64, limit.rlim_max as u64));
+        }
+    }
+    None
+}
+
+pub fn io_detail(error: &std::io::Error) -> String {
+    #[cfg(unix)]
+    if matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) {
+        return format!("{error}; agent process pipes could not be opened (descriptor limits: {:?}). Close idle sessions or restart the server after active work finishes", descriptor_limits());
+    }
+    error.to_string()
+}
+
+#[cfg(all(test, unix))]
+mod descriptor_tests {
+    #[tokio::test]
+    async fn descriptor_limits_are_raised_without_exceeding_hard_limit() {
+        if std::env::var_os("DOMOVOI_LIMIT_TEST").is_none() {
+            let status = super::command(std::env::current_exe().expect("test executable"))
+                .args(["--exact", "process::descriptor_tests::descriptor_limits_are_raised_without_exceeding_hard_limit"])
+                .env("DOMOVOI_LIMIT_TEST", "1").status().await.expect("isolated test");
+            assert!(status.success());
+            return;
+        }
+        let (_, hard) = super::descriptor_limits().expect("limits");
+        let low = 256.min(hard);
+        let limit = libc::rlimit { rlim_cur: low as _, rlim_max: hard as _ };
+        // SAFETY: this test changes only its isolated subprocess's soft limit.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+        super::configure_descriptor_limit();
+        assert_eq!(super::descriptor_limits().expect("limits").0, hard.min(4096));
+        let limited = libc::rlimit { rlim_cur: low as _, rlim_max: low as _ };
+        // SAFETY: this subprocess exits after the test; its parent is unaffected.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limited) }, 0);
+        super::configure_descriptor_limit();
+        assert_eq!(super::descriptor_limits(), Some((low, low)));
+        assert!(super::io_detail(&std::io::Error::from_raw_os_error(libc::EMFILE)).contains("descriptor limits"));
+        let mut files = Vec::new();
+        while let Ok(file) = std::fs::File::open("/dev/null") { files.push(file); }
+        let (result, exhausted) = super::agent_start_attempt(|| async {
+            super::spawn_agent(super::command("/usr/bin/true").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped())).map_err(|error| error.to_string())
+        }).await;
+        assert!(result.is_err());
+        assert!(exhausted, "only a confirmed pre-spawn exhaustion triggers recovery");
+        drop(files);
+        let (result, exhausted) = super::agent_start_attempt(|| async { Err::<(), _>("authentication failed".to_owned()) }).await;
+        assert!(result.is_err());
+        assert!(!exhausted, "handshake failures must not be retried");
+    }
+}
+
+// Launch helpers currently return provider-facing strings. Keep the specific
+// pre-spawn resource failure in task-local attempt state so recovery never
+// guesses from those strings or repeats an already started agent handshake.
+tokio::task_local! {
+    static SPAWN_EXHAUSTED: std::cell::Cell<bool>;
+}
+
+pub fn spawn_agent(cmd: &mut tokio::process::Command) -> std::io::Result<tokio::process::Child> {
+    cmd.spawn().inspect_err(|error| {
+        #[cfg(unix)]
+        if matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) {
+            let _ = SPAWN_EXHAUSTED.try_with(|flag| flag.set(true));
+        }
+        #[cfg(not(unix))]
+        let _ = error;
+    })
+}
+
+pub async fn agent_start_attempt<T, F: std::future::Future<Output = Result<T, String>>>(start: impl FnOnce() -> F) -> (Result<T, String>, bool) {
+    SPAWN_EXHAUSTED.scope(std::cell::Cell::new(false), async {
+        let result = start().await;
+        (result, SPAWN_EXHAUSTED.with(std::cell::Cell::get))
+    }).await
 }

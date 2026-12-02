@@ -112,8 +112,9 @@ pub enum CliEvent {
 type ProtocolLog = Arc<dyn Fn(&str, &Value) + Send + Sync>;
 
 pub struct ClaudeCli {
-    stdin: Mutex<ChildStdin>,
+    stdin: Mutex<Option<ChildStdin>>,
     child: Mutex<Child>,
+    reader: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// What the CLI starts ends with it (Windows: a `.cmd` shim's `node`).
     _tree: crate::process::Tree,
     pending: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>,
@@ -143,16 +144,18 @@ impl ClaudeCli {
         if opts.enable_artifacts {
             cmd.env("CLAUDE_CODE_ARTIFACTS", "1");
         }
-        let mut child = cmd.spawn()?;
+        #[cfg(unix)]
+        cmd.process_group(0);
+        let mut child = crate::process::spawn_agent(&mut cmd)?;
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
         #[expect(clippy::disallowed_methods, reason = "the reader also delivers the answers the turn waits for: made to wait for room here, it could never read the answer that frees the turn")]
         let (tx, rx) = mpsc::unbounded_channel();
         let pending: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>> = Arc::default();
         let log: ProtocolLog = Arc::new(log);
-        let tree = crate::process::Tree::of(child.id());
-        let cli = Arc::new(ClaudeCli { stdin: Mutex::new(stdin), child: Mutex::new(child), _tree: tree, pending: pending.clone(), log: log.clone() });
-        tokio::spawn(async move {
+        let tree = crate::process::Tree::isolated(child.id());
+        let cli = Arc::new(ClaudeCli { reader: Default::default(), stdin: Mutex::new(Some(stdin)), child: Mutex::new(child), _tree: tree, pending: pending.clone(), log: log.clone() });
+        let reader = tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
@@ -179,6 +182,7 @@ impl ClaudeCli {
             pending.lock().await.clear();
             let _ = tx.send(CliEvent::Exited);
         });
+        *crate::util::locked(&cli.reader) = Some(reader);
         Ok((cli, rx))
     }
 
@@ -191,6 +195,7 @@ impl ClaudeCli {
         let mut line = serde_json::to_vec(msg).expect("serializable");
         line.push(b'\n');
         let mut s = self.stdin.lock().await;
+        let s = s.as_mut().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "agent closed"))?;
         s.write_all(&line).await?;
         s.flush().await
     }
@@ -200,7 +205,10 @@ impl ClaudeCli {
         let id = request_id();
         let (tx, rx) = oneshot::channel();
         self.pending.lock().await.insert(id.clone(), tx);
-        self.write(&json!({ "request_id": id, "type": "control_request", "request": request })).await?;
+        if let Err(error) = self.write(&json!({ "request_id": id, "type": "control_request", "request": request })).await {
+            self.pending.lock().await.remove(&id);
+            return Err(error);
+        }
         rx.await.map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "claude exited"))
     }
 
@@ -335,8 +343,32 @@ impl ClaudeCli {
         .await
     }
 
+    pub async fn close(&self, grace: std::time::Duration) {
+        if let Ok(mut stdin) = tokio::time::timeout(grace, self.stdin.lock()).await {
+            drop(stdin.take());
+        } else {
+            self.kill().await;
+            return;
+        }
+        let ended = {
+            let mut child = self.child.lock().await;
+            matches!(tokio::time::timeout(grace, child.wait()).await, Ok(Ok(_)))
+        };
+        if !ended { self.kill().await; }
+        let reader = crate::util::locked(&self.reader).take();
+        if let Some(reader) = reader { reader.abort(); let _ = reader.await; }
+        self.pending.lock().await.clear();
+    }
+
     pub async fn kill(&self) {
-        let _ = self.child.lock().await.kill().await;
+        let mut child = self.child.lock().await;
+        if child.try_wait().ok().flatten().is_none() { self._tree.kill(); }
+        let _ = child.kill().await;
+        drop(child);
+        drop(self.stdin.lock().await.take());
+        let reader = crate::util::locked(&self.reader).take();
+        if let Some(reader) = reader { reader.abort(); let _ = reader.await; }
+        self.pending.lock().await.clear();
     }
 }
 
@@ -431,5 +463,13 @@ mod tests {
         for key in ["updatedInput", "toolUseID", "decisionClassification"] {
             assert!(r.get(key).is_some(), "{key}");
         }
+    }
+}
+
+impl Drop for ClaudeCli {
+    fn drop(&mut self) {
+        if let Ok(mut child) = self.child.try_lock()
+            && child.try_wait().ok().flatten().is_none() { self._tree.kill(); }
+        if let Some(reader) = crate::util::locked(&self.reader).take() { reader.abort(); }
     }
 }

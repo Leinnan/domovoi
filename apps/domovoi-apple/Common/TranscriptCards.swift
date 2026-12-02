@@ -8,7 +8,9 @@ import AppKit
 /// copy, save and share, and Implement while it can be carried out.
 struct PlanItemCard: View {
     let item: ItemView
+    var preparedSegments: [PreparedMarkdownSegment]? = nil
     let actions: TranscriptActions
+    var onLayoutChange: (() -> Void)? = nil
     @State private var expanded = false
     @State private var fullHeight: CGFloat = 0
     @State private var saving = false
@@ -33,7 +35,13 @@ struct PlanItemCard: View {
                 Spacer(minLength: Space.s)
                 menu
             }
-            MarkdownBlocks(blocks: item.blocks, selectable: false)
+            Group {
+                if let preparedSegments {
+                    MarkdownBlocks(preparedSegments: preparedSegments, blockCount: item.blocks.count, selectable: false, onLayoutChange: onLayoutChange)
+                } else {
+                    MarkdownBlocks(blocks: item.blocks, selectable: false, onLayoutChange: onLayoutChange)
+                }
+            }
                 .fixedSize(horizontal: false, vertical: true)
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { fullHeight = $0 }
                 .frame(maxHeight: folded ? Self.foldedHeight : nil, alignment: .top)
@@ -58,6 +66,7 @@ struct PlanItemCard: View {
                 if long {
                     Button {
                         withAnimation(.snappy) { expanded.toggle() }
+                        onLayoutChange?()
                     } label: { Text(expanded ? "Collapse" : "Show Full Plan").tapTarget() }
                     .buttonStyle(.borderless)
                     .font(.callout)
@@ -112,6 +121,7 @@ struct PlanItemCard: View {
 /// The agent's to-do list; folded, its header says how far along it is.
 struct TodoCard: View {
     let item: ItemView
+    var onLayoutChange: (() -> Void)? = nil
     @State private var expanded: Bool?
 
     var body: some View {
@@ -119,6 +129,7 @@ struct TodoCard: View {
         VStack(alignment: .leading, spacing: 0) {
             Button {
                 withAnimation(.snappy) { expanded = !isOpen }
+                onLayoutChange?()
             } label: {
                 HStack(alignment: .firstTextBaseline, spacing: Space.s) {
                     DisclosureChevron(open: isOpen)
@@ -175,6 +186,7 @@ struct TodoSteps: View {
 /// model); one with a summary opens to show it.
 struct NoticeRow: View {
     let item: ItemView
+    var onLayoutChange: (() -> Void)? = nil
 
     var body: some View {
         if item.text.isEmpty {
@@ -192,7 +204,7 @@ struct NoticeRow: View {
             .cardSurface()
             .accessibilityElement(children: .combine)
         } else {
-            Collapsible(title: item.title, icon: "info.circle", status: item.status, startCollapsed: item.collapsed) {
+            Collapsible(title: item.title, icon: "info.circle", status: item.status, startCollapsed: item.collapsed, onLayoutChange: onLayoutChange) {
                 Text(item.text)
                     .font(.callout)
                     .foregroundStyle(.secondary)

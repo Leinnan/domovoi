@@ -366,6 +366,7 @@ fn base(args: &Args, paths: &state::Paths) -> Fallible<Base> {
 }
 
 fn main() -> std::process::ExitCode {
+    process::configure_descriptor_limit();
     match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         // `doctor` has printed what failed.
@@ -470,6 +471,7 @@ fn run() -> Fallible {
             // Before logging and the runtime start threads (it sets PATH).
             let shell = shell_env::hydrate();
             let _log = logging::init(Some(&paths.logs));
+            tracing::info!(limits = ?process::descriptor_limits(), "file descriptor limits");
             tracing::info!(version = env!("CARGO_PKG_VERSION"), commit = env!("DOMOVOI_BUILD_COMMIT"), "domovoi-server starting");
             shell.log();
             // Before the database opens: a home an older server made is closed to other accounts.

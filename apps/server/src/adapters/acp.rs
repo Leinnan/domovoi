@@ -203,7 +203,7 @@ fn mcp_servers(thread_id: &str, caps: &Value) -> Value {
 /// An agent process and its session, for one thread.
 pub struct AcpSession {
     rpc: Arc<RpcClient>,
-    events: Mutex<mpsc::UnboundedReceiver<Incoming>>,
+    events: Arc<Mutex<mpsc::UnboundedReceiver<Incoming>>>,
     pub session_id: String,
     pub cwd: String,
     pub runtime_mode: String,
@@ -427,7 +427,7 @@ impl AcpSession {
         let cli_config = cli.map(|_| crate::acp_cli::config(&instance));
         Ok(Arc::new(AcpSession {
             rpc,
-            events: Mutex::new(events),
+            events: Arc::new(Mutex::new(events)),
             session_id,
             cwd: input.cwd.clone(),
             runtime_mode: input.runtime_mode.clone(),
@@ -588,7 +588,7 @@ impl AcpSession {
         while events.try_recv().is_ok() {}
         Ok(Arc::new(AcpSession {
             rpc,
-            events: Mutex::new(events),
+            events: Arc::new(Mutex::new(events)),
             session_id,
             cwd: input.cwd.clone(),
             runtime_mode: input.runtime_mode.clone(),
@@ -693,7 +693,7 @@ impl AcpSession {
         let (prompt_caps, appends_system_prompt) = (init["agentCapabilities"]["promptCapabilities"].clone(), ag::acp::appends_system_prompt(&init));
         Ok(Arc::new(AcpSession {
             rpc,
-            events: Mutex::new(events),
+            events: Arc::new(Mutex::new(events)),
             session_id,
             cwd: input.cwd.clone(),
             runtime_mode: input.runtime_mode.clone(),
@@ -734,6 +734,11 @@ impl AcpSession {
     }
 
     /// The provider instance whose agent this is.
+    pub fn can_resume(&self) -> bool {
+        let caps = &self.init["agentCapabilities"];
+        self.claude.is_some() || caps["loadSession"] == true || !caps["sessionCapabilities"]["resume"].is_null()
+    }
+
     pub fn instance(&self) -> &str {
         &self.instance
     }
@@ -783,13 +788,16 @@ impl AcpSession {
     pub fn start_idle_drain(self: &Arc<Self>) {
         let Some(c) = &self.claude else { return };
         let (stop, mut stopped) = tokio::sync::oneshot::channel();
-        let me = self.clone();
+        let weak = Arc::downgrade(self);
+        let receiver = self.events.clone();
         let task = tokio::spawn(async move {
-            let mut events = me.events.lock().await;
+            let mut events = receiver.lock().await;
             loop {
                 tokio::select! {
                     _ = &mut stopped => break,
-                    ev = events.recv() => match ev {
+                    ev = events.recv() => {
+                        let Some(me) = weak.upgrade() else { break };
+                        match ev {
                         None | Some(Incoming::Closed) => {
                             me.broken.store(true, Ordering::SeqCst);
                             break;
@@ -797,7 +805,7 @@ impl AcpSession {
                         Some(Incoming::Request { id, method, .. }) => me.decline_idle(id, &method).await,
                         Some(Incoming::Notification { method, params }) if method == "session/update" => me.idle_update(&params["update"]),
                         Some(Incoming::Notification { .. }) => {}
-                    },
+                    }},
                 }
             }
         });
@@ -809,6 +817,7 @@ impl AcpSession {
         let running = crate::util::locked(&c.idle).take();
         if let Some((stop, task)) = running {
             let _ = stop.send(());
+            task.abort();
             let _ = task.await;
         }
     }

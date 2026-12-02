@@ -50,6 +50,19 @@ enum Snapshots {
             return
         }
         #endif
+        if env["DOMOVOI_SETTINGS_SNAPSHOTS"] == "1",
+           let server = env["DOMOVOI_SERVER"], let code = env["DOMOVOI_PAIRING"] {
+            core.update(.connect(serverUrl: server, pairingCode: code))
+            await wait(20) { core.view.connection.state == "connected" }
+            openSettings()
+            for section in SettingsSectionKind.allCases {
+                SettingsTab.shared.selection = section.rawValue
+                await settle(1.5)
+                await capture("settings-\(section.rawValue)", dir)
+            }
+            NSApp.terminate(nil)
+            return
+        }
         if let fixture = env["DOMOVOI_PROJECT_WORK_FIXTURE"],
            let server = env["DOMOVOI_SERVER"], let code = env["DOMOVOI_PAIRING"] {
             core.update(.connect(serverUrl: server, pairingCode: code))
@@ -206,6 +219,9 @@ enum Snapshots {
         openSettings()
         await settle(2)
         await capture("10-settings", dir)
+        SettingsTab.shared.selection = "providers"
+        await settle(2)
+        await capture("10b-providers", dir)
         SettingsTab.shared.selection = "access"
         core.update(.createPairingLink)
         await wait(10) { !core.view.settings.remote.link.isEmpty || core.view.settings.remote.error != nil }

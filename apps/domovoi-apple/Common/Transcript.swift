@@ -6,7 +6,7 @@ import SwiftUI
 
 struct Transcript: View {
     @ObservedObject var core: Core
-    let thread: ThreadPageView
+    let thread: ThreadChrome
     var artifactJump: String? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// New output keeps the end in view. Only the reader's own scrolling
@@ -37,15 +37,15 @@ struct Transcript: View {
     static let window = 80
 
     #if os(macOS)
-    private static let macInitialLines = 12
-    private static let macViewportExpansion = 24
+    private static let macInitialLines = 40
+    private static let macViewportExpansion = 40
     @State private var macWindowCenter: String?
     @State private var macWindowEnd: String?
     @State private var macWindowStart: String?
     @State private var rememberedAnchor: String?
     #endif
 
-    init(core: Core, thread: ThreadPageView, artifactJump: String? = nil) {
+    init(core: Core, thread: ThreadChrome, artifactJump: String? = nil) {
         self.core = core
         self.thread = thread
         self.artifactJump = artifactJump
@@ -57,6 +57,10 @@ struct Transcript: View {
         _following = State(initialValue: anchor == nil)
         if anchor != nil { _position = State(initialValue: ScrollPosition(edge: .top)) }
         #endif
+    }
+
+    init(core: Core, thread: ThreadPageView, artifactJump: String? = nil) {
+        self.init(core: core, thread: ThreadChrome(thread), artifactJump: artifactJump)
     }
 
     private struct ActivityJump {
@@ -111,9 +115,9 @@ struct Transcript: View {
                     if let parent = thread.parent {
                         ParentBanner(parent: parent, canMergeBack: thread.canMergeBack, actions: actions).id("parent")
                     }
-                    if thread.loading && thread.items.isEmpty {
+                    if thread.loading && thread.itemsEmpty {
                         ProgressView().frame(maxWidth: .infinity).padding(Space.xxl)
-                    } else if thread.items.isEmpty && thread.pendingSends.isEmpty && thread.queued.isEmpty && !thread.working && thread.backgroundTasks.isEmpty {
+                    } else if thread.itemsEmpty && thread.pendingSends.isEmpty && thread.queued.isEmpty && !thread.working && thread.backgroundTasks.isEmpty {
                         EmptyThreadHint(thread: thread)
                     }
                     let retryBlocked = core.view.retryBlocked
@@ -126,14 +130,16 @@ struct Transcript: View {
                         .buttonStyle(.borderless)
                         .font(TypeRole.meta)
                         .id("earlier")
+                        #if os(macOS)
+                        .onAppear {
+                            if book.openingFinished, !following, Date() > book.holdUntil {
+                                showEarlier(proxy, keeping: lines.first?.id)
+                            }
+                        }
+                        #endif
                     } else if thread.hasEarlier {
                         Button {
-                            earlierAnchor = lines.first.flatMap { line in
-                                switch line {
-                                case .item(let item): return item.id
-                                case .group(_, _, let items): return items.first?.id
-                                }
-                            }
+                            earlierAnchor = lines.first?.firstItemId
                             book.pinning = false
                             core.update(.loadEarlier)
                         } label: {
@@ -142,18 +148,27 @@ struct Transcript: View {
                         .buttonStyle(.borderless)
                         .disabled(thread.loadingEarlier)
                         .id("earlier")
+                        #if os(macOS)
+                        .onAppear {
+                            if book.openingFinished, !following, !thread.loadingEarlier, Date() > book.holdUntil {
+                                earlierAnchor = lines.first?.firstItemId
+                                book.pinning = false
+                                core.update(.loadEarlier)
+                            }
+                        }
+                        #endif
                     }
                     ForEach(lines) { line in
                         switch line {
-                        case .item(let item):
-                            // Equatable: a row whose item didn't change isn't
-                            // drawn again while another one streams.
-                            let row = ItemRow(item: item, retryBlocked: retryBlocked, actions: actions).equatable()
-                            identifiedRow(row, id: item.id, layoutTarget: revealOpeningAnchor, proxy: proxy, lines: lines, total: all.count)
-                        case .group(_, let summary, let items):
+                        case .item(let prepared):
+                            // Equatable: O(1) renderVersion comparison; rows whose
+                            // item didn't change aren't drawn again while another streams.
+                            let row = ItemRow(prepared: prepared, retryBlocked: retryBlocked, actions: actions).equatable()
+                            identifiedRow(row, id: prepared.id, layoutTarget: revealOpeningAnchor, proxy: proxy, lines: lines, total: all.count)
+                        case .group(let group):
                             // The last group of a turn under way stays open: it's
                             // what the agent is doing now.
-                            let row = StepGroup(summary: summary, items: items, live: thread.working && line.id == lastId,
+                            let row = StepGroup(group: group, live: thread.working && line.id == lastId,
                                                 revealing: thread.find?.activeItemId ?? artifactJump,
                                                 activityJump: activityJump?.lineID == line.id ? activityJump?.token : nil,
                                                 actions: actions).equatable()
@@ -170,6 +185,11 @@ struct Transcript: View {
                         }
                         .buttonStyle(.borderless)
                         .font(TypeRole.meta)
+                        .onAppear {
+                            if book.openingFinished, Date() > book.holdUntil {
+                                showNewer(all: all, lines: lines, count: newer)
+                            }
+                        }
                     }
                     #endif
                     if includesLatest {
@@ -210,7 +230,7 @@ struct Transcript: View {
             #else
             .defaultScrollAnchor(.bottom, for: .initialOffset)
             #endif
-            .defaultScrollAnchor(thread.items.isEmpty ? .top : .bottom, for: .alignment)
+            .defaultScrollAnchor(thread.itemsEmpty ? .top : .bottom, for: .alignment)
             .scrollDismissesKeyboard(.interactively)
             #if !os(macOS)
             .task(id: "\(thread.id)|\(thread.loading)") {
@@ -241,12 +261,7 @@ struct Transcript: View {
             .onChange(of: thread.loadingEarlier) { _, loading in
                 guard !loading, let anchor = earlierAnchor else { return }
                 earlierAnchor = nil
-                let line = core.view.lines.first { line in
-                    switch line {
-                    case .item(let item): return item.id == anchor
-                    case .group(_, _, let items): return items.contains { $0.id == anchor }
-                    }
-                }
+                let line = core.view.lines.first { $0.contains(anchor) }
                 showEarlier(proxy, keeping: line?.id)
             }
             .onScrollPhaseChange { _, phase in
@@ -439,7 +454,7 @@ struct Transcript: View {
 
     @ViewBuilder
     private func identifiedRow<Row: View>(
-        _ row: Row, id: String, layoutTarget: String?, proxy: ScrollViewProxy, lines: ArraySlice<TranscriptLine>, total: Int
+        _ row: Row, id: String, layoutTarget: String?, proxy: ScrollViewProxy, lines: ArraySlice<PreparedTranscriptLine>, total: Int
     ) -> some View {
         #if os(macOS)
         if id == layoutTarget {
@@ -470,7 +485,7 @@ struct Transcript: View {
         #endif
     }
 
-    private func visibleLines(_ all: [TranscriptLine]) -> ArraySlice<TranscriptLine> {
+    private func visibleLines(_ all: [PreparedTranscriptLine]) -> ArraySlice<PreparedTranscriptLine> {
         #if os(macOS)
         let end: Int
         if let macWindowEnd, let index = all.firstIndex(where: { $0.id == macWindowEnd }) {
@@ -525,7 +540,7 @@ struct Transcript: View {
         }
     }
 
-    private func showNewer(all: [TranscriptLine], lines: ArraySlice<TranscriptLine>, count: Int) {
+    private func showNewer(all: [PreparedTranscriptLine], lines: ArraySlice<PreparedTranscriptLine>, count: Int) {
         let end = lines.endIndex + count
         macWindowCenter = nil
         macWindowEnd = end < all.endIndex ? all[end - 1].id : nil
@@ -553,7 +568,7 @@ struct Transcript: View {
                 }
             }
         }
-        if !thread.working, thread.status == "interrupted", thread.pendingSends.isEmpty, !thread.items.isEmpty {
+        if !thread.working, thread.status == "interrupted", thread.pendingSends.isEmpty, !thread.itemsEmpty {
             StoppedRow(retryBlocked: retryBlocked, actions: actions).id("stopped")
         }
         if !thread.limitResets.isEmpty {
@@ -743,6 +758,14 @@ final class ScrollBook {
 final class ScrollMemory {
     static let shared = ScrollMemory()
     var anchors: [String: String] = [:]
+    #if os(macOS)
+    struct SavedPosition {
+        var anchorId: String
+        var offsetInRow: CGFloat
+        var wasAtBottom: Bool
+    }
+    var positions: [String: SavedPosition] = [:]
+    #endif
 }
 
 /// A turn's current activity, elapsed time, and shortcut to its steps.
@@ -843,7 +866,7 @@ struct WorkingRow: View {
     }
 }
 
-private struct BackgroundActivity: View {
+struct BackgroundActivity: View {
     let tasks: [BackgroundTaskView]
     let actions: TranscriptActions
     @Environment(\.openThread) private var openThread
@@ -982,7 +1005,7 @@ struct StoppedRow: View {
 
 /// A thread with nothing in it yet: where it runs and how.
 struct EmptyThreadHint: View {
-    let thread: ThreadPageView
+    let thread: ThreadChrome
 
     var body: some View {
         VStack(spacing: Space.m) {
@@ -1011,38 +1034,21 @@ struct EmptyThreadHint: View {
     }
 }
 
-/// Times and durations for turn footers.
-enum TurnTime {
-    static func duration(_ ms: Int64) -> String {
-        let s = Int(ms / 1000)
-        if s < 60 { return "\(s) s" }
-        if s < 3600 { return "\(s / 60) min \(s % 60) s" }
-        return "\(s / 3600) h \(s % 3600 / 60) min"
-    }
-
-    static func footer(started: Int64, duration ms: Int64) -> String {
-        let date = Date(timeIntervalSince1970: Double(started) / 1000)
-        let time = Calendar.current.isDateInToday(date) ? date.formatted(date: .omitted, time: .shortened) : date.formatted(date: .abbreviated, time: .shortened)
-        return "\(time) · \(duration(ms))"
-    }
-}
-
 /// Steps of a turn (commands, edits, tools, thinking) folded under one
 /// summary; open while the agent is on them.
 struct StepGroup: View, @MainActor Equatable {
-    let summary: String
-    let items: [ItemView]
+    let group: PreparedStepGroup
     let live: Bool
     /// The find bar's current match: the group opens while it holds it.
     var revealing: String?
     var activityJump: UUID?
     let actions: TranscriptActions
+    var onLayoutChange: (() -> Void)? = nil
     @State private var expanded: Bool?
 
-    /// What it shows: a group whose steps didn't change isn't drawn again
-    /// while another row streams (`actions` only sends events).
+    /// O(1) equality check via precomputed `renderVersion`.
     static func == (a: Self, b: Self) -> Bool {
-        a.summary == b.summary && a.items == b.items && a.live == b.live && a.revealing == b.revealing
+        a.group.renderVersion == b.group.renderVersion && a.live == b.live && a.revealing == b.revealing
             && a.activityJump == b.activityJump
     }
 
@@ -1050,37 +1056,38 @@ struct StepGroup: View, @MainActor Equatable {
         #if DEBUG
         let _ = DebugViews.printChanges ? Self._printChanges() : ()
         #endif
-        let holdsMatch = revealing.map { id in items.contains { $0.id == id } } ?? false
+        let holdsMatch = revealing.map { id in group.items.contains { $0.id == id } } ?? false
         let open = holdsMatch || (expanded ?? live)
         // The footer sits as close under the steps as under any other row.
         VStack(alignment: .leading, spacing: Space.xs) {
             VStack(alignment: .leading, spacing: Space.s) {
                 Button {
                     withAnimation(.snappy) { expanded = !open }
+                    onLayoutChange?()
                 } label: {
                     HStack(alignment: .firstTextBaseline, spacing: Space.s) {
                         DisclosureChevron(open: open)
-                        Image(systemName: icon).foregroundStyle(failed ? Tint.danger : .secondary).iconColumn()
-                        Text(summary).font(TypeRole.rowTitle).foregroundStyle(.secondary).lineLimit(2)
+                        Image(systemName: group.icon).foregroundStyle(group.failed ? Tint.danger : .secondary).iconColumn()
+                        Text(group.summary).font(TypeRole.rowTitle).foregroundStyle(.secondary).lineLimit(2)
                         Spacer(minLength: 0)
-                        StatusDot(status: running ? "running" : stopped ? "interrupted" : "")
+                        StatusDot(status: group.running ? "running" : group.stopped ? "interrupted" : "")
                     }
                     .contentShape(Rectangle())
                     .tapTarget()
                 }
                 .buttonStyle(.plain)
                 .accessibilityHint(open ? "Hides the steps" : "Shows the steps")
-                if !open, let images = items.first?.groupImages, !images.isEmpty {
+                if !open, !group.groupImages.isEmpty {
                     // The images the steps looked at show while they are folded.
-                    GroupImageStrip(images: images)
+                    GroupImageStrip(images: group.groupImages)
                         .padding(.leading, Space.disclosureIndent)
                 }
                 if open {
                     // The steps start under the header's icon, not its chevron.
                     VStack(alignment: .leading, spacing: Space.s) {
-                        ForEach(items, id: \.id) { item in
-                            ItemRow(item: item, retryBlocked: false, actions: actions).equatable()
-                                .id(item.id)
+                        ForEach(group.items) { prepared in
+                            ItemRow(prepared: prepared, retryBlocked: false, actions: actions, onLayoutChange: onLayoutChange).equatable()
+                                .id(prepared.id)
                         }
                     }
                     .padding(.leading, Space.disclosureIndent)
@@ -1092,28 +1099,16 @@ struct StepGroup: View, @MainActor Equatable {
                     .transition(.opacity.combined(with: .move(edge: .top)))
                 }
             }
-            if let last = items.last, last.runDurationMs > 0 {
-                Text(TurnTime.footer(started: last.runStartedMs, duration: last.runDurationMs)).font(TypeRole.metaSmall).foregroundStyle(.tertiary)
+            if let footer = group.turnFooter {
+                Text(footer).font(TypeRole.metaSmall).foregroundStyle(.tertiary)
             }
         }
         .onChange(of: activityJump, initial: true) {
-            if activityJump != nil { expanded = true }
+            if activityJump != nil {
+                expanded = true
+                onLayoutChange?()
+            }
         }
-    }
-
-    private var running: Bool { items.contains { $0.status == "running" || $0.status == "waiting" } }
-    private var stopped: Bool { items.contains { $0.status == "interrupted" } }
-
-    private var failed: Bool { items.contains { $0.status == "failed" || $0.badgeTone == "failed" } }
-
-    private var icon: String {
-        if items.contains(where: { $0.kind == "file_change" }) { return "pencil" }
-        if items.contains(where: { $0.icon == "command" }) { return "terminal" }
-        if items.contains(where: { ["read", "search", "list"].contains($0.icon) }) { return "doc.text.magnifyingglass" }
-        if items.contains(where: { $0.icon == "image" }) { return "photo" }
-        if items.contains(where: { ["web", "fetch"].contains($0.icon) }) { return "globe" }
-        if items.allSatisfy({ $0.kind == "reasoning" }) { return "brain" }
-        return "wrench.and.screwdriver"
     }
 }
 
@@ -1244,49 +1239,86 @@ extension ItemView {
     }
 }
 
+/// Isolates hover state to a thin wrapper so moving the mouse across rows
+/// during scrolling never invalidates `ItemRow` or re-evaluates `MarkdownBlocks`.
+#if os(macOS)
+private struct MacHoverChrome<Content: View, Actions: View>: View {
+    let enabled: Bool
+    let alignment: Alignment
+    let yOffset: CGFloat
+    let content: Content
+    let actions: () -> Actions
+    @State private var hovering = false
+
+    init(enabled: Bool, alignment: Alignment = .topTrailing, yOffset: CGFloat = 0, content: Content, @ViewBuilder actions: @escaping () -> Actions) {
+        self.enabled = enabled
+        self.alignment = alignment
+        self.yOffset = yOffset
+        self.content = content
+        self.actions = actions
+    }
+
+    var body: some View {
+        content
+            .overlay(alignment: alignment) {
+                if enabled, hovering {
+                    actions().offset(y: yOffset)
+                }
+            }
+            .onHover { hovering = $0 }
+    }
+}
+
+private struct MacUserHoverRow<Bubble: View, Actions: View>: View {
+    let bubble: Bubble
+    let actions: () -> Actions
+    @State private var hovering = false
+
+    var body: some View {
+        HStack {
+            Spacer(minLength: Space.xxl * 1.5)
+            if hovering {
+                actions()
+            }
+            bubble
+        }
+        .onHover { hovering = $0 }
+    }
+}
+#endif
+
 struct ItemRow: View, @MainActor Equatable {
-    let item: ItemView
+    let prepared: PreparedItem
     let retryBlocked: Bool
     let actions: TranscriptActions
+    var onLayoutChange: (() -> Void)? = nil
+    #if os(iOS)
     @State private var selecting = false
-    @State private var hovering = false
     @Environment(\.selectText) private var selectText
+    #endif
     @Environment(\.core) private var core
     @Environment(\.colorScheme) private var colorScheme
 
+    private var item: ItemView { prepared.item }
     private var coreThreadId: String { core?.view.threadId ?? "" }
 
-    private var selectableBody: String {
-        guard !item.blocks.isEmpty else { return item.text }
-        return item.blocks.map { block in
-            if !block.cells.isEmpty {
-                return block.cells.enumerated().map { index, source in
-                    let runs = block.cellRuns.indices.contains(index) ? block.cellRuns[index] : []
-                    return runs.isEmpty ? source : runs.map(\.text).joined()
-                }.joined(separator: " | ")
-            }
-            return block.runs.isEmpty ? block.text : block.runs.map(\.text).joined()
-        }.joined(separator: "\n\n")
-    }
-
     static func == (a: ItemRow, b: ItemRow) -> Bool {
-        a.item == b.item && a.retryBlocked == b.retryBlocked
+        a.prepared.renderVersion == b.prepared.renderVersion && a.retryBlocked == b.retryBlocked
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: Space.xs) {
             content
-            if item.runDurationMs > 0, item.group.isEmpty {
-                Text(TurnTime.footer(started: item.runStartedMs, duration: item.runDurationMs))
+            if let footer = prepared.turnFooter {
+                Text(footer)
                     .font(TypeRole.metaSmall)
                     .foregroundStyle(.tertiary)
             }
         }
             .contextMenu { menu }
-            #if os(macOS)
-            .onHover { hovering = $0 }
+            #if os(iOS)
+            .sheet(isPresented: $selecting) { SelectTextSheet(text: prepared.selectableBody) }
             #endif
-            .sheet(isPresented: $selecting) { SelectTextSheet(text: selectableBody) }
             .overlay(alignment: .topTrailing) {
                 if item.findMatches > 0 {
                     Text("\(item.findMatches)")
@@ -1311,7 +1343,7 @@ struct ItemRow: View, @MainActor Equatable {
             #if os(iOS)
             // The Mac selects message text in place.
             Button {
-                if let selectText { selectText(selectableBody) } else { selecting = true }
+                if let selectText { selectText(prepared.selectableBody) } else { selecting = true }
             } label: { Label("Select Text", systemImage: "selection.pin.in.out") }
             #endif
             if item.kind == "user" {
@@ -1357,7 +1389,7 @@ struct ItemRow: View, @MainActor Equatable {
     @ViewBuilder private var content: some View {
         switch item.kind {
         case "todo":
-            TodoCard(item: item)
+            TodoCard(item: item, onLayoutChange: onLayoutChange)
         case "artifact":
             if let artifactId = item.artifactId {
                 ArtifactCard(
@@ -1383,47 +1415,49 @@ struct ItemRow: View, @MainActor Equatable {
                 )
             }
         case "user":
+            let bubble = VStack(alignment: .trailing, spacing: Space.s) {
+                if let issue = item.issueCard, let url = URL(string: issue.issueUrl) {
+                    Link(issue.issueLabel, destination: url).font(TypeRole.meta)
+                }
+                if !item.images.isEmpty { MessageImages(images: item.images) }
+                if !item.text.isEmpty { Text(item.text).selectableText() }
+                ForEach(item.attachments.filter { name in !item.images.contains { $0.name == name } }, id: \.self) { name in
+                    Label(name, systemImage: "paperclip")
+                        .font(TypeRole.meta)
+                        .padding(.horizontal, Space.s)
+                        .padding(.vertical, Space.xxs)
+                        .background(.background.opacity(0.6), in: Capsule())
+                }
+            }
+            .padding(.horizontal, Space.l)
+            .padding(.vertical, Space.m)
+            .background(Color.accentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: Radius.bubble, style: .continuous))
+            #if os(macOS)
+            MacUserHoverRow(bubble: bubble) { hoverActions }
+            #else
             HStack {
                 Spacer(minLength: Space.xxl * 1.5)
-                #if os(macOS)
-                hoverActions.opacity(hovering ? 1 : 0).allowsHitTesting(hovering)
-                #endif
-                VStack(alignment: .trailing, spacing: Space.s) {
-                    if let issue = item.issueCard, let url = URL(string: issue.issueUrl) {
-                        Link(issue.issueLabel, destination: url).font(TypeRole.meta)
-                    }
-                    if !item.images.isEmpty { MessageImages(images: item.images) }
-                    if !item.text.isEmpty { Text(item.text).selectableText() }
-                    ForEach(item.attachments.filter { name in !item.images.contains { $0.name == name } }, id: \.self) { name in
-                        Label(name, systemImage: "paperclip")
-                            .font(TypeRole.meta)
-                            .padding(.horizontal, Space.s)
-                            .padding(.vertical, Space.xxs)
-                            .background(.background.opacity(0.6), in: Capsule())
-                    }
-                }
-                .padding(.horizontal, Space.l)
-                .padding(.vertical, Space.m)
-                .background(Color.accentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: Radius.bubble, style: .continuous))
-            }
-        case "assistant":
-            VStack(alignment: .leading, spacing: Space.s) {
-                MarkdownBlocks(blocks: item.blocks, selectable: false, streaming: item.streaming)
-                // The caret sits at the end of the text; on its own line
-                // only when the reply ends in code, a table or nothing yet.
-                if item.streaming, !MarkdownBlocks.caretInline(item.blocks) { StreamingCaret() }
-            }
-            #if os(macOS)
-            .overlay(alignment: .topTrailing) {
-                if hovering, !item.streaming { hoverActions.offset(y: -Space.m) }
+                bubble
             }
             #endif
+        case "assistant":
+            let body = VStack(alignment: .leading, spacing: Space.s) {
+                MarkdownBlocks(preparedSegments: prepared.segments, blockCount: item.blocks.count, selectable: false, streaming: item.streaming, onLayoutChange: onLayoutChange)
+                // The caret sits at the end of the text; on its own line
+                // only when the reply ends in code, a table or nothing yet.
+                if item.streaming, !prepared.caretInline { StreamingCaret() }
+            }
+            #if os(macOS)
+            MacHoverChrome(enabled: !item.streaming, alignment: .topTrailing, yOffset: -Space.m, content: body) { hoverActions }
+            #else
+            body
+            #endif
         case "reasoning":
-            Collapsible(title: "Thinking", icon: "brain", startCollapsed: item.collapsed) {
+            Collapsible(title: "Thinking", icon: "brain", startCollapsed: item.collapsed, onLayoutChange: onLayoutChange) {
                 Text(item.text).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
             }
         case "command", "tool", "file_change":
-            StepRow(item: item, actions: actions)
+            StepRow(prepared: prepared, actions: actions, onLayoutChange: onLayoutChange)
         case "question":
             Label {
                 VStack(alignment: .leading, spacing: Space.xxs) {
@@ -1451,11 +1485,11 @@ struct ItemRow: View, @MainActor Equatable {
             .frame(maxWidth: .infinity, alignment: .leading)
             .cardSurface(tint: item.status == "waiting" ? Tint.caution : nil)
         case "plan":
-            PlanItemCard(item: item, actions: actions)
+            PlanItemCard(item: item, preparedSegments: prepared.segments, actions: actions, onLayoutChange: onLayoutChange)
         case "checkpoint":
-            CheckpointRow(item: item, actions: actions)
+            CheckpointRow(item: item, actions: actions, onLayoutChange: onLayoutChange)
         case "subagent":
-            SubagentRow(item: item, actions: actions)
+            SubagentRow(item: item, actions: actions, onLayoutChange: onLayoutChange)
         case "error":
             VStack(alignment: .leading, spacing: Space.s) {
                 Label(item.title, systemImage: "exclamationmark.triangle.fill")
@@ -1473,7 +1507,7 @@ struct ItemRow: View, @MainActor Equatable {
             .frame(maxWidth: .infinity, alignment: .leading)
             .cardSurface(tint: Tint.danger)
         default:
-            NoticeRow(item: item)
+            NoticeRow(item: item, onLayoutChange: onLayoutChange)
         }
     }
 
@@ -1500,7 +1534,8 @@ struct ItemRow: View, @MainActor Equatable {
         .foregroundStyle(.secondary)
         .padding(.horizontal, Space.s)
         .padding(.vertical, Space.xs)
-        .glassChip()
+        .background(.regularMaterial, in: Capsule())
+        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5))
     }
 
     /// Long output shows its end; this shows all of it.
@@ -1515,6 +1550,7 @@ struct ItemRow: View, @MainActor Equatable {
 struct CheckpointRow: View {
     let item: ItemView
     let actions: TranscriptActions
+    var onLayoutChange: (() -> Void)? = nil
     @Environment(\.openDiff) private var openDiff
     @State private var confirmRevert = false
     /// The turn's files are listed.
@@ -1524,7 +1560,10 @@ struct CheckpointRow: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: Space.s) {
                 if let cp = item.checkpoint, !cp.files.isEmpty {
-                    Button { withAnimation(.snappy) { expanded.toggle() } } label: {
+                    Button {
+                        withAnimation(.snappy) { expanded.toggle() }
+                        onLayoutChange?()
+                    } label: {
                         HStack(alignment: .firstTextBaseline, spacing: Space.s) {
                             DisclosureChevron(open: expanded)
                             title(cp)
@@ -1610,11 +1649,14 @@ struct CheckpointRow: View {
 /// arguments, links, the file it read, the diff, the output. A step with
 /// nothing more is a plain line with no disclosure.
 struct StepRow: View {
-    let item: ItemView
+    let prepared: PreparedItem
     let actions: TranscriptActions
+    var onLayoutChange: (() -> Void)? = nil
     @State private var expanded: Bool?
     @Environment(\.core) private var core
     @Environment(\.colorScheme) private var colorScheme
+
+    private var item: ItemView { prepared.item }
 
     var body: some View {
         let isOpen = item.expandable && (expanded ?? !item.collapsed)
@@ -1622,6 +1664,7 @@ struct StepRow: View {
             if item.expandable {
                 Button {
                     withAnimation(.snappy) { expanded = !isOpen }
+                    onLayoutChange?()
                 } label: {
                     header(open: isOpen)
                 }
@@ -1757,7 +1800,7 @@ struct StepRow: View {
                 }
             }
             if !item.blocks.isEmpty {
-                MarkdownBlocks(blocks: item.blocks, selectable: true, streaming: false)
+                MarkdownBlocks(preparedSegments: prepared.segments, blockCount: item.blocks.count, selectable: true, streaming: false, onLayoutChange: onLayoutChange)
             }
             if let diff = item.diff {
                 // Long lines scroll sideways rather than widening the card.
@@ -1846,6 +1889,7 @@ struct Collapsible<Content: View>: View {
     var status = ""
     let startCollapsed: Bool
     var trailing: String?
+    var onLayoutChange: (() -> Void)? = nil
     @ViewBuilder let content: () -> Content
     @State private var expanded: Bool?
 
@@ -1854,6 +1898,7 @@ struct Collapsible<Content: View>: View {
         VStack(alignment: .leading, spacing: 0) {
             Button {
                 withAnimation(.snappy) { expanded = !isOpen }
+                onLayoutChange?()
             } label: {
                 HStack(alignment: .firstTextBaseline, spacing: Space.s) {
                     DisclosureChevron(open: isOpen)
@@ -2327,12 +2372,30 @@ final class FindFocus: ObservableObject {
 // MARK: - Markdown
 
 struct MarkdownBlocks: View {
-    let blocks: [MarkdownBlock]
+    let segments: [PreparedMarkdownSegment]
+    let blockCount: Int
     /// Inline selection; off on iPhone rows whose long press is a menu
     /// (with "Select Text" in it), where the two would fight.
     var selectable = true
     /// A reply still being written: a caret after its last text.
     var streaming = false
+    var onLayoutChange: (() -> Void)? = nil
+
+    init(preparedSegments: [PreparedMarkdownSegment], blockCount: Int, selectable: Bool = true, streaming: Bool = false, onLayoutChange: (() -> Void)? = nil) {
+        self.segments = preparedSegments
+        self.blockCount = blockCount
+        self.selectable = selectable
+        self.streaming = streaming
+        self.onLayoutChange = onLayoutChange
+    }
+
+    init(blocks: [MarkdownBlock], selectable: Bool = true, streaming: Bool = false, onLayoutChange: (() -> Void)? = nil) {
+        self.segments = PreparedMarkdownSegment.build(from: blocks, itemId: "adhoc", version: 0)
+        self.blockCount = blocks.count
+        self.selectable = selectable
+        self.streaming = streaming
+        self.onLayoutChange = onLayoutChange
+    }
 
     /// Whether the caret can sit at the end of the last block's text.
     static func caretInline(_ blocks: [MarkdownBlock]) -> Bool {
@@ -2340,44 +2403,16 @@ struct MarkdownBlocks: View {
         return !["code", "html_document", "html_source", "table_row", "rule"].contains(last.kind)
     }
 
-    /// Blocks in order, with consecutive table rows gathered into one table.
-    private enum Segment: Identifiable {
-        case block(Int, MarkdownBlock)
-        case table(Int, [MarkdownBlock])
-        var id: Int {
-            switch self {
-            case .block(let i, _), .table(let i, _): return i
-            }
-        }
-    }
-
-    private var segments: [Segment] {
-        var out: [Segment] = []
-        for (i, block) in blocks.enumerated() {
-            if block.kind == "table_row" {
-                if !block.header, case .table(let start, var rows) = out.last {
-                    rows.append(block)
-                    out[out.count - 1] = .table(start, rows)
-                    continue
-                }
-                out.append(.table(i, [block]))
-            } else {
-                out.append(.block(i, block))
-            }
-        }
-        return out
-    }
-
     var body: some View {
         let content = VStack(alignment: .leading, spacing: Space.m) {
             ForEach(segments) { segment in
                 switch segment {
-                case .block(let index, let block):
+                case .block(let index, let preparedBlock):
                     // Equatable: while a reply streams, its earlier blocks
-                    // aren't laid out (and their markdown parsed) again.
-                    MarkdownBlockView(block: block, caret: streaming && index == blocks.count - 1).equatable()
-                case .table(_, let rows):
-                    MarkdownTable(rows: rows).equatable()
+                    // aren't laid out again.
+                    MarkdownBlockView(prepared: preparedBlock, caret: streaming && index == blockCount - 1, onLayoutChange: onLayoutChange).equatable()
+                case .table(_, let rows, let columns):
+                    MarkdownTable(rows: rows, columns: columns).equatable()
                 }
             }
         }
@@ -2385,41 +2420,23 @@ struct MarkdownBlocks: View {
     }
 }
 
-func styledMarkdown(_ runs: [MarkdownRun], fallback: String) -> AttributedString {
-    guard !runs.isEmpty else { return AttributedString(fallback) }
-    return runs.reduce(into: AttributedString()) { text, run in
-        var part = AttributedString(run.text)
-        var intent: InlinePresentationIntent = []
-        if run.bold { intent.insert(.stronglyEmphasized) }
-        if run.italic { intent.insert(.emphasized) }
-        if run.strike { intent.insert(.strikethrough) }
-        if run.code { intent.insert(.code) }
-        part.inlinePresentationIntent = intent
-        if let link = run.link {
-            part.link = URL(string: link)
-        } else if let wsPath = run.workspaceLink,
-                  let encoded = wsPath.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
-                  let url = URL(string: "domovoi-artifact://workspace?path=\(encoded)") {
-            part.link = url
-        }
-        text += part
-    }
-}
-
 struct MarkdownBlockView: View, @MainActor Equatable {
-    let block: MarkdownBlock
+    let prepared: PreparedMarkdownBlock
     /// Ends with the streaming caret.
     var caret = false
+    var onLayoutChange: (() -> Void)? = nil
     @Environment(\.core) private var core
     @Environment(\.colorScheme) private var colorScheme
 
+    private var block: MarkdownBlock { prepared.block }
+
     static func == (a: Self, b: Self) -> Bool {
-        a.block == b.block && a.caret == b.caret
+        a.prepared.cacheKey == b.prepared.cacheKey && a.prepared.block == b.prepared.block && a.caret == b.caret
     }
 
-    /// The block's text, with the caret after it while the reply streams.
-    private func text(_ source: String) -> Text {
-        let body = Text(styledMarkdown(block.runs, fallback: source))
+    /// The block's precomputed styled text, with the caret after it while the reply streams.
+    private var renderedText: Text {
+        let body = Text(prepared.attributedText)
         guard caret else { return body }
         let mark = Text(" ▍").foregroundStyle(.tint)
         return Text("\(body)\(mark)")
@@ -2429,7 +2446,7 @@ struct MarkdownBlockView: View, @MainActor Equatable {
         Group {
             switch block.kind {
             case "heading":
-                text(block.text)
+                renderedText
                     .accessibilityAddTraits(.isHeader)
                     .frame(maxWidth: Space.readable, alignment: .leading)
                     .font(block.level <= 1 ? .title2.bold() : block.level == 2 ? .title3.bold() : .headline)
@@ -2454,10 +2471,10 @@ struct MarkdownBlockView: View, @MainActor Equatable {
             case let kind where (kind == "html_document" && !caret) || (kind == "code" && block.fenceClosed && block.language.lowercased() == "html"):
                 VStack(alignment: .leading, spacing: Space.s) {
                     HtmlArtifactButton(source: block.text)
-                    CodeBlock(code: block.text, language: "html", spans: block.spans).equatable()
+                    CodeBlock(prepared: prepared, languageOverride: "html", onLayoutChange: onLayoutChange).equatable()
                 }
             case "code", "html_source", "html_document", "svg_document":
-                CodeBlock(code: block.text, language: block.language, spans: block.spans).equatable()
+                CodeBlock(prepared: prepared, onLayoutChange: onLayoutChange).equatable()
             case "list_item":
                 HStack(alignment: .firstTextBaseline, spacing: Space.s) {
                     if let checked = block.taskChecked {
@@ -2469,14 +2486,14 @@ struct MarkdownBlockView: View, @MainActor Equatable {
                             .foregroundStyle(.secondary).monospacedDigit()
                             .frame(minWidth: Space.l, alignment: .trailing)
                     }
-                    text(block.text)
+                    renderedText
                 }
                 .padding(.leading, CGFloat(min(block.level + block.quoteDepth, 6)) * Space.l)
                 .frame(maxWidth: Space.readable, alignment: .leading)
             case "quote":
                 HStack(spacing: Space.s) {
                     Capsule().fill(.tertiary).frame(width: Space.xxs)
-                    text(block.text).foregroundStyle(.secondary)
+                    renderedText.foregroundStyle(.secondary)
                 }
                 // Nested quotes step in as far as nested list items.
                 .padding(.leading, CGFloat(min(block.quoteDepth > 0 ? block.quoteDepth - 1 : 0, 5)) * Space.l)
@@ -2484,7 +2501,7 @@ struct MarkdownBlockView: View, @MainActor Equatable {
             case "rule":
                 Divider().padding(.vertical, Space.xs)
             default:
-                text(block.text).frame(maxWidth: Space.readable, alignment: .leading)
+                renderedText.frame(maxWidth: Space.readable, alignment: .leading)
             }
         }
         .environment(\.openURL, OpenURLAction { url in
@@ -2503,24 +2520,35 @@ struct MarkdownBlockView: View, @MainActor Equatable {
 /// A markdown table: columns as wide as their content (up to 280 pt, then
 /// wrapped), scrolling sideways when wider than the screen instead of
 /// squeezing every cell.
-struct MarkdownTable: View, Equatable {
-    let rows: [MarkdownBlock]
+struct MarkdownTable: View, @MainActor Equatable {
+    let rows: [PreparedTableRow]
+    let columns: Int
+
+    static func == (a: Self, b: Self) -> Bool {
+        guard a.columns == b.columns, a.rows.count == b.rows.count else { return false }
+        for (ra, rb) in zip(a.rows, b.rows) {
+            if ra.header != rb.header || ra.cells.count != rb.cells.count { return false }
+            for (ca, cb) in zip(ra.cells, rb.cells) {
+                if ca.alignment != cb.alignment || ca.attributedText != cb.attributedText { return false }
+            }
+        }
+        return true
+    }
 
     var body: some View {
-        let columns = rows.map(\.cells.count).max() ?? 0
         ScrollView(.horizontal, showsIndicators: false) {
             TableLayout(columns: columns, maxColumnWidth: 280) {
                 ForEach(Array(rows.enumerated()), id: \.offset) { index, row in
                     let fill = row.header ? Color.secondary.opacity(0.12) : index.isMultiple(of: 2) ? Color.secondary.opacity(0.04) : Color.clear
                     // Short rows padded, so every row has a cell per column.
                     ForEach(0..<columns, id: \.self) { column in
-                        let align = row.alignments.indices.contains(column) ? row.alignments[column] : "left"
-                        Text(column < row.cells.count ? styledMarkdown(row.cellRuns.indices.contains(column) ? row.cellRuns[column] : [], fallback: row.cells[column]) : AttributedString())
-                            .multilineTextAlignment(align == "right" ? .trailing : align == "center" ? .center : .leading)
+                        let cell = column < row.cells.count ? row.cells[column] : PreparedTableCell(attributedText: AttributedString(), alignment: "left")
+                        Text(cell.attributedText)
+                            .multilineTextAlignment(cell.alignment == "right" ? .trailing : cell.alignment == "center" ? .center : .leading)
                             .fontWeight(row.header ? .semibold : .regular)
                             .padding(.horizontal, Space.s)
                             .padding(.vertical, Space.tight)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: align == "right" ? .topTrailing : align == "center" ? .top : .topLeading)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: cell.alignment == "right" ? .topTrailing : cell.alignment == "center" ? .top : .topLeading)
                             .background(fill)
                     }
                 }
@@ -2589,26 +2617,23 @@ struct TableLayout: Layout {
 }
 
 struct CodeBlock: View, @MainActor Equatable {
-    let code: String
-    let language: String
-    var spans: [CodeSpan] = []
+    let prepared: PreparedMarkdownBlock
+    var languageOverride: String? = nil
+    var onLayoutChange: (() -> Void)? = nil
     @State private var copied = false
     @State private var expanded = false
 
-    /// Drawn again only when the code changes: building its highlighted text
-    /// walks every character.
+    private var code: String { prepared.block.text }
+    private var language: String { languageOverride ?? prepared.block.language }
+    private var lineCount: Int { prepared.codeLineCount }
+
+    /// Drawn again only when the prepared code block changes.
     static func == (a: Self, b: Self) -> Bool {
-        a.code == b.code && a.language == b.language && a.spans == b.spans
+        a.prepared.cacheKey == b.prepared.cacheKey && a.languageOverride == b.languageOverride && a.prepared.block.text == b.prepared.block.text
     }
 
-    /// Longer than this folds to its first `foldedLines`.
-    private static let foldAbove = 30
-    private static let foldedLines = 20
-
-    private var lineCount: Int { code.reduce(1) { $1 == "\n" ? $0 + 1 : $0 } }
-    private var folded: Bool { !expanded && lineCount > Self.foldAbove }
     private var shown: AttributedString {
-        CodeHighlight.text(spans, fallback: code, maxLines: folded ? Self.foldedLines : nil)
+        prepared.codeText(expanded: expanded)
     }
 
     var body: some View {
@@ -2645,9 +2670,10 @@ struct CodeBlock: View, @MainActor Equatable {
             }
             .defaultScrollAnchor(.leading)
             .frame(maxWidth: .infinity, alignment: .leading)
-            if lineCount > Self.foldAbove {
+            if lineCount > PreparedMarkdownBlock.codeFoldAbove {
                 Button {
                     withAnimation(.snappy) { expanded.toggle() }
+                    onLayoutChange?()
                 } label: {
                     Label(expanded ? "Show less" : "Show all \(lineCount) lines", systemImage: expanded ? "chevron.up" : "chevron.down")
                         .font(TypeRole.meta.weight(.medium))

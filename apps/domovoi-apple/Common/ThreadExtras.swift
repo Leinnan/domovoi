@@ -144,6 +144,7 @@ struct QueuedSection: View {
 struct SubagentRow: View {
     let item: ItemView
     let actions: TranscriptActions
+    var onLayoutChange: (() -> Void)? = nil
     @Environment(\.openThread) private var openThread
     @State private var expanded = false
 
@@ -182,7 +183,10 @@ struct SubagentRow: View {
                     .selectable(limited: !expanded)
             }
             if item.text.count > 160 || (item.output?.count ?? 0) > 300 {
-                Button { expanded.toggle() } label: { Text(expanded ? "Show Less" : "Show More").tapTarget() }
+                Button {
+                    expanded.toggle()
+                    onLayoutChange?()
+                } label: { Text(expanded ? "Show Less" : "Show More").tapTarget() }
                     .buttonStyle(.borderless)
                     .font(TypeRole.meta)
             }
