@@ -10,11 +10,11 @@ pub mod files;
 pub mod git;
 pub mod terminal;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use domovoi_core::Event;
-use domovoi_core::view::{ImageView, PanelView};
+use domovoi_core::view::{ImageView, PanelView, TerminalScreenView};
 use windows_reactor::{
     Border, Button, ButtonStyle, Callback, CharacterEventInfo, ElementRef, FontWeight, Grid, GridLength, HorizontalAlignment, KeyEventInfo, Orientation, RoutedCallback,
     StackPanel, TextBlock, TextWrapping, Thickness, TooltipExt as _, VerticalAlignment, View,
@@ -56,8 +56,10 @@ pub struct State {
     pub ask: String,
     /// The terminal has the keyboard.
     pub terminal_focused: bool,
-    /// The size last asked for, and of which terminal.
-    asked_size: (String, u32, u32),
+    /// The terminal being renamed, and its name as typed.
+    pub renaming: Option<(String, String)>,
+    /// The size last asked for each terminal shown.
+    asked_size: HashMap<String, (u32, u32)>,
 }
 
 /// What is done in the panel that is not one event for the core.
@@ -96,6 +98,13 @@ pub enum Act {
     /// The terminal was clicked, and gained or lost the keyboard.
     Clicked,
     Focused(bool),
+    /// The shown terminal's new name: started, typed, saved or given up.
+    Rename,
+    RenameText(Rc<str>),
+    SaveName,
+    CancelName,
+    /// The first of two panes made larger (or smaller), in percent of the room.
+    SplitBy(i32),
 }
 
 /// What the window does after an act.
@@ -190,27 +199,73 @@ impl State {
             }
             Act::Clicked => return After::FocusTerminal,
             Act::Focused(focused) => self.terminal_focused = focused,
+            Act::Rename => self.renaming = panel.terminal.tabs.iter().find(|tab| tab.active).map(|tab| (tab.id.clone(), tab.label.clone())),
+            Act::RenameText(text) => {
+                if let Some((_, typed)) = &mut self.renaming {
+                    *typed = text.to_string();
+                }
+            }
+            Act::SaveName => {
+                if let Some((id, label)) = self.renaming.take() {
+                    let label = label.trim().to_owned();
+                    if !label.is_empty() && panel.terminal.active.as_ref().is_some_and(|screen| screen.id == id) {
+                        core.send(Event::RenameTerminal { label });
+                    }
+                }
+            }
+            Act::CancelName => self.renaming = None,
+            Act::SplitBy(delta) => {
+                if let Some(split) = &panel.terminal.split {
+                    let percent = (split.percent as i32 + delta).clamp(15, 85) as u32;
+                    if percent != split.percent {
+                        core.send(Event::ResizeTerminalSplit { percent });
+                    }
+                }
+            }
         }
         After::Nothing
     }
 
-    /// After the panel changed: a file no longer previewed is no longer being changed.
+    /// After the panel changed: a file no longer previewed is no longer being
+    /// changed, and a terminal no longer shown no longer being renamed.
     pub fn sync(&mut self, panel: &PanelView) {
         let previewed = panel.files.preview.as_ref().map(|p| p.path.as_str());
         if self.editing.as_ref().is_some_and(|(path, _)| Some(path.as_str()) != previewed) {
             self.editing = None;
         }
+        let shown = panel.terminal.active.as_ref().map(|screen| screen.id.as_str());
+        if self.renaming.as_ref().is_some_and(|(id, _)| Some(id.as_str()) != shown || !panel.terminal.can_rename) {
+            self.renaming = None;
+        }
     }
 
-    /// Asks for the terminal to be as many rows and columns as fit a panel
-    /// `width` by `height`, once for each size.
+    /// Asks for each terminal shown to be as many rows and columns as fit
+    /// its part of a panel `width` by `height`, once for each size. One only
+    /// watched, or ended, keeps the size it has.
     pub fn fit(&mut self, core: &CoreLink, panel: &PanelView, width: f64, height: f64) {
-        let Some(screen) = panel.terminal.active.as_ref().filter(|_| panel.open && tab(&panel.tab) == "terminal") else { return };
-        let (rows, cols) = terminal::grid(width, height);
-        let wanted = (screen.id.clone(), rows, cols);
-        if (screen.rows, screen.cols) != (rows, cols) && self.asked_size != wanted {
-            core.send(Event::TerminalResize { rows, cols });
-            self.asked_size = wanted;
+        if !(panel.open && tab(&panel.tab) == "terminal") {
+            return;
+        }
+        let terminal = &panel.terminal;
+        let shown: Vec<(&TerminalScreenView, (u32, u32), bool)> = match (&terminal.split, &terminal.active) {
+            (Some(split), _) => {
+                let [first, second] = terminal::split_grid(width, height, split.stacked, split.percent);
+                vec![(&split.left, first, true), (&split.right, second, true)]
+            }
+            (None, Some(screen)) => vec![(screen, terminal::grid(width, height), false)],
+            (None, None) => Vec::new(),
+        };
+        self.asked_size.retain(|id, _| shown.iter().any(|(screen, ..)| screen.id == *id));
+        for (screen, (rows, cols), pane) in shown {
+            if screen.watching || screen.exited || (screen.rows, screen.cols) == (rows, cols) || self.asked_size.get(&screen.id) == Some(&(rows, cols)) {
+                continue;
+            }
+            self.asked_size.insert(screen.id.clone(), (rows, cols));
+            if pane {
+                core.send(Event::TerminalPaneResize { terminal_id: screen.id.clone(), rows, cols });
+            } else {
+                core.send(Event::TerminalResize { rows, cols });
+            }
         }
     }
 }

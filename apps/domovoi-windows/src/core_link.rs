@@ -31,6 +31,17 @@ pub struct CoreLink {
     server_is_local: Arc<AtomicBool>,
     /// Pictures made ready for a message (or why one could not be), until the window takes them.
     attachments: Arc<Mutex<Vec<Result<Attachment, String>>>>,
+    /// A thread opened while the Artifacts panel shows (see [`CoreLink::send`]).
+    presenting: Arc<Mutex<Presenting>>,
+}
+
+/// With the Artifacts panel shown, a thread opened lays out its transcript
+/// first and the panel refreshes after (`SelectThreadForPresentation`, then
+/// `ThreadTranscriptPresented`).
+#[derive(Default)]
+struct Presenting {
+    artifacts_shown: bool,
+    thread: Option<String>,
 }
 
 impl PartialEq for CoreLink {
@@ -91,12 +102,40 @@ impl CoreLink {
                 }
             });
         }
-        Ok(CoreLink { handle, inbox, runtime, server_is_local, attachments: Arc::default() })
+        Ok(CoreLink { handle, inbox, runtime, server_is_local, attachments: Arc::default(), presenting: Arc::default() })
     }
 
     /// Sends `event` to the core; what it changes arrives with a later wake-up.
+    /// With the Artifacts panel shown, a thread is opened for presentation:
+    /// see [`CoreLink::presented`].
     pub fn send(&self, event: Event) {
+        let event = match event {
+            Event::SelectThread { thread_id } => {
+                let mut presenting = self.presenting.lock().unwrap_or_else(PoisonError::into_inner);
+                if presenting.artifacts_shown {
+                    presenting.thread = Some(thread_id.clone());
+                    Event::SelectThreadForPresentation { thread_id }
+                } else {
+                    Event::SelectThread { thread_id }
+                }
+            }
+            event => event,
+        };
         self.handle.send(event);
+    }
+
+    /// Whether the panel beside the thread shows its artifacts.
+    pub fn set_artifacts_shown(&self, shown: bool) {
+        self.presenting.lock().unwrap_or_else(PoisonError::into_inner).artifacts_shown = shown;
+    }
+
+    /// The window shows the thread `open`: when it was opened for
+    /// presentation, the core hears its transcript was laid out, a frame on.
+    pub fn presented(&self, open: Option<&str>) {
+        let thread = self.presenting.lock().unwrap_or_else(PoisonError::into_inner).thread.take_if(|thread| Some(thread.as_str()) == open);
+        if let Some(thread_id) = thread {
+            self.send_after(Duration::from_millis(16), Event::ThreadTranscriptPresented { thread_id });
+        }
     }
 
     /// Sends `event` after `delay` (the core's reconnect countdown).

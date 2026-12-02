@@ -445,8 +445,8 @@ async fn text_generation(p: Live) {
     assert_eq!(r["exit"]["_tag"], "Success", "{r}");
     let worktree = r["exit"]["value"]["projection"]["thread"]["worktreePath"].as_str().unwrap().to_owned();
     let all = until_within(TURN, &mut ws, "t1", "the title and branch", |all| {
-        // A new worktree's branch is `t3/<8 hex digits>` until it is named.
-        let temporary = |b: &str| b.strip_prefix("t3/").is_some_and(|h| h.len() == 8 && h.chars().all(|c| c.is_ascii_hexdigit()));
+        // A new worktree's branch is `<prefix>/<8 hex digits>` until it is named.
+        let temporary = |b: &str| b.rsplit_once('/').is_some_and(|(_, h)| h.len() == 8 && h.chars().all(|c| c.is_ascii_hexdigit()));
         last(all, "thread.metadata-updated").is_some_and(|t| t["lastTitleRegeneration"]["status"] == "renamed" && t["branch"].as_str().is_some_and(|b| !temporary(b)))
     })
     .await;

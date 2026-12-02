@@ -1058,7 +1058,7 @@ fun ScheduledTasksScreen(core: Core, onBack: () -> Unit, openThread: (String) ->
                             if (task.schedule.isNotEmpty()) add(task.schedule)
                             if (task.projectTitle.isNotEmpty()) add(task.projectTitle)
                             add(scheduledDestination(task))
-                            if (task.enabled && !webhook && task.nextRun.isNotEmpty() && task.nextRun != "—") add("Next ${task.nextRun}")
+                            com.crayen.domovoi.ui.common.nextRunLabel(task.nextRun, task.nextRunAt, task.enabled, task.scheduleKind)?.let { add("Next $it") }
                             if (task.lastRun.isNotEmpty()) add(task.lastRun)
                         }.joinToString(" · ")
                         Text(meta, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -1191,7 +1191,8 @@ fun ScheduledTaskDetailSheet(
                 val facts = buildList {
                     if (task.projectTitle.isNotEmpty()) add("Project" to task.projectTitle)
                     add("Destination" to scheduledDestination(task))
-                    if (task.enabled && !webhook && task.nextRun.isNotEmpty() && task.nextRun != "—") add("Next run" to task.nextRun)
+                    com.crayen.domovoi.ui.common.nextRunLabel(task.nextRun, task.nextRunAt, task.enabled, task.scheduleKind)?.let { add("Next run" to it) }
+                    com.crayen.domovoi.ui.common.lastRunAgo(task.lastRunAge)?.let { add("Last run" to it) }
                     if (task.modelLabel.isNotEmpty()) add("Model" to task.modelLabel)
                     add("Permissions" to when (task.runtimeMode) {
                         "full-access" -> "Full access"

@@ -2222,7 +2222,7 @@ async fn the_text_model_names_the_thread_and_branch_and_writes_commits() {
     let thread = loop {
         let all = events(&mut ws, &fresh_id("e"), "t1").await;
         let t = all.iter().filter(|e| e["type"] == "thread.metadata-updated").last().map(|e| e["payload"].clone()).unwrap_or_default();
-        if t["title"] == "Generated Title" && t["branch"] == "t3/add-search" {
+        if t["title"] == "Generated Title" && t["branch"] == "dev/add-search" {
             break t;
         }
         assert!(tokio::time::Instant::now() < deadline, "not named: {t}");
@@ -2231,7 +2231,7 @@ async fn the_text_model_names_the_thread_and_branch_and_writes_commits() {
     assert!(thread["titleRegeneration"].is_null());
     assert_eq!(thread["lastTitleRegeneration"]["status"], "renamed");
     let head = isolated_git(Command::new("git")).args(["symbolic-ref", "--short", "HEAD"]).current_dir(&worktree).output().unwrap();
-    assert_eq!(String::from_utf8_lossy(&head.stdout).trim(), "t3/add-search", "the worktree's branch was renamed");
+    assert_eq!(String::from_utf8_lossy(&head.stdout).trim(), "dev/add-search", "the worktree's branch was renamed");
     let prompt = std::fs::read_to_string(server.dir.join("out").join("textgen-title-needsRefinement.txt")).unwrap();
     assert!(prompt.contains("please add a search bar") && prompt.contains("(\"w\")"), "the prompt has the message and the project");
 
@@ -2444,7 +2444,7 @@ async fn until_within(limit: Duration, ws: &mut Ws, thread: &str, what: &str, do
         if done(&all) {
             return all;
         }
-        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for {what}");
+        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for {what}; {}", runs_seen(&all));
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
@@ -3023,6 +3023,16 @@ async fn launched(ws: &mut Ws, workspace: &std::path::Path, instance: &str, mode
     assert_eq!(r["exit"]["_tag"], "Success", "{r}");
 }
 
+/// What a timed-out wait saw: each run's latest status, and the runs with a checkpoint.
+fn runs_seen(all: &[Value]) -> String {
+    let mut runs = std::collections::BTreeMap::new();
+    for e in all.iter().filter(|e| e["type"] == "run.updated") {
+        runs.insert(e["payload"]["id"].as_str().unwrap_or_default().rsplit(':').next().unwrap_or_default().to_owned(), e["payload"]["status"].as_str().unwrap_or_default().to_owned());
+    }
+    let checkpoints: Vec<_> = all.iter().filter(|e| e["type"] == "checkpoint.captured").map(|e| e["payload"]["appRunOrdinal"].clone()).collect();
+    format!("runs {runs:?}, checkpoints {checkpoints:?}")
+}
+
 fn run_status(all: &[Value], ordinal: u64) -> Option<String> {
     let id = format!("run:thread:t1:ordinal:{ordinal}");
     all.iter().filter(|e| e["type"] == "run.updated" && e["payload"]["id"] == json!(id)).last().and_then(|e| e["payload"]["status"].as_str().map(str::to_owned))
@@ -3565,7 +3575,7 @@ async fn pi_names_threads_and_branches_and_writes_commits() {
     let worktree = r["exit"]["value"]["projection"]["thread"]["worktreePath"].as_str().unwrap().to_owned();
     until(&mut ws, "t1", "the generated names", |all| {
         let t = all.iter().filter(|e| e["type"] == "thread.metadata-updated").last().map(|e| e["payload"].clone()).unwrap_or_default();
-        t["title"] == "Generated Title" && t["branch"] == "t3/add-search"
+        t["title"] == "Generated Title" && t["branch"] == "dev/add-search"
     }).await;
     let prompt = std::fs::read_to_string(server.dir.join("out").join("pi-textgen-title-needsRefinement.txt")).unwrap();
     assert!(prompt.contains("please add a search bar"), "the prompt has the message");

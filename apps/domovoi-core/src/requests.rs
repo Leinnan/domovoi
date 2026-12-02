@@ -588,32 +588,48 @@ pub fn git_prepare_pull_request(input: &domovoi_model::typed::PullRequestPrepare
     built("git.preparePullRequest", json!(input))
 }
 
-pub fn git_create_reviewed_pull_request(payload: Value) -> Request {
-    built("git.runStackedAction", payload)
+/// A reviewed pull request: `file_paths` committed first (with
+/// `commit_message`) when there are any, then pushed and opened as
+/// `pull_request`; `feature_branch` moves the work off the default branch.
+pub fn git_create_reviewed_pull_request(
+    action_id: &str,
+    cwd: &str,
+    thread: &str,
+    feature_branch: bool,
+    file_paths: &[&str],
+    pull_request: &domovoi_model::typed::StackedPullRequest,
+    commit_message: &str,
+) -> Request {
+    let action = if file_paths.is_empty() { GitStackedAction::CreatePr } else { GitStackedAction::CommitPushPr };
+    built("git.runStackedAction", json!({
+        "actionId": action_id, "cwd": cwd, "threadId": thread, "action": action,
+        "featureBranch": feature_branch, "filePaths": file_paths, "pullRequest": pull_request,
+        "commitMessage": commit_message,
+    }))
 }
 
-pub fn issue_list(payload: Value) -> Request {
-    built("issues.list", payload)
+pub fn issue_list(input: &domovoi_model::typed::IssueListInput) -> Request {
+    built("issues.list", json!(input))
 }
 
-pub fn issue_resolve(payload: Value) -> Request {
-    built("issues.resolve", payload)
+pub fn issue_resolve(input: &domovoi_model::typed::IssueResolveInput) -> Request {
+    built("issues.resolve", json!(input))
 }
 
-pub fn issue_detail(payload: Value) -> Request {
-    built("issues.detail", payload)
+pub fn issue_detail(issue: &domovoi_model::typed::IssueRef) -> Request {
+    built("issues.detail", json!(issue))
 }
 
-pub fn issue_comments(payload: Value) -> Request {
-    built("issues.comments", payload)
+pub fn issue_comments(input: &domovoi_model::typed::IssueCommentsPageInput) -> Request {
+    built("issues.comments", json!(input))
 }
 
-pub fn issue_tracker_connect(payload: Value) -> Request {
-    built("issueTrackers.connect", payload)
+pub fn issue_tracker_connect(input: &domovoi_model::typed::IssueTrackerConnectInput) -> Request {
+    built("issueTrackers.connect", json!(input))
 }
 
-pub fn issue_tracker_bind(payload: Value) -> Request {
-    built("issueTrackers.bindProject", payload)
+pub fn issue_tracker_bind(input: &domovoi_model::typed::IssueTrackerBindProjectInput) -> Request {
+    built("issueTrackers.bindProject", json!(input))
 }
 
 pub fn issue_trackers_list() -> Request {

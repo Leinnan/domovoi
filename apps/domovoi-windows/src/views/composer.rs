@@ -405,7 +405,14 @@ pub fn composer(core: &CoreLink, composer: &ComposerView, local: &Local<'_>, hoo
     let mut left: Vec<View> = Vec::new();
     let attach = {
         let on_attach = hooks.on_attach;
-        Button::new().style(ButtonStyle::Subtle).automation_name("Attach pictures").content(theme::glyph("\u{E723}", 14.0)).on_click(move || on_attach.call(())).tooltip("Attach pictures (or drop or paste them)")
+        let policy = &composer.upload_policy;
+        let tip = format!(
+            "Attach pictures (or drop or paste them): scaled to {} px, JPEG {}%, up to {} MB",
+            policy.max_edge,
+            policy.jpeg_quality,
+            policy.max_bytes / (1024 * 1024)
+        );
+        Button::new().style(ButtonStyle::Subtle).automation_name("Attach pictures").content(theme::glyph("\u{E723}", 14.0)).on_click(move || on_attach.call(())).tooltip(tip)
     };
     left.push(attach);
     let model = composer.selected_model.as_ref().map(|m| m.label.as_str()).filter(|label| !label.is_empty()).unwrap_or("Choose a model");

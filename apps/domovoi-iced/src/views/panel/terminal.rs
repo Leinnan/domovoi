@@ -200,7 +200,13 @@ impl canvas::Program<Message> for TerminalCanvas {
             state.last_size = None;
         } else if state.last_size != Some((rows, cols)) {
             state.last_size = Some((rows, cols));
-            return Some(canvas::Action::publish(Message::TerminalResize { terminal_id: self.screen.id.clone(), rows, cols }));
+            // One pane shows the active terminal; each of two names its own.
+            let resize = if self.split {
+                Message::TerminalResize { terminal_id: self.screen.id.clone(), rows, cols }
+            } else {
+                core(Event::TerminalResize { rows, cols })
+            };
+            return Some(canvas::Action::publish(resize));
         }
 
         match event {
@@ -257,6 +263,18 @@ impl canvas::Program<Message> for TerminalCanvas {
 
         let default_fg = h.text;
         let default_bg = h.sunken;
+
+        // A screen this pane doesn't size (watched, or exited) can be smaller
+        // than the pane: what lies past its own columns and rows is shaded.
+        let sized_elsewhere = self.screen.watching || self.screen.exited;
+        let (used_w, used_h) = (PAD + self.screen.cols as f32 * CELL_W, PAD + self.screen.rows as f32 * CELL_H);
+        let outside = alpha(h.text, 0.04);
+        if sized_elsewhere && self.screen.cols > 0 && used_w < bounds.width {
+            frame.fill_rectangle(Point::new(used_w, 0.0), Size::new(bounds.width - used_w, bounds.height), outside);
+        }
+        if sized_elsewhere && self.screen.rows > 0 && used_h < bounds.height {
+            frame.fill_rectangle(Point::new(0.0, used_h), Size::new(used_w.min(bounds.width), bounds.height - used_h), outside);
+        }
 
         for (r_idx, line) in self.screen.lines.iter().enumerate() {
             let y = PAD + (r_idx as f32) * CELL_H;

@@ -185,13 +185,22 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 _ => ("Working", |c| c.success),
             };
             let name = terminal.title.as_deref().unwrap_or(&terminal.label);
+            // Where the shell is now (its own report), else where it started: the last two folders.
+            let cwd = terminal.reported_cwd.as_deref().unwrap_or(&terminal.cwd);
+            let parts: Vec<&str> = cwd.split(['/', '\\']).filter(|p| !p.is_empty()).collect();
+            let place = if parts.len() > 2 { format!("…/{}", parts[parts.len() - 2..].join("/")) } else { parts.join("/") };
+            let detail = [status.to_owned(), crate::ui::time::ago(&terminal.updated_at), place]
+                .into_iter()
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · ");
             let mut row_content = row![
                 w::themed_icon(Icon::Terminal, ICON_SMALL, tone),
                 column![
                     container(text(name).size(TEXT_UI).font(fonts::MEDIUM).wrapping(text::Wrapping::None))
                         .width(Length::Fill)
                         .clip(true),
-                    w::colored(status, TEXT_CAPTION, tone),
+                    container(w::colored(detail, TEXT_CAPTION, tone).wrapping(text::Wrapping::None)).width(Length::Fill).clip(true),
                 ]
                 .spacing(XXS)
                 .width(Length::Fill),

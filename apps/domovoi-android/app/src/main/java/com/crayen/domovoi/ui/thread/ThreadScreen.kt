@@ -86,6 +86,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.AssistChip
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -155,13 +156,25 @@ fun ThreadScreen(core: Core, threadId: String, nav: Navigator, snackbars: Snackb
     val context = LocalContext.current
 
     LaunchedEffect(threadId) {
-        if (sidebar.selectedThreadId != threadId) core.update(Event.SelectThread(threadId))
+        if (sidebar.selectedThreadId != threadId) {
+            // With artifacts beside the thread, the transcript lays out first
+            // and the pane follows (`ThreadTranscriptPresented` below).
+            val panel = core.view.panel.value
+            core.update(if (panel.open && panel.tab == "artifacts") Event.SelectThreadForPresentation(threadId) else Event.SelectThread(threadId))
+        }
         delay(15_000)
         val t = core.view.thread.value
         if (t == null || t.id != threadId || (t.loading && t.items.isEmpty())) slow = true
     }
     LaunchedEffect(connection.state) {
         if (connection.state != "connected" && (thread == null || (thread.items.isEmpty() && thread.loading))) slow = true
+    }
+    // The transcript's first frame: an artifacts pane the selection held back may load now.
+    val transcriptShown = thread != null && thread.items.isNotEmpty()
+    LaunchedEffect(threadId, transcriptShown) {
+        if (!transcriptShown) return@LaunchedEffect
+        withFrameNanos { }
+        core.update(Event.ThreadTranscriptPresented(threadId))
     }
     // A fork opens once the core selects it.
     LaunchedEffect(sidebar.selectedThreadId) {
@@ -339,8 +352,8 @@ fun ThreadScreen(core: Core, threadId: String, nav: Navigator, snackbars: Snackb
                             if (task.relation == "bound") {
                                 if (!task.enabled) append(" · Paused")
                                 else if (task.runState.isNotEmpty()) append(" · ${task.runState}")
-                                else if (task.nextRun.isNotEmpty() && task.nextRun != "—") append(" · ${task.nextRun}")
-                                else if (task.schedule.isNotEmpty()) append(" · ${task.schedule}")
+                                else com.crayen.domovoi.ui.common.nextRunLabel(task.nextRun, task.nextRunAt, task.enabled, task.scheduleKind)?.let { append(" · $it") }
+                                    ?: run { if (task.schedule.isNotEmpty()) append(" · ${task.schedule}") }
                             }
                         }
                         AssistChip(

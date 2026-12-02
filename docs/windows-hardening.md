@@ -38,7 +38,7 @@ do, and how to tell it's done.
 | 14. Transcripts, accessibility | Partly: a thread draws its last 60 entries and more on request, and controls have automation names. Not done: a virtualized list, the scaling, contrast and Narrator passes. |
 | 15. UI tests | Partly: `just windows-snapshots` walks the new-thread page, the palette, the panel's tabs and Settings. Not done: a scripted turn, and running it in CI. |
 | 16 | Not started. |
-| 17 | The two `client_replay` failures are not about the clock: `limit_windows` orders windows by kind (session, weekly, monthly), and the tests expect the fullest first. Both came in `adf6350`; which one is meant needs a decision. Not done: registry policy, arm64, winget, Antigravity's browser. |
+| 17 | The two `client_replay` failures are fixed: the thread's header and composer lead with the fullest window (`fullest_first`), and the usage pages keep the order by kind. Not done: registry policy, arm64, winget, Antigravity's browser. |
 
 ## P0: before anyone relies on it
 
@@ -368,12 +368,13 @@ To check on a Windows machine:
   there, then add an arm64 MSI.
 - **Updates.** Domovoi has no self-update. Publish a winget manifest from
   the release workflow, then consider an in-app update check.
-- **Two core tests that disagree with the code.** `client_replay`'s
+- **Two core tests that disagreed with the code (done).** `client_replay`'s
   `a_thread_shows_its_context_limits_tasks_and_plans_in_detail` and
-  `the_header_meter_shows_the_thread_providers_limits` fail on every
-  platform. They expect the fullest usage window first; `limit_windows`
-  orders them by kind. (An earlier note here blamed the clock: the tests fix
-  `now_ms`.) Decide which order is meant, and make the other match.
+  `the_header_meter_shows_the_thread_providers_limits` expected the fullest
+  usage window first, while `limit_windows` ordered them by kind. Where a thread
+  shows its limits (header meter, composer), `fullest_first` now leads with
+  the fullest window, as `SessionUsageView.limits` says. The usage pages keep
+  the order by kind.
 
 ## Order
 

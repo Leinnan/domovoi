@@ -9,6 +9,17 @@ import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.height
+import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.ui.unit.TextUnit
+import com.crayen.domovoi.app.TerminalScreenView
+import com.crayen.domovoi.app.TerminalSplitView
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
@@ -153,6 +164,8 @@ fun TerminalScreen(core: Core, onBack: (() -> Unit)?) {
     var scale by rememberSaveable { mutableFloatStateOf(1f) }
     var ctrl by remember { mutableStateOf(false) }
     var menu by remember { mutableStateOf(false) }
+    // The name being typed for the active terminal, while renaming it.
+    var renaming by remember { mutableStateOf<String?>(null) }
     var input by remember { mutableStateOf<TerminalInputView?>(null) }
     val fontSize = (13f * scale).sp
     val measurer = rememberTextMeasurer()
@@ -167,9 +180,21 @@ fun TerminalScreen(core: Core, onBack: (() -> Unit)?) {
     val cellHeight by rememberUpdatedState(cell.height)
 
     LaunchedEffect(Unit) { core.update(Event.ShowPanel("terminal")) }
-    LaunchedEffect(viewport, cell, screen?.id, screen?.watching) {
+    renaming?.let { name ->
+        AlertDialog(
+            onDismissRequest = { renaming = null },
+            title = { Text("Rename terminal") },
+            text = { OutlinedTextField(name, { renaming = it }, singleLine = true, label = { Text("Name") }) },
+            confirmButton = {
+                TextButton(enabled = name.isNotBlank(), onClick = { core.update(Event.RenameTerminal(name.trim())); renaming = null }) { Text("Rename") }
+            },
+            dismissButton = { TextButton(onClick = { renaming = null }) { Text("Cancel") } },
+        )
+    }
+    LaunchedEffect(viewport, cell, screen?.id, screen?.watching, terminal.split == null) {
         val s = screen ?: return@LaunchedEffect
-        if (s.watching || viewport.width == 0 || cell.width == 0) return@LaunchedEffect
+        // A split sizes each pane on its own (`SplitPanes`).
+        if (terminal.split != null || s.watching || viewport.width == 0 || cell.width == 0) return@LaunchedEffect
         val pad = with(density) { 12.dp.roundToPx() }
         val cols = maxOf(20, (viewport.width - pad) / cell.width).toUInt()
         val rows = maxOf(4, (viewport.height - pad) / cell.height).toUInt()
@@ -194,6 +219,18 @@ fun TerminalScreen(core: Core, onBack: (() -> Unit)?) {
                         core.update(Event.ReopenTerminal)
                     })
                 }
+                if (terminal.canRename) terminal.tabs.firstOrNull { it.active }?.let { active ->
+                    DropdownMenuItem(text = { Text("Rename…") }, onClick = { menu = false; renaming = active.label })
+                }
+                val layout = terminal.split?.let { if (it.stacked) "stacked" else "sideBySide" } ?: "single"
+                for ((mode, label) in listOf("single" to "Single pane", "sideBySide" to "Side by side", "stacked" to "Stacked")) {
+                    DropdownMenuItem(
+                        text = { Text(label) },
+                        leadingIcon = { if (layout == mode) Icon(Icons.Outlined.Check, null) },
+                        onClick = { menu = false; core.update(Event.SetTerminalSplit(mode)) },
+                    )
+                }
+                HorizontalDivider()
                 DropdownMenuItem(text = { Text("Clear") }, enabled = screen?.let { !it.watching && !it.exited } == true, onClick = { menu = false; core.update(Event.ClearTerminal) })
                 DropdownMenuItem(text = { Text("Larger text") }, enabled = scale < 2f, onClick = { scale = (scale + 0.1f).coerceAtMost(2f) })
                 DropdownMenuItem(text = { Text("Smaller text") }, enabled = scale > 0.6f, onClick = { scale = (scale - 0.1f).coerceAtLeast(0.6f) })
@@ -249,48 +286,29 @@ fun TerminalScreen(core: Core, onBack: (() -> Unit)?) {
                         }
                     },
             ) {
-                if (screen == null) {
+                val split = terminal.split
+                // The keyboard target: taps show the keyboard; keys go to the active terminal.
+                val keyTarget: @Composable (Modifier) -> Unit = { modifier ->
+                    if (screen?.let { !it.watching && !it.exited } == true) AndroidView(
+                        factory = { ctx ->
+                            TerminalInputView(ctx) { key, text -> currentSend(key, text) }.also {
+                                it.sendWith = { text, c, a -> core.update(Event.TerminalKey("char", text, c, a)) }
+                                input = it
+                            }
+                        },
+                        modifier = modifier,
+                    )
+                }
+                if (split != null) {
+                    SplitPanes(core, split, screen?.id, fontSize, cell, keyTarget)
+                } else if (screen == null) {
                     EmptyState(Icons.Outlined.Terminal, "No terminal", "Open one to run commands on the server.") {
                         TextButton(onClick = { core.update(Event.NewTerminal) }) { Text("New terminal") }
                     }
                 } else {
-                    Box(Modifier.padding(6.dp)) {
-                        Column {
-                            screen.lines.forEach { l ->
-                                Text(line(l), fontFamily = Mono, fontSize = fontSize, lineHeight = fontSize, softWrap = false, maxLines = 1, style = TextStyle(color = TerminalForeground))
-                            }
-                        }
-                        if (screen.cursorVisible && !screen.exited && screen.scrollbackOffset == 0u) {
-                            with(density) {
-                                Box(
-                                    Modifier.offset(x = (screen.cursorCol.toInt() * cell.width).toDp(), y = (screen.cursorRow.toInt() * cell.height).toDp())
-                                        .size(cell.width.toDp(), cell.height.toDp())
-                                        .background(TerminalForeground.copy(alpha = 0.55f)),
-                                )
-                            }
-                        }
-                    }
-                    if (screen.exited) {
-                        Surface(color = MaterialTheme.colorScheme.surfaceContainerHigh, shape = MaterialTheme.shapes.small, modifier = Modifier.align(Alignment.BottomCenter).padding(Space.m)) {
-                            val status = when {
-                                screen.hasSavedScreen -> "Last saved screen"
-                                screen.restored -> "Ended after server restart"
-                                else -> "Process exited"
-                            }
-                            Text(status, modifier = Modifier.padding(horizontal = Space.m, vertical = Space.xs))
-                        }
-                    }
+                    TerminalGrid(screen, fontSize, cell)
+                    keyTarget(Modifier.fillMaxSize())
                 }
-                // The keyboard target: taps show the keyboard; keys go to the terminal.
-                if (screen?.let { !it.watching && !it.exited } == true) AndroidView(
-                    factory = { ctx ->
-                        TerminalInputView(ctx) { key, text -> currentSend(key, text) }.also {
-                            it.sendWith = { text, c, a -> core.update(Event.TerminalKey("char", text, c, a)) }
-                            input = it
-                        }
-                    },
-                    modifier = Modifier.fillMaxSize(),
-                )
                 // Looking back through the history: where in it (a scrollbar on the
                 // right, the live screen at its foot), and the way down.
                 screen?.takeIf { it.scrollbackOffset > 0u && it.scrollbackMax > 0u }?.let { s ->
@@ -321,6 +339,112 @@ fun TerminalScreen(core: Core, onBack: (() -> Unit)?) {
                 send = { key -> sendKey(key, "") },
                 paste = { clipboardText(context)?.let { core.update(Event.TerminalPaste(it)) } },
             )
+        }
+    }
+}
+
+/** One terminal's screen: its lines, the cursor, and how it ended. */
+@Composable
+private fun TerminalGrid(screen: TerminalScreenView, fontSize: TextUnit, cell: IntSize) {
+    val density = LocalDensity.current
+    Box(Modifier.fillMaxSize()) {
+        Box(Modifier.padding(6.dp)) {
+            Column {
+                screen.lines.forEach { l ->
+                    Text(line(l), fontFamily = Mono, fontSize = fontSize, lineHeight = fontSize, softWrap = false, maxLines = 1, style = TextStyle(color = TerminalForeground))
+                }
+            }
+            if (screen.cursorVisible && !screen.exited && screen.scrollbackOffset == 0u) {
+                with(density) {
+                    Box(
+                        Modifier.offset(x = (screen.cursorCol.toInt() * cell.width).toDp(), y = (screen.cursorRow.toInt() * cell.height).toDp())
+                            .size(cell.width.toDp(), cell.height.toDp())
+                            .background(TerminalForeground.copy(alpha = 0.55f)),
+                    )
+                }
+            }
+        }
+        if (screen.exited) {
+            Surface(color = MaterialTheme.colorScheme.surfaceContainerHigh, shape = MaterialTheme.shapes.small, modifier = Modifier.align(Alignment.BottomCenter).padding(Space.m)) {
+                val status = when {
+                    screen.hasSavedScreen -> "Last saved screen"
+                    screen.restored -> "Ended after server restart"
+                    else -> "Process exited"
+                }
+                Text(status, modifier = Modifier.padding(horizontal = Space.m, vertical = Space.xs))
+            }
+        }
+    }
+}
+
+/**
+ * Two of the thread's terminals at once, side by side or stacked. Each pane
+ * is sized on its own; a tap on the other pane makes it the one keys go to
+ * (the keyboard target sits over the active pane), and the divider drags
+ * from 15 % to 85 %.
+ */
+@Composable
+private fun SplitPanes(
+    core: Core,
+    split: TerminalSplitView,
+    activeId: String?,
+    fontSize: TextUnit,
+    cell: IntSize,
+    keyTarget: @Composable (Modifier) -> Unit,
+) {
+    val density = LocalDensity.current
+    var total by remember { mutableIntStateOf(0) }
+    var dragging by remember { mutableStateOf<Float?>(null) }
+    val percent = dragging ?: split.percent.toFloat()
+    val accent = MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)
+    val pane: @Composable (TerminalScreenView, Modifier) -> Unit = { s, modifier ->
+        var size by remember(s.id) { mutableStateOf(IntSize.Zero) }
+        LaunchedEffect(size, cell, s.id, s.watching) {
+            if (s.watching || size.width == 0 || cell.width == 0) return@LaunchedEffect
+            val pad = with(density) { 12.dp.roundToPx() }
+            val cols = maxOf(10, (size.width - pad) / cell.width).toUInt()
+            val rows = maxOf(2, (size.height - pad) / cell.height).toUInt()
+            if (cols != s.cols || rows != s.rows) core.update(Event.TerminalPaneResize(s.id, rows, cols))
+        }
+        val active = s.id == activeId
+        Box(
+            modifier.onSizeChanged { size = it }
+                .border(1.dp, if (active) accent else Color.Transparent)
+                .pointerInput(s.id, active) { if (!active) detectTapGestures { core.update(Event.SelectTerminal(s.id)) } },
+        ) {
+            TerminalGrid(s, fontSize, cell)
+            if (active) keyTarget(Modifier.fillMaxSize())
+        }
+    }
+    val handle = Modifier
+        .background(MaterialTheme.colorScheme.outlineVariant)
+        .pointerInput(split.stacked, split.percent, total) {
+            detectDragGestures(
+                onDragEnd = {
+                    dragging?.let { core.update(Event.ResizeTerminalSplit(it.roundToInt().toUInt())) }
+                    dragging = null
+                },
+                onDragCancel = { dragging = null },
+            ) { change, amount ->
+                change.consume()
+                if (total <= 0) return@detectDragGestures
+                val moved = if (split.stacked) amount.y else amount.x
+                dragging = ((dragging ?: split.percent.toFloat()) + moved / total * 100f).coerceIn(15f, 85f)
+            }
+        }
+        .semantics { contentDescription = "Terminal divider" }
+    val first = percent / 100f
+    if (split.stacked) {
+        Column(Modifier.fillMaxSize().onSizeChanged { total = it.height }) {
+            pane(split.left, Modifier.weight(first).fillMaxWidth())
+            Box(handle.fillMaxWidth().height(12.dp))
+            pane(split.right, Modifier.weight(1f - first).fillMaxWidth())
+        }
+    } else {
+        Row(Modifier.fillMaxSize().onSizeChanged { total = it.width }) {
+            pane(split.left, Modifier.weight(first).fillMaxHeight())
+            Box(handle.fillMaxHeight().width(12.dp))
+            pane(split.right, Modifier.weight(1f - first).fillMaxHeight())
         }
     }
 }

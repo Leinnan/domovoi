@@ -170,8 +170,15 @@ pub fn view(app: &App) -> Element<'_, Message> {
         .map(|m| m.label.as_str())
         .filter(|s| !s.is_empty())
         .unwrap_or("Choose model");
+    let policy = &comp.upload_policy;
+    let attach_tip = format!(
+        "Attach image (scaled to {} px, JPEG {}%, up to {} MB)",
+        policy.max_edge,
+        policy.jpeg_quality,
+        policy.max_bytes / (1024 * 1024)
+    );
     let mut controls = row![
-        w::icon_button(Icon::Paperclip, "Attach image", Some(Message::PickAttachment)),
+        w::icon_button(Icon::Paperclip, &attach_tip, Some(Message::PickAttachment)),
         button(
             row![
                 w::themed_icon(Icon::Cpu, ICON_SMALL, |c| c.accent),

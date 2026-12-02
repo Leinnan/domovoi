@@ -3186,10 +3186,8 @@
     "sent": [
       {
         "payload": {
-          "cursors": null,
           "limit": 40,
           "projectId": "p1",
-          "query": null,
           "state": "open"
         },
         "rpc": "issues.list"

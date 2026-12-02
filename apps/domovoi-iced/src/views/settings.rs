@@ -899,12 +899,14 @@ fn scheduled_tab(app: &App) -> Element<'_, Message> {
 
     for task in &s.scheduled_tasks {
         let mut t_col = Column::new().spacing(XS);
-        let status_label: Option<(&str, fn(&crate::ui::theme::Hearth) -> iced::Color)> = if !task.blocked_by_policy.is_empty() {
-            Some(("Blocked", |c| c.danger))
+        // A failed last run shows in the header with its age ("Failed 2h ago").
+        let failed_ago = (task.last_run_status == "failed").then(|| crate::ui::time::last_run_ago(&task.last_run_age)).flatten();
+        let status_label: Option<(String, fn(&crate::ui::theme::Hearth) -> iced::Color)> = if !task.blocked_by_policy.is_empty() {
+            Some(("Blocked".into(), |c| c.danger))
         } else if !task.run_state.is_empty() {
-            Some((task.run_state.as_str(), if task.run_state == "Needs you" { |c| c.warning } else { |c| c.accent }))
+            Some((task.run_state.clone(), if task.run_state == "Needs you" { |c| c.warning } else { |c| c.accent }))
         } else if task.last_run_status == "failed" {
-            Some(("Failed", |c| c.danger))
+            Some((failed_ago.as_ref().map_or_else(|| "Failed".into(), |ago| format!("Failed {ago}")), |c| c.danger))
         } else {
             None
         };
@@ -953,10 +955,12 @@ fn scheduled_tab(app: &App) -> Element<'_, Message> {
         if !task.model_label.is_empty() {
             meta.push(task.model_label.clone());
         }
-        if task.enabled && task.schedule_kind != "webhook" && !task.next_run.is_empty() && task.next_run != "—" {
-            meta.push(format!("Next {}", task.next_run));
+        if task.enabled && task.schedule_kind != "webhook"
+            && let Some(next) = crate::ui::time::next_run_label(&task.next_run, &task.next_run_at)
+        {
+            meta.push(format!("Next {next}"));
         }
-        if !task.last_run.is_empty() {
+        if failed_ago.is_none() && !task.last_run.is_empty() {
             meta.push(task.last_run.clone());
         }
         if task.run_count > 0 {

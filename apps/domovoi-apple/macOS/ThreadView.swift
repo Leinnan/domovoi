@@ -280,6 +280,7 @@ private struct ThreadScheduledTaskInspector: View {
                         Toggle("Enabled", isOn: Binding(get: { task.enabled }, set: { core.update(.setScheduledEnabled(id: task.id, enabled: $0)) }))
                         LabeledContent("Schedule", value: task.schedule)
                         if let next = task.formattedNextRun { LabeledContent("Next run", value: next) }
+                        if let ago = task.lastRunAgo { LabeledContent("Last run", value: ago) }
                         LabeledContent("Destination", value: task.destination)
                         if !task.modelLabel.isEmpty { LabeledContent("Model", value: task.modelLabel) }
                         LabeledContent("Permissions", value: task.permissionsLabel)

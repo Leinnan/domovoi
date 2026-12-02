@@ -35,3 +35,40 @@ object SnoozeTimes {
         }
     }
 }
+
+/** A time from the server (ISO 8601) in this device's zone (`ServerTime` in `SnoozeTimes.swift`). */
+object ServerTime {
+    fun instant(iso: String): Instant? = runCatching { Instant.parse(iso) }.getOrNull()
+
+    /** "14:03", or with the date when it isn't today. */
+    fun local(iso: String, zone: ZoneId = ZoneId.systemDefault()): String {
+        val at = instant(iso)?.atZone(zone) ?: return iso
+        val today = at.toLocalDate() == LocalDateTime.now(zone).toLocalDate()
+        val format = if (today) DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT) else DateTimeFormatter.ofLocalizedDateTime(FormatStyle.MEDIUM, FormatStyle.SHORT)
+        return at.format(format)
+    }
+}
+
+/**
+ * When a scheduled task runs next (`ScheduledTaskStyle.formattedNextRun`):
+ * the core's relative "in 3h" with this device's wall-clock time, or null
+ * when it won't run on its own (paused, a webhook, nothing scheduled).
+ */
+fun nextRunLabel(nextRun: String, nextRunAt: String, enabled: Boolean, kind: String): String? {
+    if (!enabled || kind == "webhook") return null
+    val relative = nextRun.substringBefore("·").trim().takeUnless { it.isEmpty() || it == "—" }
+    if (nextRunAt.isEmpty()) return relative
+    val local = ServerTime.local(nextRunAt)
+    return when (relative) {
+        null -> local
+        "now" -> "now"
+        else -> "$relative · $local"
+    }
+}
+
+/** When a scheduled task last ran ("2h ago", "just now"); null when it never has. */
+fun lastRunAgo(age: String): String? = when (age) {
+    "" -> null
+    "now" -> "just now"
+    else -> "$age ago"
+}

@@ -1689,12 +1689,29 @@ struct ProjectStatusInput {
     project_id: String,
 }
 
+/// What `sourceControl.projectStatus` answers: whether the project's host can
+/// be read, and as whom (the core's `ProjectIntegrationView`).
+#[derive(Serialize)]
+struct ProjectStatus<'a> {
+    project_id: &'a str,
+    host: &'a str,
+    provider: &'a str,
+    repository: &'a str,
+    account: &'a str,
+    status: &'a str,
+    message: &'a str,
+}
+
+fn project_status_value(status: &ProjectStatus) -> Value {
+    serde_json::to_value(status).expect("strings serialize")
+}
+
 async fn project_status(state: &AppState, input: ProjectStatusInput) -> Result<Value, Failure> {
     let workspace = workspace_projects(state, Some(&input.project_id), None, None).await?;
     let Some(project) = workspace.supported.first() else {
-        return Ok(serde_json::json!({
-            "project_id": input.project_id, "host": "", "provider": "", "repository": "", "account": "",
-            "status": "unsupported", "message": "This project has no supported GitHub or GitLab remote."
+        return Ok(project_status_value(&ProjectStatus {
+            project_id: &input.project_id, host: "", provider: "", repository: "", account: "",
+            status: "unsupported", message: "This project has no supported GitHub or GitLab remote.",
         }));
     };
     gh::forget_identities();
@@ -1725,9 +1742,9 @@ async fn project_status(state: &AppState, input: ProjectStatusInput) -> Result<V
             (status, cli_detail(project.provider, &error))
         }
     };
-    Ok(serde_json::json!({
-        "project_id": input.project_id, "host": project.host, "provider": project.provider.kind(),
-        "repository": project.repository, "account": account, "status": status, "message": message
+    Ok(project_status_value(&ProjectStatus {
+        project_id: &input.project_id, host: &project.host, provider: project.provider.kind(),
+        repository: &project.repository, account, status, message: &message,
     }))
 }
 

@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use domovoi_core::Event;
-use domovoi_core::view::{ConnectionView, ProjectIconView, SidebarProjectView, SidebarSectionView, SidebarView, ThreadPageView, ThreadRowView};
+use domovoi_core::view::{ConnectionView, ProjectIconView, SidebarProjectView, SidebarSectionView, SidebarView, TerminalDetailView, ThreadPageView, ThreadRowView};
 use domovoi_desktop_host::palette;
 use windows_reactor::{
     Border, Button, ButtonStyle, Callback, FontWeight, Grid, GridLength, HorizontalAlignment, Image, Key, Menu, MenuExt as _, MenuItem, Orientation, ScrollBarVisibility,
@@ -100,6 +100,13 @@ pub fn sidebar(core: &CoreLink, connection: &ConnectionView, sidebar: &SidebarVi
     }
     let mut listed = !parts.is_empty();
 
+    if !sidebar.terminal_attention.is_empty() {
+        listed = true;
+        let icon = theme::glyph("\u{E756}", 12.0).opacity(0.8).into();
+        parts.push(heading("Terminal activity", Some(sidebar.terminal_attention.len() as u32), None, Some(icon), None));
+        parts.extend(sidebar.terminal_attention.iter().map(|terminal| attention_row(core, connection, terminal, rows.dark)));
+    }
+
     if by_project {
         for project in &sidebar.projects {
             listed = true;
@@ -142,6 +149,63 @@ pub fn sidebar(core: &CoreLink, connection: &ConnectionView, sidebar: &SidebarVi
                 .content(StackPanel::new().orientation(Orientation::Vertical).spacing(1.0).margin(Thickness::new(6.0, 0.0, 6.0, 6.0)).children(parts)),
         ))
         .into()
+}
+
+/// A terminal whose agent works, waits or finished: what it is doing, how
+/// long ago, and where its shell is. Pressed, it opens in its thread's panel
+/// (from the copy kept while offline, once its server is back); its agent's
+/// conversation, when it has one, opens from the button at its right.
+fn attention_row(core: &CoreLink, connection: &ConnectionView, terminal: &TerminalDetailView, dark: bool) -> View {
+    let (status, colour) = match terminal.agent.as_ref().map(|agent| agent.activity.as_str()) {
+        Some("needsInput") => ("Needs input", "orange"),
+        Some("finished") => ("Finished", "blue"),
+        _ => ("Working", "green"),
+    };
+    let agent = terminal.agent.as_ref().map(|agent| capitalized(&agent.agent)).filter(|name| !name.is_empty());
+    // Where the shell is now (its own report), else where it started: the last two folders.
+    let cwd = terminal.reported_cwd.as_deref().unwrap_or(&terminal.cwd);
+    let folders: Vec<&str> = cwd.split(['/', '\\']).filter(|part| !part.is_empty()).collect();
+    let place = if folders.len() > 2 { format!("…\\{}", folders[folders.len() - 2..].join("\\")) } else { folders.join("\\") };
+    let mut about: Vec<String> = vec![agent.map_or_else(|| status.to_owned(), |agent| format!("{agent} · {status}"))];
+    about.extend(crate::time::ago(&terminal.updated_at));
+    if !place.is_empty() {
+        about.push(place);
+    }
+    if terminal.restored || terminal.has_saved_screen {
+        about.push("restored".into());
+    }
+    let name = terminal.title.as_deref().unwrap_or(&terminal.label);
+    let (thread_id, terminal_id) = (terminal.thread_id.clone(), terminal.terminal_id.clone());
+    let (open, connected, environment_id) = (core.clone(), connection.state == "connected", connection.active_environment_id.clone());
+    let row = Button::new()
+        .style(ButtonStyle::Subtle)
+        .horizontal_alignment(HorizontalAlignment::Stretch)
+        .horizontal_content_alignment(HorizontalAlignment::Stretch)
+        .automation_name(format!("Terminal {name}, {status}"))
+        .content(
+            Grid::new().columns([GridLength::Auto, GridLength::STAR]).column_spacing(8.0).children((
+                theme::glyph("\u{E756}", 14.0).foreground(theme::rgb(palette::project_rgb(colour, dark))),
+                StackPanel::new().grid_column(1).orientation(Orientation::Vertical).children(vec![
+                    TextBlock::new().text(name).text_trimming(TextTrimming::CharacterEllipsis).into(),
+                    caption(&about.join(" · ")).into(),
+                ]),
+            )),
+        )
+        .on_click(move || {
+            if connected {
+                open.send(Event::OpenTerminalAttention { thread_id: thread_id.clone(), terminal_id: terminal_id.clone() });
+            } else {
+                open.send(Event::OpenTerminalOnEnvironment { environment_id: environment_id.clone(), thread_id: thread_id.clone(), terminal_id: terminal_id.clone() });
+            }
+        });
+    let Some(conversation) = terminal.agent_thread_id.clone() else { return row.into() };
+    let core = core.clone();
+    let talk = icon_button("\u{E8BD}", "Open conversation")
+        .grid_column(1)
+        .vertical_alignment(VerticalAlignment::Center)
+        .on_click(move || core.send(Event::SelectThread { thread_id: conversation.clone() }))
+        .tooltip("Open the agent's conversation");
+    Grid::new().columns([GridLength::STAR, GridLength::Auto]).children((row, talk)).into()
 }
 
 /// The server's name and state (pressed: the servers this device knows), how

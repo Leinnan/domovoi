@@ -1,6 +1,11 @@
 use crux_core::{Command, render::render};
-use domovoi_model::typed::{IssueCommentsPage, IssueDetail, IssueListResult, IssueRef, IssueResolveResult, IssueSummary, PullRequestState, ThreadShell};
-use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+use domovoi_model::typed::{
+    IssueCommentsPage, IssueCommentsPageInput, IssueDetail, IssueListInput, IssueListResult, IssueListState, IssueRef, IssueResolveInput,
+    IssueResolveResult, IssueSummary, IssueTrackerBindProjectInput, IssueTrackerConnectInput, IssueTrackerProjectBinding, PullRequestState,
+    ThreadShell,
+};
 
 use crate::{
     app::Event,
@@ -114,21 +119,34 @@ fn list(model: &mut Model, append: bool) -> Cmd {
     if !append && (issue_reference(&page.query).is_some() || (!page.query.is_empty() && page.query.bytes().all(|b| b.is_ascii_digit()))) {
         page.loading = connected;
         page.notice = (!connected).then(|| "Connect to the server to load issues.".into());
-        let payload = json!({ "projectId": project, "reference": page.query });
+        let input = IssueResolveInput { project_id: project.as_str().into(), reference: page.query.clone() };
         let route = Route::IssueBrowserResolve(page.list_revision);
-        return call(model, requests::issue_resolve(payload), route).and(render());
+        return call(model, requests::issue_resolve(&input), route).and(render());
     }
-    let payload = json!({
-        "projectId": project,
-        "state": if page.filter.is_empty() { "open" } else { &page.filter },
-        "limit": 40,
-        "query": (!page.query.is_empty()).then_some(&page.query),
-        "cursors": append.then_some(&page.list.next_cursors),
-    });
+    let state = if page.filter.is_empty() { IssueListState::Open } else { page.filter.as_str().into() };
+    let input = list_input(project, state, &page.query, append.then_some(&page.list.next_cursors));
     let route = Route::Issues(page.list_revision, append);
     page.loading = model.connection == Connection::Connected;
     page.notice = (!page.loading).then(|| "Connect to the server to load issues.".into());
-    call(model, requests::issue_list(payload), route).and(render())
+    call(model, requests::issue_list(&input), route).and(render())
+}
+
+/// A page of a project's issues: 40 rows a scope, past `cursors` when given.
+fn list_input(project: &str, state: IssueListState, query: &str, cursors: Option<&BTreeMap<String, String>>) -> IssueListInput {
+    IssueListInput {
+        state,
+        involvement: None,
+        project_id: Some(project.into()),
+        exclude_project_ids: None,
+        host: None,
+        limit: Some(40),
+        cursors: cursors.cloned(),
+        refresh: None,
+        query: (!query.is_empty()).then(|| query.to_owned()),
+        labels: None,
+        assignee: None,
+        sort: None,
+    }
 }
 
 pub fn update(model: &mut Model, event: Event) -> Cmd {
@@ -139,7 +157,7 @@ pub fn update(model: &mut Model, event: Event) -> Cmd {
             }
             call(
                 model,
-                requests::issue_tracker_connect(json!({ "tracker": "linear", "token": token })),
+                requests::issue_tracker_connect(&IssueTrackerConnectInput { tracker: "linear".into(), token }),
                 Route::IssueTrackerMutation,
             )
         }
@@ -152,10 +170,10 @@ pub fn update(model: &mut Model, event: Event) -> Cmd {
             {
                 return Command::done();
             }
-            let binding = scope.map(|scope| json!({ "tracker": "linear", "scope": scope }));
+            let binding = scope.map(|scope| IssueTrackerProjectBinding { tracker: "linear".into(), scope });
             call(
                 model,
-                requests::issue_tracker_bind(json!({ "projectId": project_id, "binding": binding })),
+                requests::issue_tracker_bind(&IssueTrackerBindProjectInput { project_id: project_id.into(), binding }),
                 Route::IssueTrackerMutation,
             )
         }
@@ -205,7 +223,7 @@ pub fn update(model: &mut Model, event: Event) -> Cmd {
             page.comments_loading = false;
             page.detail_revision += 1;
             let route = Route::IssueDetail(page.detail_revision);
-            call(model, requests::issue_detail(json!(issue)), route).and(render())
+            call(model, requests::issue_detail(&issue), route).and(render())
         }
         Event::LoadOlderIssueComments => {
             let page = &mut model.pages.issues;
@@ -214,9 +232,9 @@ pub fn update(model: &mut Model, event: Event) -> Cmd {
             if page.comments_loading { return Command::done(); }
             page.comments_loading = model.connection == Connection::Connected;
             page.comments_error = (!page.comments_loading).then(|| "Connect to the server to load comments.".into());
-            let payload = json!(domovoi_model::typed::IssueCommentsPageInput { issue: issue.clone(), cursor: cursor.clone() });
+            let input = IssueCommentsPageInput { issue: issue.clone(), cursor: cursor.clone() };
             let route = Route::OlderIssueComments(page.detail_revision);
-            call(model, requests::issue_comments(payload), route).and(render())
+            call(model, requests::issue_comments(&input), route).and(render())
         }
         Event::StartIssueThread { issue_id: selected } if !model.composer.sending => {
             let Some(entry) = model
@@ -327,12 +345,40 @@ pub fn update(model: &mut Model, event: Event) -> Cmd {
     }
 }
 
-pub fn reply(model: &mut Model, route: Route, result: Result<Value, String>) -> Vec<Cmd> {
+/// What an issues call answers, read by `replies` as the record its route asks for.
+pub enum Answer {
+    List(IssueListResult),
+    Resolve(Box<IssueResolveResult>),
+    Comments(IssueCommentsPage),
+    Detail(Box<IssueDetail>),
+}
+
+impl Answer {
+    fn list(self) -> Result<IssueListResult, String> {
+        match self { Self::List(list) => Ok(list), _ => Err(MISMATCH.into()) }
+    }
+
+    fn resolve(self) -> Result<IssueResolveResult, String> {
+        match self { Self::Resolve(resolved) => Ok(*resolved), _ => Err(MISMATCH.into()) }
+    }
+
+    fn comments(self) -> Result<IssueCommentsPage, String> {
+        match self { Self::Comments(page) => Ok(page), _ => Err(MISMATCH.into()) }
+    }
+
+    fn detail(self) -> Result<IssueDetail, String> {
+        match self { Self::Detail(detail) => Ok(*detail), _ => Err(MISMATCH.into()) }
+    }
+}
+
+const MISMATCH: &str = "The server answered with something other than what was asked for.";
+
+pub fn reply(model: &mut Model, route: Route, result: Result<Answer, String>) -> Vec<Cmd> {
     let page = &mut model.pages.issues;
     match route {
         Route::Issues(revision, append) if revision == page.list_revision => {
             page.loading = false;
-            match result.and_then(|value| serde_json::from_value::<IssueListResult>(value).map_err(|err| err.to_string())) {
+            match result.and_then(Answer::list) {
                 Ok(list) => {
                     add_list_page(&mut page.list, list, append);
                     page.notice = list_notice(&page.list, false);
@@ -342,7 +388,7 @@ pub fn reply(model: &mut Model, route: Route, result: Result<Value, String>) -> 
         }
         Route::IssueBrowserResolve(revision) if revision == page.list_revision => {
             page.loading = false;
-            match result.and_then(|value| serde_json::from_value::<IssueResolveResult>(value).map_err(|error| error.to_string())) {
+            match result.and_then(Answer::resolve) {
                 Ok(resolved) if !resolved.writable => page.notice = Some("This issue belongs to another project. Switch projects to open it here.".into()),
                 Ok(resolved) => {
                     let project_id = resolved.issue.project_id;
@@ -355,7 +401,7 @@ pub fn reply(model: &mut Model, route: Route, result: Result<Value, String>) -> 
         }
         Route::OlderIssueComments(revision) if revision == page.detail_revision => {
             page.comments_loading = false;
-            match result.and_then(|value| serde_json::from_value::<IssueCommentsPage>(value).map_err(|error| error.to_string())) {
+            match result.and_then(Answer::comments) {
                 Ok(mut older) => {
                     if let Some(detail) = page.detail.as_mut() {
                         let seen: std::collections::HashSet<_> = detail.comments.iter().map(|comment| &comment.id).collect();
@@ -370,7 +416,7 @@ pub fn reply(model: &mut Model, route: Route, result: Result<Value, String>) -> 
         }
         Route::IssueDetail(revision) if revision == page.detail_revision => {
             page.detail_loading = false;
-            match result.and_then(|value| serde_json::from_value(value).map_err(|err| err.to_string())) {
+            match result.and_then(Answer::detail) {
                 Ok(detail) => page.detail = Some(detail),
                 Err(error) => page.detail_error = Some(error),
             }
@@ -380,7 +426,7 @@ pub fn reply(model: &mut Model, route: Route, result: Result<Value, String>) -> 
                 return vec![];
             };
             picker.loading = false;
-            match result.and_then(|value| serde_json::from_value::<IssueListResult>(value).map_err(|err| err.to_string())) {
+            match result.and_then(Answer::list) {
                 Ok(list) => {
                     picker.retry = !list.errors.is_empty()
                         || list.trackers.iter().any(|tracker| !tracker.configured)
@@ -399,7 +445,7 @@ pub fn reply(model: &mut Model, route: Route, result: Result<Value, String>) -> 
                 return vec![];
             };
             picker.loading = false;
-            match result.and_then(|value| serde_json::from_value::<IssueResolveResult>(value).map_err(|err| err.to_string())) {
+            match result.and_then(Answer::resolve) {
                 Ok(resolved) => picker.resolved = Some(resolved),
                 Err(error) => {
                     picker.retry = true;
@@ -596,25 +642,20 @@ fn search_picker(model: &mut Model, append: bool) -> Cmd {
     let revision = model.composer.issue_picker_revision;
     let number = !picker.submitted.is_empty() && picker.submitted.bytes().all(|c| c.is_ascii_digit());
     let request = if number || issue_reference(&picker.submitted).is_some() {
-        let request = requests::issue_resolve(json!({
-                "projectId": picker.project, "reference": picker.submitted,
-            }),
-        );
+        let input = IssueResolveInput { project_id: picker.project.as_str().into(), reference: picker.submitted.clone() };
+        let request = requests::issue_resolve(&input);
         (request, Route::IssueResolve(revision))
     } else {
-        let request = requests::issue_list(json!({
-                "projectId": picker.project, "state": "open", "limit": 40,
-                "query": (!picker.submitted.is_empty()).then_some(&picker.submitted),
-                "cursors": append.then_some(&picker.list.next_cursors),
-            }),
-        );
+        let input = list_input(&picker.project, IssueListState::Open, &picker.submitted, append.then_some(&picker.list.next_cursors));
+        let request = requests::issue_list(&input);
         (request, Route::IssuePickerList(revision, append))
     };
     call(model, request.0, request.1).and(render())
 }
 
 fn issue_id(issue: &IssueRef) -> String {
-    json!([issue.project_id, issue.tracker, issue.host, issue.scope, issue.key]).to_string()
+    // A JSON array, so no part's text can run into the next.
+    serde_json::to_string(&(&issue.project_id, &issue.tracker, &issue.host, &issue.scope, &issue.key)).expect("strings serialize")
 }
 
 fn entry_ref(entry: &domovoi_model::typed::IssueListEntry) -> IssueRef {

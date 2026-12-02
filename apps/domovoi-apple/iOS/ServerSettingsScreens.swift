@@ -612,6 +612,9 @@ struct ScheduledTaskDetail: View {
                     if let next = task.formattedNextRun {
                         LabeledContent("Next run", value: next)
                     }
+                    if let ago = task.lastRunAgo {
+                        LabeledContent("Last run", value: ago)
+                    }
                     if !task.projectTitle.isEmpty {
                         LabeledContent("Project", value: task.projectTitle)
                     }

@@ -149,7 +149,7 @@ pub fn shim_target(program: &Path) -> Option<Shim> {
             let Some(end) = after.find('"') else { break };
             let rel = after[..end].trim_start_matches('\\');
             let lower = rel.to_ascii_lowercase();
-            let target = dir.join(rel);
+            let target = beside(dir, rel);
             if lower.starts_with("node_modules") && target.is_file() {
                 if [".js", ".mjs", ".cjs"].iter().any(|e| lower.ends_with(e)) {
                     return Some(Shim { program: find("node.exe").or_else(|| find("node"))?, script: Some(target) });
@@ -168,12 +168,19 @@ pub fn shim_target(program: &Path) -> Option<Shim> {
         let (interpreter, rest) = line.split_once(' ')?;
         let rest = rest.trim();
         let script = rest.strip_prefix("\"%~dp0")?.strip_suffix("\" %*")?.trim_start_matches('\\');
-        let script = dir.join(script);
+        let script = beside(dir, script);
         if script.is_file() && !interpreter.contains('%') {
             return Some(Shim { program: find(interpreter.trim_matches('"'))?, script: Some(script) });
         }
     }
     None
+}
+
+/// `rel`, a path a batch file writes with backslashes, under `dir`: split
+/// into its parts, so the same shim reads the same off Windows (its tests).
+#[cfg(any(windows, test))]
+fn beside(dir: &Path, rel: &str) -> std::path::PathBuf {
+    rel.split(['\\', '/']).filter(|part| !part.is_empty()).fold(dir.to_path_buf(), |path, part| path.join(part))
 }
 
 /// A child's process tree: on Windows a job object holding the child and

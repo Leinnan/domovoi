@@ -779,10 +779,10 @@ impl Engine {
     async fn fetch_terminals(&self, environment_id: &str) -> TerminalProbe {
         let Some(token) = self.store.load(&domovoi_core::store::token_key(environment_id)) else { return TerminalProbe::Unauthorized };
         let Some(environments) = self.store.load(domovoi_core::store::KEY_ENVIRONMENTS)
-            .and_then(|json| serde_json::from_str::<Vec<serde_json::Value>>(&json).ok()) else { return TerminalProbe::Unavailable };
-        let Some(environment) = environments.iter().find(|value| value["id"].as_str() == Some(environment_id)) else { return TerminalProbe::Unauthorized };
+            .and_then(|json| serde_json::from_str::<Vec<domovoi_core::model::Environment>>(&json).ok()) else { return TerminalProbe::Unavailable };
+        let Some(environment) = environments.iter().find(|saved| saved.id == environment_id) else { return TerminalProbe::Unauthorized };
         let _bridge;
-        let url = if let Some(ticket) = environment["ticket"].as_str().filter(|ticket| !ticket.is_empty()) {
+        let url = if let Some(ticket) = Some(environment.ticket.as_str()).filter(|ticket| !ticket.is_empty()) {
             let Ok(ticket) = domovoi_remote::parse_ticket(ticket) else { return TerminalProbe::Unavailable };
             let Ok(endpoint) = self.client_endpoint().await else { return TerminalProbe::Unavailable };
             let Ok(remote) = Bridge::start_on(endpoint, ticket, 0).await else { return TerminalProbe::Unavailable };
@@ -790,7 +790,7 @@ impl Engine {
             _bridge = remote;
             format!("http://127.0.0.1:{port}")
         } else {
-            let Some(url) = environment["url"].as_str().filter(|url| !url.is_empty()) else { return TerminalProbe::Unavailable };
+            let Some(url) = Some(environment.url.as_str()).filter(|url| !url.is_empty()) else { return TerminalProbe::Unavailable };
             url.trim_end_matches('/').to_owned()
         };
         let Ok(client) = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build() else { return TerminalProbe::Unavailable };

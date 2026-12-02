@@ -363,6 +363,7 @@ pub(crate) mod windows {
     }
 
     /// The "Last Result" column of `schtasks /Query /V /FO CSV`.
+    #[cfg(windows)]
     const LAST_RESULT: usize = 6;
 
     /// The fields of one CSV line as `schtasks` writes it (each in quotes).

@@ -137,8 +137,10 @@ pub fn thread_view<'a>(app: &'a App, thread: &'a ThreadPageView) -> Element<'a, 
                 if !task.schedule.is_empty() {
                     detail_parts.push(task.schedule.clone());
                 }
-                if is_bound && task.enabled && task.schedule_kind != "webhook" && !task.next_run.is_empty() && task.next_run != "—" {
-                    detail_parts.push(format!("Next {}", task.next_run));
+                if is_bound && task.enabled && task.schedule_kind != "webhook"
+                    && let Some(next) = crate::ui::time::next_run_label(&task.next_run, &task.next_run_at)
+                {
+                    detail_parts.push(format!("Next {next}"));
                 }
             }
             let mut r = row![

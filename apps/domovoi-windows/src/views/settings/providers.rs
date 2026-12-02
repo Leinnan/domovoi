@@ -319,20 +319,22 @@ pub fn scheduled(core: &CoreLink, shown: &Shown<'_>, hooks: &Hooks<'_>) -> Vec<V
                     }
                 })
         };
+        // A failed last run shows by the name with its age ("Failed 2h ago").
+        let failed_ago = (task.last_run_status == "failed").then(|| crate::time::last_run_ago(&task.last_run_age)).flatten();
         let status_pill = if !task.blocked_by_policy.is_empty() {
-            Some(("Blocked", false))
+            Some(("Blocked".to_owned(), false))
         } else if !task.run_state.is_empty() {
-            Some((task.run_state.as_str(), true))
+            Some((task.run_state.clone(), true))
         } else if !task.enabled {
-            Some(("Paused", false))
+            Some(("Paused".to_owned(), false))
         } else if task.last_run_status == "failed" {
-            Some(("Failed", false))
+            Some((failed_ago.as_ref().map_or_else(|| "Failed".to_owned(), |ago| format!("Failed {ago}")), false))
         } else {
             None
         };
         let mut title_row: Vec<View> = vec![TextBlock::new().text(&task.name).font_weight(FontWeight::SEMI_BOLD).vertical_alignment(VerticalAlignment::Center).into()];
         if let Some((lbl, ok)) = status_pill {
-            title_row.push(pill(lbl, ok));
+            title_row.push(pill(&lbl, ok));
         }
         let mut lines: Vec<View> = vec![
             Grid::new()
@@ -345,10 +347,12 @@ pub fn scheduled(core: &CoreLink, shown: &Shown<'_>, hooks: &Hooks<'_>) -> Vec<V
         if !task.model_label.is_empty() {
             about.push(task.model_label.clone());
         }
-        if task.enabled && !webhook && !task.next_run.is_empty() && task.next_run != "—" {
-            about.push(format!("Next {}", task.next_run));
+        if task.enabled && !webhook
+            && let Some(next) = crate::time::next_run_label(&task.next_run, &task.next_run_at)
+        {
+            about.push(format!("Next {next}"));
         }
-        if !task.last_run.is_empty() {
+        if failed_ago.is_none() && !task.last_run.is_empty() {
             about.push(task.last_run.clone());
         }
         if task.run_count > 0 {

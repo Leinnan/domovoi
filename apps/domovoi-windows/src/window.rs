@@ -281,8 +281,10 @@ impl MainWindow {
         }
         if thread_changed {
             self.follow_thread(&core);
+            core.presented(self.store.thread.as_ref().map(|t| t.page.id.as_str()));
         }
         if panel_changed {
+            core.set_artifacts_shown(self.store.panel.open && panel::tab(&self.store.panel.tab) == "artifacts");
             self.panel.sync(&self.store.panel);
             // The page is narrower or wider with the panel: one that was at its end stays there.
             self.scroll_due |= self.transcript.following;
@@ -668,21 +670,24 @@ impl MainWindow {
             composer::KeyAction::Paste => {
                 // Text pastes into the box as ever; a picture on the clipboard is attached.
                 if let Some(core) = &self.core {
-                    core.attach(|| {
+                    let policy = composer.upload_policy.clone();
+                    core.attach(move || {
                         let mut clipboard = arboard::Clipboard::new().map_err(|_| String::new())?;
                         let picture = clipboard.get_image().map_err(|_| String::new())?;
-                        attach::from_rgba("pasted-image.png", picture.width, picture.height, &picture.bytes)
+                        attach::from_rgba("pasted-image.png", picture.width, picture.height, &picture.bytes, &policy)
                     });
                 }
             }
         }
     }
 
-    /// Reads the files at `paths` as pictures for the message.
+    /// Reads the files at `paths` as pictures for the message, made ready
+    /// as the composer's policy says.
     fn attach(&self, paths: impl IntoIterator<Item = PathBuf>) {
         if let Some(core) = &self.core {
             for path in paths {
-                core.attach(move || attach::from_file(&path));
+                let policy = self.store.composer.upload_policy.clone();
+                core.attach(move || attach::from_file(&path, &policy));
             }
         }
     }

@@ -17,6 +17,18 @@ struct TerminalScreenIOS: View {
     private var fontSize: CGFloat { baseSize * textScale }
 
     private var terminal: TerminalPanelView { core.view.panel.terminal }
+    /// Where the split's divider is while it is dragged, before the core has it.
+    @State private var dividerDrag: Double?
+    /// The divider's touch target: wide enough for a finger.
+    private let dividerHit: CGFloat = 16
+    /// The name being typed for the active terminal, while renaming it.
+    @State private var renaming: String?
+
+    /// `single`, `sideBySide` or `stacked`: how the thread's terminals are laid out.
+    private var layout: String {
+        guard let split = terminal.split else { return "single" }
+        return split.stacked ? "stacked" : "sideBySide"
+    }
 
     /// The screen's margin inside its frame: the text, the cursor and the
     /// rows and columns that fit all count from it.
@@ -53,71 +65,10 @@ struct TerminalScreenIOS: View {
                 }
                 Divider()
             }
-            if let screen = terminal.active {
-                GeometryReader { geo in
-                    ZStack(alignment: .topLeading) {
-                        Color(uiColor: .systemBackground)
-                        VStack(alignment: .leading, spacing: 0) {
-                            ForEach(Array(screen.lines.enumerated()), id: \.offset) { _, line in
-                                Text(attributed(line))
-                                    .font(Font(font))
-                                    .frame(height: cell.height, alignment: .leading)
-                                    .fixedSize()
-                            }
-                        }
-                        .padding(inset)
-                        if screen.cursorVisible {
-                            Rectangle()
-                                .fill(Color.accentColor.opacity(typing ? 0.7 : 0.35))
-                                .frame(width: cell.width, height: cell.height)
-                                .offset(x: inset + CGFloat(screen.cursorCol) * cell.width, y: inset + CGFloat(screen.cursorRow) * cell.height)
-                        }
-                        TerminalKeyInput(active: $typing, cellHeight: cell.height, readOnly: screen.watching || screen.exited) { key, text, ctrl, alt in
-                            core.update(.terminalKey(key: key, text: text, ctrl: ctrl, alt: alt))
-                        } paste: { text in
-                            core.update(.terminalPaste(text: text))
-                        } scroll: { lines in
-                            core.update(.terminalScroll(lines: Int32(lines)))
-                        }
-                        .frame(width: geo.size.width, height: geo.size.height)
-                        // Looking back through the history: the way down.
-                        if screen.scrollbackOffset > 0 {
-                            Button {
-                                core.update(.terminalScroll(lines: -Int32(screen.scrollbackOffset)))
-                            } label: {
-                                Label("\(screen.scrollbackOffset) of \(max(screen.scrollbackMax, screen.scrollbackOffset)) lines back", systemImage: "arrow.down.to.line")
-                                    .font(TypeRole.meta.weight(.medium))
-                                    .padding(.horizontal, Space.m)
-                                    .frame(minHeight: Size.chip)
-                                    .glassChip()
-                            }
-                            .buttonStyle(.plain)
-                            .padding(Space.s)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-                            .accessibilityLabel("Back to the live screen")
-                        }
-                        if screen.exited {
-                            // A chip like the tabs and the way back down.
-                            HStack(spacing: Space.s) {
-                                Text(screen.hasSavedScreen ? "Last saved screen" : screen.restored ? "Ended after server restart" : "Process exited").font(TypeRole.meta)
-                                Button("New Terminal") { core.update(.newTerminal) }
-                                    .font(TypeRole.meta.weight(.semibold))
-                                    .buttonStyle(.borderless)
-                            }
-                            .padding(.horizontal, Space.m)
-                            .frame(minHeight: Size.chip)
-                            .glassChip()
-                            .padding(Space.s)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
-                        }
-                    }
-                    .clipped()
-                    .onAppear { resize(geo.size, screen) }
-                    .onChange(of: geo.size) { _, size in resize(size, screen) }
-                    .onChange(of: screen.id) { _, _ in resize(geo.size, screen) }
-                    .onChange(of: screen.watching) { _, _ in resize(geo.size, screen) }
-                    .onChange(of: fontSize) { _, _ in resize(geo.size, screen) }
-                }
+            if let split = terminal.split {
+                splitPanes(split)
+            } else if let screen = terminal.active {
+                screenView(screen)
             } else {
                 ContentUnavailableView("No terminal", systemImage: "terminal", description: Text("Opening one in the thread's folder…"))
             }
@@ -142,6 +93,15 @@ struct TerminalScreenIOS: View {
                     if terminal.active?.exited == true {
                         Button("Open fresh shell", systemImage: "terminal") { core.update(.reopenTerminal) }
                     }
+                    if terminal.canRename, let active = terminal.tabs.first(where: { $0.active }) {
+                        Button("Rename…", systemImage: "pencil") { renaming = active.label }
+                    }
+                    Picker(selection: Binding(get: { layout }, set: { core.update(.setTerminalSplit(mode: $0)) })) {
+                        Label("Single Pane", systemImage: "rectangle").tag("single")
+                        Label("Side by Side", systemImage: "rectangle.split.2x1").tag("sideBySide")
+                        Label("Stacked", systemImage: "rectangle.split.1x2").tag("stacked")
+                    } label: { Label("Layout", systemImage: "rectangle.split.2x1") }
+                    .pickerStyle(.menu)
                     Button("Clear", systemImage: "eraser") { core.update(.clearTerminal) }
                         .disabled(terminal.active?.watching != false || terminal.active?.exited != false)
                     Section("Text Size") {
@@ -157,17 +117,145 @@ struct TerminalScreenIOS: View {
             }
         }
         .onAppear { core.update(.showPanel(tab: "terminal")) }
+        .alert("Rename Terminal", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
+            TextField("Terminal name", text: Binding(get: { renaming ?? "" }, set: { renaming = $0 }))
+            Button("Cancel", role: .cancel) { renaming = nil }
+            Button("Rename") {
+                let name = (renaming ?? "").trimmingCharacters(in: .whitespaces)
+                if !name.isEmpty { core.update(.renameTerminal(label: name)) }
+                renaming = nil
+            }
+        }
         .sheet(item: Binding(get: { selecting.map(SelectableText.init) }, set: { selecting = $0?.text })) { item in
             SelectTextSheet(text: item.text)
         }
     }
 
-    private func resize(_ size: CGSize, _ screen: TerminalScreenView) {
+    /// One terminal's screen; `pane` when it is one of two, sized on its own,
+    /// with `selected` the one the keyboard goes to.
+    @ViewBuilder
+    private func screenView(_ screen: TerminalScreenView, pane: Bool = false, selected: Bool = true) -> some View {
+        GeometryReader { geo in
+            ZStack(alignment: .topLeading) {
+                Color(uiColor: .systemBackground)
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(screen.lines.enumerated()), id: \.offset) { _, line in
+                        Text(attributed(line))
+                            .font(Font(font))
+                            .frame(height: cell.height, alignment: .leading)
+                            .fixedSize()
+                    }
+                }
+                .padding(inset)
+                if screen.cursorVisible {
+                    Rectangle()
+                        .fill(Color.accentColor.opacity(typing && selected ? 0.7 : 0.35))
+                        .frame(width: cell.width, height: cell.height)
+                        .offset(x: inset + CGFloat(screen.cursorCol) * cell.width, y: inset + CGFloat(screen.cursorRow) * cell.height)
+                }
+                TerminalKeyInput(active: typingBinding(screen, pane: pane, selected: selected), cellHeight: cell.height, readOnly: screen.watching || screen.exited) { key, text, ctrl, alt in
+                    core.update(.terminalKey(key: key, text: text, ctrl: ctrl, alt: alt))
+                } paste: { text in
+                    core.update(.terminalPaste(text: text))
+                } scroll: { lines in
+                    core.update(.terminalScroll(lines: Int32(lines)))
+                }
+                .frame(width: geo.size.width, height: geo.size.height)
+                // Looking back through the history: the way down.
+                if screen.scrollbackOffset > 0 {
+                    Button {
+                        core.update(.terminalScroll(lines: -Int32(screen.scrollbackOffset)))
+                    } label: {
+                        Label("\(screen.scrollbackOffset) of \(max(screen.scrollbackMax, screen.scrollbackOffset)) lines back", systemImage: "arrow.down.to.line")
+                            .font(TypeRole.meta.weight(.medium))
+                            .padding(.horizontal, Space.m)
+                            .frame(minHeight: Size.chip)
+                            .glassChip()
+                    }
+                    .buttonStyle(.plain)
+                    .padding(Space.s)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                    .accessibilityLabel("Back to the live screen")
+                }
+                if screen.exited {
+                    // A chip like the tabs and the way back down.
+                    HStack(spacing: Space.s) {
+                        Text(screen.hasSavedScreen ? "Last saved screen" : screen.restored ? "Ended after server restart" : "Process exited").font(TypeRole.meta)
+                        Button("New Terminal") { core.update(.newTerminal) }
+                            .font(TypeRole.meta.weight(.semibold))
+                            .buttonStyle(.borderless)
+                    }
+                    .padding(.horizontal, Space.m)
+                    .frame(minHeight: Size.chip)
+                    .glassChip()
+                    .padding(Space.s)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                }
+            }
+            .clipped()
+            .onAppear { resize(geo.size, screen, pane: pane) }
+            .onChange(of: geo.size) { _, size in resize(size, screen, pane: pane) }
+            .onChange(of: screen.id) { _, _ in resize(geo.size, screen, pane: pane) }
+            .onChange(of: screen.watching) { _, _ in resize(geo.size, screen, pane: pane) }
+            .onChange(of: fontSize) { _, _ in resize(geo.size, screen, pane: pane) }
+        }
+    }
+
+    /// The keyboard for a screen: a tap on the pane that isn't selected
+    /// selects it first, so keys go where the user tapped.
+    private func typingBinding(_ screen: TerminalScreenView, pane: Bool, selected: Bool) -> Binding<Bool> {
+        Binding(get: { typing && selected }, set: { now in
+            typing = now
+            if now, pane, !selected { core.update(.selectTerminal(terminalId: screen.id)) }
+        })
+    }
+
+    /// Two terminals at once, side by side or stacked, with a divider that drags.
+    private func splitPanes(_ split: TerminalSplitView) -> some View {
+        GeometryReader { geo in
+            let total = split.stacked ? geo.size.height : geo.size.width
+            let first = max(0, total * (dividerDrag ?? Double(split.percent)) / 100 - dividerHit / 2)
+            let layout = split.stacked ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
+            layout {
+                screenView(split.left, pane: true, selected: split.left.id == terminal.active?.id)
+                    .frame(width: split.stacked ? nil : first, height: split.stacked ? first : nil)
+                ZStack {
+                    Color.clear
+                    Rectangle().fill(Color(uiColor: .separator))
+                        .frame(width: split.stacked ? nil : 1, height: split.stacked ? 1 : nil)
+                    Capsule().fill(.secondary)
+                        .frame(width: split.stacked ? 36 : 4, height: split.stacked ? 4 : 36)
+                }
+                .frame(width: split.stacked ? nil : dividerHit, height: split.stacked ? dividerHit : nil)
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 1, coordinateSpace: .named("terminal-split"))
+                        .onChanged { drag in
+                            guard total > 0 else { return }
+                            let at = split.stacked ? drag.location.y : drag.location.x
+                            dividerDrag = min(85, max(15, at / total * 100))
+                        }
+                        .onEnded { _ in
+                            if let percent = dividerDrag { core.update(.resizeTerminalSplit(percent: UInt32(percent.rounded()))) }
+                            dividerDrag = nil
+                        }
+                )
+                .accessibilityLabel("Terminal divider")
+                screenView(split.right, pane: true, selected: split.right.id == terminal.active?.id)
+            }
+            .coordinateSpace(name: "terminal-split")
+        }
+    }
+
+    private func resize(_ size: CGSize, _ screen: TerminalScreenView, pane: Bool = false) {
         // A size mid-layout can be infinite or NaN, which a UInt32 can't hold.
         guard size.width.isFinite, size.height.isFinite else { return }
         let cols = UInt32(min(max(20, (size.width - 2 * inset) / cell.width), 1000))
         let rows = UInt32(min(max(4, (size.height - 2 * inset) / cell.height), 500))
-        if cols != screen.cols || rows != screen.rows {
+        guard cols != screen.cols || rows != screen.rows else { return }
+        if pane {
+            core.update(.terminalPaneResize(terminalId: screen.id, rows: rows, cols: cols))
+        } else {
             core.update(.terminalResize(rows: rows, cols: cols))
         }
     }

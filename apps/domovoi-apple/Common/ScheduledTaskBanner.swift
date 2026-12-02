@@ -85,23 +85,32 @@ extension ScheduledTaskView {
     }
 
     var statusTint: Color {
-        ScheduledTaskStyle.tint(runState: runState, blocked: blockedByPolicy, lastStatus: lastRunStatus, enabled: enabled)
+        ScheduledTaskStyle.tint(runState: runState, blocked: blockedByPolicy, lastStatus: self.lastRunStatus, enabled: enabled)
     }
 
     var statusIcon: String {
-        ScheduledTaskStyle.icon(kind: scheduleKind, runState: runState, blocked: blockedByPolicy, lastStatus: lastRunStatus, enabled: enabled)
+        ScheduledTaskStyle.icon(kind: scheduleKind, runState: runState, blocked: blockedByPolicy, lastStatus: self.lastRunStatus, enabled: enabled)
     }
 
     var statusLabel: String {
-        ScheduledTaskStyle.statusText(runState: runState, blocked: blockedByPolicy, lastStatus: lastRunStatus, enabled: enabled)
+        ScheduledTaskStyle.statusText(runState: runState, blocked: blockedByPolicy, lastStatus: self.lastRunStatus, enabled: enabled)
     }
 
     var formattedNextRun: String? {
-        ScheduledTaskStyle.formattedNextRun(nextRun: nextRun, nextRunAt: nextRunAt, enabled: enabled, kind: scheduleKind)
+        ScheduledTaskStyle.formattedNextRun(nextRun: self.nextRun, nextRunAt: self.nextRunAt, enabled: enabled, kind: scheduleKind)
     }
 
     var permissionsLabel: String {
         ScheduledTaskStyle.permissionsLabel(runtimeMode)
+    }
+
+    /// When it last ran ("2h ago", "just now"); nil when it never has.
+    var lastRunAgo: String? {
+        switch self.lastRunAge {
+        case "": nil
+        case "now": "just now"
+        case let age: "\(age) ago"
+        }
     }
 }
 
@@ -109,15 +118,15 @@ extension ThreadScheduledTaskView {
     var isBound: Bool { relation == "bound" }
 
     var statusTint: Color {
-        ScheduledTaskStyle.tint(runState: runState, blocked: blockedByPolicy, lastStatus: lastRunStatus, enabled: enabled)
+        ScheduledTaskStyle.tint(runState: runState, blocked: blockedByPolicy, lastStatus: self.lastRunStatus, enabled: enabled)
     }
 
     var statusIcon: String {
-        ScheduledTaskStyle.icon(kind: scheduleKind, runState: runState, blocked: blockedByPolicy, lastStatus: lastRunStatus, enabled: enabled)
+        ScheduledTaskStyle.icon(kind: scheduleKind, runState: runState, blocked: blockedByPolicy, lastStatus: self.lastRunStatus, enabled: enabled)
     }
 
     var formattedNextRun: String? {
-        ScheduledTaskStyle.formattedNextRun(nextRun: nextRun, nextRunAt: nextRunAt, enabled: enabled, kind: scheduleKind)
+        ScheduledTaskStyle.formattedNextRun(nextRun: self.nextRun, nextRunAt: self.nextRunAt, enabled: enabled, kind: scheduleKind)
     }
 }
 

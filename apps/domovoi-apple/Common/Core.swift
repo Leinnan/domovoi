@@ -586,6 +586,17 @@ final class Core: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
     }
     #endif
 
+    /// Opens a terminal from the thread list's attention rows: at once while
+    /// connected; from the offline copy, by reconnecting to its server first
+    /// (the core opens it once the server's terminals are back).
+    func openTerminal(_ terminal: TerminalDetailView) {
+        if view.connection.state == "connected" {
+            update(.openTerminalAttention(threadId: terminal.threadId, terminalId: terminal.terminalId))
+        } else {
+            update(.openTerminalOnEnvironment(environmentId: view.connection.activeEnvironmentId, threadId: terminal.threadId, terminalId: terminal.terminalId))
+        }
+    }
+
     func openNotification(thread: String, server: String?) {
         #if os(macOS)
         NSApp.activate(ignoringOtherApps: true)

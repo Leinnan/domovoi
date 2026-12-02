@@ -1118,8 +1118,14 @@ fn exit_ok(model: &mut Model, route: Route, value: Value) -> Vec<Cmd> {
             vec![]
         }
         Route::IssueTrackerMutation => vec![crate::issues::load_trackers(model)],
-        Route::PreparePullRequest(id, generate) => crate::pull_request_sheet::reply(model, &id, generate, Ok(value)),
-        Route::Issues(..) | Route::IssueDetail(_) | Route::IssueBrowserResolve(_) | Route::OlderIssueComments(_) | Route::IssuePickerList(..) | Route::IssueResolve(_) => crate::issues::reply(model, route, Ok(value)),
+        Route::PreparePullRequest(id, generate) => {
+            let prepared = serde_json::from_value(value).map_err(|err| err.to_string());
+            crate::pull_request_sheet::reply(model, &id, generate, prepared)
+        }
+        Route::Issues(..) | Route::IssueDetail(_) | Route::IssueBrowserResolve(_) | Route::OlderIssueComments(_) | Route::IssuePickerList(..) | Route::IssueResolve(_) => {
+            let answer = issue_answer(&route, value);
+            crate::issues::reply(model, route, answer)
+        }
         Route::PullRequests(revision) if revision == model.pages.prs_revision => {
             let list = serde_json::from_value::<PullRequestListResult>(value);
             let p = &mut model.pages;
@@ -1761,6 +1767,19 @@ pub mod http {
         }
         Tagged::deserialize(&body.0).is_ok() || OAuthError::deserialize(&body.0).is_ok()
     }
+}
+
+
+/// An issues call's answer, as the record its route asks for.
+fn issue_answer(route: &Route, value: Value) -> Result<crate::issues::Answer, String> {
+    use crate::issues::Answer;
+    let read = match route {
+        Route::Issues(..) | Route::IssuePickerList(..) => serde_json::from_value(value).map(Answer::List),
+        Route::IssueBrowserResolve(_) | Route::IssueResolve(_) => serde_json::from_value(value).map(|resolved| Answer::Resolve(Box::new(resolved))),
+        Route::OlderIssueComments(_) => serde_json::from_value(value).map(Answer::Comments),
+        _ => serde_json::from_value(value).map(|detail| Answer::Detail(Box::new(detail))),
+    };
+    read.map_err(|err| err.to_string())
 }
 
 #[cfg(test)]

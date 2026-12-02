@@ -509,3 +509,58 @@ struct UsageLimitBanner: View {
         .cardSurface()
     }
 }
+
+/// A terminal whose agent wants attention, in the thread list: what it is
+/// called, what it is doing, where it is and when it last changed, with the
+/// way to the agent's own conversation when the terminal runs one.
+struct TerminalAttentionRow: View {
+    let terminal: TerminalDetailView
+    let open: () -> Void
+    let openConversation: (String) -> Void
+
+    private var status: String {
+        switch terminal.agent?.activity {
+        case "needsInput": "Needs input"
+        case "finished": "Finished"
+        default: "Working"
+        }
+    }
+
+    /// Where the shell is now (its own report), else where it started; the
+    /// last two folders are enough to tell terminals apart.
+    private var place: String {
+        let path = terminal.reportedCwd ?? terminal.cwd
+        let parts = path.split(separator: "/")
+        return parts.count > 2 ? "…/" + parts.suffix(2).joined(separator: "/") : path
+    }
+
+    var body: some View {
+        HStack(spacing: Space.s) {
+            Button(action: open) {
+                VStack(alignment: .leading, spacing: Space.xxs) {
+                    Text(terminal.title ?? terminal.label).lineLimit(1)
+                    HStack(spacing: Space.xs) {
+                        Text(status)
+                        if let updated = ServerTime.date(terminal.updatedAt) {
+                            Text("·")
+                            Text(updated, format: .relative(presentation: .named))
+                        }
+                    }
+                    .font(.caption).foregroundStyle(.secondary)
+                    if !place.isEmpty {
+                        Text(place).font(.caption2).foregroundStyle(.tertiary).lineLimit(1).truncationMode(.head)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            if let thread = terminal.agentThreadId {
+                Button { openConversation(thread) } label: { Image(systemName: "bubble.left") }
+                    .buttonStyle(.borderless)
+                    .help("Open conversation")
+                    .accessibilityLabel("Open the conversation of \(terminal.title ?? terminal.label)")
+            }
+        }
+    }
+}

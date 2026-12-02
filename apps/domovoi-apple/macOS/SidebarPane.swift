@@ -58,16 +58,11 @@ struct SidebarPane: View {
             if !sidebar.terminalAttention.isEmpty {
                 Section("Terminal activity") {
                     ForEach(sidebar.terminalAttention, id: \.instanceId) { terminal in
-                        Button {
-                            core.update(.openTerminalAttention(threadId: terminal.threadId, terminalId: terminal.terminalId))
-                        } label: {
-                            VStack(alignment: .leading) {
-                                Text(terminal.title ?? terminal.label).lineLimit(1)
-                                Text(terminal.agent?.activity == "needsInput" ? "Needs input" : terminal.agent?.activity == "finished" ? "Finished" : "Working")
-                                    .font(.caption).foregroundStyle(.secondary)
-                            }
+                        TerminalAttentionRow(terminal: terminal) {
+                            core.openTerminal(terminal)
+                        } openConversation: { thread in
+                            core.update(.selectThread(threadId: thread))
                         }
-                        .buttonStyle(.plain)
                     }
                 }
             }

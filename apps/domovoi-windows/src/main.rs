@@ -8,6 +8,7 @@
 
 #[cfg(windows)]
 mod companion;
+#[cfg(windows)]
 mod core_link;
 #[cfg(windows)]
 mod hwnd;

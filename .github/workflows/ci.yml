@@ -33,6 +33,11 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends libgtk-3-dev libxdo-dev libayatana-appindicator3-dev pkg-config
+      # Ubuntu 24.04's AppArmor keeps unprivileged user namespaces from the
+      # runner's Chrome, whose sandbox then aborts it at start (SIGABRT) in the
+      # preview tests. Allowing them keeps the sandbox on, as it runs for users.
+      - name: User namespaces for the server browser's sandbox
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Tests (server, remote, model, domovoi-rpc)

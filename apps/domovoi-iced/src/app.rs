@@ -6,7 +6,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use domovoi_core::app::QuestionAnswer;
 use domovoi_core::companion::CompanionLook;
-use domovoi_core::view::{ImageView, ViewModel};
+use domovoi_core::view::{ImageView, UploadPolicyView, ViewModel};
 use domovoi_core::Event;
 use iced::keyboard::{self, Key, key};
 use iced::widget::{image, text_editor};
@@ -308,6 +308,10 @@ pub struct App {
     pub composer_popover: Option<ComposerPopover>,
     pub attachment_error: Option<String>,
 
+    /// A thread opened while the Artifacts panel shows: told to the core as
+    /// presented once its transcript has laid out (`ThreadTranscriptPresented`).
+    presenting: Option<String>,
+
     // Side panel local state
     pub terminal_focused: bool,
     pub terminal_grid: TerminalSplitGrid,
@@ -563,6 +567,7 @@ impl App {
             last_model_picker_req: 0,
             composer_popover: None,
             attachment_error: None,
+            presenting: None,
             terminal_focused: false,
             terminal_grid: TerminalSplitGrid::new(false),
             terminal_rename: None,
@@ -696,7 +701,16 @@ impl App {
                 if matches!(*ev, Event::SelectIssue { .. } | Event::SelectPullRequest { .. }) {
                     self.work_show_detail = true;
                 }
-                self.send_core(*ev);
+                // With the Artifacts panel open, the transcript lays out first;
+                // the panel refreshes after (see `presenting`).
+                let ev = match *ev {
+                    Event::SelectThread { thread_id } if self.vm.panel.open && self.vm.panel.tab == "artifacts" => {
+                        self.presenting = Some(thread_id.clone());
+                        Event::SelectThreadForPresentation { thread_id }
+                    }
+                    ev => ev,
+                };
+                self.send_core(ev);
             }
             Message::IssuePickerQuery(query) => self.issue_picker_query = query,
             Message::SubmitIssueSearch => {
@@ -835,7 +849,7 @@ impl App {
             }
             Message::FileDropped(path) => {
                 if self.show_main() {
-                    return Task::perform(load_image_attachment(path), Message::AttachmentLoaded);
+                    return Task::perform(load_image_attachment(path, self.vm.composer.upload_policy.clone()), Message::AttachmentLoaded);
                 }
             }
             Message::Appearance(a) => {
@@ -1077,14 +1091,15 @@ impl App {
                 }
             }
             Message::PickAttachment => {
+                let policy = self.vm.composer.upload_policy.clone();
                 return Task::perform(
-                    async {
+                    async move {
                         let picked = rfd::AsyncFileDialog::new()
                             .add_filter("Images", &["png", "jpg", "jpeg", "gif", "webp"])
                             .pick_file()
                             .await;
                         match picked {
-                            Some(handle) => load_image_attachment(handle.path().to_path_buf()).await,
+                            Some(handle) => load_image_attachment(handle.path().to_path_buf(), policy).await,
                             None => Err(String::new()),
                         }
                     },
@@ -1105,7 +1120,10 @@ impl App {
                 // picks up bitmap clipboard contents (screenshots, copied images).
                 if self.show_main() {
                     return Task::perform(
-                        async { tokio::task::spawn_blocking(clipboard_image_attachment).await.unwrap_or_else(|_| Err(String::new())) },
+                        {
+                            let policy = self.vm.composer.upload_policy.clone();
+                            async move { tokio::task::spawn_blocking(move || clipboard_image_attachment(&policy)).await.unwrap_or_else(|_| Err(String::new())) }
+                        },
                         Message::AttachmentLoaded,
                     );
                 }
@@ -1629,6 +1647,13 @@ impl App {
                 // Request any newly visible server image URLs & project icon loads.
                 self.prefetch_media();
                 let mut scroll = self.transcript.after_render(self.vm.thread.as_ref());
+                if let Some(thread_id) = self.presenting.take_if(|id| self.vm.thread.as_ref().is_some_and(|t| t.id == *id)) {
+                    // The next frame has laid the transcript out.
+                    let presented = Task::perform(async { tokio::time::sleep(Duration::from_millis(16)).await }, move |()| {
+                        Message::Core(Box::new(Event::ThreadTranscriptPresented { thread_id }))
+                    });
+                    scroll = Task::batch([scroll, presented]);
+                }
                 let now = now_ms();
                 if let Some(until) = self.companion_reaction.observe(&self.vm.connection.active_environment_id, &self.vm.connection.activity, now) {
                     // Redraw once the reaction is over.
@@ -1986,15 +2011,16 @@ fn copy_to_clipboard(text: &str) {
 /// Reads a bitmap from the clipboard and makes it ready to send
 /// (`domovoi_desktop_host::attach`). `Err("")` means "no image on the
 /// clipboard" and is ignored by the UI.
-fn clipboard_image_attachment() -> Result<domovoi_desktop_host::attach::Attachment, String> {
+fn clipboard_image_attachment(policy: &UploadPolicyView) -> Result<domovoi_desktop_host::attach::Attachment, String> {
     let mut cb = arboard::Clipboard::new().map_err(|_| String::new())?;
     let img = cb.get_image().map_err(|_| String::new())?;
-    domovoi_desktop_host::attach::from_rgba("pasted-image.png", img.width, img.height, &img.bytes)
+    domovoi_desktop_host::attach::from_rgba("pasted-image.png", img.width, img.height, &img.bytes, policy)
 }
 
-/// A picked or dropped picture file, made ready to send (`domovoi_desktop_host::attach`).
-async fn load_image_attachment(path: PathBuf) -> Result<domovoi_desktop_host::attach::Attachment, String> {
-    tokio::task::spawn_blocking(move || domovoi_desktop_host::attach::from_file(&path))
+/// A picked or dropped picture file, made ready to send by the composer's
+/// policy (`domovoi_desktop_host::attach`).
+async fn load_image_attachment(path: PathBuf, policy: UploadPolicyView) -> Result<domovoi_desktop_host::attach::Attachment, String> {
+    tokio::task::spawn_blocking(move || domovoi_desktop_host::attach::from_file(&path, &policy))
         .await
         .unwrap_or_else(|_| Err("The picture could not be read.".into()))
 }

@@ -32,9 +32,31 @@ fn home(tag: &str) -> PathBuf {
     home
 }
 
+/// An installed OpenCode, whatever this machine has: a policy that leaves
+/// it out lists it as unavailable, and a provider that isn't installed isn't
+/// listed at all.
+fn fake_opencode(home: &Path) -> PathBuf {
+    let bin = home.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    #[cfg(windows)]
+    let path = bin.join("opencode.cmd");
+    #[cfg(windows)]
+    std::fs::write(&path, "@echo 2.0.18\r\n").unwrap();
+    #[cfg(not(windows))]
+    let path = bin.join("opencode");
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(&path, "#!/bin/sh\necho 2.0.18\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    path
+}
+
 fn command(home: &Path, policy: &Path, args: &[&str]) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_domovoi-server"));
     c.env("DOMOVOI_NO_SESSION_IMPORT", "1")
+        .env("DOMOVOI_OPENCODE_BINARY", fake_opencode(home))
         .env("DOMOVOI_NO_SHELL_ENV", "1")
         .env("DOMOVOI_AGENT_SESSIONS_HOME", home.join("agent-home"))
         .env("DOMOVOI_DEV_MANAGED_POLICY_PATH", policy)

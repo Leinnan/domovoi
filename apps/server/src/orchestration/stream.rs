@@ -177,8 +177,11 @@ async fn synchronize(store: &Store, tid: &str, after: Option<u64>, all: bool, wi
     let permit = SYNC_READS.acquire().await.map_err(|e| projection_error(tid, e.to_string()))?;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
+        // A client shows a long replay faster as a snapshot; a subscription
+        // to every record (an inspecting tool, the tests) is sent the records.
+        let (max_events, max_bytes) = if all { (i64::MAX - 1, i64::MAX) } else { (REPLAY_EVENTS, REPLAY_BYTES) };
         if let Some(after) = after
-            && let Some((through, events)) = store.bounded_thread_replay(&thread_id, after, REPLAY_EVENTS, REPLAY_BYTES, all)
+            && let Some((through, events)) = store.bounded_thread_replay(&thread_id, after, max_events, max_bytes, all)
                 .map_err(|e| projection_error(&thread_id, e.to_string()))?
         {
             let items = replay_items(events, all)

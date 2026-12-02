@@ -22,6 +22,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.automirrored.outlined.CallSplit
 import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.Add
@@ -236,11 +237,26 @@ fun ThreadListPane(core: Core, nav: Navigator, snackbars: SnackbarHostState, sel
                             "finished" -> "Finished"
                             else -> "Working"
                         }
+                        // Where the shell is now (its own report), else where it started: the last two folders.
+                        val place = (terminal.reportedCwd ?: terminal.cwd).split('/').filter { it.isNotEmpty() }
+                            .let { parts -> if (parts.size > 2) "…/" + parts.takeLast(2).joinToString("/") else parts.joinToString("/") }
+                        val updated = com.crayen.domovoi.ui.common.ServerTime.instant(terminal.updatedAt)?.let {
+                            android.text.format.DateUtils.getRelativeTimeSpanString(it.toEpochMilli()).toString()
+                        }
                         ListItem(
                             headlineContent = { Text(terminal.title ?: terminal.label) },
-                            supportingContent = { Text(status) },
+                            supportingContent = { Text(listOfNotNull(status, updated, place.ifEmpty { null }).joinToString(" · "), maxLines = 1) },
+                            trailingContent = terminal.agentThreadId?.let { conversation ->
+                                {
+                                    IconButton(onClick = { nav.show(Screen.Thread(conversation)) }) {
+                                        Icon(Icons.Outlined.ChatBubbleOutline, "Open conversation")
+                                    }
+                                }
+                            },
                             modifier = Modifier.combinedClickable(onClick = {
-                                core.update(Event.OpenTerminalAttention(terminal.threadId, terminal.terminalId))
+                                // From the offline copy: reconnect to its server, which opens it once its terminals are back.
+                                if (connection.state == "connected") core.update(Event.OpenTerminalAttention(terminal.threadId, terminal.terminalId))
+                                else core.update(Event.OpenTerminalOnEnvironment(connection.activeEnvironmentId, terminal.threadId, terminal.terminalId))
                                 nav.show(Screen.Thread(terminal.threadId))
                                 nav.open(Screen.Terminal)
                             }),

@@ -330,7 +330,6 @@ pub enum Event {
     RenameTerminal { label: String },
     SetTerminalSplit { mode: String },
     ResizeTerminalSplit { percent: u32 },
-    TerminalSplitsLoaded { value: Option<String> },
     TerminalPaneResize { terminal_id: String, rows: u32, cols: u32 },
     OpenTerminalAttention { thread_id: String, terminal_id: String },
     OpenTerminalOnEnvironment { environment_id: String, thread_id: String, terminal_id: String },
@@ -596,6 +595,10 @@ pub enum Event {
     #[serde(skip)]
     #[facet(skip)]
     SidebarLayoutLoaded { value: Option<String> },
+    /// The saved terminal split preferences, read at launch.
+    #[serde(skip)]
+    #[facet(skip)]
+    TerminalSplitsLoaded { value: Option<String> },
     #[serde(skip)]
     #[facet(skip)]
     TokenLoaded { environment_id: String, value: Option<String> },

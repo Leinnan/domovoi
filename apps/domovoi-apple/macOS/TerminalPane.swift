@@ -7,6 +7,14 @@ import SwiftUI
 struct TerminalPane: View {
     @ObservedObject var core: Core
     let terminal: TerminalPanelView
+    /// The name being typed for the active terminal, while renaming it.
+    @State private var renaming: String?
+
+    /// `single`, `sideBySide` or `stacked`: how the thread's terminals are laid out.
+    private var layout: String {
+        guard let split = terminal.split else { return "single" }
+        return split.stacked ? "stacked" : "sideBySide"
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -40,6 +48,34 @@ struct TerminalPane: View {
                     Button("Open fresh shell") { core.update(.reopenTerminal) }
                         .buttonStyle(.borderless)
                 }
+                if terminal.canRename, let active = terminal.tabs.first(where: { $0.active }) {
+                    Button { renaming = active.label } label: { Image(systemName: "pencil") }
+                        .buttonStyle(.borderless)
+                        .help("Rename terminal")
+                        .accessibilityLabel("Rename \(active.label)")
+                        .popover(isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
+                            RenameTerminalForm(name: Binding(get: { renaming ?? "" }, set: { renaming = $0 })) { name in
+                                core.update(.renameTerminal(label: name))
+                                renaming = nil
+                            } cancel: { renaming = nil }
+                        }
+                }
+                Menu {
+                    Picker("Layout", selection: Binding(get: { layout }, set: { core.update(.setTerminalSplit(mode: $0)) })) {
+                        Label("Single Pane", systemImage: "rectangle").tag("single")
+                        Label("Side by Side", systemImage: "rectangle.split.2x1").tag("sideBySide")
+                        Label("Stacked", systemImage: "rectangle.split.1x2").tag("stacked")
+                    }
+                    .pickerStyle(.inline)
+                } label: {
+                    Image(systemName: layout == "stacked" ? "rectangle.split.1x2" : layout == "sideBySide" ? "rectangle.split.2x1" : "rectangle")
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("Split the terminal")
+                .accessibilityLabel("Terminal layout")
+                .disabled(core.view.thread == nil)
                 Button { core.update(.clearTerminal) } label: { Image(systemName: "eraser") }
                     .buttonStyle(.borderless)
                     .help("Clear the terminal and its scrollback")
@@ -55,7 +91,9 @@ struct TerminalPane: View {
             }
             .padding(Space.s)
             Divider()
-            if let screen = terminal.active {
+            if let split = terminal.split {
+                TerminalSplitPanes(core: core, split: split, activeId: terminal.active?.id)
+            } else if let screen = terminal.active {
                 TerminalScreen(core: core, screen: screen)
             } else {
                 ContentUnavailableView("No terminal", systemImage: "terminal", description: Text(core.view.thread == nil ? "Open a thread to use terminals." : "Press + to open one in the thread's folder."))
@@ -64,9 +102,98 @@ struct TerminalPane: View {
     }
 }
 
+/// A name for the active terminal, typed in a popover.
+private struct RenameTerminalForm: View {
+    @Binding var name: String
+    let save: (String) -> Void
+    let cancel: () -> Void
+
+    var body: some View {
+        VStack(alignment: .trailing, spacing: Space.s) {
+            TextField("Terminal name", text: $name)
+                .frame(width: 220)
+                .onSubmit(submit)
+            HStack {
+                Button("Cancel", action: cancel).keyboardShortcut(.cancelAction)
+                Button("Rename", action: submit)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(name.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+        }
+        .padding(Space.m)
+    }
+
+    private func submit() {
+        let trimmed = name.trimmingCharacters(in: .whitespaces)
+        if !trimmed.isEmpty { save(trimmed) }
+    }
+}
+
+/// Two of the thread's terminals at once, side by side or one above the
+/// other; the divider between them drags (from 15 % to 85 %), and clicking a
+/// pane makes it the one that takes the keyboard.
+struct TerminalSplitPanes: View {
+    @ObservedObject var core: Core
+    let split: TerminalSplitView
+    let activeId: String?
+    /// Where the divider is while it is dragged, before the core has it.
+    @State private var dragging: Double?
+
+    private static let divider: CGFloat = 6
+
+    var body: some View {
+        GeometryReader { geo in
+            let total = split.stacked ? geo.size.height : geo.size.width
+            let first = max(0, total * (dragging ?? Double(split.percent)) / 100 - Self.divider / 2)
+            let layout = split.stacked ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
+            layout {
+                pane(split.left)
+                    .frame(width: split.stacked ? nil : first, height: split.stacked ? first : nil)
+                handle(total: total)
+                pane(split.right)
+            }
+            .coordinateSpace(name: "terminal-split")
+        }
+    }
+
+    private func pane(_ screen: TerminalScreenView) -> some View {
+        TerminalScreen(core: core, screen: screen, pane: true, selected: screen.id == activeId)
+            .overlay {
+                Rectangle().strokeBorder(Color.accentColor.opacity(screen.id == activeId ? 0.5 : 0), lineWidth: 1)
+            }
+    }
+
+    private func handle(total: CGFloat) -> some View {
+        Rectangle()
+            .fill(Color(nsColor: .separatorColor))
+            .frame(width: split.stacked ? nil : Self.divider, height: split.stacked ? Self.divider : nil)
+            .contentShape(Rectangle())
+            .onHover { inside in
+                if inside { (split.stacked ? NSCursor.resizeUpDown : NSCursor.resizeLeftRight).push() } else { NSCursor.pop() }
+            }
+            .gesture(
+                DragGesture(minimumDistance: 1, coordinateSpace: .named("terminal-split"))
+                    .onChanged { drag in
+                        guard total > 0 else { return }
+                        let at = split.stacked ? drag.location.y : drag.location.x
+                        dragging = min(85, max(15, at / total * 100))
+                    }
+                    .onEnded { _ in
+                        if let percent = dragging { core.update(.resizeTerminalSplit(percent: UInt32(percent.rounded()))) }
+                        dragging = nil
+                    }
+            )
+            .accessibilityLabel("Terminal divider")
+    }
+}
+
 struct TerminalScreen: View {
     @ObservedObject var core: Core
     let screen: TerminalScreenView
+    /// One of two panes: sized on its own, and selected by a click.
+    var pane = false
+    /// The terminal the keyboard goes to.
+    var selected = true
     @State private var focused = false
 
     private static let font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
@@ -119,6 +246,9 @@ struct TerminalScreen: View {
             .onChange(of: geo.size) { _, size in resize(size) }
             .onChange(of: screen.id) { _, _ in resize(geo.size) }
             .onChange(of: screen.watching) { _, _ in resize(geo.size) }
+            .onChange(of: focused) { _, now in
+                if now, pane, !selected { core.update(.selectTerminal(terminalId: screen.id)) }
+            }
         }
     }
 
@@ -127,7 +257,10 @@ struct TerminalScreen: View {
         guard size.width.isFinite, size.height.isFinite else { return }
         let cols = UInt32(min(max(10, (size.width - 12) / Self.cell.width), 1000))
         let rows = UInt32(min(max(2, (size.height - 12) / Self.cell.height), 500))
-        if cols != screen.cols || rows != screen.rows {
+        guard cols != screen.cols || rows != screen.rows else { return }
+        if pane {
+            core.update(.terminalPaneResize(terminalId: screen.id, rows: rows, cols: cols))
+        } else {
             core.update(.terminalResize(rows: rows, cols: cols))
         }
     }

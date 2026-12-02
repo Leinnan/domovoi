@@ -6,7 +6,6 @@ use domovoi_model::typed::{
     PullRequestPrepareResult, PullRequestState, StackedPullRequest, ThreadShell,
     command::{MessageDispatch, ThreadPullRequestWatch},
 };
-use serde_json::{Value, json};
 
 use crate::{
     app::Event,
@@ -280,13 +279,10 @@ pub fn update(model: &mut Model, event: Event) -> Cmd {
                         draft: Some(sheet.draft && pr.supports_draft),
                         base_branch: Some(pr.base_branch.clone()),
                     };
-                    let request = requests::git_create_reviewed_pull_request(json!({
-                        "actionId": action_id, "cwd": sheet.cwd, "threadId": sheet.thread,
-                        "action": if paths.is_empty() { "create_pr" } else { "commit_push_pr" },
-                        "featureBranch": pr.on_default_branch,
-                        "filePaths": paths, "pullRequest": pull_request,
-                        "commitMessage": sheet.commit_message.as_deref().unwrap_or(&pull_request.title),
-                    }));
+                    let commit_message = sheet.commit_message.as_deref().unwrap_or(&pull_request.title);
+                    let request = requests::git_create_reviewed_pull_request(
+                        &action_id, &sheet.cwd, &sheet.thread, pr.on_default_branch, &paths, &pull_request, commit_message,
+                    );
                     sheet.action = Some(action_id.clone());
                     sheet.notice = None;
                     model.panel.git.busy = true;
@@ -346,7 +342,7 @@ pub fn reply(
     model: &mut Model,
     id: &str,
     generate: bool,
-    result: Result<Value, String>,
+    result: Result<PullRequestPrepareResult, String>,
 ) -> Vec<Cmd> {
     let worktree = model
         .pages
@@ -369,9 +365,7 @@ pub fn reply(
         sheet.loading = false;
         None
     };
-    match result.and_then(|value| {
-        serde_json::from_value::<PullRequestPrepareResult>(value).map_err(|err| err.to_string())
-    }) {
+    match result {
         Ok(mut pr) => {
             if sheet.prepared.is_none() && worktree {
                 sheet

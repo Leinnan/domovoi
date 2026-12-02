@@ -11,7 +11,7 @@ use domovoi_core::view::{TerminalLineView, TerminalScreenView, TerminalSpanView}
 use domovoi_desktop_host::palette;
 use windows_reactor::{
     Border, Button, ButtonStyle, FocusEventInfo, FontWeight, Grid, GridLength, HorizontalAlignment, InputModifiers, Orientation, PointerEventInfo, ScrollBarVisibility,
-    ScrollViewer, StackPanel, TextBlock, TextWrapping, Thickness, TooltipExt as _, VerticalAlignment, View, VirtualKey,
+    ScrollViewer, StackPanel, TextBlock, TextBox, TextWrapping, Thickness, TooltipExt as _, VerticalAlignment, View, VirtualKey,
 };
 
 use super::{Act, Hooks, Shown, caption, does_icon, nothing, tell, tell_icon};
@@ -32,6 +32,22 @@ pub fn grid(width: f64, height: f64) -> (u32, u32) {
     let rows = ((height - ABOVE - AROUND) / CELL_HEIGHT).floor().clamp(2.0, 300.0);
     let cols = ((width - AROUND) / CELL_WIDTH).floor().clamp(10.0, 500.0);
     (rows as u32, cols as u32)
+}
+
+/// Between two panes.
+const GAP: f64 = 6.0;
+
+/// The rows and columns of each of two panes, side by side or one over the
+/// other (`stacked`), the first taking `percent` of the room.
+pub fn split_grid(width: f64, height: f64, stacked: bool, percent: u32) -> [(u32, u32); 2] {
+    let share = f64::from(percent.clamp(10, 90)) / 100.0;
+    if stacked {
+        let room = (height - ABOVE - GAP).max(0.0);
+        [grid(width, ABOVE + room * share), grid(width, ABOVE + room * (1.0 - share))]
+    } else {
+        let room = (width - GAP).max(0.0);
+        [grid(room * share, height), grid(room * (1.0 - share), height)]
+    }
 }
 
 /// The screen as text, without the spaces that end its lines and the empty lines that end it.
@@ -198,12 +214,15 @@ pub fn view(core: &CoreLink, shown: &Shown<'_>, hooks: Hooks<'_>) -> View {
         tabs.push(Border::new().corner_radius(4.0).background(if tab.active { theme::selected() } else { theme::clear() }).content(StackPanel::new().orientation(Orientation::Horizontal).children(cells)).into());
     }
     let has = terminal.active.is_some();
-    let actions: Vec<View> = vec![
+    // Typing goes to a terminal that is not only watched and has not ended.
+    let writable = terminal.active.as_ref().is_some_and(|screen| !screen.watching && !screen.exited);
+    let mut actions: Vec<View> = controls(core, shown);
+    actions.extend([
         does_icon(shown.on_act, "\u{E8C8}", "Copy the screen", Act::CopyScreen).is_enabled(has).tooltip("Copy the screen (Ctrl+Shift+C)"),
-        does_icon(shown.on_act, "\u{E77F}", "Paste into the terminal", Act::Paste).is_enabled(has).tooltip("Paste (Ctrl+V)"),
-        tell_icon(core, "\u{E75C}", "Clear the terminal", Event::ClearTerminal).is_enabled(has).tooltip("Clear the screen and its history"),
+        does_icon(shown.on_act, "\u{E77F}", "Paste into the terminal", Act::Paste).is_enabled(writable).tooltip("Paste (Ctrl+V)"),
+        tell_icon(core, "\u{E75C}", "Clear the terminal", Event::ClearTerminal).is_enabled(writable).tooltip("Clear the screen and its history"),
         tell_icon(core, "\u{E710}", "New terminal", Event::NewTerminal).is_enabled(shown.thread_id.is_some()).tooltip("New terminal"),
-    ];
+    ]);
     let top = Grid::new().columns([GridLength::STAR, GridLength::Auto]).margin(Thickness::new(8.0, 4.0, 6.0, 4.0)).children((
         ScrollViewer::new()
             .horizontal_scroll_bar_visibility(ScrollBarVisibility::Hidden)
@@ -211,9 +230,30 @@ pub fn view(core: &CoreLink, shown: &Shown<'_>, hooks: Hooks<'_>) -> View {
             .content(StackPanel::new().orientation(Orientation::Horizontal).spacing(4.0).children(tabs)),
         StackPanel::new().grid_column(1).orientation(Orientation::Horizontal).children(actions),
     ));
-    let body: View = match &terminal.active {
-        Some(active) => screen(core, active, shown, hooks),
-        None => {
+    let body: View = match (&terminal.split, &terminal.active) {
+        (Some(split), active) => {
+            // The keyboard goes to the active pane; the other is chosen with a click.
+            let active = active.as_ref().map(|screen| screen.id.as_str());
+            let (first_hooks, second_hooks) = if active == Some(split.right.id.as_str()) {
+                (None, Some(hooks))
+            } else if active == Some(split.left.id.as_str()) {
+                (Some(hooks), None)
+            } else {
+                (None, None)
+            };
+            let first = screen(core, &split.left, shown, first_hooks);
+            let second = screen(core, &split.right, shown, second_hooks);
+            let share = f64::from(split.percent.clamp(10, 90));
+            let lengths = [GridLength::Star(share), GridLength::Pixel(GAP), GridLength::Star(100.0 - share)];
+            let panes = Grid::new();
+            if split.stacked {
+                panes.rows(lengths).children((Border::new().content(first), Border::new().grid_row(2).content(second))).into()
+            } else {
+                panes.columns(lengths).children((Border::new().content(first), Border::new().grid_column(2).content(second))).into()
+            }
+        }
+        (None, Some(active)) => screen(core, active, shown, Some(hooks)),
+        (None, None) => {
             let open = shown.thread_id.is_some();
             nothing(
                 "\u{E756}",
@@ -226,9 +266,63 @@ pub fn view(core: &CoreLink, shown: &Shown<'_>, hooks: Hooks<'_>) -> View {
     Grid::new().rows([GridLength::Auto, GridLength::STAR]).children((top, Border::new().grid_row(1).content(body))).into()
 }
 
-/// The screen: its lines, and over them how far back it looks and that its process ended.
-fn screen(core: &CoreLink, screen: &TerminalScreenView, shown: &Shown<'_>, hooks: Hooks<'_>) -> View {
-    let focused = shown.state.terminal_focused;
+/// What is done with the terminals beyond one screen: watching or typing,
+/// a fresh shell for one that ended, its name, and one pane or two.
+fn controls(core: &CoreLink, shown: &Shown<'_>) -> Vec<View> {
+    let terminal = &shown.panel.terminal;
+    let Some(active) = &terminal.active else { return Vec::new() };
+    let mut out: Vec<View> = Vec::new();
+    if let Some((_, typed)) = shown.state.renaming.as_ref().filter(|(id, _)| *id == active.id) {
+        let on_act = shown.on_act.clone();
+        out.push(
+            TextBox::new()
+                .automation_name("Terminal name")
+                .placeholder_text("Terminal name")
+                .width(140.0)
+                .text(typed)
+                .on_text_changed(move |text| on_act.call(Act::RenameText(text)))
+                .into(),
+        );
+        out.push(does_icon(shown.on_act, "\u{E73E}", "Save the name", Act::SaveName).is_enabled(!typed.trim().is_empty()).tooltip("Save the name"));
+        out.push(does_icon(shown.on_act, "\u{E711}", "Keep the name", Act::CancelName).tooltip("Keep the name it has"));
+        return out;
+    }
+    if active.exited {
+        out.push(tell_icon(core, "\u{E72C}", "Open a fresh shell", Event::ReopenTerminal).tooltip("Open a fresh shell in its place"));
+    } else if active.watching {
+        out.push(tell_icon(core, "\u{E70F}", "Type into the terminal", Event::SetTerminalWatch { watching: false }).tooltip("Type into it: this window sizes it"));
+    } else {
+        out.push(tell_icon(core, "\u{E7B3}", "Only watch the terminal", Event::SetTerminalWatch { watching: true }).tooltip("Only watch: another window types and sizes it"));
+    }
+    if terminal.can_rename {
+        out.push(does_icon(shown.on_act, "\u{E8AC}", "Rename the terminal", Act::Rename).tooltip("Rename the terminal"));
+    }
+    let split = |mode: &str| Event::SetTerminalSplit { mode: mode.into() };
+    match &terminal.split {
+        None => {
+            out.push(tell_icon(core, "\u{E90D}", "Two panes side by side", split("sideBySide")).tooltip("Two terminals side by side"));
+            out.push(tell_icon(core, "\u{E90E}", "Two panes one over the other", split("stacked")).tooltip("Two terminals, one over the other"));
+        }
+        Some(two) => {
+            let (less, more) = if two.stacked { ("\u{E70E}", "\u{E70D}") } else { ("\u{E76B}", "\u{E76C}") };
+            out.push(does_icon(shown.on_act, less, "Make the first pane smaller", Act::SplitBy(-10)).is_enabled(two.percent > 15).tooltip("Make the first pane smaller"));
+            out.push(does_icon(shown.on_act, more, "Make the first pane larger", Act::SplitBy(10)).is_enabled(two.percent < 85).tooltip("Make the first pane larger"));
+            out.push(if two.stacked {
+                tell_icon(core, "\u{E90D}", "Panes side by side", split("sideBySide")).tooltip("Side by side")
+            } else {
+                tell_icon(core, "\u{E90E}", "Panes one over the other", split("stacked")).tooltip("One over the other")
+            });
+            out.push(tell_icon(core, "\u{E8A0}", "One pane", split("single")).tooltip("One terminal at a time"));
+        }
+    }
+    out
+}
+
+/// The screen: its lines, and over them how far back it looks and that its
+/// process ended. With `hooks` it is the one typed into; without, a click
+/// makes it so.
+fn screen(core: &CoreLink, screen: &TerminalScreenView, shown: &Shown<'_>, hooks: Option<Hooks<'_>>) -> View {
+    let focused = shown.state.terminal_focused && hooks.is_some();
     // Looking back into the history, the cursor is not on the screen.
     let live = screen.cursor_visible && screen.scrollback_offset == 0;
     let rows = screen.lines.iter().enumerate().map(|(row, text)| line(text, (live && row as u32 == screen.cursor_row).then_some((screen.cursor_col, focused)), shown.dark));
@@ -242,15 +336,23 @@ fn screen(core: &CoreLink, screen: &TerminalScreenView, shown: &Shown<'_>, hooks
                 .into(),
         );
     }
-    if screen.exited {
-        let said = if screen.status.is_empty() { "Process exited".to_owned() } else { format!("Process exited · {}", screen.status) };
+    let ended = if screen.has_saved_screen {
+        Some("Last saved screen".to_owned())
+    } else if screen.restored && screen.exited {
+        Some("Ended after the server restarted".to_owned())
+    } else if screen.exited {
+        Some(if screen.status.is_empty() { "Process exited".to_owned() } else { format!("Process exited · {}", screen.status) })
+    } else if screen.watching {
+        Some("Watching · another window types and sizes it".to_owned())
+    } else {
+        None
+    };
+    if let Some(said) = ended {
         layers.push(caption(&said).horizontal_alignment(HorizontalAlignment::Right).vertical_alignment(VerticalAlignment::Bottom).into());
     }
     let (_, behind) = base(shown.dark);
-    let (on_click, on_wheel, on_focus, on_blur) = (shown.on_act.clone(), shown.on_act.clone(), shown.on_act.clone(), shown.on_act.clone());
-    Border::new()
-        .element_ref(hooks.terminal)
-        .is_tab_stop(true)
+    let face = Border::new()
+        .is_tab_stop(hooks.is_some())
         .automation_name(format!("Terminal screen, {} rows by {} columns", screen.rows, screen.cols))
         .margin(Thickness::new(8.0, 0.0, 8.0, 8.0))
         .padding(Thickness::uniform(4.0))
@@ -258,13 +360,19 @@ fn screen(core: &CoreLink, screen: &TerminalScreenView, shown: &Shown<'_>, hooks
         .background(theme::rgb(behind))
         .border_brush(if focused { theme::accent() } else { theme::stroke() })
         .border_thickness(Thickness::uniform(1.0))
+        .content(Grid::new().children(layers));
+    let Some(hooks) = hooks else {
+        let (core, id) = (core.clone(), screen.id.clone());
+        return face.on_pointer_pressed(move |_: PointerEventInfo| core.send(Event::SelectTerminal { terminal_id: id.clone() })).into();
+    };
+    let (on_click, on_wheel, on_focus, on_blur) = (shown.on_act.clone(), shown.on_act.clone(), shown.on_act.clone(), shown.on_act.clone());
+    face.element_ref(hooks.terminal)
         .on_preview_key_down(hooks.on_keys)
         .on_character_received(hooks.on_chars)
         .on_pointer_pressed(move |_: PointerEventInfo| on_click.call(Act::Clicked))
         .on_pointer_wheel_changed(move |info: PointerEventInfo| on_wheel.call(Act::Wheel(info.wheel_delta / 120)))
         .on_got_focus(move |_: FocusEventInfo| on_focus.call(Act::Focused(true)))
         .on_lost_focus(move |_: FocusEventInfo| on_blur.call(Act::Focused(false)))
-        .content(Grid::new().children(layers))
         .into()
 }
 
@@ -341,6 +449,12 @@ mod tests {
         let (rows, cols) = grid(440.0, 760.0);
         assert_eq!((rows, cols), (40, 56));
         assert_eq!(grid(10.0, 10.0), (2, 10));
+        // Two panes share the room: half each, or the first taking more.
+        let [left, right] = split_grid(886.0, 760.0, false, 50);
+        assert_eq!((left, right), ((40, 56), (40, 56)));
+        let [top, bottom] = split_grid(440.0, 760.0, true, 70);
+        assert_eq!((top.1, bottom.1), (56, 56));
+        assert!(top.0 > bottom.0, "{top:?} over {bottom:?}");
     }
 
     #[test]

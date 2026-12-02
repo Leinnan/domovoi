@@ -64,10 +64,6 @@ reason = "Keyboard shortcuts are edited on the desktop clients only."
 missing = ["ios", "android"]
 reason = "Keyboard shortcuts are edited on the desktop clients only."
 
-[fields."PanelView.tab"]
-missing = ["android"]
-reason = "Android opens each panel tab as its own screen."
-
 [fields."ComposerView.is_new_thread"]
 missing = ["ios", "android", "desktop", "windows"]
 reason = "These clients show the new-thread composer from the route (`new-thread`) instead."

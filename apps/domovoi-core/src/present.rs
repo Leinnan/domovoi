@@ -1625,6 +1625,12 @@ pub(crate) fn money_label(amount: f64, currency: &str) -> String {
 
 /// The usage windows of a provider's account in a stable semantic order:
 /// Session, Weekly (overall before model-scoped), Monthly, then other.
+/// Where a thread shows its limits (header meter, composer), the fullest
+/// window leads; a tie keeps `limit_windows`'s order by kind.
+fn fullest_first(windows: &mut [LimitWindowView]) {
+    windows.sort_by(|a, b| b.percent.cmp(&a.percent));
+}
+
 fn limit_windows(now_ms: i64, limits: Option<&domovoi_model::typed::ServerProviderUsageLimits>) -> Vec<LimitWindowView> {
     let mut ordered: Vec<_> = limits.into_iter().flat_map(|l| l.windows.iter()).collect();
     fn window_sort_key(w: &domovoi_model::typed::ServerProviderUsageWindow) -> (u8, bool, &str) {
@@ -1743,7 +1749,10 @@ fn session_usage(model: &Model, page: &ThreadPageView) -> Option<SessionUsageVie
         return None;
     }
     let limits_notice = if limits.is_some() { limits_notice } else { String::new() };
-    let fullest = limits.as_ref().and_then(|l| l.windows.iter().max_by_key(|w| w.percent).cloned());
+    if let Some(limits) = limits.as_mut() {
+        fullest_first(&mut limits.windows);
+    }
+    let fullest =limits.as_ref().and_then(|l| l.windows.iter().max_by_key(|w| w.percent).cloned());
     let limit_alert = match fullest.as_ref().map(|w| w.percent) {
         Some(90..) => "danger",
         Some(75..) => "caution",
@@ -2014,6 +2023,10 @@ pub(crate) fn composer(model: &Model) -> ComposerView {
         .as_ref()
         .and_then(|m| model.providers.iter().find(|p| p.instance_id.as_str() == m.instance_id))
         .map(|p| limit_windows(model.shown_ms, p.usage_limits.as_ref()))
+        .map(|mut windows| {
+            fullest_first(&mut windows);
+            windows
+        })
         .unwrap_or_default();
     let limits_chip = limits
         .iter()
