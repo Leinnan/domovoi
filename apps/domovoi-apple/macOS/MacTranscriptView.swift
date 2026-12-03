@@ -98,27 +98,38 @@ private struct JumpToEndOverlay: View {
     }
 }
 
-/// Wraps a hosted SwiftUI row so its measured height flows back to `NSTableView`'s
+/// Wraps a hosted SwiftUI row so its measured size flows back to `NSTableView`'s
 /// height cache whenever a disclosure toggles or async media finishes loading.
+/// The width comes along so the height is filed under the width it was measured at.
 private struct HeightReportingHost<Content: View>: View {
     let content: Content
-    let onHeight: (CGFloat) -> Void
+    let onSize: (CGSize) -> Void
 
     var body: some View {
         content
             .frame(maxWidth: .infinity, alignment: .leading)
             .fixedSize(horizontal: false, vertical: true)
-            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
-                if height > 0 { onHeight(height) }
+            .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
+                if size.height > 0 { onSize(size) }
             }
+            // Pinned to the top of the row: while the row still has its estimated
+            // height the card stays in place instead of floating in the middle.
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 }
 
 /// Custom table view that disables default row focus ring / keyboard selection
 /// while keeping right-click menus and embedded `NSTextView` selection working.
 private final class MacTranscriptTableView: NSTableView {
+    var onEndLiveResize: (() -> Void)?
+
     override var acceptsFirstResponder: Bool { false }
     override func validateProposedFirstResponder(_ responder: NSResponder, for event: NSEvent?) -> Bool { true }
+
+    override func viewDidEndLiveResize() {
+        super.viewDidEndLiveResize()
+        onEndLiveResize?()
+    }
 }
 
 private struct MacTranscriptRepresentable: NSViewRepresentable {
@@ -184,6 +195,12 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
     private var lastRevealTarget: String?
     private var lastWorking = false
     private var lastWidthBucket = 0
+    private var previousWidthBucket = 0
+    private var lastClipHeight: CGFloat = 0
+    #if DEBUG
+    private var widthChangeTimes: [Date] = []
+    private var widthLoopReported = false
+    #endif
 
     private var retryBlocked = false
     private var artifactJump: String?
@@ -216,7 +233,10 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
     private var heightCache: [HeightKey: CGFloat] = [:]
     private var dynamicHeights: [String: (width: Int, epoch: UInt64, height: CGFloat)] = [:]
     private var pendingHeightRowIds: Set<String> = []
+    private var pendingInvalidatedIds: Set<String> = []
     private var heightFlushScheduled = false
+    private var isSettlingHeights = false
+    private var visibleSettleScheduled = false
     private var widthRelayoutScheduled = false
     private var observers: [NSObjectProtocol] = []
 
@@ -247,6 +267,7 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
         tableView.rowSizeStyle = .custom
         tableView.dataSource = self
         tableView.delegate = self
+        tableView.onEndLiveResize = { [weak self] in self?.trimHeightCache() }
 
         scrollView.documentView = tableView
         scrollView.drawsBackground = false
@@ -459,12 +480,17 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
             isFollowingBottom = false
             updateScrollState(following: false, unseen: false)
             scrollToRowTop(rowIdx, extraOffset: offsetInRow, animated: false)
+            // The rows now on screen get their real heights before the first frame;
+            // the target row is then put back exactly where it was asked for.
+            settleVisibleRowHeights()
+            scrollToRowTop(rowIdx, extraOffset: offsetInRow, animated: false)
             let visible = tableView.rows(in: scrollView.contentView.bounds)
             atTarget = visible.location != NSNotFound && rowIdx >= visible.location && rowIdx < visible.location + visible.length
         } else {
             isFollowingBottom = true
             updateScrollState(following: true, unseen: false)
             scrollToBottom(animated: false)
+            settleVisibleRowHeights()
             atTarget = isCurrentlyAtBottom
         }
 
@@ -502,9 +528,11 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
            zip(previousEntries, nextEntries).allSatisfy({ $0.id == $1.id }) {
             var changedRows = IndexSet()
             for idx in nextEntries.indices {
+                // A hosted row keeps its last measured height: SwiftUI reports again
+                // only when the size really changes, so dropping it here would leave a
+                // row whose new content is the same size on its estimate for good.
                 if previousEntries[idx].cacheToken != nextEntries[idx].cacheToken {
                     changedRows.insert(idx)
-                    dynamicHeights.removeValue(forKey: nextEntries[idx].id)
                 }
             }
             setEntries(nextEntries)
@@ -527,6 +555,9 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
             } else if rowsChanged, thread.working {
                 updateScrollState(following: false, unseen: true)
             }
+            // A visible hosted row whose content changed (a streaming step, a status)
+            // is measured now, so it never draws a frame at its old height.
+            settleVisibleRowHeights(invalidated: Set(changedRows.map { entries[$0].id }))
             return
         }
 
@@ -637,6 +668,8 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
             performWithoutAnimation {
                 tableView.reloadData(forRowIndexes: IndexSet(integer: row), columnIndexes: IndexSet(integer: 0))
             }
+            // Measured open before the scroll below (queued after it) centres it.
+            invalidateHeight(entryId: entries[row].id)
         }
         DispatchQueue.main.async { [weak self] in
             guard let self, row < self.entries.count else { return }
@@ -654,6 +687,7 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
         performWithoutAnimation {
             tableView.reloadData(forRowIndexes: IndexSet(integer: row), columnIndexes: IndexSet(integer: 0))
         }
+        invalidateHeight(entryId: lineId)
         if !currentThreadId.isEmpty {
             ScrollMemory.shared.anchors[currentThreadId] = lineId
         }
@@ -665,6 +699,8 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
 
     private func handleScrollChanged() {
         guard !isProgrammaticScroll, !currentThreadId.isEmpty else { return }
+        // Rows scrolling into view that were never measured at this width.
+        scheduleVisibleSettle()
         let atBottom = isCurrentlyAtBottom
         if isFollowingBottom != atBottom {
             isFollowingBottom = atBottom
@@ -699,6 +735,7 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
         if needsInitialPlacement, scrollView.contentView.bounds.height > 1, let chrome = currentChrome {
             needsInitialPlacement = false
             lastWidthBucket = currentWidthBucket
+            lastClipHeight = scrollView.contentView.bounds.height
             performWithoutAnimation {
                 tableView.reloadData()
                 tableView.tile()
@@ -706,9 +743,22 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
             placeForCurrentThread(chrome)
             return
         }
+        // The viewport got shorter or taller (the bars under the transcript change
+        // height as a thread loads): stay on the bottom while following it, and
+        // measure rows a taller viewport uncovers.
+        let clipHeight = scrollView.contentView.bounds.height
+        if abs(clipHeight - lastClipHeight) >= 0.5 {
+            lastClipHeight = clipHeight
+            if isFollowingBottom, !isUserLiveScrolling, !entries.isEmpty {
+                scrollToBottom(animated: false)
+            }
+            scheduleVisibleSettle()
+        }
         let widthBucket = currentWidthBucket
         guard widthBucket > 0, widthBucket != lastWidthBucket else { return }
+        previousWidthBucket = lastWidthBucket
         lastWidthBucket = widthBucket
+        noteWidthChangeForLoopGuard(from: previousWidthBucket, to: widthBucket)
         guard !widthRelayoutScheduled else { return }
         widthRelayoutScheduled = true
         DispatchQueue.main.async { [weak self] in
@@ -725,6 +775,33 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
             } else if let anchor, let idx = self.entryIndexById[anchor.id] {
                 self.scrollToRowTop(idx, extraOffset: anchor.offsetInRow, animated: false)
             }
+            self.settleVisibleRowHeights()
+        }
+    }
+
+    /// Debug builds: a content width that keeps flipping means rows and the scroller
+    /// are feeding each other (the flicker this layout once had); say so once.
+    private func noteWidthChangeForLoopGuard(from old: Int, to new: Int) {
+        #if DEBUG
+        let now = Date()
+        widthChangeTimes = widthChangeTimes.filter { now.timeIntervalSince($0) < 1 } + [now]
+        if widthChangeTimes.count > 4, !widthLoopReported {
+            widthLoopReported = true
+            print("MacTranscript: content width changed \(widthChangeTimes.count)× in 1 s (\(old) ↔ \(new)) in thread \(currentThreadId): rows and scroller may be in a layout loop")
+        }
+        #endif
+    }
+
+    /// After a live resize, forget the heights measured at the widths passed on the
+    /// way and at versions of a row that have since been replaced. Heights for the
+    /// current width, the one before it (a scroller toggle in a narrow window), and
+    /// other threads' rows stay.
+    private func trimHeightCache() {
+        let keep: Set<Int> = [currentWidthBucket, previousWidthBucket]
+        heightCache = heightCache.filter { key, _ in
+            guard keep.contains(key.width), key.epoch == styleEpoch else { return false }
+            guard let row = entryIndexById[key.id], row < entries.count else { return true }
+            return entries[row].cacheToken == key.token
         }
     }
 
@@ -777,32 +854,44 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
 
     // MARK: - Height Reporting & Coalesced Relayout
 
+    /// The content width rows lay out at (`MacTranscriptColumn`), which is what
+    /// every cached height is keyed by.
     private var currentWidthBucket: Int {
-        Int(max(320, scrollView.contentView.bounds.width).rounded())
+        MacTranscriptColumn.widthBucket(clipWidth: scrollView.contentView.bounds.width)
     }
 
-    private func reportDynamicHeight(entryId: String, height: CGFloat) {
-        let rounded = ceil(height)
-        guard rounded >= 1 else { return }
-        let width = currentWidthBucket
+    private func reportDynamicHeight(entryId: String, size: CGSize) {
+        let rounded = ceil(size.height)
+        guard rounded >= 1, size.width >= 1 else { return }
+        guard let row = entryIndexById[entryId], row < entries.count else { return }
+        // Filed under the width SwiftUI measured at, not whatever the table's width
+        // is by the time this async callback arrives. Within a point of the current
+        // bucket counts as it: the column follows the clip view to half a point.
+        let measuredWidth = Int(size.width.rounded())
+        let width = abs(measuredWidth - currentWidthBucket) <= 1 ? currentWidthBucket : measuredWidth
         let epoch = styleEpoch
-        if let existing = dynamicHeights[entryId], existing.width == width, existing.epoch == epoch, abs(existing.height - rounded) < 1.0 {
+        let key = HeightKey(id: entryId, token: entries[row].cacheToken, width: width, epoch: epoch)
+        guard width == currentWidthBucket else {
+            // The table has moved to another width since; keep the height for when
+            // that width comes back, but don't relayout the current one with it.
+            heightCache[key] = rounded
             return
         }
-        if let row = entryIndexById[entryId], row < entries.count {
-            let key = HeightKey(id: entryId, token: entries[row].cacheToken, width: width, epoch: epoch)
-            let previous = dynamicHeights[entryId]?.height ?? heightCache[key] ?? 0
-            dynamicHeights[entryId] = (width: width, epoch: epoch, height: rounded)
-            heightCache[key] = rounded
-            guard abs(previous - rounded) >= 1.0 else { return }
-            pendingHeightRowIds.insert(entryId)
-            scheduleHeightFlush()
-        }
+        let current = dynamicHeights[entryId].flatMap { $0.width == width && $0.epoch == epoch ? $0.height : nil }
+        if let current, abs(current - rounded) < 1.0 { return }
+        let previous = current ?? heightCache[key] ?? 0
+        dynamicHeights[entryId] = (width: width, epoch: epoch, height: rounded)
+        heightCache[key] = rounded
+        guard abs(previous - rounded) >= 1.0 else { return }
+        pendingHeightRowIds.insert(entryId)
+        scheduleHeightFlush()
     }
 
+    /// A row's content changed size on its own (a disclosure toggled): measured
+    /// again from its live view on the next flush, rather than a frame later when
+    /// SwiftUI's geometry callback arrives.
     private func invalidateHeight(entryId: String) {
-        dynamicHeights.removeValue(forKey: entryId)
-        pendingHeightRowIds.insert(entryId)
+        pendingInvalidatedIds.insert(entryId)
         scheduleHeightFlush()
     }
 
@@ -812,6 +901,8 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.heightFlushScheduled = false
+            let invalidated = self.pendingInvalidatedIds
+            self.pendingInvalidatedIds.removeAll()
             let ids = self.pendingHeightRowIds
             self.pendingHeightRowIds.removeAll()
             var rows = IndexSet()
@@ -820,13 +911,101 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
                     rows.insert(idx)
                 }
             }
-            guard !rows.isEmpty else { return }
-            let pinBottom = self.isFollowingBottom && !self.isUserLiveScrolling
-            self.performWithoutAnimation {
-                self.tableView.noteHeightOfRows(withIndexesChanged: rows)
+            if !rows.isEmpty {
+                self.applyHeightChanges(rows)
             }
-            if pinBottom {
-                self.scrollToBottom(animated: false)
+            self.settleVisibleRowHeights(invalidated: invalidated)
+        }
+    }
+
+    // MARK: - Measuring Visible Rows Before They Are Drawn
+
+    /// Gives visible hosted rows their measured height before the frame is drawn,
+    /// instead of showing them for a frame at their estimate until SwiftUI's geometry
+    /// callback arrives. A row is measured when it has no height at this width yet,
+    /// or when it is in `invalidated` (its content just changed). Offscreen rows keep
+    /// their estimates. Rows that come into view because others shrank get a pass of
+    /// their own.
+    private func settleVisibleRowHeights(invalidated: Set<String> = []) {
+        guard !isSettlingHeights, !entries.isEmpty, scrollView.contentView.bounds.height > 1 else { return }
+        isSettlingHeights = true
+        defer { isSettlingHeights = false }
+        let start = Perf.now()
+        let width = currentWidthBucket
+        let epoch = styleEpoch
+        var remeasure = invalidated
+        var measuredCount = 0
+        for _ in 0..<3 {
+            let visible = tableView.rows(in: scrollView.contentView.bounds)
+            guard visible.location != NSNotFound, visible.length > 0 else { break }
+            var changed = IndexSet()
+            for row in visible.location..<min(entries.count, visible.location + visible.length) {
+                let entry = entries[row]
+                if entry.isNativeProseEligible || entry.isNativeUserEligible { continue }
+                let hasHeight = dynamicHeights[entry.id].map { $0.width == width && $0.epoch == epoch } ?? false
+                guard !hasHeight || remeasure.contains(entry.id) else { continue }
+                // The table would make this view for the frame anyway; making it now
+                // lets the row be measured before it is drawn.
+                guard let cell = tableView.view(atColumn: 0, row: row, makeIfNecessary: true) as? HostedTranscriptCellView,
+                      cell.hostedEntryId == entry.id,
+                      let height = cell.fittingHeight(width: CGFloat(width)) else { continue }
+                measuredCount += 1
+                // The row's rect includes the spacing under it.
+                let shown = tableView.rect(ofRow: row).height - tableView.intercellSpacing.height
+                dynamicHeights[entry.id] = (width: width, epoch: epoch, height: height)
+                heightCache[HeightKey(id: entry.id, token: entry.cacheToken, width: width, epoch: epoch)] = height
+                if abs(shown - max(16, height)) >= 1 {
+                    changed.insert(row)
+                }
+            }
+            remeasure.removeAll()
+            guard !changed.isEmpty else { break }
+            applyHeightChanges(changed)
+        }
+        if measuredCount > 0 {
+            Perf.log("transcript row measuring", since: start, detail: "\(measuredCount) rows")
+        }
+    }
+
+    /// Coalesces measuring rows that scrolled into view into one pass per turn of the
+    /// run loop, outside the scroll notification itself.
+    private func scheduleVisibleSettle() {
+        guard !visibleSettleScheduled else { return }
+        visibleSettleScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.visibleSettleScheduled = false
+            self.settleVisibleRowHeights()
+        }
+    }
+
+    /// `noteHeightOfRows` for `rows`, keeping what the reader is looking at in place:
+    /// pinned to the bottom while following it, otherwise on the first visible row
+    /// whose height didn't change, so a row growing above it doesn't push the view.
+    private func applyHeightChanges(_ rows: IndexSet) {
+        let pinBottom = isFollowingBottom && !isUserLiveScrolling
+        var anchor: (row: Int, minY: CGFloat)?
+        if !pinBottom {
+            let visible = tableView.rows(in: scrollView.contentView.bounds)
+            if visible.location != NSNotFound {
+                for row in visible.location..<min(entries.count, visible.location + visible.length) where !rows.contains(row) {
+                    anchor = (row, tableView.rect(ofRow: row).minY)
+                    break
+                }
+            }
+        }
+        let originY = scrollView.contentView.bounds.origin.y
+        performWithoutAnimation {
+            tableView.noteHeightOfRows(withIndexesChanged: rows)
+            // The table's own height follows now, so the bottom below is the new one.
+            tableView.tile()
+        }
+        if pinBottom {
+            scrollToBottom(animated: false)
+        } else if let anchor {
+            let delta = tableView.rect(ofRow: anchor.row).minY - anchor.minY
+            if abs(delta) >= 0.5 {
+                setScrollOriginY(originY + delta, animated: false)
             }
         }
     }
@@ -843,7 +1022,10 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
         let width = currentWidthBucket
         let epoch = styleEpoch
 
-        if let dynamic = dynamicHeights[entry.id], dynamic.width == width, dynamic.epoch == epoch {
+        // Native rows measure their own text; a height a hosted cell reported for the
+        // same entry (while it was still streaming, say) doesn't apply to them.
+        let isNative = entry.isNativeProseEligible || entry.isNativeUserEligible
+        if !isNative, let dynamic = dynamicHeights[entry.id], dynamic.width == width, dynamic.epoch == epoch {
             return max(16, dynamic.height)
         }
         let key = HeightKey(id: entry.id, token: entry.cacheToken, width: width, epoch: epoch)
@@ -854,9 +1036,9 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
         let scale = MacTranscriptTypography.scaleFactor(for: textScale)
         let measured: CGFloat
         if entry.isNativeProseEligible, case .line(.item(let prepared)) = entry {
-            measured = NativeProseCellView.measureHeight(prepared: prepared, columnWidth: CGFloat(width), scale: scale)
+            measured = NativeProseCellView.measureHeight(prepared: prepared, contentWidth: CGFloat(width), scale: scale)
         } else if entry.isNativeUserEligible, case .line(.item(let prepared)) = entry {
-            measured = NativeUserBubbleCellView.measureHeight(prepared: prepared, columnWidth: CGFloat(width), scale: scale)
+            measured = NativeUserBubbleCellView.measureHeight(prepared: prepared, contentWidth: CGFloat(width), scale: scale)
         } else {
             measured = estimateHostedHeight(entry: entry, width: CGFloat(width), scale: scale)
         }
@@ -1009,8 +1191,12 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
             }
 
             let wrapped = HeightReportingHost(content: inner) { [weak self] measured in
-                self?.reportDynamicHeight(entryId: entryId, height: measured)
+                self?.reportDynamicHeight(entryId: entryId, size: measured)
             }
+            // Each row is its own SwiftUI view even in a recycled cell: its size is
+            // reported afresh (a row the same size as the cell's last one would
+            // otherwise never report) and no row inherits another's state.
+            .id(entryId)
             .dynamicTypeSize(dynamicType)
             .environment(\.core, coreRef)
             .environment(\.showImages, showImagesRef)
@@ -1023,8 +1209,7 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
 
     /// Fast O(1) deterministic initial height estimate for offscreen hosted SwiftUI
     /// rows before they scroll into the viewport and report their exact measured height.
-    private func estimateHostedHeight(entry: MacTranscriptEntry, width: CGFloat, scale: CGFloat) -> CGFloat {
-        let contentWidth = max(200, min(width, Space.column) - Space.gutter * 2)
+    private func estimateHostedHeight(entry: MacTranscriptEntry, width contentWidth: CGFloat, scale: CGFloat) -> CGFloat {
         let charsPerLine = max(30, Int(min(contentWidth, Space.readable) / (7.5 * scale)))
         switch entry {
         case .parent: return 42

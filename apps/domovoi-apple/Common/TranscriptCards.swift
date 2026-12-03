@@ -19,7 +19,11 @@ struct PlanItemCard: View {
     /// About eight lines of the plan.
     private static let foldedHeight: CGFloat = 180
     /// Folding only pays when it hides more than a couple of lines.
-    private var long: Bool { fullHeight > Self.foldedHeight + 40 }
+    private static let foldSlack: CGFloat = 40
+    /// The same rule `PlanFoldLayout` applies, from the text's height as last seen.
+    /// It only drives the fade and accessibility; the card's size comes from the
+    /// layout, which decides in the same pass that measures the text.
+    private var long: Bool { fullHeight > Self.foldedHeight + Self.foldSlack }
     private var folded: Bool { long && !expanded }
 
     var body: some View {
@@ -35,25 +39,25 @@ struct PlanItemCard: View {
                 Spacer(minLength: Space.s)
                 menu
             }
-            Group {
-                if let preparedSegments {
-                    MarkdownBlocks(preparedSegments: preparedSegments, blockCount: item.blocks.count, selectable: false, onLayoutChange: onLayoutChange)
-                } else {
-                    MarkdownBlocks(blocks: item.blocks, selectable: false, onLayoutChange: onLayoutChange)
-                }
-            }
-                .fixedSize(horizontal: false, vertical: true)
-                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { fullHeight = $0 }
-                .frame(maxHeight: folded ? Self.foldedHeight : nil, alignment: .top)
-                .clipped()
-                .mask {
-                    if folded {
-                        LinearGradient(stops: [.init(color: .black, location: 0.7), .init(color: .clear, location: 1)], startPoint: .top, endPoint: .bottom)
+            PlanFoldLayout(expanded: expanded, foldedHeight: Self.foldedHeight, slack: Self.foldSlack, spacing: Space.s, controlSpacing: Space.m) {
+                Group {
+                    if let preparedSegments {
+                        MarkdownBlocks(preparedSegments: preparedSegments, blockCount: item.blocks.count, selectable: false, onLayoutChange: onLayoutChange)
                     } else {
-                        Rectangle()
+                        MarkdownBlocks(blocks: item.blocks, selectable: false, onLayoutChange: onLayoutChange)
                     }
                 }
-            HStack(spacing: Space.m) {
+                    .fixedSize(horizontal: false, vertical: true)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { fullHeight = $0 }
+                    .frame(minHeight: 0, alignment: .top)
+                    .clipped()
+                    .mask {
+                        if folded {
+                            LinearGradient(stops: [.init(color: .black, location: 0.7), .init(color: .clear, location: 1)], startPoint: .top, endPoint: .bottom)
+                        } else {
+                            Rectangle()
+                        }
+                    }
                 if item.canImplement {
                     Button { actions.send(.implementPlan(planId: item.planId)) } label: {
                         Label("Implement Plan", systemImage: "play.fill")
@@ -63,14 +67,16 @@ struct PlanItemCard: View {
                     .cardControlSize()
                     .help("Leave plan mode and have the agent carry out this plan")
                 }
-                if long {
-                    Button {
-                        withAnimation(.snappy) { expanded.toggle() }
-                        onLayoutChange?()
-                    } label: { Text(expanded ? "Collapse" : "Show Full Plan").tapTarget() }
-                    .buttonStyle(.borderless)
-                    .font(.callout)
-                }
+                Button {
+                    withAnimation(.snappy) { expanded.toggle() }
+                    onLayoutChange?()
+                } label: { Text(expanded ? "Collapse" : "Show Full Plan").tapTarget() }
+                .buttonStyle(.borderless)
+                .font(.callout)
+                // Collapses to nothing while the layout leaves it out.
+                .frame(minWidth: 0, minHeight: 0)
+                .clipped()
+                .accessibilityHidden(!long)
             }
         }
         .padding(Space.m)
@@ -116,6 +122,78 @@ struct PlanItemCard: View {
         try? item.text.write(to: url, atomically: true, encoding: .utf8)
     }
     #endif
+}
+
+/// The plan text with its controls row under it, folding a long plan to its first
+/// lines in one layout pass. Deciding from a height measured on an earlier pass
+/// made a fresh card lay out unfolded first, and the macOS transcript sizes rows
+/// before their first frame, so it caught that tall pass.
+///
+/// Subviews: the text, then Implement when shown, then the fold toggle last. The
+/// toggle is laid out only when folding pays; otherwise it gets a zero size, so it
+/// must accept one.
+private struct PlanFoldLayout: Layout {
+    var expanded: Bool
+    var foldedHeight: CGFloat
+    var slack: CGFloat
+    var spacing: CGFloat
+    var controlSpacing: CGFloat
+
+    struct Cache {
+        var width: CGFloat?
+        var fullHeight: CGFloat = 0
+    }
+
+    private struct Plan {
+        var textHeight: CGFloat
+        var long: Bool
+        var controls: [(LayoutSubview, CGSize)]
+        var rowHeight: CGFloat
+    }
+
+    func makeCache(subviews: Subviews) -> Cache { Cache() }
+
+    func updateCache(_ cache: inout Cache, subviews: Subviews) { cache = Cache() }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) -> CGSize {
+        guard let text = subviews.first else { return .zero }
+        let width = proposal.width ?? text.sizeThatFits(.unspecified).width
+        let plan = plan(width: width, subviews: subviews, cache: &cache)
+        return CGSize(width: width, height: plan.textHeight + (plan.rowHeight > 0 ? spacing + plan.rowHeight : 0))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) {
+        guard let text = subviews.first else { return }
+        let plan = plan(width: bounds.width, subviews: subviews, cache: &cache)
+        text.place(at: bounds.origin, proposal: ProposedViewSize(width: bounds.width, height: plan.textHeight))
+        if !plan.long, subviews.count > 1, let toggle = subviews.last {
+            toggle.place(at: bounds.origin, proposal: .zero)
+        }
+        var x = bounds.minX
+        let rowMidY = bounds.minY + plan.textHeight + spacing + plan.rowHeight / 2
+        for (subview, size) in plan.controls {
+            subview.place(at: CGPoint(x: x, y: rowMidY), anchor: .leading, proposal: ProposedViewSize(size))
+            x += size.width + controlSpacing
+        }
+    }
+
+    private func plan(width: CGFloat, subviews: Subviews, cache: inout Cache) -> Plan {
+        if cache.width != width {
+            cache.width = width
+            cache.fullHeight = subviews[0].sizeThatFits(ProposedViewSize(width: width, height: nil)).height
+        }
+        let long = cache.fullHeight > foldedHeight + slack
+        var controls: [(LayoutSubview, CGSize)] = []
+        for index in subviews.indices.dropFirst() where index < subviews.count - 1 || long {
+            controls.append((subviews[index], subviews[index].sizeThatFits(.unspecified)))
+        }
+        return Plan(
+            textHeight: long && !expanded ? foldedHeight : cache.fullHeight,
+            long: long,
+            controls: controls,
+            rowHeight: controls.map(\.1.height).max() ?? 0
+        )
+    }
 }
 
 /// The agent's to-do list; folded, its header says how far along it is.

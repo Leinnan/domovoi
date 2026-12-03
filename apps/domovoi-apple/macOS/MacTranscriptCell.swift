@@ -101,6 +101,32 @@ enum MacTranscriptEntry: Identifiable {
     }
 }
 
+/// The transcript column's horizontal geometry, shared by the height measurement
+/// and the cells' layout so the two can never disagree.
+enum MacTranscriptColumn {
+    /// Width a row lays its content out at inside a cell (or clip view) this wide.
+    static func contentWidth(cellWidth: CGFloat) -> CGFloat {
+        max(1, min(cellWidth, Space.column) - Space.gutter * 2)
+    }
+
+    /// Height-cache bucket for a clip view this wide. It follows the content width,
+    /// not the clip width: a wide window's column is capped at `Space.column`, so a
+    /// legacy scroller showing or hiding changes nothing a row measures.
+    static func widthBucket(clipWidth: CGFloat) -> Int {
+        Int(contentWidth(cellWidth: max(320, clipWidth)).rounded())
+    }
+
+    /// Leading edge of the column inside a cell. It is centred on the scroll view's
+    /// whole frame rather than the cell, so the column stays put when a legacy
+    /// scroller takes width from the cell, and clamped to stay clear of the scroller.
+    static func columnX(cellWidth: CGFloat, scrollWidth: CGFloat?) -> CGFloat {
+        let columnWidth = min(cellWidth, Space.column)
+        let room = cellWidth - columnWidth
+        let centred = floor(((scrollWidth ?? cellWidth) - columnWidth) / 2)
+        return min(max(0, centred), room)
+    }
+}
+
 /// Shared offscreen TextKit 1 layout engine for exact subpixel height measurement
 /// matching `NativeProseCellView` and `NativeUserBubbleCellView`.
 @MainActor
@@ -444,10 +470,8 @@ final class NativeProseCellView: NSTableCellView {
 
     override func layout() {
         super.layout()
-        let columnWidth = min(bounds.width, Space.column)
-        let columnX = floor((bounds.width - columnWidth) / 2)
-        let contentX = columnX + Space.gutter
-        let contentWidth = max(1, columnWidth - Space.gutter * 2)
+        let contentX = MacTranscriptColumn.columnX(cellWidth: bounds.width, scrollWidth: enclosingScrollView?.frame.width) + Space.gutter
+        let contentWidth = MacTranscriptColumn.contentWidth(cellWidth: bounds.width)
         let proseWidth = min(contentWidth, Space.readable)
 
         textView.textContainer?.containerSize = NSSize(width: proseWidth, height: .greatestFiniteMagnitude)
@@ -489,9 +513,9 @@ final class NativeProseCellView: NSTableCellView {
     @objc private func contextCopy() { Platform.copy(copyText) }
     @objc private func contextFork() { onFork?(boundItemId) }
 
-    /// Exact synchronous height measurement for `NSTableViewDelegate.heightOfRow`.
-    static func measureHeight(prepared: PreparedItem, columnWidth: CGFloat, scale: CGFloat) -> CGFloat {
-        let contentWidth = max(1, min(columnWidth, Space.column) - Space.gutter * 2)
+    /// Exact synchronous height measurement for `NSTableViewDelegate.heightOfRow`,
+    /// at a content width from `MacTranscriptColumn.contentWidth`.
+    static func measureHeight(prepared: PreparedItem, contentWidth: CGFloat, scale: CGFloat) -> CGFloat {
         let proseWidth = min(contentWidth, Space.readable)
         let attr = MacTranscriptTypography.attributedString(for: prepared, scale: scale)
         var height = MacTranscriptMeasure.height(for: attr, width: proseWidth)
@@ -591,10 +615,8 @@ final class NativeUserBubbleCellView: NSTableCellView {
 
     override func layout() {
         super.layout()
-        let columnWidth = min(bounds.width, Space.column)
-        let columnX = floor((bounds.width - columnWidth) / 2)
-        let contentX = columnX + Space.gutter
-        let contentWidth = max(1, columnWidth - Space.gutter * 2)
+        let contentX = MacTranscriptColumn.columnX(cellWidth: bounds.width, scrollWidth: enclosingScrollView?.frame.width) + Space.gutter
+        let contentWidth = MacTranscriptColumn.contentWidth(cellWidth: bounds.width)
         let maxBubbleWidth = max(120, contentWidth - Space.xxl * 1.5)
         let maxTextWidth = max(40, maxBubbleWidth - Space.l * 2)
 
@@ -638,8 +660,7 @@ final class NativeUserBubbleCellView: NSTableCellView {
     @objc private func contextCopy() { Platform.copy(copyText) }
     @objc private func contextEdit() { onEdit?(copyText) }
 
-    static func measureHeight(prepared: PreparedItem, columnWidth: CGFloat, scale: CGFloat) -> CGFloat {
-        let contentWidth = max(1, min(columnWidth, Space.column) - Space.gutter * 2)
+    static func measureHeight(prepared: PreparedItem, contentWidth: CGFloat, scale: CGFloat) -> CGFloat {
         let maxBubbleWidth = max(120, contentWidth - Space.xxl * 1.5)
         let maxTextWidth = max(40, maxBubbleWidth - Space.l * 2)
         let attr = MacTranscriptTypography.userAttributedString(for: prepared.item.text, scale: scale)
@@ -654,36 +675,56 @@ final class NativeUserBubbleCellView: NSTableCellView {
 final class HostedTranscriptCellView: NSTableCellView {
     static let reuseId = NSUserInterfaceItemIdentifier("MacTranscript.Hosted")
 
-    private let hostingView: NSHostingView<AnyView>
+    /// A controller rather than a bare `NSHostingView`: it can measure its live view
+    /// tree (`sizeThatFits(in:)`), which the view can't on macOS.
+    private let hosting: NSHostingController<AnyView>
+    private var hostingView: NSView { hosting.view }
     private var boundEntryId: String = ""
     private var boundToken: UInt64 = 0
     private var boundEpoch: UInt64 = 0
 
     override init(frame frameRect: NSRect) {
-        hostingView = NSHostingView(rootView: AnyView(EmptyView()))
-        hostingView.sizingOptions = []
+        hosting = NSHostingController(rootView: AnyView(EmptyView()))
+        hosting.sizingOptions = []
         super.init(frame: frameRect)
-        addSubview(hostingView)
+        addSubview(hosting.view)
     }
 
     required init?(coder: NSCoder) { fatalError("built in code") }
+
+    /// The entry this cell currently shows.
+    var hostedEntryId: String { boundEntryId }
+
+    /// The height the row's SwiftUI content needs at `width`, measured from this
+    /// cell's live view, so state such as an open disclosure counts. Nil before the
+    /// cell has content. The proposed height is 0: the row's root fills any height
+    /// it is offered (it pins the content to the top), so only a proposal below the
+    /// content's own height returns that height.
+    ///
+    /// A row must size itself within one layout pass for this to hold: state set from
+    /// its own geometry (`onGeometryChange`) lands a run-loop turn later, after this
+    /// measurement, and the row's later report then corrects it (see `PlanFoldLayout`).
+    func fittingHeight(width: CGFloat) -> CGFloat? {
+        guard !boundEntryId.isEmpty, width > 1 else { return nil }
+        let size = hosting.sizeThatFits(in: CGSize(width: width, height: 0))
+        guard size.height.isFinite, size.height > 0 else { return nil }
+        return ceil(size.height)
+    }
 
     func configure(entryId: String, token: UInt64, epoch: UInt64, force: Bool = false, content: () -> AnyView) {
         if force || boundEntryId != entryId || boundToken != token || boundEpoch != epoch {
             boundEntryId = entryId
             boundToken = token
             boundEpoch = epoch
-            hostingView.rootView = content()
+            hosting.rootView = content()
             needsLayout = true
         }
     }
 
     override func layout() {
         super.layout()
-        let columnWidth = min(bounds.width, Space.column)
-        let columnX = floor((bounds.width - columnWidth) / 2)
-        let contentX = columnX + Space.gutter
-        let contentWidth = max(1, columnWidth - Space.gutter * 2)
+        let contentX = MacTranscriptColumn.columnX(cellWidth: bounds.width, scrollWidth: enclosingScrollView?.frame.width) + Space.gutter
+        let contentWidth = MacTranscriptColumn.contentWidth(cellWidth: bounds.width)
         hostingView.frame = NSRect(x: contentX, y: 0, width: contentWidth, height: bounds.height)
     }
 }
