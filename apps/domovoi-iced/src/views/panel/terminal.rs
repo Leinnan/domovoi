@@ -7,7 +7,7 @@ use domovoi_core::view::TerminalScreenView;
 use iced::keyboard::{self, Key, key};
 use iced::mouse;
 use iced::widget::canvas::{self, Canvas, Geometry, Path, Text as CanvasText};
-use iced::widget::{Space, button, column, container, pane_grid, row, stack, text};
+use iced::widget::{button, column, container, pane_grid, row, stack, text};
 use iced::{Alignment, Element, Length, Point, Rectangle, Renderer, Size, Theme};
 
 use crate::app::{App, Message};
@@ -36,7 +36,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
             container(
                 row![
                     w::dot(move |c| if running { c.success } else { c.faint }, 6.0),
-                    button(text(&t.label).size(TEXT_SMALL).font(if active { fonts::SEMIBOLD } else { fonts::INTER }))
+                    button(text(&t.label).size(TEXT_SMALL).font(if active { fonts::semibold() } else { fonts::ui() }))
                         .padding([2.0, XS])
                         .style(w::ghost_style)
                         .on_press(core(Event::SelectTerminal { terminal_id: t.id.clone() })),
@@ -84,12 +84,17 @@ pub fn view(app: &App) -> Element<'_, Message> {
         }
     }
     let writable = term.active.as_ref().filter(|screen| !screen.watching && !screen.exited);
-    tab_row = tab_row
-        .push(Space::new().width(Length::Fill))
-        .push(w::icon_button(Icon::Copy, "Copy screen", term.active.as_ref().map(|_| Message::TerminalCopyScreen)))
-        .push(w::icon_button(Icon::ClipboardList, "Paste", writable.map(|_| Message::TerminalPasteClipboard)))
-        .push(w::icon_button(Icon::Eraser, "Clear terminal", writable.map(|_| core(Event::ClearTerminal))))
-        .push(w::icon_button(Icon::Plus, "New terminal", Some(core(Event::NewTerminal))));
+    // Tabs and their actions wrap onto more lines in a narrow panel; the
+    // screen actions stay pinned to the trailing edge.
+    let actions = row![
+        w::icon_button(Icon::Copy, "Copy screen", term.active.as_ref().map(|_| Message::TerminalCopyScreen)),
+        w::icon_button(Icon::ClipboardList, "Paste", writable.map(|_| Message::TerminalPasteClipboard)),
+        w::icon_button(Icon::Eraser, "Clear terminal", writable.map(|_| core(Event::ClearTerminal))),
+        w::icon_button(Icon::Plus, "New terminal", Some(core(Event::NewTerminal))),
+    ]
+    .spacing(XXS)
+    .align_y(Alignment::Center);
+    let tab_row = row![tab_row.width(Length::Fill).wrap().vertical_spacing(XS), actions].spacing(S).align_y(Alignment::Start);
 
     let body: Element<'_, Message> = if let Some(split) = &term.split {
         let active = term.active.as_ref().map(|screen| screen.id.as_str());

@@ -141,7 +141,7 @@ pub fn sidebar(core: &CoreLink, connection: &ConnectionView, sidebar: &SidebarVi
                 .orientation(Orientation::Vertical)
                 .spacing(8.0)
                 .margin(Thickness::uniform(6.0))
-                .children(vec![header(core, connection, &sidebar.grouping, (local.mood, icons.dark), &hooks), filters(core, sidebar, local.search, &hooks)]),
+                .children(vec![header(core, connection, &sidebar.grouping, (local.mood, icons.dark), &hooks), filters(core, sidebar, local.search, icons.dark, &hooks)]),
             ScrollViewer::new()
                 .grid_row(1)
                 .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
@@ -269,7 +269,7 @@ fn header(core: &CoreLink, connection: &ConnectionView, grouping: &str, face: (M
 }
 
 /// The search, the unread filter, and how many threads wait on you.
-fn filters(core: &CoreLink, sidebar: &SidebarView, search: &str, hooks: &Hooks) -> View {
+fn filters(core: &CoreLink, sidebar: &SidebarView, search: &str, dark: bool, hooks: &Hooks) -> View {
     let unread = {
         let (core, on) = (core.clone(), sidebar.unread_only);
         let label = if on { "Showing unread only" } else { "Show unread and waiting only" };
@@ -302,7 +302,30 @@ fn filters(core: &CoreLink, sidebar: &SidebarView, search: &str, hooks: &Hooks) 
                 .tooltip(&tip),
         );
     }
-    Grid::new().columns([GridLength::STAR, GridLength::Auto, GridLength::Auto]).column_spacing(4.0).children(parts).into()
+    let search_row = Grid::new().columns([GridLength::STAR, GridLength::Auto, GridLength::Auto]).column_spacing(4.0).children(parts);
+    let (core_prs, core_issues) = (core.clone(), core.clone());
+    let work_nav = StackPanel::new()
+        .orientation(Orientation::Horizontal)
+        .spacing(4.0)
+        .children(vec![
+            Button::new()
+                .style(ButtonStyle::Subtle)
+                .content(StackPanel::new().orientation(Orientation::Horizontal).spacing(5.0).children(vec![
+                    widgets::line_icon("git-pull-request", 13.0, dark).vertical_alignment(VerticalAlignment::Center).into(),
+                    TextBlock::new().text("Pull Requests").font_size(theme::CAPTION).vertical_alignment(VerticalAlignment::Center).into(),
+                ]))
+                .on_click(move || core_prs.send(Event::ShowRoute { route: "pull-requests".into() }))
+                .into(),
+            Button::new()
+                .style(ButtonStyle::Subtle)
+                .content(StackPanel::new().orientation(Orientation::Horizontal).spacing(5.0).children(vec![
+                    widgets::line_icon("circle-dot", 13.0, dark).vertical_alignment(VerticalAlignment::Center).into(),
+                    TextBlock::new().text("Issues").font_size(theme::CAPTION).vertical_alignment(VerticalAlignment::Center).into(),
+                ]))
+                .on_click(move || core_issues.send(Event::ShowRoute { route: "issues".into() }))
+                .into(),
+        ]);
+    StackPanel::new().orientation(Orientation::Vertical).spacing(4.0).children(vec![search_row.into(), work_nav.into()]).into()
 }
 
 /// The next thread waiting on you after the selected one, going round.
@@ -594,8 +617,27 @@ fn thread_row(row: &ThreadRowView, icons: Option<Icons<'_>>, rows: Rows<'_>) -> 
             "closed" => Some("red"),
             _ => None,
         };
+        let icon_name = if row.pull_request_state == "merged" { "git-merge" } else { "git-pull-request" };
+        let rgb = colour.map(|key| palette::project_rgb(key, rows.dark));
         let tip = if row.pull_request_state.is_empty() { format!("Pull request {}", row.pull_request) } else { format!("Pull request {}, {}", row.pull_request, row.pull_request_state) };
-        pills.push(pill(&row.pull_request, colour.map(|key| palette::project_rgb(key, rows.dark)), rows.dark).tooltip(tip));
+        let content = StackPanel::new().orientation(Orientation::Horizontal).spacing(3.0).children(vec![
+            widgets::line_icon(icon_name, 11.0, rows.dark).vertical_alignment(VerticalAlignment::Center).into(),
+            TextBlock::new()
+                .text(&row.pull_request)
+                .font_size(theme::CAPTION - 1.0)
+                .font_weight(FontWeight::SEMI_BOLD)
+                .foreground(rgb.map(theme::rgb).unwrap_or_else(theme::primary))
+                .vertical_alignment(VerticalAlignment::Center)
+                .into(),
+        ]);
+        pills.push(
+            Border::new()
+                .padding(Thickness::new(5.0, 1.0, 5.0, 1.0))
+                .corner_radius(8.0)
+                .background(rgb.map(|c| theme::tint(c, rows.dark)).unwrap_or_else(theme::code))
+                .content(content)
+                .tooltip(tip),
+        );
     }
     if row.relation == "fork" {
         pills.push(pill("fork", None, rows.dark).tooltip("Forked from another thread"));

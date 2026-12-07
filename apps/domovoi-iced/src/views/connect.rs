@@ -17,6 +17,11 @@ fn core(e: Event) -> Message {
 }
 
 pub fn view(app: &App) -> Element<'_, Message> {
+    #[cfg(target_os = "macos")]
+    if let Some(startup) = store_startup(&app.store_startup) {
+        return startup;
+    }
+
     let conn = &app.vm.connection;
     let busy = matches!(conn.state.as_str(), "pairing" | "connecting");
 
@@ -27,14 +32,14 @@ pub fn view(app: &App) -> Element<'_, Message> {
             .clip(true)
             .style(|t| iced::widget::container::Style {
                 border: iced::Border {
-                    radius: 10.0.into(),
+                    radius: RADIUS_ICON.into(),
                     width: 1.0,
                     color: crate::ui::theme::colors(t).border,
                 },
                 ..Default::default()
             }),
         column![
-            text("Connect to a Domovoi server").size(TEXT_TITLE).font(fonts::SEMIBOLD),
+            text("Connect to a Domovoi server").size(TEXT_TITLE).font(fonts::semibold()),
             w::muted("domovoi-server on this machine or another", TEXT_UI),
         ]
         .spacing(XXS),
@@ -48,7 +53,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
         let r = row![
             w::themed_icon(Icon::Laptop, ICON, |c| c.muted),
             column![
-                text(format!("{} · {}", local.label, local.url)).size(TEXT_UI).font(fonts::MEDIUM),
+                text(format!("{} · {}", local.label, local.url)).size(TEXT_UI).font(fonts::medium()),
                 w::muted("No pairing code needed.", TEXT_CAPTION),
             ]
             .spacing(XXS)
@@ -68,7 +73,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
             let r = row![
                 w::themed_icon(icon, ICON, |c| c.muted),
                 column![
-                    text(&env.label).size(TEXT_UI).font(fonts::MEDIUM),
+                    text(&env.label).size(TEXT_UI).font(fonts::medium()),
                     w::muted(&env.detail, TEXT_CAPTION),
                 ]
                 .spacing(XXS)
@@ -113,12 +118,12 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 ))
                 .push(
                     column![
-                        w::muted("Server URL", TEXT_SMALL).font(fonts::MEDIUM),
+                        w::muted("Server URL", TEXT_SMALL).font(fonts::medium()),
                         w::input("http://127.0.0.1:13773", &app.connect.server_url)
                             .on_input(Message::ConnectUrlChanged)
                             .on_submit(Message::ConnectSubmit),
                         Space::new().height(S),
-                        w::muted("Pairing code (optional if already paired)", TEXT_SMALL).font(fonts::MEDIUM),
+                        w::muted("Pairing code (optional if already paired)", TEXT_SMALL).font(fonts::medium()),
                         w::input("XXXX-XXXX", &app.connect.pairing_code)
                             .on_input(Message::ConnectCodeChanged)
                             .on_submit(Message::ConnectSubmit),
@@ -134,7 +139,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 ))
                 .push(
                     column![
-                        w::muted("Pairing link", TEXT_SMALL).font(fonts::MEDIUM),
+                        w::muted("Pairing link", TEXT_SMALL).font(fonts::medium()),
                         w::input("domovoi://connect?ticket=...&code=...", &app.connect.remote_link)
                             .on_input(Message::ConnectLinkChanged)
                             .on_submit(Message::ConnectSubmit),
@@ -181,7 +186,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
         body = body.push(container(err_col).padding(M).width(Length::Fill).style(w::banner_style(|c| c.danger)));
     }
 
-    let card = container(body).padding(XXL).max_width(560).width(Length::Fill).style(w::card_style);
+    let card = container(body).padding(XXL).max_width(DIALOG_L).width(Length::Fill).style(w::card_style);
     let centered = container(w::scroll(container(card).center_x(Length::Fill).padding(XXL))).center_y(Length::Fill).width(Length::Fill).height(Length::Fill);
 
     // Subtle theme switcher in bottom-right corner on the Connect screen.
@@ -210,6 +215,41 @@ pub fn view(app: &App) -> Element<'_, Message> {
     container(column![centered, footer]).width(Length::Fill).height(Length::Fill).style(w::page).into()
 }
 
+#[cfg(target_os = "macos")]
+fn store_startup(state: &crate::app::StoreStartup) -> Option<Element<'_, Message>> {
+    use crate::app::StoreStartup;
+    use crate::host::StoreOpenError;
+
+    let panel: Element<'_, Message> = match state {
+        StoreStartup::Ready => return None,
+        StoreStartup::Checking => w::muted("Checking saved credentials…", TEXT_UI).into(),
+        StoreStartup::Blocked { error, .. } => {
+            let (title, detail) = match error {
+                StoreOpenError::KeychainUnavailable => (
+                    "Keychain Access Needed",
+                    "Unlock your login keychain and allow Domovoi Desktop to read its saved credentials. Use Always Allow to keep the approval across updates.",
+                ),
+                StoreOpenError::InvalidData => (
+                    "Saved Credentials Could Not Be Read",
+                    "The saved credential file or its encryption key is missing or damaged.",
+                ),
+                StoreOpenError::FileUnavailable => (
+                    "Saved Credentials Are Unavailable",
+                    "Check that Domovoi Desktop can access its data folder, then try again.",
+                ),
+            };
+            w::card(
+                column![
+                    text(title).size(TEXT_TITLE).font(fonts::semibold()),
+                    w::muted(detail, TEXT_UI),
+                    w::small_button("Retry", w::primary_style, Some(Message::RetryStore)),
+                ].spacing(M),
+            ).max_width(460).into()
+        }
+    };
+    Some(container(panel).center_x(Length::Fill).center_y(Length::Fill).style(w::page).into())
+}
+
 /// The dialog for a `domovoi://` link that reached the app from outside: what
 /// it asks, what identifies the server, then Cancel and the accepting button.
 /// Only those two (and Escape, as Cancel) answer it; a press beside the
@@ -227,7 +267,7 @@ pub fn link_dialog(request: &LinkRequestView) -> Element<'_, Message> {
     // The saved name is this app's own; the link's is whatever its author
     // wrote, so it shows only for a server not saved here, and says whose it is.
     if !request.known_label.is_empty() {
-        facts = facts.push(fact("Saved here as", text(&request.known_label).font(fonts::MEDIUM)));
+        facts = facts.push(fact("Saved here as", text(&request.known_label).font(fonts::medium())));
     } else if !request.link_name.is_empty() {
         facts = facts.push(fact("Name in the link", text(&request.link_name)));
     }
@@ -244,7 +284,7 @@ pub fn link_dialog(request: &LinkRequestView) -> Element<'_, Message> {
             ]),
         ]
         .spacing(M),
-        460.0,
+        DIALOG_M,
     );
     w::blocking_modal(dialog, w::Placement::Center)
 }

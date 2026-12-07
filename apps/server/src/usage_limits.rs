@@ -2,7 +2,8 @@
 //! while a client watches, every few minutes from what already runs (Codex's
 //! `account/rateLimits/read` on the app-server of its turns, Antigravity's
 //! quota service), and as the providers report them while they run (Claude's
-//! `rate_limit_event`, Codex's `account/rateLimits/updated`). Each update
+//! `rate_limit_event`, Codex's `account/rateLimits/updated`, what pi's requests
+//! bring back for the accounts it is signed in to). Each update
 //! replaces the windows it names; the provider list shows the latest. Kept in
 //! a file, so a restarted server shows them (with when they were checked)
 //! before a provider reports again.
@@ -84,6 +85,17 @@ pub fn get(instance: &str) -> Option<ServerProviderUsageLimits> {
 
 /// Replaces the windows `windows` names; the provider list is sent again when anything changed.
 pub fn merge(instance: &str, windows: Vec<ServerProviderUsageWindow>) {
+    merge_with(instance, windows, true);
+}
+
+/// As [`merge`], for windows that are only shown. A pi instance signs in to
+/// several accounts: one of them at its limit must not take the instance, and
+/// its models on the other accounts, out of failover.
+pub fn merge_shown(instance: &str, windows: Vec<ServerProviderUsageWindow>) {
+    merge_with(instance, windows, false);
+}
+
+fn merge_with(instance: &str, windows: Vec<ServerProviderUsageWindow>, limits_the_instance: bool) {
     if windows.is_empty() {
         return;
     }
@@ -112,7 +124,9 @@ pub fn merge(instance: &str, windows: Vec<ServerProviderUsageWindow>) {
         let changed = list != before || entry.unavailable.is_some();
         entry.unavailable = None;
         entry.windows = list.clone().into();
-        crate::failover::global().sync_from_usage_limits(instance, &list);
+        if limits_the_instance {
+            crate::failover::global().sync_from_usage_limits(instance, &list);
+        }
         changed
     };
     if changed {
@@ -147,8 +161,11 @@ pub fn set(instance: &str, limits: ServerProviderUsageLimits) {
 }
 
 fn iso_from_epoch_seconds(v: &Value) -> Option<Timestamp> {
-    let secs = v.as_f64().filter(|s| s.is_finite() && *s > 0.0)?;
-    Some(Timestamp::from(crate::time_fmt::iso_from_millis((secs * 1000.0) as i64)))
+    iso_from_seconds(v.as_f64()?)
+}
+
+fn iso_from_seconds(secs: f64) -> Option<Timestamp> {
+    (secs.is_finite() && secs > 0.0).then(|| Timestamp::from(crate::time_fmt::iso_from_millis((secs * 1000.0) as i64)))
 }
 
 fn percent(v: f64) -> serde_json::Number {
@@ -291,19 +308,66 @@ pub fn codex_windows(snapshot: &Value) -> Vec<ServerProviderUsageWindow> {
         let w = &snapshot[id];
         let Some(used) = w["usedPercent"].as_f64() else { continue };
         let mins = w["windowDurationMins"].as_u64().unwrap_or(fallback);
-        let (kind, label) = if mins >= MONTH_MINS {
-            (ServerProviderUsageWindowKind::Monthly, "Monthly")
-        } else if mins >= WEEK_MINS {
-            (ServerProviderUsageWindowKind::Weekly, "Weekly")
-        } else {
-            (ServerProviderUsageWindowKind::Session, "Session")
-        };
+        let (kind, label) = codex_period(mins);
         out.push(window(id, kind, label, used, iso_from_epoch_seconds(&w["resetsAt"]), mins));
     }
     if let Some(remaining) = snapshot["individualLimit"]["remainingPercent"].as_f64() {
         let mut w = window("individual", ServerProviderUsageWindowKind::Monthly, "Monthly credit limit", 100.0 - remaining, iso_from_epoch_seconds(&snapshot["individualLimit"]["resetsAt"]), MONTH_MINS);
         w.window_duration_mins = None;
         out.push(w);
+    }
+    out
+}
+
+/// A Codex window by its length: the plan decides what `primary` and `secondary` are.
+fn codex_period(mins: u64) -> (ServerProviderUsageWindowKind, &'static str) {
+    if mins >= MONTH_MINS {
+        (ServerProviderUsageWindowKind::Monthly, "Monthly")
+    } else if mins >= WEEK_MINS {
+        (ServerProviderUsageWindowKind::Weekly, "Weekly")
+    } else {
+        (ServerProviderUsageWindowKind::Session, "Session")
+    }
+}
+
+/// The status Domovoi's pi extension sets to pass on an account's limits.
+pub const PI_LIMITS_STATUS: &str = "domovoi-limits";
+
+/// The windows of the account one of pi's providers is signed in to, from
+/// what Domovoi's pi extension passes on of a request pi made anyway:
+/// `{ provider, headers }` with the limit headers of the response (Anthropic's
+/// `anthropic-ratelimit-unified-*` of a Claude subscription, the
+/// `x-codex-*` of a ChatGPT plan over HTTP), or `{ provider, event }` with
+/// the `codex.rate_limits` event a ChatGPT plan sends over a WebSocket.
+/// Each window is named for its account, so two accounts show side by side.
+pub fn pi_windows(status: &Value) -> Vec<ServerProviderUsageWindow> {
+    let Some(provider) = status["provider"].as_str().map(str::trim).filter(|p| !p.is_empty()) else { return vec![] };
+    let number = |v: &Value| v.as_f64().or_else(|| v.as_str()?.trim().parse().ok()).filter(|n: &f64| n.is_finite());
+    let headers = &status["headers"];
+    let mut out = vec![];
+    for (short, id) in [("5h", "five_hour"), ("7d", "seven_day")] {
+        let header = |name: &str| number(&headers[format!("anthropic-ratelimit-unified-{short}-{name}")]);
+        let (Some((kind, label, mins)), Some(used)) = (claude_period(id), header("utilization")) else { continue };
+        out.push(window(id, kind, label, used * 100.0, header("reset").and_then(iso_from_seconds), mins));
+    }
+    let event = &status["event"];
+    let monthly_plan = matches!(headers["x-codex-plan-type"].as_str().or(event["plan_type"].as_str()), Some("free" | "go"));
+    for (id, fallback) in [("primary", if monthly_plan { MONTH_MINS } else { SESSION_MINS }), ("secondary", WEEK_MINS)] {
+        let field = |header: &str, key: &str| number(&headers[format!("x-codex-{id}-{header}")]).or_else(|| number(&event["rate_limits"][id][key]));
+        let Some(used) = field("used-percent", "used_percent") else { continue };
+        let mins = field("window-minutes", "window_minutes").filter(|m| *m >= 1.0).map_or(fallback, |m| m as u64);
+        let (kind, label) = codex_period(mins);
+        out.push(window(id, kind, label, used, field("reset-at", "reset_at").and_then(iso_from_seconds), mins));
+    }
+    let account = match provider {
+        "anthropic" => "Claude",
+        "openai-codex" => "ChatGPT",
+        other => other,
+    };
+    for w in &mut out {
+        w.id = format!("{provider}:{}", w.id);
+        w.label = format!("{account} \u{b7} {}", w.label);
+        w.provider_ids = Some(vec![provider.to_owned()]);
     }
     out
 }
@@ -401,6 +465,53 @@ mod tests {
         assert!(api.windows.is_empty() && api.unavailable.is_some_and(|u| u.reason == domovoi_model::typed::ServerProviderUsageUnavailableReason::Unsupported));
         let weekly_only = claude_usage_limits(&json!({ "rate_limits_available": true, "rate_limits": { "five_hour": null, "seven_day": { "utilization": 21, "resets_at": null } } }));
         assert_eq!(weekly_only.windows.iter().map(|w| w.id.as_str()).collect::<Vec<_>>(), ["seven_day"]);
+    }
+
+    #[test]
+    fn what_pi_passes_on_becomes_windows_named_for_their_account() {
+        let shown = |status: &Value| pi_windows(status).iter().map(|w| (w.id.clone(), w.label.clone(), w.used_percent.as_f64().map(f64::round), w.resets_at.as_ref().map(|t| t.as_str().to_owned()))).collect::<Vec<_>>();
+        // A Claude subscription, as Anthropic answered pi 1.7.0 on 2026-12-03 (no five-hour window in force).
+        let claude = json!({ "provider": "anthropic", "headers": {
+            "anthropic-ratelimit-unified-7d-reset": "1796396400", "anthropic-ratelimit-unified-7d-status": "allowed", "anthropic-ratelimit-unified-7d-utilization": "0.63",
+            "anthropic-ratelimit-unified-representative-claim": "seven_day", "anthropic-ratelimit-unified-reset": "1796396400", "anthropic-ratelimit-unified-status": "allowed" } });
+        assert_eq!(shown(&claude), [("anthropic:seven_day".to_owned(), "Claude \u{b7} Weekly".to_owned(), Some(63.0), Some("2026-12-04T15:00:00.000Z".to_owned()))]);
+        let both = json!({ "provider": "anthropic", "headers": { "anthropic-ratelimit-unified-5h-utilization": "0.4", "anthropic-ratelimit-unified-5h-reset": "1796330000", "anthropic-ratelimit-unified-7d-utilization": "1.2" } });
+        assert_eq!(pi_windows(&both).iter().map(|w| (w.label.as_str(), w.used_percent.as_f64())).collect::<Vec<_>>(), [("Claude \u{b7} Session", Some(40.0)), ("Claude \u{b7} Weekly", Some(100.0))]);
+        // A ChatGPT plan over HTTP (`transport: sse`): response headers.
+        let sse = json!({ "provider": "openai-codex", "headers": { "x-codex-plan-type": "plus",
+            "x-codex-primary-used-percent": "0", "x-codex-primary-window-minutes": "300", "x-codex-primary-reset-at": "1796323534",
+            "x-codex-secondary-used-percent": "10", "x-codex-secondary-window-minutes": "10080", "x-codex-secondary-reset-at": "1796891317" } });
+        let expected = [
+            ("openai-codex:primary".to_owned(), "ChatGPT \u{b7} Session".to_owned(), Some(0.0), Some("2026-12-03T18:45:34.000Z".to_owned())),
+            ("openai-codex:secondary".to_owned(), "ChatGPT \u{b7} Weekly".to_owned(), Some(10.0), Some("2026-12-10T08:28:37.000Z".to_owned())),
+        ];
+        assert_eq!(shown(&sse), expected);
+        // The same plan over pi's default WebSocket: the `codex.rate_limits` stream event.
+        let websocket = json!({ "provider": "openai-codex", "event": { "plan_type": "plus", "rate_limits": {
+            "primary": { "used_percent": 0, "window_minutes": 300, "reset_at": 1796323534 }, "secondary": { "used_percent": 10, "window_minutes": 10080, "reset_at": 1796891317 } } } });
+        assert_eq!(shown(&websocket), expected);
+        let w = &pi_windows(&websocket)[0];
+        assert_eq!((w.provider_ids.as_deref(), w.window_duration_mins, &w.kind), (Some(&["openai-codex".to_owned()][..]), Some(300), &ServerProviderUsageWindowKind::Session));
+        // A free plan's one window is the month; nothing to read is no window.
+        let free = json!({ "provider": "openai-codex", "event": { "plan_type": "free", "rate_limits": { "primary": { "used_percent": 7 } } } });
+        assert_eq!(pi_windows(&free).iter().map(|w| w.label.as_str()).collect::<Vec<_>>(), ["ChatGPT \u{b7} Monthly"]);
+        for nothing in [json!({ "provider": "zai", "headers": { "x-ratelimit-remaining": "9" } }), json!({ "headers": { "x-codex-primary-used-percent": "5" } }), json!("anthropic"), json!({ "provider": "anthropic", "headers": { "anthropic-ratelimit-unified-7d-utilization": "soon" } })] {
+            assert!(pi_windows(&nothing).is_empty(), "{nothing}");
+        }
+    }
+
+    #[test]
+    fn one_account_of_a_pi_instance_at_its_limit_leaves_the_instance_in_failover() {
+        let soon = crate::time_fmt::now_millis() / 1000 + 3600;
+        let full = json!({ "provider": "openai-codex", "event": { "rate_limits": { "primary": { "used_percent": 100, "window_minutes": 300, "reset_at": soon } } } });
+        merge_shown("pi-test-shown", pi_windows(&full));
+        assert_eq!(get("pi-test-shown").unwrap().windows.iter().map(|w| w.id.as_str()).collect::<Vec<_>>(), ["openai-codex:primary"]);
+        assert!(!crate::failover::global().is_limited("pi-test-shown"));
+        // The other account's windows join them; a later report replaces its own.
+        merge_shown("pi-test-shown", pi_windows(&json!({ "provider": "anthropic", "headers": { "anthropic-ratelimit-unified-7d-utilization": "0.5" } })));
+        merge_shown("pi-test-shown", pi_windows(&json!({ "provider": "openai-codex", "event": { "rate_limits": { "primary": { "used_percent": 3, "window_minutes": 300, "reset_at": soon } } } })));
+        let got: Vec<_> = get("pi-test-shown").unwrap().windows.iter().map(|w| (w.id.clone(), w.used_percent.as_f64())).collect();
+        assert_eq!(got, [("openai-codex:primary".to_owned(), Some(3.0)), ("anthropic:seven_day".to_owned(), Some(50.0))]);
     }
 
     #[test]

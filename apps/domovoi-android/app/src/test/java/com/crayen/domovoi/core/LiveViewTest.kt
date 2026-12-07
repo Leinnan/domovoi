@@ -1,0 +1,61 @@
+package com.crayen.domovoi.core
+
+import com.crayen.domovoi.app.ThreadChange
+import com.crayen.domovoi.app.ThreadPatch
+import com.crayen.domovoi.app.ViewDelta
+import com.crayen.domovoi.screens.Fixtures
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/** The open thread's parts, as the screen reads them apart. */
+class LiveViewTest {
+    private fun open() = LiveView(ViewDelta.bincodeDeserialize(Fixtures.first("a thread with rows") { v -> v.thread.value?.items.orEmpty().size > 1 }))
+
+    @Test fun theChromeIsThePageWithoutItsRows() {
+        val view = open()
+        val page = view.thread.value!!
+        val chrome = view.threadChrome.value!!
+        assertTrue(chrome.items.isEmpty())
+        assertEquals(page.copy(items = emptyList()), chrome)
+        assertTrue(view.threadHasItems.value)
+    }
+
+    @Test fun aChangedRowLeavesTheChromeTheSameObject() {
+        val view = open()
+        val chrome = view.threadChrome.value
+        val before = view.thread.value!!
+        // What a streamed token sends: one row, no header, no order.
+        val row = before.items.last().let { it.copy(title = it.title + " …") }
+        view.apply(ViewDelta(thread = ThreadChange.Page(ThreadPatch(rows = listOf(row)))))
+        val after = view.thread.value!!
+        assertNotSame(before, after)
+        assertEquals(row, after.items.last())
+        // Rows that did not change are the same objects: their composables are skipped.
+        assertSame(before.items.first(), after.items.first())
+        // And the screen around the transcript has nothing new to read.
+        assertSame(chrome, view.threadChrome.value)
+    }
+
+    @Test fun aNewHeaderReplacesTheChromeAndKeepsTheRows() {
+        val view = open()
+        val before = view.thread.value!!
+        val header = view.threadChrome.value!!.copy(title = "Renamed")
+        view.apply(ViewDelta(thread = ThreadChange.Page(ThreadPatch(header = header, rows = emptyList()))))
+        assertEquals("Renamed", view.threadChrome.value!!.title)
+        assertEquals("Renamed", view.thread.value!!.title)
+        assertEquals(before.items, view.thread.value!!.items)
+    }
+
+    @Test fun aClosedThreadHasNoChrome() {
+        val view = open()
+        view.apply(ViewDelta(thread = ThreadChange.Closed))
+        assertNull(view.thread.value)
+        assertNull(view.threadChrome.value)
+        assertFalse(view.threadHasItems.value)
+    }
+}

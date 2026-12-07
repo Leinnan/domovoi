@@ -46,13 +46,22 @@ base64 = "0.22"
 png = "0.18"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 jiff = "0.2.42"
+# OS accent colour, contrast, reduced motion and scrollbar style, streamed live
+# (iced already uses it for Linux dark mode, with the same zbus backend).
+# `color-scheme` is unused (iced reports light/dark) but mundy 0.2.3's macOS
+# `scrollbar-visibility` code needs a helper only that feature compiles.
+mundy = { version = "0.2.3", default-features = false, features = ["async-io", "accent-color", "color-scheme", "contrast", "reduced-motion", "scrollbar-visibility"] }
+# Tonal palettes (HCT) for the System accent palette.
+material-colors = "0.5"
+# Finds the system UI font family (Settings → Appearance → Font).
+fontdb = "0.23"
 wry = { version = "0.57", optional = true }
 tao = { version = "0.37", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSImage"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["NSData", "NSString"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSImage", "NSResponder", "NSToolbar", "NSView", "NSWindow"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSBundle", "NSData", "NSString", "NSUserDefaults"] }
 
 [build-dependencies]
 winresource = "0.1"

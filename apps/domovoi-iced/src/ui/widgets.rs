@@ -1,15 +1,21 @@
 //! Reusable Hearth design-system widgets: buttons, surfaces, rows, pills,
 //! modals, popovers, code spans, project icons, and status badges.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use domovoi_core::view::{CodeSpan, ProjectIconView};
-use iced::widget::{Space, button, column, container, image, mouse_area, opaque, rich_text, row, rule, scrollable, span, text, text_editor, text_input, tooltip};
-use iced::{Alignment, Background, Border, Color, Element, Length, Padding, Shadow, Theme, Vector};
+use iced::advanced::layout::{self, Layout};
+use iced::advanced::text::{self as adv_text, Paragraph as _};
+use iced::advanced::widget::tree::{self, Tree};
+use iced::advanced::{Widget, renderer};
+use iced::widget::{Space, button, column, container, image, mouse_area, opaque, rich_text, row, rule, scrollable, slider, span, text, text_editor, text_input, tooltip};
+use iced::widget::{checkbox as checkbox_w, pick_list as pick_list_w};
+use iced::{Alignment, Background, Border, Color, Element, Length, Padding, Pixels, Rectangle, Shadow, Size, Theme, Vector};
 
 use super::fonts;
 use super::icons::{Icon, project_symbol};
-use super::theme::{Hearth, alpha, code_span_color, colors, project_color};
+use super::theme::{Hearth, agent_color, alpha, code_span_color, colors, project_color};
 use super::tokens::*;
 
 pub type Tone = fn(&Hearth) -> Color;
@@ -25,11 +31,11 @@ pub fn faint<'a>(s: impl text::IntoFragment<'a>, size: f32) -> text::Text<'a> {
 }
 
 pub fn colored<'a>(s: impl text::IntoFragment<'a>, size: f32, pick: Tone) -> text::Text<'a> {
-    text(s).size(size).style(move |t: &Theme| text::Style { color: Some(pick(colors(t))) })
+    text(s).size(size).style(move |t: &Theme| text::Style { color: Some(pick(&colors(t))) })
 }
 
 fn section_text<'a>(s: &str) -> text::Text<'a> {
-    text(s.to_uppercase()).size(TEXT_CAPTION).font(fonts::SEMIBOLD).style(|t: &Theme| text::Style { color: Some(colors(t).muted) })
+    text(s.to_uppercase()).size(TEXT_CAPTION).font(fonts::semibold()).style(|t: &Theme| text::Style { color: Some(colors(t).muted) })
 }
 
 pub fn section<'a, M: 'a>(s: &str) -> Element<'a, M> {
@@ -42,8 +48,8 @@ pub fn heading<'a, M: 'a>(s: &str) -> Element<'a, M> {
 
 pub fn kbd<'a, M: 'a>(shortcut: &str) -> Element<'a, M> {
     let label = shortcut_label(shortcut);
-    container(text(label).size(TEXT_CAPTION).font(fonts::MEDIUM).style(|t: &Theme| text::Style { color: Some(colors(t).muted) }))
-        .padding([1.0, 5.0])
+    container(text(label).size(TEXT_CAPTION).font(fonts::medium()).style(|t: &Theme| text::Style { color: Some(colors(t).muted) }))
+        .padding(KBD_PAD)
         .style(|t: &Theme| {
             let c = colors(t);
             container::Style {
@@ -75,86 +81,84 @@ pub fn shortcut_label(s: &str) -> String {
 
 // ── Buttons ───────────────────────────────────────────────────────────
 
+/// `top` laid over `base` at `a`: hover and press tints as a solid colour.
+pub fn over(base: Color, top: Color, a: f32) -> Color {
+    Color::from_rgb(base.r + (top.r - base.r) * a, base.g + (top.g - base.g) * a, base.b + (top.b - base.b) * a)
+}
+
+/// Text that reads on `fill`: the palette's lightest or darkest tone.
+pub fn on_color(fill: Color, c: &Hearth) -> Color {
+    let (light, dark) = if c.dark { (c.text, c.sunken) } else { (c.raised, c.text) };
+    if super::theme::contrast(light, fill) >= super::theme::contrast(dark, fill) { light } else { dark }
+}
+
+/// Hover/press overlay for transparent controls.
+fn overlay(c: &Hearth, status: button::Status) -> Option<Background> {
+    match status {
+        button::Status::Hovered => Some(Background::Color(alpha(c.text, HOVER_A))),
+        button::Status::Pressed => Some(Background::Color(alpha(c.text, PRESSED_A))),
+        _ => None,
+    }
+}
+
+fn button_base(bg: Option<Color>, text_color: Color, border: Border) -> button::Style {
+    button::Style { background: bg.map(Background::Color), text_color, border, shadow: Shadow::default(), snap: true }
+}
+
 pub fn primary_style(t: &Theme, status: button::Status) -> button::Style {
     let c = colors(t);
     let bg = match status {
-        button::Status::Hovered | button::Status::Pressed => c.accent_hover,
-        button::Status::Disabled => alpha(c.accent, 0.35),
         button::Status::Active => c.accent,
+        button::Status::Hovered => c.accent_hover,
+        button::Status::Pressed => over(c.accent, c.on_accent, PRESSED_A),
+        button::Status::Disabled => alpha(c.accent, DISABLED_A),
     };
-    button::Style {
-        background: Some(Background::Color(bg)),
-        text_color: c.on_accent,
-        border: Border { radius: RADIUS_MEDIUM.into(), ..Border::default() },
-        shadow: Shadow::default(),
-        snap: true,
-    }
+    let fg = if status == button::Status::Disabled { alpha(c.on_accent, 0.7) } else { c.on_accent };
+    button_base(Some(bg), fg, Border { radius: RADIUS_MEDIUM.into(), ..Border::default() })
 }
 
 pub fn secondary_style(t: &Theme, status: button::Status) -> button::Style {
     let c = colors(t);
     let (bg, border) = match status {
-        button::Status::Hovered | button::Status::Pressed => (c.surface, c.border_strong),
-        _ => (c.raised, c.border),
+        button::Status::Active => (c.raised, c.border),
+        button::Status::Hovered => (over(c.raised, c.text, HOVER_A), c.border_strong),
+        button::Status::Pressed => (over(c.raised, c.text, PRESSED_A), c.border_strong),
+        button::Status::Disabled => (c.surface, c.border),
     };
-    button::Style {
-        background: Some(Background::Color(bg)),
-        text_color: if status == button::Status::Disabled { c.faint } else { c.text },
-        border: Border { radius: RADIUS_MEDIUM.into(), width: 1.0, color: border },
-        shadow: Shadow::default(),
-        snap: true,
-    }
+    let fg = if status == button::Status::Disabled { c.faint } else { c.text };
+    button_base(Some(bg), fg, Border { radius: RADIUS_MEDIUM.into(), width: 1.0, color: border })
 }
 
 pub fn danger_style(t: &Theme, status: button::Status) -> button::Style {
     let c = colors(t);
+    let on = on_color(c.danger, &c);
     let bg = match status {
-        button::Status::Hovered | button::Status::Pressed => alpha(c.danger, 0.85),
-        button::Status::Disabled => alpha(c.danger, 0.35),
         button::Status::Active => c.danger,
+        button::Status::Hovered => over(c.danger, on, HOVER_A * 2.0),
+        button::Status::Pressed => over(c.danger, on, PRESSED_A * 2.0),
+        button::Status::Disabled => alpha(c.danger, DISABLED_A),
     };
-    button::Style {
-        background: Some(Background::Color(bg)),
-        text_color: if c.dark { c.sunken } else { c.raised },
-        border: Border { radius: RADIUS_MEDIUM.into(), ..Border::default() },
-        shadow: Shadow::default(),
-        snap: true,
-    }
+    button_base(Some(bg), on, Border { radius: RADIUS_MEDIUM.into(), ..Border::default() })
 }
 
 pub fn ghost_style(t: &Theme, status: button::Status) -> button::Style {
     let c = colors(t);
-    let bg = match status {
-        button::Status::Hovered => Some(Background::Color(alpha(c.text, 0.07))),
-        button::Status::Pressed => Some(Background::Color(alpha(c.text, 0.12))),
-        _ => None,
-    };
-    button::Style {
-        background: bg,
-        text_color: if status == button::Status::Disabled { c.faint } else { c.text },
-        border: Border { radius: RADIUS_MEDIUM.into(), ..Border::default() },
-        shadow: Shadow::default(),
-        snap: true,
-    }
+    let fg = if status == button::Status::Disabled { c.faint } else { c.text };
+    button::Style { background: overlay(&c, status), ..button_base(None, fg, Border { radius: RADIUS_MEDIUM.into(), ..Border::default() }) }
 }
 
 pub fn chip_style(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |t, status| {
         let c = colors(t);
-        let (bg, border, txt) = if active {
-            (c.accent_soft, alpha(c.accent, 0.45), c.accent)
-        } else if matches!(status, button::Status::Hovered | button::Status::Pressed) {
-            (c.raised, c.border_strong, c.text)
-        } else {
-            (c.surface, c.border, c.muted)
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        let (bg, border, txt) = match (active, hovered) {
+            (true, false) => (c.accent_soft, alpha(c.accent, 0.45), c.accent),
+            (true, true) => (alpha(c.accent, c.accent_soft.a + HOVER_A), c.accent, c.accent),
+            (false, true) => (over(c.surface, c.text, HOVER_A), c.border_strong, c.text),
+            (false, false) => (c.surface, c.border, c.muted),
         };
-        button::Style {
-            background: Some(Background::Color(bg)),
-            text_color: if status == button::Status::Disabled { c.faint } else { txt },
-            border: Border { radius: RADIUS_PILL.into(), width: 1.0, color: border },
-            shadow: Shadow::default(),
-            snap: true,
-        }
+        let fg = if status == button::Status::Disabled { c.faint } else { txt };
+        button_base(Some(bg), fg, Border { radius: RADIUS_PILL.into(), width: 1.0, color: border })
     }
 }
 
@@ -166,44 +170,63 @@ pub fn bar_chip_style(active: bool) -> impl Fn(&Theme, button::Status) -> button
     }
 }
 
+/// Solid background colour of a sidebar row composited over `c.surface`.
+pub fn row_bg_color(c: &Hearth, selected: bool, hovered: bool) -> Color {
+    if selected {
+        let a = c.accent_soft.a + if hovered { HOVER_A } else { 0.0 };
+        over(c.surface, c.accent, a)
+    } else if hovered {
+        over(c.surface, c.text, HOVER_A)
+    } else {
+        c.surface
+    }
+}
+
+pub fn row_container_style(selected: bool, hovered: bool) -> impl Fn(&Theme) -> container::Style {
+    move |t| {
+        let c = colors(t);
+        let bg = if selected {
+            let hover = if hovered { HOVER_A } else { 0.0 };
+            Some(Background::Color(alpha(c.accent, c.accent_soft.a + hover)))
+        } else if hovered {
+            Some(Background::Color(alpha(c.text, HOVER_A)))
+        } else {
+            None
+        };
+        container::Style {
+            background: bg,
+            text_color: Some(c.text),
+            border: Border { radius: RADIUS_MEDIUM.into(), ..Border::default() },
+            ..Default::default()
+        }
+    }
+}
+
 pub fn row_style(selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |t, status| {
         let c = colors(t);
         let bg = if selected {
-            Some(Background::Color(c.accent_soft))
+            let hover = if matches!(status, button::Status::Hovered | button::Status::Pressed) { HOVER_A } else { 0.0 };
+            Some(Background::Color(alpha(c.accent, c.accent_soft.a + hover)))
         } else {
-            match status {
-                button::Status::Hovered => Some(Background::Color(alpha(c.text, 0.06))),
-                button::Status::Pressed => Some(Background::Color(alpha(c.text, 0.10))),
-                _ => None,
-            }
+            overlay(&c, status)
         };
-        button::Style {
-            background: bg,
-            text_color: c.text,
-            border: Border { radius: RADIUS_MEDIUM.into(), ..Border::default() },
-            shadow: Shadow::default(),
-            snap: true,
-        }
+        let fg = if status == button::Status::Disabled { c.faint } else { c.text };
+        button::Style { background: bg, ..button_base(None, fg, Border { radius: RADIUS_MEDIUM.into(), ..Border::default() }) }
     }
 }
 
 pub fn segment_style(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |t, status| {
         let c = colors(t);
-        button::Style {
-            background: if active {
-                Some(Background::Color(c.raised))
-            } else if status == button::Status::Hovered {
-                Some(Background::Color(alpha(c.text, 0.05)))
-            } else {
-                None
-            },
-            text_color: if active { c.text } else { c.muted },
-            border: Border { radius: RADIUS_SMALL.into(), width: if active { 1.0 } else { 0.0 }, color: c.border },
-            shadow: Shadow::default(),
-            snap: true,
-        }
+        let fg = match (status, active) {
+            (button::Status::Disabled, _) => c.faint,
+            (_, true) => c.text,
+            _ => c.muted,
+        };
+        let border = Border { radius: RADIUS_SMALL.into(), width: if active { 1.0 } else { 0.0 }, color: c.border };
+        let bg = if active { Some(Background::Color(c.raised)) } else { overlay(&c, status) };
+        button::Style { background: bg, ..button_base(None, fg, border) }
     }
 }
 
@@ -212,7 +235,7 @@ pub fn label_button<'a, M: Clone + 'a>(
     style: fn(&Theme, button::Status) -> button::Style,
     msg: Option<M>,
 ) -> button::Button<'a, M> {
-    button(text(label).size(TEXT_UI).font(fonts::MEDIUM)).padding(BUTTON_PAD).style(style).on_press_maybe(msg)
+    button(text(label).size(TEXT_UI).font(fonts::medium())).padding(BUTTON_PAD).style(style).on_press_maybe(msg)
 }
 
 pub fn small_button<'a, M: Clone + 'a>(
@@ -220,7 +243,7 @@ pub fn small_button<'a, M: Clone + 'a>(
     style: fn(&Theme, button::Status) -> button::Style,
     msg: Option<M>,
 ) -> button::Button<'a, M> {
-    button(text(label).size(TEXT_SMALL).font(fonts::MEDIUM)).padding(SMALL_BUTTON_PAD).style(style).on_press_maybe(msg)
+    button(text(label).size(TEXT_SMALL).font(fonts::medium())).padding(SMALL_BUTTON_PAD).style(style).on_press_maybe(msg)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -246,10 +269,10 @@ pub fn icon_label_button<'a, M: Clone + 'a>(i: Icon, label: impl text::IntoFragm
         row![
             themed_icon(i, ICON_SMALL, move |c| match kind {
                 Kind::Primary => c.on_accent,
-                Kind::Danger => if c.dark { c.sunken } else { c.raised },
+                Kind::Danger => on_color(c.danger, c),
                 _ => c.text,
             }),
-            text(label).size(TEXT_UI).font(fonts::MEDIUM),
+            text(label).size(TEXT_UI).font(fonts::medium()),
         ]
         .spacing(ICON_GAP)
         .align_y(Alignment::Center),
@@ -295,19 +318,19 @@ pub fn with_tooltip<'a, M: 'a>(content: impl Into<Element<'a, M>>, tip: &str) ->
     }
     tooltip(
         content,
-        container(text(tip.to_owned()).size(TEXT_SMALL)).padding([4.0, 8.0]).style(|t: &Theme| {
+        container(text(tip.to_owned()).size(TEXT_SMALL)).padding(TOOLTIP_PAD).style(|t: &Theme| {
             let c = colors(t);
             container::Style {
                 background: Some(Background::Color(c.raised)),
                 text_color: Some(c.text),
                 border: Border { radius: RADIUS_SMALL.into(), width: 1.0, color: c.border },
-                shadow: popover_shadow(),
+                shadow: popover_shadow(&c),
                 ..Default::default()
             }
         }),
         tooltip::Position::Bottom,
     )
-    .gap(4.0)
+    .gap(XS)
     .into()
 }
 
@@ -315,7 +338,7 @@ pub fn themed_icon<'a, M: 'a>(i: Icon, size: f32, pick: impl Fn(&Hearth) -> Colo
     iced::widget::svg(i.handle())
         .width(Length::Fixed(size))
         .height(Length::Fixed(size))
-        .style(move |t: &Theme, _| iced::widget::svg::Style { color: Some(pick(colors(t))) })
+        .style(move |t: &Theme, _| iced::widget::svg::Style { color: Some(pick(&colors(t))) })
         .into()
 }
 
@@ -347,17 +370,19 @@ pub fn card_style(t: &Theme) -> container::Style {
 }
 
 pub fn popover_style(t: &Theme) -> container::Style {
-    container::Style { shadow: popover_shadow(), ..card_style(t) }
+    container::Style { shadow: popover_shadow(&colors(t)), ..card_style(t) }
 }
 
-pub fn popover_shadow() -> Shadow {
-    Shadow { color: Color { a: 0.28, ..Color::BLACK }, offset: Vector::new(0.0, 4.0), blur_radius: 14.0 }
+/// A soft drop shadow: deeper on dark surfaces, where it has less to show against.
+pub fn popover_shadow(c: &Hearth) -> Shadow {
+    let a = if c.dark { SHADOW_A_DARK } else { SHADOW_A_LIGHT };
+    Shadow { color: Color { a, ..Color::BLACK }, offset: Vector::new(0.0, 6.0), blur_radius: 18.0 }
 }
 
 pub fn banner_style(pick: Tone) -> impl Fn(&Theme) -> container::Style {
     move |t| {
         let c = colors(t);
-        let tone = pick(c);
+        let tone = pick(&c);
         container::Style {
             background: Some(Background::Color(alpha(tone, if c.dark { 0.14 } else { 0.10 }))),
             text_color: Some(c.text),
@@ -403,43 +428,49 @@ pub fn scroll_style(t: &Theme, status: scrollable::Status) -> scrollable::Style 
     let c = colors(t);
     let mut s = scrollable::default(t, status);
     let hovered = matches!(status, scrollable::Status::Hovered { .. } | scrollable::Status::Dragged { .. });
+    // "Show scroll bars: Always" gets a visible track; otherwise a thin
+    // scroller floats over the content, as overlay scrollbars do.
+    let always = super::system::always_show_scrollbars();
     for rail in [&mut s.vertical_rail, &mut s.horizontal_rail] {
-        rail.background = None;
-        rail.border = Border::default();
-        rail.scroller.background = Background::Color(alpha(c.muted, if hovered { 0.45 } else { 0.24 }));
+        rail.background = always.then(|| Background::Color(alpha(c.text, 0.05)));
+        rail.border = Border { radius: RADIUS_PILL.into(), ..Border::default() };
+        let rest = if always { 0.38 } else { 0.24 };
+        rail.scroller.background = Background::Color(alpha(c.muted, if hovered { 0.55 } else { rest }));
         rail.scroller.border = Border { radius: RADIUS_PILL.into(), ..Border::default() };
     }
     s
 }
 
+/// A scrollbar sized for the OS scrollbar style.
+fn scrollbar() -> scrollable::Scrollbar {
+    let width = if super::system::always_show_scrollbars() { SCROLLBAR_ALWAYS } else { SCROLLBAR };
+    scrollable::Scrollbar::new().width(width).scroller_width(width).margin(XXS)
+}
+
 pub fn scroll<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> scrollable::Scrollable<'a, M> {
-    scrollable(content)
-        .direction(scrollable::Direction::Vertical(scrollable::Scrollbar::new().width(6).scroller_width(6).margin(2)))
-        .style(scroll_style)
+    scrollable(content).direction(scrollable::Direction::Vertical(scrollbar())).style(scroll_style)
 }
 
 pub fn scroll_both<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> scrollable::Scrollable<'a, M> {
     scrollable(content)
-        .direction(scrollable::Direction::Both {
-            vertical: scrollable::Scrollbar::new().width(6).scroller_width(6).margin(2),
-            horizontal: scrollable::Scrollbar::new().width(6).scroller_width(6).margin(2),
-        })
+        .direction(scrollable::Direction::Both { vertical: scrollbar(), horizontal: scrollbar() })
         .style(scroll_style)
 }
 
 pub fn input_style(t: &Theme, status: text_input::Status) -> text_input::Style {
     let c = colors(t);
-    let border = match status {
-        text_input::Status::Focused { .. } => c.accent,
-        text_input::Status::Hovered => c.border_strong,
-        _ => c.border,
+    let (border, width) = match status {
+        text_input::Status::Focused { .. } => (c.accent, 1.5),
+        text_input::Status::Hovered => (c.border_strong, 1.0),
+        _ => (c.border, 1.0),
     };
+    let disabled = matches!(status, text_input::Status::Disabled);
     text_input::Style {
-        background: Background::Color(c.raised),
-        border: Border { radius: RADIUS_MEDIUM.into(), width: 1.0, color: border },
+        background: Background::Color(if disabled { c.surface } else { c.raised }),
+        border: Border { radius: RADIUS_MEDIUM.into(), width, color: border },
         icon: c.muted,
         placeholder: c.faint,
-        value: c.text,
+        value: if disabled { c.muted } else { c.text },
         selection: alpha(c.accent, 0.3),
     }
 }
@@ -448,19 +479,115 @@ pub fn input<'a, M: Clone + 'a>(placeholder: &str, value: &str) -> text_input::T
     text_input(placeholder, value).size(TEXT_UI).padding(INPUT_PAD).style(input_style)
 }
 
+/// Compact single-line input sized to align with `CONTROL_H` (28 px) toolbar controls.
+pub fn input_compact<'a, M: Clone + 'a>(placeholder: &str, value: &str) -> text_input::TextInput<'a, M> {
+    text_input(placeholder, value).size(TEXT_SMALL).padding(COMPACT_INPUT_PAD).style(input_style)
+}
+
 pub fn editor_style(t: &Theme, status: text_editor::Status) -> text_editor::Style {
     let c = colors(t);
-    let border = match status {
-        text_editor::Status::Focused { .. } => c.accent,
-        text_editor::Status::Hovered => c.border_strong,
-        _ => c.border,
+    let (border, width) = match status {
+        text_editor::Status::Focused { .. } => (c.accent, 1.5),
+        text_editor::Status::Hovered => (c.border_strong, 1.0),
+        _ => (c.border, 1.0),
     };
+    let disabled = matches!(status, text_editor::Status::Disabled);
     text_editor::Style {
-        background: Background::Color(c.raised),
-        border: Border { radius: RADIUS_MEDIUM.into(), width: 1.0, color: border },
+        background: Background::Color(if disabled { c.surface } else { c.raised }),
+        border: Border { radius: RADIUS_MEDIUM.into(), width, color: border },
         placeholder: c.faint,
-        value: c.text,
+        value: if disabled { c.muted } else { c.text },
         selection: alpha(c.accent, 0.3),
+    }
+}
+
+/// A multi-line field in the house style.
+pub fn editor<'a, M: Clone + 'a>(content: &'a text_editor::Content) -> text_editor::TextEditor<'a, iced::advanced::text::highlighter::PlainText, M> {
+    text_editor(content).size(TEXT_UI).padding(INPUT_PAD).style(editor_style)
+}
+
+// ── Form controls ─────────────────────────────────────────────────────
+
+pub fn pick_list_style(t: &Theme, status: pick_list_w::Status) -> pick_list_w::Style {
+    let c = colors(t);
+    let (bg, border) = match status {
+        pick_list_w::Status::Active => (c.raised, c.border),
+        pick_list_w::Status::Hovered => (over(c.raised, c.text, HOVER_A), c.border_strong),
+        pick_list_w::Status::Opened { .. } => (c.raised, c.accent),
+    };
+    pick_list_w::Style {
+        text_color: c.text,
+        placeholder_color: c.faint,
+        handle_color: c.muted,
+        background: Background::Color(bg),
+        border: Border { radius: RADIUS_MEDIUM.into(), width: 1.0, color: border },
+    }
+}
+
+pub fn menu_style(t: &Theme) -> iced::overlay::menu::Style {
+    let c = colors(t);
+    iced::overlay::menu::Style {
+        background: Background::Color(c.raised),
+        border: Border { radius: RADIUS_MEDIUM.into(), width: 1.0, color: c.border },
+        text_color: c.text,
+        selected_text_color: c.text,
+        selected_background: Background::Color(c.accent_soft),
+        shadow: popover_shadow(&c),
+    }
+}
+
+/// A drop-down in the house style.
+pub fn pick_list<'a, T, L, V, M>(options: L, selected: Option<V>, on_select: impl Fn(T) -> M + 'a) -> pick_list_w::PickList<'a, T, L, V, M>
+where
+    T: ToString + PartialEq + Clone + 'a,
+    L: std::borrow::Borrow<[T]> + 'a,
+    V: std::borrow::Borrow<T> + 'a,
+    M: Clone + 'a,
+{
+    iced::widget::pick_list(options, selected, on_select)
+        .text_size(TEXT_UI)
+        .padding(INPUT_PAD)
+        .style(pick_list_style)
+        .menu_style(menu_style)
+}
+
+pub fn checkbox_style(t: &Theme, status: checkbox_w::Status) -> checkbox_w::Style {
+    let c = colors(t);
+    let (checked, hovered, disabled) = match status {
+        checkbox_w::Status::Active { is_checked } => (is_checked, false, false),
+        checkbox_w::Status::Hovered { is_checked } => (is_checked, true, false),
+        checkbox_w::Status::Disabled { is_checked } => (is_checked, false, true),
+    };
+    let fill = if checked { if hovered { c.accent_hover } else { c.accent } } else { c.raised };
+    let border = if checked { fill } else { c.border_strong };
+    checkbox_w::Style {
+        background: Background::Color(if disabled { alpha(fill, DISABLED_A) } else { fill }),
+        icon_color: c.on_accent,
+        border: Border { radius: RADIUS_SMALL.into(), width: 1.0, color: border },
+        text_color: Some(if disabled { c.faint } else { c.text }),
+    }
+}
+
+/// A checkbox in the house style (chain `.label(..)` for its text).
+pub fn checkbox<'a, M: 'a>(checked: bool) -> checkbox_w::Checkbox<'a, M> {
+    iced::widget::checkbox(checked).text_size(TEXT_UI).spacing(S).style(checkbox_style)
+}
+
+pub fn slider_style(t: &Theme, status: slider::Status) -> slider::Style {
+    let c = colors(t);
+    let active = !matches!(status, slider::Status::Active);
+    slider::Style {
+        rail: slider::Rail {
+            backgrounds: (Background::Color(c.accent), Background::Color(c.border)),
+            width: 4.0,
+            border: Border { radius: RADIUS_PILL.into(), ..Border::default() },
+        },
+        handle: slider::Handle {
+            shape: slider::HandleShape::Circle { radius: 8.0 },
+            background: Background::Color(if active { c.accent_hover } else { c.accent }),
+            border_width: 2.0,
+            border_color: c.raised,
+        },
     }
 }
 
@@ -468,13 +595,13 @@ pub fn editor_style(t: &Theme, status: text_editor::Status) -> text_editor::Styl
 
 pub fn empty_state<'a, M: 'a>(i: Icon, title: &str, detail: &str, actions: Option<Element<'a, M>>) -> Element<'a, M> {
     let mut col = column![
-        themed_icon(i, 36.0, |c| c.faint),
-        text(title.to_owned()).size(TEXT_TITLE).font(fonts::SEMIBOLD),
+        themed_icon(i, EMPTY_ICON, |c| c.faint),
+        text(title.to_owned()).size(TEXT_TITLE).font(fonts::semibold()),
         muted(detail.to_owned(), TEXT_UI).align_x(Alignment::Center),
     ]
     .spacing(S)
     .align_x(Alignment::Center)
-    .max_width(440);
+    .max_width(DIALOG_M - XL);
     if let Some(a) = actions {
         col = col.push(Space::new().height(S)).push(a);
     }
@@ -503,8 +630,8 @@ fn modal_layer<'a, M: Clone + 'a>(content: impl Into<Element<'a, M>>, close: Opt
         Placement::Top(top) => layer.padding(Padding { top, bottom: XL, left: XL, right: XL }),
         Placement::Center => layer.center_y(Length::Fill).padding(XL),
     };
-    let backdrop = mouse_area(layer.style(|_| container::Style {
-        background: Some(Background::Color(Color { a: 0.45, ..Color::BLACK })),
+    let backdrop = mouse_area(layer.style(|t: &Theme| container::Style {
+        background: Some(Background::Color(Color { a: if colors(t).dark { BACKDROP_A_DARK } else { BACKDROP_A_LIGHT }, ..Color::BLACK })),
         ..Default::default()
     }));
     opaque(match close {
@@ -513,12 +640,43 @@ fn modal_layer<'a, M: Clone + 'a>(content: impl Into<Element<'a, M>>, close: Opt
     })
 }
 
+/// A dialog card `width` wide, narrower when the window is (the modal layer
+/// keeps `XL` clear on each side).
 pub fn dialog<'a, M: 'a>(content: impl Into<Element<'a, M>>, width: f32) -> container::Container<'a, M> {
-    container(content).padding(XL).width(width).style(popover_style)
+    container(content).padding(XL).width(Length::Fill).max_width(width).style(popover_style)
 }
 
 pub fn menu_dialog<'a, M: 'a>(content: impl Into<Element<'a, M>>, width: f32) -> container::Container<'a, M> {
-    container(content).padding(L).width(width).style(popover_style)
+    container(content).padding(L).width(Length::Fill).max_width(width).style(popover_style)
+}
+
+// ── Page structure ────────────────────────────────────────────────────
+
+/// The title of a page header: one line, clipped by `page_header`.
+pub fn page_title<'a>(s: impl text::IntoFragment<'a>) -> text::Text<'a> {
+    text(s).size(TEXT_BODY).font(fonts::semibold()).wrapping(text::Wrapping::None)
+}
+
+/// The bar under the top bar of every main page: `leading` (title, badges)
+/// takes the room left by `actions` and is clipped rather than pushing them
+/// off the edge. Same height and gutters everywhere.
+pub fn page_header<'a, M: 'a>(leading: impl Into<Element<'a, M>>, actions: impl Into<Element<'a, M>>) -> Element<'a, M> {
+    let leading = container(leading).width(Length::Fill).clip(true);
+    container(row![leading, actions.into()].spacing(M).align_y(Alignment::Center))
+        .height(SUB_BAR_HEIGHT)
+        .align_y(Alignment::Center)
+        .padding([0.0, CONTENT_GUTTER])
+        .width(Length::Fill)
+        .style(surface)
+        .into()
+}
+
+/// "Loading pull requests…", centred in the space it is given.
+pub fn loading_state<'a, M: 'a>(label: impl text::IntoFragment<'a>) -> Element<'a, M> {
+    container(row![themed_icon(Icon::Loader, ICON, |c| c.faint), muted(label, TEXT_UI)].spacing(S).align_y(Alignment::Center))
+        .center(Length::Fill)
+        .padding(XL)
+        .into()
 }
 
 pub fn dialog_header<'a, M: Clone + 'a>(i: Option<(Icon, Tone)>, title: impl text::IntoFragment<'a>, close: Option<M>) -> Element<'a, M> {
@@ -526,7 +684,7 @@ pub fn dialog_header<'a, M: Clone + 'a>(i: Option<(Icon, Tone)>, title: impl tex
     if let Some((i, tone)) = i {
         r = r.push(themed_icon(i, ICON_LARGE, tone));
     }
-    r = r.push(text(title).size(TEXT_TITLE).font(fonts::SEMIBOLD).width(Length::Fill));
+    r = r.push(text(title).size(TEXT_TITLE).font(fonts::semibold()).width(Length::Fill));
     if let Some(close) = close {
         r = r.push(icon_button(Icon::X, "Close", Some(close)));
     }
@@ -568,16 +726,16 @@ pub fn badge_capsule<'a, M: 'a>(label: impl Into<String>, tone: Option<Tone>) ->
     container(
         text(s)
             .size(TEXT_CAPTION)
-            .font(fonts::MEDIUM)
+            .font(fonts::medium())
             .style(move |t: &Theme| {
                 let c = colors(t);
-                text::Style { color: Some(tone.map_or(c.muted, |f| f(c))) }
+                text::Style { color: Some(tone.map_or(c.muted, |f| f(&c))) }
             }),
     )
-    .padding([2.0, TIGHT])
+    .padding(CAPSULE_PAD)
     .style(move |t: &Theme| {
         let c = colors(t);
-        let bg = tone.map_or(alpha(c.muted, 0.14), |f| alpha(f(c), 0.16));
+        let bg = tone.map_or(alpha(c.muted, 0.14), |f| alpha(f(&c), 0.16));
         container::Style {
             background: Some(Background::Color(bg)),
             border: Border { radius: RADIUS_PILL.into(), ..Border::default() },
@@ -585,6 +743,114 @@ pub fn badge_capsule<'a, M: 'a>(label: impl Into<String>, tone: Option<Tone>) ->
         }
     })
     .into()
+}
+
+pub fn icon_capsule<'a, M: 'a>(i: Icon, label: impl Into<String>, tone: Tone) -> Element<'a, M> {
+    let s = label.into();
+    container(
+        row![
+            themed_icon(i, ICON_XS, tone),
+            text(s).size(TEXT_CAPTION).font(fonts::medium()).style(move |t: &Theme| text::Style { color: Some(tone(&colors(t))) }),
+        ]
+        .spacing(XXS)
+        .align_y(Alignment::Center),
+    )
+    .padding(CAPSULE_PAD)
+    .style(move |t: &Theme| container::Style {
+        background: Some(Background::Color(alpha(tone(&colors(t)), 0.16))),
+        border: Border { radius: RADIUS_PILL.into(), ..Border::default() },
+        ..Default::default()
+    })
+    .into()
+}
+
+pub fn micro_badge<'a, M: 'a>(label: impl Into<String>, tone: Option<Tone>) -> Element<'a, M> {
+    let s = label.into();
+    container(
+        text(s)
+            .size(10.0)
+            .font(fonts::medium())
+            .style(move |t: &Theme| {
+                let c = colors(t);
+                text::Style { color: Some(tone.map_or(c.muted, |f| f(&c))) }
+            }),
+    )
+    .padding(MICRO_CAPSULE_PAD)
+    .style(move |t: &Theme| {
+        let c = colors(t);
+        let bg = tone.map_or(alpha(c.muted, 0.14), |f| alpha(f(&c), 0.16));
+        container::Style {
+            background: Some(Background::Color(bg)),
+            border: Border { radius: RADIUS_PILL.into(), ..Border::default() },
+            ..Default::default()
+        }
+    })
+    .into()
+}
+
+pub fn micro_icon_capsule<'a, M: 'a>(i: Icon, label: impl Into<String>, tone: Tone) -> Element<'a, M> {
+    let s = label.into();
+    container(
+        row![
+            themed_icon(i, 10.0, tone),
+            text(s).size(10.0).font(fonts::medium()).style(move |t: &Theme| text::Style { color: Some(tone(&colors(t))) }),
+        ]
+        .spacing(XXS)
+        .align_y(Alignment::Center),
+    )
+    .padding(MICRO_CAPSULE_PAD)
+    .style(move |t: &Theme| container::Style {
+        background: Some(Background::Color(alpha(tone(&colors(t)), 0.16))),
+        border: Border { radius: RADIUS_PILL.into(), ..Border::default() },
+        ..Default::default()
+    })
+    .into()
+}
+
+fn source_short_code(name: &str) -> String {
+    match name {
+        "Claude Code" => "CC".to_owned(),
+        "Codex" => "CX".to_owned(),
+        "Pi" => "Pi".to_owned(),
+        "Antigravity" => "AG".to_owned(),
+        other => {
+            let parts: Vec<&str> = other.split_whitespace().collect();
+            if parts.len() >= 2 {
+                parts.iter().take(2).filter_map(|p| p.chars().next()).collect::<String>().to_uppercase()
+            } else {
+                other.chars().take(2).collect::<String>().to_uppercase()
+            }
+        }
+    }
+}
+
+/// Compact provider/source mark for thread rows (`CC`, `CX`, `Pi`, `AG`),
+/// matching Apple's `ThreadSourceMark` while keeping subtitles spacious.
+pub fn source_marks<'a, M: 'a>(source: &str) -> Element<'a, M> {
+    let mut r = row![].spacing(XXS).align_y(Alignment::Center);
+    for entry in source.split(" · ").filter(|s| !s.is_empty()) {
+        let name = entry.to_owned();
+        let code = source_short_code(entry);
+        let name_fg = name.clone();
+        let name_bg = name.clone();
+        let pill = container(
+            text(code)
+                .size(9.5)
+                .font(fonts::MONO_BOLD)
+                .style(move |t: &Theme| text::Style { color: Some(agent_color(&name_fg, &colors(t))) }),
+        )
+        .padding(MICRO_CAPSULE_PAD)
+        .style(move |t: &Theme| {
+            let tint = agent_color(&name_bg, &colors(t));
+            container::Style {
+                background: Some(Background::Color(alpha(tint, 0.15))),
+                border: Border { radius: RADIUS_PILL.into(), ..Border::default() },
+                ..Default::default()
+            }
+        });
+        r = r.push(with_tooltip(pill, &format!("Imported from {name}")));
+    }
+    r.into()
 }
 
 pub fn segmented<'a, T: Copy + PartialEq + 'a, M: Clone + 'a>(
@@ -599,7 +865,9 @@ pub fn segmented<'a, T: Copy + PartialEq + 'a, M: Clone + 'a>(
         if let Some(i) = i {
             content = content.push(themed_icon(i, ICON_SMALL, move |c| if active { c.accent } else { c.muted }));
         }
-        content = content.push(text(label).size(TEXT_SMALL).font(fonts::MEDIUM));
+        if !label.is_empty() {
+            content = content.push(text(label).size(TEXT_SMALL).font(fonts::medium()));
+        }
         r = r.push(button(content).padding(SMALL_BUTTON_PAD).style(segment_style(active)).on_press(msg(value)));
     }
     container(r)
@@ -618,7 +886,7 @@ pub fn segmented<'a, T: Copy + PartialEq + 'a, M: Clone + 'a>(
 pub fn dot<'a, M: 'a>(pick: impl Fn(&Hearth) -> Color + 'a, size: f32) -> Element<'a, M> {
     container(Space::new().width(size).height(size))
         .style(move |t: &Theme| container::Style {
-            background: Some(Background::Color(pick(colors(t)))),
+            background: Some(Background::Color(pick(&colors(t)))),
             border: Border { radius: (size / 2.0).into(), ..Border::default() },
             ..Default::default()
         })
@@ -699,8 +967,7 @@ pub fn project_icon_tile<'a, M: 'a>(icon_view: &'a ProjectIconView, size: f32, i
 }
 
 /// Renders `domovoi_core` syntax-highlighted `CodeSpan`s as an Iced `rich_text`.
-pub fn code_spans_view<'a, M: 'a>(spans: &[CodeSpan], fallback: &str, dark: bool, size: f32) -> Element<'a, M> {
-    let h = if dark { &super::theme::DARK } else { &super::theme::LIGHT };
+pub fn code_spans_view<'a, M: 'a>(spans: &[CodeSpan], fallback: &str, h: &Hearth, size: f32) -> Element<'a, M> {
     if spans.is_empty() {
         return text(fallback.to_owned()).font(fonts::MONO).size(size).into();
     }
@@ -730,7 +997,7 @@ pub fn percent_bar<'a, M: 'a>(percent: u32, tick: u32, tone: Tone) -> Element<'a
     let mut fill = row![].height(H);
     if p > 0 {
         fill = fill.push(container(Space::new()).width(Length::FillPortion(p)).height(H).style(move |t: &Theme| container::Style {
-            background: Some(Background::Color(tone(colors(t)))),
+            background: Some(Background::Color(tone(&colors(t)))),
             border: Border { radius: (H / 2.0).into(), ..Border::default() },
             ..Default::default()
         }));
@@ -787,9 +1054,9 @@ pub fn limit_windows<'a, M: 'a>(windows: &'a [domovoi_core::view::LimitWindowVie
         let details = [resets.as_str(), pace].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
         let mut c = column![
             row![
-                text(&win.label).size(TEXT_UI).font(fonts::MEDIUM).width(Length::Fill),
+                text(&win.label).size(TEXT_UI).font(fonts::medium()).width(Length::Fill),
                 text(format!("{}%", win.percent)).size(TEXT_UI).font(fonts::MONO).style(move |t: &Theme| text::Style {
-                    color: Some(if win.high { tone(colors(t)) } else { colors(t).muted }),
+                    color: Some(if win.high { tone(&colors(t)) } else { colors(t).muted }),
                 }),
             ]
             .align_y(Alignment::Center),
@@ -798,7 +1065,7 @@ pub fn limit_windows<'a, M: 'a>(windows: &'a [domovoi_core::view::LimitWindowVie
         .spacing(XS);
         if !details.is_empty() {
             let warn = win.pace == "ahead" && win.high;
-            c = c.push(text(details).size(TEXT_CAPTION).style(move |t: &Theme| text::Style { color: Some(if warn { tone(colors(t)) } else { colors(t).muted }) }));
+            c = c.push(text(details).size(TEXT_CAPTION).style(move |t: &Theme| text::Style { color: Some(if warn { tone(&colors(t)) } else { colors(t).muted }) }));
         }
         col = col.push(c);
     }
@@ -851,7 +1118,7 @@ impl<'a, M: Clone + 'a> ImageTile<'a, M> {
         let body: Element<'a, M> = match self.more {
             Some(n) if n > 0 => iced::widget::stack![
                 body,
-                container(text(format!("+{n}")).size(TEXT_TITLE).font(fonts::SEMIBOLD).style(|_| text::Style { color: Some(Color::WHITE) }))
+                container(text(format!("+{n}")).size(TEXT_TITLE).font(fonts::semibold()).style(|_| text::Style { color: Some(Color::WHITE) }))
                     .center(Length::Fixed(w))
                     .height(h)
                     .style(|_| container::Style {
@@ -890,5 +1157,219 @@ impl<'a, M: Clone + 'a> ImageTile<'a, M> {
             _ => self.name.to_owned(),
         };
         with_tooltip(tile, &tip)
+    }
+}
+
+// ── Ellipsized single-line text ───────────────────────────────────────
+
+/// Colour choice for [`EllipsizedText`].
+#[derive(Clone, Copy)]
+enum EllipsizedColor {
+    Default,
+    Muted,
+    Faint,
+    Tone(Tone),
+}
+
+/// Single-line text that measures against its layout width and truncates cleanly
+/// with a trailing `…` instead of scissor-clipping mid-character. Reports the
+/// full source string to `operate` so UI tests and accessibility queries still
+/// see the unclipped text.
+pub struct EllipsizedText<'a> {
+    content: Cow<'a, str>,
+    size: f32,
+    font: Option<iced::Font>,
+    color: EllipsizedColor,
+    width: Length,
+}
+
+pub fn ellipsized<'a>(content: impl Into<Cow<'a, str>>, size: f32) -> EllipsizedText<'a> {
+    EllipsizedText {
+        content: content.into(),
+        size,
+        font: None,
+        color: EllipsizedColor::Default,
+        width: Length::Fill,
+    }
+}
+
+#[allow(dead_code)]
+impl<'a> EllipsizedText<'a> {
+    pub fn font(mut self, font: iced::Font) -> Self {
+        self.font = Some(font);
+        self
+    }
+
+    pub fn muted(mut self) -> Self {
+        self.color = EllipsizedColor::Muted;
+        self
+    }
+
+    pub fn faint(mut self) -> Self {
+        self.color = EllipsizedColor::Faint;
+        self
+    }
+
+    pub fn colored(mut self, tone: Tone) -> Self {
+        self.color = EllipsizedColor::Tone(tone);
+        self
+    }
+
+    pub fn width(mut self, width: impl Into<Length>) -> Self {
+        self.width = width.into();
+        self
+    }
+}
+
+struct EllipsizedState<P: adv_text::Paragraph> {
+    source: String,
+    max_width: f32,
+    size: f32,
+    font: P::Font,
+    paragraph: adv_text::paragraph::Plain<P>,
+}
+
+impl<P: adv_text::Paragraph> Default for EllipsizedState<P> {
+    fn default() -> Self {
+        Self {
+            source: String::new(),
+            max_width: -1.0,
+            size: 0.0,
+            font: P::default().font(),
+            paragraph: adv_text::paragraph::Plain::default(),
+        }
+    }
+}
+
+fn shape_single_line(content: &str, size: f32, font: iced::Font, bounds: Size) -> adv_text::Text<&str, iced::Font> {
+    adv_text::Text {
+        content,
+        bounds,
+        size: Pixels(size),
+        line_height: text::LineHeight::default(),
+        font,
+        align_x: text::Alignment::Default,
+        align_y: iced::alignment::Vertical::Top,
+        shaping: text::Shaping::Auto,
+        wrapping: text::Wrapping::None,
+    }
+}
+
+impl<'a, M, Renderer> Widget<M, Theme, Renderer> for EllipsizedText<'a>
+where
+    Renderer: adv_text::Renderer<Font = iced::Font>,
+{
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<EllipsizedState<Renderer::Paragraph>>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(EllipsizedState::<Renderer::Paragraph>::default())
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size::new(self.width, Length::Shrink)
+    }
+
+    fn layout(&mut self, tree: &mut Tree, renderer: &Renderer, limits: &layout::Limits) -> layout::Node {
+        let state = tree.state.downcast_mut::<EllipsizedState<Renderer::Paragraph>>();
+        let font = self.font.unwrap_or_else(|| renderer.default_font());
+        let max_width = limits.max().width;
+        let max_height = limits.max().height;
+        let unchanged = state.source == self.content.as_ref()
+            && (state.max_width - max_width).abs() < 0.25
+            && (state.size - self.size).abs() < f32::EPSILON
+            && state.font == font;
+
+        if !unchanged {
+            state.source.clear();
+            state.source.push_str(self.content.as_ref());
+            state.max_width = max_width;
+            state.size = self.size;
+            state.font = font;
+
+            let full = Renderer::Paragraph::with_text(shape_single_line(&state.source, self.size, font, Size::INFINITE));
+            let display: Cow<'_, str> = if !max_width.is_finite() || full.min_width() <= max_width + 0.5 || state.source.is_empty() {
+                Cow::Borrowed(state.source.as_str())
+            } else {
+                let boundaries: Vec<usize> = state.source.char_indices().map(|(i, _)| i).collect();
+                let mut lo = 0usize;
+                let mut hi = boundaries.len().saturating_sub(1);
+                let mut best = String::from("…");
+                while lo < hi {
+                    let mid = (lo + hi).div_ceil(2);
+                    let prefix = state.source[..boundaries[mid]].trim_end();
+                    let candidate = format!("{prefix}…");
+                    let probe = Renderer::Paragraph::with_text(shape_single_line(&candidate, self.size, font, Size::INFINITE));
+                    if probe.min_width() <= max_width {
+                        best = candidate;
+                        lo = mid;
+                    } else {
+                        hi = mid - 1;
+                    }
+                }
+                Cow::Owned(best)
+            };
+
+            let target_bounds = Size::new(if max_width.is_finite() { max_width } else { f32::INFINITY }, max_height);
+            let _ = state.paragraph.update(shape_single_line(display.as_ref(), self.size, font, target_bounds));
+        }
+
+        let min = state.paragraph.min_bounds();
+        let height = if min.height > 0.0 { min.height } else { self.size * 1.3 };
+        let width = match self.width {
+            Length::Fill | Length::FillPortion(_) if max_width.is_finite() => max_width,
+            Length::Fixed(w) => w.min(max_width),
+            _ => min.width.min(max_width),
+        };
+        layout::Node::new(limits.resolve(self.width, Length::Shrink, Size::new(width, height)))
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        _cursor: iced::mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        if self.content.is_empty() {
+            return;
+        }
+        let bounds = layout.bounds();
+        let Some(clip) = viewport.intersection(&bounds) else {
+            return;
+        };
+        let state = tree.state.downcast_ref::<EllipsizedState<Renderer::Paragraph>>();
+        let c = colors(theme);
+        let color = match self.color {
+            EllipsizedColor::Default => style.text_color,
+            EllipsizedColor::Muted => c.muted,
+            EllipsizedColor::Faint => c.faint,
+            EllipsizedColor::Tone(pick) => pick(&c),
+        };
+        let anchor = bounds.anchor(state.paragraph.min_bounds(), state.paragraph.align_x(), state.paragraph.align_y());
+        renderer.fill_paragraph(state.paragraph.raw(), anchor, color, clip);
+    }
+
+    fn operate(
+        &mut self,
+        _tree: &mut Tree,
+        layout: Layout<'_>,
+        _renderer: &Renderer,
+        operation: &mut dyn iced::advanced::widget::Operation,
+    ) {
+        operation.text(None, layout.bounds(), self.content.as_ref());
+    }
+}
+
+impl<'a, M: 'a, Renderer> From<EllipsizedText<'a>> for Element<'a, M, Theme, Renderer>
+where
+    Renderer: adv_text::Renderer<Font = iced::Font> + 'a,
+{
+    fn from(w: EllipsizedText<'a>) -> Self {
+        Element::new(w)
     }
 }

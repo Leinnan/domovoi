@@ -1,5 +1,8 @@
 package com.crayen.domovoi.ui.thread
 
+import android.graphics.BitmapFactory
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
@@ -31,9 +34,24 @@ import java.io.InputStream
 class PreparedImage(val name: String, val mimeType: String, val bytes: ByteArray) {
     val sizeBytes: Long get() = bytes.size.toLong()
 
+    /** The same image under another name. */
+    fun named(name: String) = PreparedImage(name, mimeType, bytes)
+
+    /** A small picture of it for the draft's chip; null when it doesn't decode. */
+    fun thumbnail(edge: Int = 96): Bitmap? = runCatching {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        var sample = 1
+        while (minOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= edge) sample *= 2
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample })
+    }.getOrNull()
+
     /** The core's event that attaches it to the draft. */
     fun attachEvent(): Event = Event.AddAttachment(name, mimeType, sizeBytes.toULong(), Bytes(bytes))
 }
+
+/** Why an image wasn't attached, as the end of a sentence ("it is over 20 MB."). */
+class AttachRefused(message: String) : Exception(message)
 
 /** The core's `UploadPolicyView` (the same for every shell); [Default] mirrors the core's constants. */
 data class UploadPolicy(val maxEdge: Int = 4096, val jpegQuality: Int = 92, val maxBytes: Long = 20L * 1024 * 1024) {
@@ -50,13 +68,17 @@ object Images {
      * except an image that is see-through anywhere stays PNG and an animated
      * GIF goes as it is. Null when it can't be read or comes out over `maxBytes`.
      */
-    fun prepare(context: Context, uri: Uri, policy: UploadPolicy = UploadPolicy.Default): PreparedImage? = runCatching {
+    fun prepare(context: Context, uri: Uri, policy: UploadPolicy = UploadPolicy.Default): PreparedImage? = prepareOrWhy(context, uri, policy).getOrNull()
+
+    /** [prepare], and when it fails an [AttachRefused] whose message says why ("it is over 20 MB."). */
+    fun prepareOrWhy(context: Context, uri: Uri, policy: UploadPolicy = UploadPolicy.Default): Result<PreparedImage> = runCatching {
+        val tooLarge = AttachRefused("it is over ${policy.maxBytes / (1024 * 1024)} MB.")
         val resolver = context.contentResolver
         val base = displayName(context, uri)?.substringBeforeLast('.')?.ifBlank { null } ?: "photo"
         val gif = resolver.getType(uri) == "image/gif" || sniff(resolver.openInputStream(uri)?.use { head(it, 16) } ?: ByteArray(0)) == "image/gif"
         if (gif && isAnimated(context, uri)) {
-            val bytes = checkNotNull(resolver.openInputStream(uri)).use { readAtMost(it, policy.maxBytes) } ?: return null
-            return PreparedImage("$base.gif", "image/gif", bytes)
+            val bytes = checkNotNull(resolver.openInputStream(uri)).use { readAtMost(it, policy.maxBytes) } ?: throw tooLarge
+            return@runCatching PreparedImage("$base.gif", "image/gif", bytes)
         }
         val decoded = ImageDecoder.decodeBitmap(ImageDecoder.createSource(resolver, uri)) { decoder, info, _ ->
             val longest = maxOf(info.size.width, info.size.height)
@@ -81,9 +103,19 @@ object Images {
         else bitmap.compress(Bitmap.CompressFormat.JPEG, policy.jpegQuality, out)
         bitmap.recycle()
         val bytes = out.toByteArray()
-        if (bytes.size > policy.maxBytes) return null
+        if (bytes.size > policy.maxBytes) throw tooLarge
         if (transparent) PreparedImage("$base.png", "image/png", bytes) else PreparedImage("$base.jpg", "image/jpeg", bytes)
-    }.getOrNull()
+    }.recoverCatching { e -> throw e as? AttachRefused ?: AttachRefused("it couldn't be read as an image.") }
+
+    /** `name`, or `name 2`, `name 3`… before its extension: the first that isn't in `taken`. */
+    fun uniqueName(name: String, taken: Set<String>): String {
+        if (name !in taken) return name
+        val base = name.substringBeforeLast('.')
+        val extension = name.substringAfterLast('.', "").let { if (it.isEmpty()) "" else ".$it" }
+        var n = 2
+        while ("$base $n$extension" in taken) n++
+        return "$base $n$extension"
+    }
 
     private fun displayName(context: Context, uri: Uri): String? = runCatching {
         context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
@@ -220,13 +252,25 @@ object Images {
         "Saved $file to Pictures/Domovoi"
     }
 
-    /** Offers the image to other apps (the share sheet). */
-    suspend fun share(context: Context, image: ImageView): Result<Unit> = runCatching {
+    /** The image as a file other apps may read (the share sheet, the clipboard). */
+    private suspend fun handOut(context: Context, image: ImageView): Pair<Uri, String> {
         val (bytes, mime) = download(context, image)
         val file = withContext(Dispatchers.IO) {
             File(context.cacheDir, "shared").apply { mkdirs() }.resolve(fileName(image.name, mime)).apply { writeBytes(bytes) }
         }
-        val uri = FileProvider.getUriForFile(context, context.packageName + ".files", file)
+        return FileProvider.getUriForFile(context, context.packageName + ".files", file) to mime
+    }
+
+    /** Puts the image on the clipboard. */
+    suspend fun copy(context: Context, image: ImageView): Result<Unit> = runCatching {
+        val (uri, _) = handOut(context, image)
+        val clip = ClipData.newUri(context.contentResolver, image.name.ifEmpty { "Image" }, uri)
+        checkNotNull(context.getSystemService(ClipboardManager::class.java)) { "There is no clipboard." }.setPrimaryClip(clip)
+    }
+
+    /** Offers the image to other apps (the share sheet). */
+    suspend fun share(context: Context, image: ImageView): Result<Unit> = runCatching {
+        val (uri, mime) = handOut(context, image)
         val send = Intent(Intent.ACTION_SEND).setType(mime).putExtra(Intent.EXTRA_STREAM, uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         context.startActivity(Intent.createChooser(send, null).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
     }

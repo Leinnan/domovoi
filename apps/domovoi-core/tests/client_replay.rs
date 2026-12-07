@@ -1272,14 +1272,17 @@ fn secret_requests_are_answered_once_and_kept_nowhere() {
     assert!(!DomovoiApp.view(&model).thread.expect("the thread").secret_requests[0].sending);
 }
 
-/// The pull requests and issues linked to the open thread, for its header:
-/// a stack's dismissed pull requests are left out.
+/// The primary pull request lives in `pull_request_status` (structured, never
+/// duplicated in `links`); secondary pull requests and issues live in `links`,
+/// while stack-dismissed tombstones are left out.
 #[test]
 fn linked_pull_requests_and_issues_show_on_the_thread() {
     let (mut model, _) = connected();
     model.threads = vec![records::shell(json!({ "id": "t1", "pullRequests": [
-        { "host": "github.com", "repository": "o/r", "number": 12, "url": "https://github.com/o/r/pull/12", "source": "agent", "linkedAt": "1",
-          "snapshot": { "state": "open", "title": "Fix login", "headBranch": "fix", "baseBranch": "main", "isDraft": true, "updatedAt": null, "syncedAt": "1" }, "stack": null },
+        { "host": "github.com", "repository": "o/r", "number": 11, "url": "https://github.com/o/r/pull/11", "source": "agent", "linkedAt": "1",
+          "snapshot": { "state": "merged", "title": "Older PR", "headBranch": "old", "baseBranch": "main", "isDraft": false, "checksState": "pending", "reviewDecision": "review-required", "unresolvedReviewThreads": 2, "updatedAt": null, "syncedAt": "1" }, "stack": null },
+        { "host": "github.com", "repository": "o/r", "number": 12, "url": "https://github.com/o/r/pull/12", "source": "agent", "linkedAt": "2",
+          "snapshot": { "state": "open", "title": "Fix login", "headBranch": "fix", "baseBranch": "main", "isDraft": true, "checksState": "passing", "unresolvedReviewThreads": 1, "updatedAt": null, "syncedAt": "2" }, "stack": null },
         { "host": "github.com", "repository": "o/r", "number": 9, "url": "https://github.com/o/r/pull/9", "source": "stack-dismissed", "linkedAt": "1", "snapshot": null, "stack": null },
     ], "issues": [
         { "tracker": "linear", "host": "linear.app", "scope": "ENG", "key": "abc", "projectId": "p1", "url": "https://linear.app/x/issue/ENG-123",
@@ -1287,13 +1290,45 @@ fn linked_pull_requests_and_issues_show_on_the_thread() {
     ] }))];
     model.selected_thread = Some("t1".into());
     model.thread = Some(records::thread(json!({})));
-    let links = DomovoiApp.view(&model).thread.expect("the thread").links;
-    let shown: Vec<_> = links.iter().map(|l| (l.kind.as_str(), l.label.as_str(), l.title.as_str(), l.state.as_str(), l.url.as_str())).collect();
+    let view = DomovoiApp.view(&model);
+    let thread = view.thread.expect("the thread");
+    // Primary PR (#12 open draft) beats #11 (merged) in both thread header AND sidebar badge.
+    let status = thread.pull_request_status.expect("primary PR status");
+    assert_eq!(status.pr_status_number, 12);
+    assert_eq!(status.pr_status_state, "draft");
+    assert_eq!(status.pr_status_title, "Fix login");
+    assert_eq!(status.pr_status_key, "p1#o/r#12");
+    assert_eq!(status.pr_status_checks.as_deref(), Some("passing"));
+    assert_eq!(status.pr_status_unresolved_count, 1);
+    assert_eq!(view.sidebar.surface_threads[0].pull_request, "#12");
+    assert_eq!(view.sidebar.surface_threads[0].pull_request_state, "draft");
+
+    // `links` contains only secondary PR #11 (no duplicate #12!) and the linked issue.
+    let shown: Vec<_> = thread.links.iter().map(|l| (l.kind.as_str(), l.label.as_str(), l.title.as_str(), l.state.as_str(), l.pr_key.as_str(), l.url.as_str())).collect();
     assert_eq!(shown, [
-        ("pull_request", "#12", "Fix login", "draft", "https://github.com/o/r/pull/12"),
-        ("issue", "ENG-123", "Login fails", "", "https://linear.app/x/issue/ENG-123"),
+        ("pull_request", "#11", "Older PR", "merged", "p1#o/r#11", "https://github.com/o/r/pull/11"),
+        ("issue", "ENG-123", "Login fails", "", "", "https://linear.app/x/issue/ENG-123"),
     ]);
-    assert_eq!(DomovoiApp.view(&model).sidebar.surface_threads[0].pull_request, "#12");
+
+    // Merged-only thread suppresses stale checks/review/unresolved counts.
+    model.threads = vec![records::shell(json!({ "id": "t1", "pullRequests": [
+        { "host": "github.com", "repository": "o/r", "number": 11, "url": "https://github.com/o/r/pull/11", "source": "agent", "linkedAt": "1",
+          "snapshot": { "state": "merged", "title": "Older PR", "headBranch": "old", "baseBranch": "main", "isDraft": false, "checksState": "pending", "reviewDecision": "review-required", "unresolvedReviewThreads": 2, "updatedAt": null, "syncedAt": "1" }, "stack": null },
+    ] }))];
+    let merged_status = DomovoiApp.view(&model).thread.expect("thread").pull_request_status.expect("merged status");
+    assert_eq!(merged_status.pr_status_state, "merged");
+    assert_eq!(merged_status.pr_status_checks, None);
+    assert_eq!(merged_status.pr_status_review, None);
+    assert_eq!(merged_status.pr_status_unresolved_count, 0);
+    assert!(!merged_status.pr_status_following);
+
+    // InspectPullRequest resolves PR #11 straight from thread links even when pages.prs is empty.
+    let sent = sent_requests(&run(&mut model, Event::InspectPullRequest { key: "p1#o/r#11".into() }));
+    assert!(sent.iter().any(|r| r["tag"] == "pullRequests.detail"));
+    let after = DomovoiApp.view(&model);
+    assert!(after.panel.open);
+    assert_eq!(after.panel.tab, "pr");
+    assert_eq!(after.pull_requests.selected.as_ref().map(|p| p.key.as_str()), Some("p1#o/r#11"));
 }
 
 #[test]
@@ -3970,6 +4005,44 @@ fn the_header_meter_shows_the_thread_providers_limits() {
     assert_eq!(usage.limit_alert, "", "a used-up window that has reset warns of nothing");
 }
 
+/// Pi is signed in to several accounts: a thread's header shows the limits
+/// of the account its model runs on; the usage page shows them all.
+#[test]
+fn a_pi_thread_shows_the_limits_of_the_account_its_model_runs_on() {
+    let (mut model, _) = connected();
+    working_thread(&mut model);
+    model.now_ms = domovoi_core::app::millis_from_iso("2026-11-01T00:00:00.000Z");
+    model.shown_ms = model.now_ms;
+    let window = |account: &str, name: &str, kind: &str, used: u32| {
+        json!({ "id": format!("{account}:{kind}"), "kind": kind, "label": format!("{name} \u{b7} {}", if kind == "session" { "Session" } else { "Weekly" }), "usedPercent": used, "providerIds": [account] })
+    };
+    model.providers = vec![records::provider(json!({ "instanceId": "pi", "driver": "pi", "displayName": "Pi", "status": "ready", "enabled": true,
+        "models": [{ "slug": "openai-codex/gpt-6-luna", "name": "Luna" }, { "slug": "anthropic/claude-haiku-5-5", "name": "Haiku 5.5" }, { "slug": "zai/glm-5.3", "name": "GLM" }],
+        "usageLimits": { "checkedAt": "2026-10-31T23:55:00.000Z", "windows": [
+            window("openai-codex", "ChatGPT", "session", 12), window("openai-codex", "ChatGPT", "weekly", 30), window("anthropic", "Claude", "weekly", 95),
+        ] } }))];
+    let labels = |model: &Model| {
+        let usage = DomovoiApp.view(model).thread.unwrap().usage;
+        usage.map(|u| (u.limits.map(|l| l.windows.iter().map(|w| w.label.clone()).collect::<Vec<_>>()).unwrap_or_default(), u.limit_alert))
+    };
+    let on = |model: &mut Model, slug: &str| {
+        let mut shell = serde_json::to_value(&model.threads[0]).unwrap();
+        shell["providerInstanceId"] = json!("pi");
+        shell["modelSelection"] = json!({ "instanceId": "pi", "model": slug });
+        model.threads[0] = records::shell(shell);
+    };
+    on(&mut model, "openai-codex/gpt-6-luna");
+    assert_eq!(labels(&model), Some((vec!["ChatGPT \u{b7} Weekly".to_owned(), "ChatGPT \u{b7} Session".to_owned()], String::new())), "Claude's nearly used week is another account's");
+    on(&mut model, "anthropic/claude-haiku-5-5");
+    assert_eq!(labels(&model), Some((vec!["Claude \u{b7} Weekly".to_owned()], "danger".to_owned())));
+    // An account that reports nothing: the context meter alone.
+    on(&mut model, "zai/glm-5.3");
+    assert_eq!(labels(&model), Some((vec![], String::new())));
+    // Pi's own default names no account: every window may be the one.
+    on(&mut model, "default");
+    assert_eq!(labels(&model).map(|(l, alert)| (l.len(), alert)), Some((3, "danger".to_owned())));
+}
+
 /// A finished turn forks from its reply; a subagent waiting on the user is
 /// a banner in its parent; a turn lists the files it changed.
 #[test]
@@ -4215,6 +4288,188 @@ fn a_fork_opens_once_the_server_lists_it() {
     assert_eq!(page.parent.map(|p| (p.title, p.relation)), Some(("Search".into(), "fork".into())));
     let row = view.sidebar.projects[0].threads.iter().find(|t| t.id == target).unwrap();
     assert_eq!(row.relation, "fork");
+}
+
+/// A server that makes side chats (`capabilities.sideChats`).
+fn side_chat_server(model: &mut Model) {
+    let welcome = records::welcome(json!({ "capabilities": { "sideChats": true } }));
+    model.environment = Some(serde_json::from_value(welcome["payload"]["environment"].clone()).expect("the environment fits the schema"));
+}
+
+/// The side chat's stream, once subscribed: its request id.
+fn side_stream(sent: &[Value], target: &str) -> String {
+    sent.iter().find(|r| r["tag"] == "orchestration.subscribeThread" && r["payload"]["threadId"] == target).expect("the side chat's stream")["id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[test]
+fn a_side_chat_asks_about_a_selection_beside_the_thread() {
+    let (mut model, sent) = connected();
+    working_thread(&mut model);
+    let view = DomovoiApp.view(&model);
+    assert!(!view.thread.unwrap().can_ask_side_chat, "only on a server that makes side chats");
+    side_chat_server(&mut model);
+    assert!(DomovoiApp.view(&model).thread.unwrap().can_ask_side_chat);
+    let main_items = DomovoiApp.view(&model).thread.unwrap().items;
+
+    // Ask: the pane opens with the quote, and nothing is made yet.
+    let effects = run(&mut model, Event::AskInSideChat { item_id: Some("i-plan".into()), quote: " 1. Do it\n".into(), question: None });
+    assert!(sent_requests(&effects).is_empty(), "a side chat is made on its first message");
+    let view = DomovoiApp.view(&model);
+    assert_eq!((view.panel.open, view.panel.tab.as_str()), (true, "side-chat"));
+    let side = view.side_chat.unwrap();
+    assert_eq!(side.quote.as_ref().map(|q| (q.text.as_str(), q.item_id.as_deref())), Some(("1. Do it", Some("i-plan"))));
+    assert_eq!((side.interaction_mode.as_str(), side.thread_id.as_ref(), side.can_send), ("plan", None, false));
+    assert!(side.focus_revision > 0);
+
+    // Its first message makes it: the fork first, the message once the server has made it.
+    let _ = run(&mut model, Event::SetSideChatDraft { text: "why this order?".into() });
+    assert!(DomovoiApp.view(&model).side_chat.unwrap().can_send);
+    let sent_fork = sent_requests(&run(&mut model, Event::SendSideChat));
+    assert_eq!(sent_fork.len(), 1, "{sent_fork:?}");
+    let fork = &sent_fork[0]["payload"];
+    assert_eq!(
+        (fork["type"].as_str(), fork["sourceThreadId"].as_str(), fork["sideChat"].as_bool(), fork["interactionMode"].as_str(), fork["title"].as_str()),
+        (Some("thread.fork"), Some("t1"), Some(true), Some("plan"), Some("Side chat"))
+    );
+    assert_eq!(fork["sourcePoint"]["type"], "latest_stable");
+    let target = fork["targetThreadId"].as_str().unwrap().to_owned();
+    let side = DomovoiApp.view(&model).side_chat.unwrap();
+    assert_eq!(side.thread_id.as_deref(), Some(target.as_str()));
+    assert_eq!(side.pending_sends.iter().map(|p| p.text.as_str()).collect::<Vec<_>>(), ["> 1. Do it\n\nwhy this order?"]);
+    assert!(side.working && side.quote.is_none() && side.draft.is_empty());
+
+    let made = sent_requests(&sock(&mut model, exit_ok(sent_fork[0]["id"].as_str().unwrap(), json!({ "sequence": 9 }))));
+    let message = made.iter().find(|r| r["payload"]["type"] == "message.dispatch").expect("the first message");
+    assert_eq!((message["payload"]["threadId"].as_str(), message["payload"]["text"].as_str()), (Some(target.as_str()), Some("> 1. Do it\n\nwhy this order?")));
+    let stream = side_stream(&made, &target);
+    let sm1 = message["payload"]["messageId"].as_str().unwrap().to_owned();
+
+    // Its stream goes into its own records; the thread's rows stay as they were.
+    let snapshot = records::snapshot(3, json!({
+        "thread": { "id": target },
+        "runs": [{ "id": "sr1", "ordinal": 1, "status": "completed" }],
+        "messages": [{ "id": sm1, "runId": "sr1", "role": "user", "text": "> 1. Do it\n\nwhy this order?" }],
+        "turnItems": [
+            { "id": "s-handoff", "runId": "sr1", "type": "handoff", "ordinal": 1, "status": "completed", "contextHandoffId": "h1",
+              "fromProviderThreadIds": ["pt1"], "toProviderThreadId": "pt2", "fromProviderInstanceIds": ["codex"], "toProviderInstanceId": "codex",
+              "strategy": "full_thread_summary" },
+            { "id": "s-ask", "runId": "sr1", "type": "user_message", "messageId": sm1, "ordinal": 2, "status": "completed" },
+            { "id": "s-answer", "runId": "sr1", "type": "assistant_message", "messageId": "sm2", "text": "Reading first is cheaper.", "ordinal": 3, "status": "completed" },
+        ],
+    }));
+    let _ = sock(&mut model, chunk(&stream, &[snapshot]));
+    let view = DomovoiApp.view(&model);
+    let side = view.side_chat.unwrap();
+    assert_eq!(side.items.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["s-ask", "s-answer"], "the handoff is the parent's conversation");
+    assert_eq!(side.items[1].text, "Reading first is cheaper.");
+    assert!(side.pending_sends.is_empty(), "the sent message shows as a row, not a pending send");
+    assert!(!side.loading);
+    assert_eq!(view.thread.unwrap().items, main_items, "the thread's rows are its own");
+
+    // Listed beside its thread, not in the thread list.
+    let shell_id = sent.iter().find(|r| r["tag"] == "orchestration.subscribeShell").unwrap()["id"].as_str().unwrap().to_owned();
+    let listed = json!({ "id": target, "projectId": "p1", "title": "Side chat", "updatedAt": "2026-11-01T00:00:04.000Z", "createdAt": "2026-11-01T00:00:03.000Z",
+        "latestUserMessageAt": "2026-11-01T12:34:00.000Z", "lineage": { "parentThreadId": "t1", "relationshipToParent": "fork", "rootThreadId": "t1", "sideChat": true } });
+    let _ = sock(&mut model, chunk(&shell_id, &[records::thread_updated(listed)]));
+    model.sidebar_layout.grouping = Grouping::Project;
+    let view = DomovoiApp.view(&model);
+    assert!(view.sidebar.projects.iter().flat_map(|p| &p.threads).all(|t| t.id != target), "side chats stay out of the thread list");
+    assert!(view.palette.is_none());
+    let page = view.thread.unwrap();
+    assert_eq!(page.side_chats.iter().map(|s| (s.thread_id.as_str(), s.title.as_str(), s.relation.as_str())).collect::<Vec<_>>(), [(target.as_str(), "Side chat · 12:34", "side_chat")]);
+    let side = view.side_chat.unwrap();
+    assert!(side.others.is_empty(), "the open one is not among the others");
+    assert!(side.can_add_to_chat && side.can_delete);
+
+    // Its reference goes into the thread's draft.
+    let _ = run(&mut model, Event::AddSideChatToChat);
+    let draft = DomovoiApp.view(&model).composer.draft;
+    assert!(draft.contains(&format!(r#"thread_read({{"threadId":"{target}"}})"#)), "{draft}");
+
+    // Leaving the thread closes it and stops its stream.
+    let effects = run(&mut model, Event::NewThread { project_id: None });
+    assert!(sent_requests(&effects).iter().any(|r| r["_tag"] == "Interrupt" && r["requestId"] == stream.as_str()), "{:?}", sent_requests(&effects));
+    assert!(model.side_chat.is_none());
+    assert_ne!(DomovoiApp.view(&model).panel.tab, "side-chat");
+}
+
+#[test]
+fn a_side_chat_not_made_gives_its_question_back() {
+    let (mut model, _) = connected();
+    working_thread(&mut model);
+    side_chat_server(&mut model);
+    let _ = run(&mut model, Event::AskInSideChat { item_id: None, quote: "a line".into(), question: Some("what?".into()) });
+    let fork = sent_requests(&run(&mut model, Event::SendSideChat));
+    assert!(fork.is_empty(), "the question sent at once: nothing more to send");
+    let fork_id = model.composer.outbox.iter().find_map(|o| match &o.route { domovoi_core::rpc::Route::Send(id) => Some(id.clone()), _ => None }).unwrap();
+    let rpc = model.rpc.id_of(&domovoi_core::rpc::Route::Send(fork_id)).unwrap();
+    let _ = sock(&mut model, exit_fail(&rpc, json!({ "_tag": "OrchestrationV2DispatchCommandError", "message": "No stable source run was found for this fork source." })));
+    let side = DomovoiApp.view(&model).side_chat.unwrap();
+    assert_eq!((side.thread_id, side.draft.as_str()), (None, "what?"));
+    assert_eq!(side.quote.map(|q| q.text), Some("a line".into()));
+    assert!(model.side_forks.is_empty());
+}
+
+#[test]
+fn slash_side_asks_beside_the_thread_and_a_side_chat_opens_beside_its_parent() {
+    let (mut model, _) = connected();
+    working_thread(&mut model);
+    side_chat_server(&mut model);
+    let _ = run(&mut model, Event::SetDraft { text: "/si".into() });
+    let names: Vec<String> = DomovoiApp.view(&model).composer.slash_commands.iter().map(|c| c.name.clone()).collect();
+    assert!(names.contains(&"side".into()), "{names:?}");
+    let _ = run(&mut model, Event::SetDraft { text: "/btw is this safe?".into() });
+    let sent = sent_requests(&run(&mut model, Event::Send));
+    assert_eq!(sent.iter().filter(|r| r["payload"]["type"] == "thread.fork").count(), 1, "{sent:?}");
+    assert!(sent.iter().all(|r| r["payload"]["type"] != "message.dispatch"), "the thread gets no message");
+    assert!(DomovoiApp.view(&model).composer.draft.is_empty());
+    assert_eq!(model.side_forks.values().next().map(|f| f.text.as_str()), Some("is this safe?"));
+
+    // A side chat selected (from a notification) opens beside its thread.
+    let side = json!({ "id": "s9", "projectId": "p1", "title": "Side chat", "latestUserMessageAt": "2026-11-01T00:00:00.000Z",
+        "lineage": { "parentThreadId": "t1", "relationshipToParent": "fork", "rootThreadId": "t1", "sideChat": true } });
+    model.threads.push(records::shell(side));
+    let _ = run(&mut model, Event::NewThread { project_id: None });
+    let sent = sent_requests(&run(&mut model, Event::SelectThread { thread_id: "s9".into() }));
+    assert_eq!(model.selected_thread.as_deref(), Some("t1"));
+    assert_eq!(model.side_chat.as_ref().and_then(|s| s.thread_id.as_deref()), Some("s9"));
+    assert!(sent.iter().any(|r| r["tag"] == "orchestration.subscribeThread" && r["payload"]["threadId"] == "s9"));
+}
+
+#[test]
+fn a_streaming_side_chat_is_built_alone_and_equals_the_view_built_whole() {
+    use domovoi_core::delta::{FfiApp, ViewDelta};
+    let (mut model, _) = connected();
+    working_thread(&mut model);
+    side_chat_server(&mut model);
+    model.threads.push(records::shell(json!({ "id": "s1", "projectId": "p1", "title": "Side chat", "status": "running", "activeRunId": "sr1",
+        "lineage": { "parentThreadId": "t1", "relationshipToParent": "fork", "rootThreadId": "t1", "sideChat": true } })));
+    let sent = sent_requests(&run(&mut model, Event::OpenSideChat { thread_id: "s1".into() }));
+    let stream = side_stream(&sent, "s1");
+    let reply = |text: &str| json!({ "id": "s-answer", "threadId": "s1", "runId": "sr1", "type": "assistant_message", "messageId": "sm2", "text": text, "ordinal": 2, "status": "running" });
+    let _ = sock(&mut model, chunk(&stream, &[records::snapshot(1, json!({ "thread": { "id": "s1" }, "runs": [{ "id": "sr1", "ordinal": 1, "status": "running" }], "turnItems": [reply("Read")] }))]));
+    let ffi = FfiApp::checked();
+    let mut shadow = domovoi_core::view::ViewModel::default();
+    ffi.view(&model).apply(&mut shadow);
+    for (n, text) in ["Reading", "Reading first", "Reading first is cheaper."].iter().enumerate() {
+        let mut event = records::stream_event(2 + n as u64, "turn-item.updated", "2", reply(text));
+        event["event"]["threadId"] = json!("s1");
+        let _ = sock(&mut model, chunk(&stream, &[event]));
+        let delta: ViewDelta = ffi.view(&model);
+        assert!(delta.thread.is_none() && delta.sidebar.is_none(), "only the side chat changed");
+        assert!(delta.side_chat.is_some());
+        delta.apply(&mut shadow);
+        assert_eq!(shadow, DomovoiApp.view(&model));
+    }
+    assert_eq!(shadow.side_chat.unwrap().items.last().unwrap().text, "Reading first is cheaper.");
+    // Typing in it builds only it too.
+    let _ = run(&mut model, Event::SetSideChatDraft { text: "and then?".into() });
+    let delta = ffi.view(&model);
+    assert!(delta.composer.is_none() && delta.thread.is_none());
+    assert_eq!(delta.side_chat.and_then(|c| c.side_chat).map(|s| s.draft), Some("and then?".into()));
 }
 
 #[test]
@@ -5333,7 +5588,12 @@ fn every_request_the_core_sends_is_as_recorded() {
 
     // ---- over HTTP ----
     s.go("a push token", Event::PushToken { token: "apns-1".into(), environment: "production".into() });
-    s.go("a live activity's token", Event::ActivityToken { thread_id: "t1".into(), token: "activity-1".into(), environment: "sandbox".into() });
+    s.go("a live activity's token", Event::ActivityToken { server_id: String::new(), thread_id: "t1".into(), token: "activity-1".into(), environment: "sandbox".into() });
+    // Another server's live activity waits for its own server.
+    s.set(Event::ActivityToken { server_id: "elsewhere".into(), thread_id: "t9".into(), token: "activity-9".into(), environment: "sandbox".into() });
+    s.go("the token that starts live activities", Event::ActivityStartToken { token: "starter-1".into(), environment: "sandbox".into() });
+    s.go("a live activity is over", Event::ActivityToken { server_id: String::new(), thread_id: "t1".into(), token: String::new(), environment: "sandbox".into() });
+    s.go("stop a turn from its live activity", Event::StopThread { environment_id: String::new(), thread_id: "t1".into() });
     s.go("remote access", Event::LoadRemoteAccess);
     s.go("turn remote access on", Event::SetRemoteAccess { enabled: true });
     s.go("a pairing link", Event::CreatePairingLink);
@@ -5824,6 +6084,63 @@ fn a_provider_signs_in_installs_and_is_edited_from_settings() {
 }
 
 #[test]
+fn a_provider_is_switched_off_and_its_imported_sessions_removed() {
+    let (mut model, sent) = connected();
+    let config_id = sent.iter().find(|r| r["tag"] == "subscribeServerConfig").unwrap()["id"].as_str().unwrap().to_owned();
+    let providers = json!([
+        { "instanceId": "codex", "driver": "codex", "displayName": "Codex", "status": "ready", "enabled": true, "models": [] },
+        { "instanceId": "pi", "driver": "pi", "displayName": "Pi", "status": "disabled", "enabled": false, "models": [], "availability": "unavailable",
+          "message": "Pi was turned off when the Domovoi server was started (--disable-provider or DOMOVOI_DISABLED_PROVIDERS).", "unavailableReason": "off" },
+        { "instanceId": "opencode", "driver": "opencode", "displayName": "OpenCode", "status": "ready", "enabled": true, "models": [] }]);
+    let settings = json!({ "defaultRuntimeMode": "approval-required", "providerInstances": { "codex": { "driver": "codex", "importSessions": false, "config": { "homePath": "/c" } } } });
+    let _ = sock(&mut model, chunk(&config_id, &[records::config_snapshot(providers, settings)]));
+    let provider = |model: &Model, id: &str| DomovoiApp.view(model).settings.providers.into_iter().find(|p| p.instance_id == id).unwrap();
+    let codex = provider(&model, "codex");
+    assert_eq!((codex.enabled, codex.can_switch, codex.has_session_import, codex.imports_sessions), (true, true, true, false));
+    let pi = provider(&model, "pi");
+    assert_eq!((pi.enabled, pi.can_switch, pi.has_session_import, pi.imports_sessions), (false, false, true, false), "the server was started without it");
+    let opencode = provider(&model, "opencode");
+    assert!(opencode.can_switch && !opencode.has_session_import, "nothing imports OpenCode's sessions");
+
+    // One switch is written; the rest of the instance stays as settings have it.
+    let mutation = |effects: &[Effect]| sent_requests(effects).iter().find(|r| r["tag"] == "server.updateSettings").unwrap()["payload"]["providerInstanceMutation"].clone();
+    let off = mutation(&run(&mut model, Event::SetProviderEnabled { instance_id: "codex".into(), enabled: false }));
+    assert_eq!(off, json!({ "operation": "upsert", "instanceId": "codex", "instance": { "driver": "codex", "enabled": false, "importSessions": false, "config": { "homePath": "/c" } } }));
+    let import = mutation(&run(&mut model, Event::SetProviderSessionImport { instance_id: "codex".into(), enabled: true }));
+    assert_eq!(import["instance"], json!({ "driver": "codex", "importSessions": true, "config": { "homePath": "/c" } }));
+    // An instance settings do not name yet is written with its driver.
+    let fresh = mutation(&run(&mut model, Event::SetProviderEnabled { instance_id: "opencode".into(), enabled: false }));
+    assert_eq!(fresh, json!({ "operation": "upsert", "instanceId": "opencode", "instance": { "driver": "opencode", "enabled": false } }));
+    // Switched off, the server lists it as off by itself. Switched on, its status is asked for, once.
+    let tags = |requests: &[Value]| requests.iter().map(|r| r["tag"].as_str().unwrap_or_default().to_owned()).collect::<Vec<_>>();
+    assert_eq!(tags(&sent_requests(&run(&mut model, Event::SetProviderEnabled { instance_id: "opencode".into(), enabled: false }))), ["server.updateSettings"]);
+    assert_eq!(tags(&sent_requests(&run(&mut model, Event::SetProviderSessionImport { instance_id: "codex".into(), enabled: true }))), ["server.updateSettings"]);
+    let on = sent_requests(&run(&mut model, Event::SetProviderEnabled { instance_id: "opencode".into(), enabled: true }));
+    assert_eq!(tags(&on), ["server.updateSettings", "server.refreshProviders"]);
+    assert_eq!(on[1]["payload"], json!({ "instanceId": "opencode" }));
+
+    // Imported sessions are counted first, so the removal can say what it takes.
+    let counting = sent_requests(&run(&mut model, Event::CountImportedSessions { instance_id: "codex".into() }));
+    let count = counting.iter().find(|r| r["tag"] == "agentSessions.removeImported").unwrap();
+    assert_eq!(count["payload"], json!({ "instanceId": "codex", "includeContinued": false, "dryRun": true }));
+    assert!(provider(&model, "codex").imported.busy);
+    let _ = sock(&mut model, exit_ok(count["id"].as_str().unwrap(), json!({ "removedCount": 4, "keptContinuedCount": 1 })));
+    let imported = provider(&model, "codex").imported;
+    assert_eq!((imported.busy, imported.counted, imported.removable, imported.continued), (false, true, 4, 1));
+    // Put away without removing, and counted again.
+    assert!(sent_requests(&run(&mut model, Event::DismissImportedSessions { instance_id: "codex".into() })).is_empty());
+    assert_eq!(provider(&model, "codex").imported, Default::default());
+    let again = sent_requests(&run(&mut model, Event::CountImportedSessions { instance_id: "codex".into() }));
+    let _ = sock(&mut model, exit_ok(again[0]["id"].as_str().unwrap(), json!({ "removedCount": 4, "keptContinuedCount": 1 })));
+    let removing = sent_requests(&run(&mut model, Event::RemoveImportedSessions { instance_id: "codex".into(), include_continued: false }));
+    let removal = removing.iter().find(|r| r["tag"] == "agentSessions.removeImported").unwrap();
+    assert_eq!(removal["payload"], json!({ "instanceId": "codex", "includeContinued": false, "dryRun": false }));
+    let _ = sock(&mut model, exit_ok(removal["id"].as_str().unwrap(), json!({ "removedCount": 4, "keptContinuedCount": 1 })));
+    let imported = provider(&model, "codex").imported;
+    assert_eq!((imported.busy, imported.counted, imported.notice.as_str()), (false, false, "Removed 4 imported sessions; kept 1 that you continued here."));
+}
+
+#[test]
 fn streaming_proposed_plan_reports_draft_and_antigravity_shows_plan_toggle() {
     let (mut model, _) = connected();
     working_thread(&mut model);
@@ -5850,6 +6167,75 @@ fn streaming_proposed_plan_reports_draft_and_antigravity_shows_plan_toggle() {
     let progress = page.plan.unwrap();
     assert_eq!(progress.label, "Plan draft");
     assert!(!progress.can_implement);
+}
+
+#[test]
+fn antigravity_plan_diagrams_render_inline_and_open_in_artifacts() {
+    let (mut model, _) = connected();
+    model.projects.push(records::project(json!({ "id": "p1" })));
+    model.threads.push(records::shell(json!({ "id": "t1", "projectId": "p1", "providerInstanceId": "antigravity" })));
+    model.selected_thread = Some("t1".into());
+    let flowcharts = include_str!("../../../fixtures/native/antigravity-plan.md");
+    let markdown = format!("{flowcharts}\n```mermaid\nflowchart TD\nUnfinished --> Fence");
+    let snapshot = |with_plan_row| {
+        let mut rows = vec![json!({
+            "id": "reply", "runId": "run", "ordinal": 2, "type": "assistant_message", "status": "completed",
+            "messageId": "reply-msg", "streaming": false, "text": "```mermaid\nflowchart TD\nA-->B\n```"
+        })];
+        if with_plan_row {
+            rows.insert(0, json!({
+                "id": "plan-row", "nodeId": "plan-node", "runId": "run", "ordinal": 1, "type": "proposed_plan",
+                "planId": "plan", "markdown": markdown, "streaming": false, "status": "completed"
+            }));
+        }
+        records::thread(json!({
+            "thread": { "id": "t1", "projectId": "p1", "providerInstanceId": "antigravity" },
+            "runs": [{ "id": "run", "ordinal": 1, "status": "completed" }, { "id": "rolled", "ordinal": 2, "status": "rolled_back" }],
+            "plans": [
+                { "id": "plan", "runId": "run", "nodeId": "plan-node", "kind": "proposed_plan", "status": "completed", "markdown": markdown },
+                { "id": "draft", "nodeId": "draft-node", "kind": "proposed_plan", "status": "draft", "markdown": flowcharts },
+                { "id": "discarded", "runId": "rolled", "nodeId": "discarded-node", "kind": "proposed_plan", "status": "completed", "markdown": flowcharts }
+            ],
+            "turnItems": rows
+        }))
+    };
+
+    model.thread = Some(snapshot(true));
+    let view = DomovoiApp.view(&model);
+    let page = view.thread.unwrap();
+    let row = page.items.iter().find(|row| row.id == "plan-row").unwrap();
+    let diagrams: Vec<_> = row.blocks.iter().filter(|block| block.artifact_id.is_some()).collect();
+    assert_eq!(view.panel.artifacts.items.len(), 3, "two plan diagrams and one ordinary reply diagram");
+    assert_eq!(diagrams.len(), 2);
+    assert_eq!(diagrams[0].artifact_title, "Site map · Diagram 1");
+    assert_eq!(diagrams[1].artifact_title, "Landing page · Diagram 2");
+    assert!(diagrams[0].text.starts_with("flowchart TD") && diagrams[1].text.starts_with("flowchart LR"));
+    let inline_id = diagrams[1].artifact_id.as_ref().unwrap();
+    assert_eq!(page.plan.unwrap().blocks, row.blocks, "the plan panel opens the same artifacts");
+    let sent = sent_requests(&run(&mut model, Event::LoadDiagram { key: "wide".into(), source: diagrams[1].text.clone(), dark: true }));
+    let png = sent.iter().find(|r| r["tag"] == "assets.createUrl").unwrap();
+    let _ = sock(&mut model, exit_ok(png["id"].as_str().unwrap(), json!({
+        "relativeUrl": "/api/blob/signed.token/display", "expiresAt": 300_000
+    })));
+    let drawn = DomovoiApp.view(&model).diagrams.pop().unwrap();
+    assert!(!drawn.failed && drawn.url.as_deref().is_some_and(|url| url.ends_with("/api/blob/signed.token/display")));
+
+    model.thread = Some(snapshot(false));
+    let view = DomovoiApp.view(&model);
+    assert_eq!(view.panel.artifacts.items.len(), 3);
+    assert!(view.thread.unwrap().plan.unwrap().blocks.iter().any(|block| block.artifact_id.as_ref() == Some(inline_id)));
+    let _ = run(&mut model, Event::SetArtifactViewMode { mode: "code".into() });
+    let sent = sent_requests(&run(&mut model, Event::OpenArtifact { thread_id: "t1".into(), artifact_id: inline_id.clone(), version: None, dark: true }));
+    let asset = sent.iter().find(|r| r["tag"] == "assets.createUrl").unwrap();
+    assert_eq!(asset["payload"]["resource"], json!({ "_tag": "mermaid-diagram-svg", "theme": "dark", "source": diagrams[1].text }));
+    let _ = sock(&mut model, exit_ok(asset["id"].as_str().unwrap(), json!({
+        "relativeUrl": "/api/assets/diagram-svg/signed.token", "expiresAt": 300_000
+    })));
+    let active = DomovoiApp.view(&model).panel.artifacts.active.unwrap();
+    assert_eq!(active.mode, "preview");
+    assert_eq!(active.preview_url.as_deref(), Some("http://127.0.0.1:1/api/assets/diagram-svg/signed.token"));
+    let sent = sent_requests(&run(&mut model, Event::Tick { now_ms: 300_000 }));
+    assert!(sent.iter().any(|r| r["tag"] == "assets.createUrl" && r["payload"]["resource"]["_tag"] == "mermaid-diagram-svg"));
 }
 
 #[test]

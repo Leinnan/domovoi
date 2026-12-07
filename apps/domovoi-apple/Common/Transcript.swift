@@ -402,8 +402,8 @@ struct Transcript: View {
             .onChange(of: thread.working) { was, now in
                 if was, !now { Platform.turnFinished() }
             }
-            .environment(\.selectText) { selectingText = SelectedText(text: $0) }
-            .sheet(item: $selectingText) { shown in SelectTextSheet(text: shown.text) }
+            .environment(\.selectText) { selectingText = $0 }
+            .sheet(item: $selectingText) { shown in SelectTextSheet(text: shown.text, itemId: shown.itemId) }
             .environment(\.showImages) { showingImages = $0 }
             .imageGallery($showingImages)
             // The thread's title sits over the transcript's top edge: a firm
@@ -786,7 +786,7 @@ struct WorkingRow: View {
         case "starting": return ("Starting", "sparkle")
         case "assistant": return ("Writing a reply", "text.bubble")
         case "command": return ("Running a command", "terminal")
-        case "file_change": return ("Editing files", "doc.badge.gearshape")
+        case "file_change": return ("Editing files", "pencil.line")
         case "tool": return ("Using a tool", "wrench.and.screwdriver")
         case "reasoning": return ("Thinking", "brain")
         default: return ("Working", hasBackgroundWork ? "clock" : "sparkle")
@@ -988,7 +988,7 @@ struct StoppedRow: View {
 
     var body: some View {
         HStack(spacing: Space.s) {
-            Image(systemName: "stop.circle").foregroundStyle(.secondary).iconColumn()
+            Image(systemName: "stop.circle").font(IconRole.row).foregroundStyle(.secondary).iconColumn()
             Text("Stopped").font(.callout).foregroundStyle(.secondary)
             Spacer(minLength: Space.s)
             // The card's vertical padding is the button's, so all of it taps.
@@ -1067,7 +1067,7 @@ struct StepGroup: View, @MainActor Equatable {
                 } label: {
                     HStack(alignment: .firstTextBaseline, spacing: Space.s) {
                         DisclosureChevron(open: open)
-                        Image(systemName: group.icon).foregroundStyle(group.failed ? Tint.danger : .secondary).iconColumn()
+                        Image(systemName: group.icon).font(IconRole.row).foregroundStyle(group.failed ? Tint.danger : .secondary).iconColumn()
                         Text(group.summary).font(TypeRole.rowTitle).foregroundStyle(.secondary).lineLimit(2)
                         Spacer(minLength: 0)
                         StatusDot(status: group.running ? "running" : group.stopped ? "interrupted" : "")
@@ -1138,28 +1138,121 @@ struct GroupImageStrip: View {
 struct SelectedText: Identifiable {
     let id = UUID()
     let text: String
+    /// The reply it is from, when it can be asked about in a side chat.
+    var itemId: String? = nil
 }
 
+/// A row's text to select from. A reply's selection (or all of it) can be
+/// asked about in a side chat, which opens once this sheet has gone.
 struct SelectTextSheet: View {
     let text: String
+    var itemId: String? = nil
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.core) private var core
+    @State private var selection = ""
+    @State private var asking: String?
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                Text(text)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(Space.l)
+            selectable
+                .navigationTitle("Select Text")
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+                    ToolbarItem(placement: .primaryAction) { Button("Copy All") { Platform.copy(text) } }
+                    #if os(iOS)
+                    if itemId != nil {
+                        ToolbarItem(placement: .bottomBar) {
+                            Button { ask(selection) } label: {
+                                Label(selection.isEmpty ? "Ask about This Message" : "Ask about Selection", systemImage: "text.bubble")
+                                    .labelStyle(.titleAndIcon)
+                            }
+                        }
+                    }
+                    #endif
+                }
+        }
+        .onDisappear {
+            guard let itemId, let quote = asking else { return }
+            core?.update(.askInSideChat(itemId: itemId, quote: quote, question: nil))
+        }
+    }
+
+    private func ask(_ quote: String) {
+        asking = quote
+        dismiss()
+    }
+
+    private var selectable: some View {
+        #if os(iOS)
+        let (asking, dismiss) = ($asking, dismiss)
+        let onAsk: (@MainActor (String) -> Void)?
+        if itemId == nil {
+            onAsk = nil
+        } else {
+            onAsk = { quote in
+                asking.wrappedValue = quote
+                dismiss()
             }
-            .navigationTitle("Select Text")
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
-                ToolbarItem(placement: .primaryAction) { Button("Copy All") { Platform.copy(text) } }
-            }
+        }
+        return SelectableText(text: text, selection: $selection, onAsk: onAsk)
+        #else
+        return ScrollView {
+            Text(text)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(Space.l)
+        }
+        #endif
+    }
+}
+
+#if os(iOS)
+/// Read-only text whose selection the sheet can read, with Ask in its edit menu.
+private struct SelectableText: UIViewRepresentable {
+    let text: String
+    @Binding var selection: String
+    let onAsk: (@MainActor (String) -> Void)?
+
+    func makeUIView(context: Context) -> UITextView {
+        let view = UITextView()
+        view.isEditable = false
+        view.backgroundColor = .clear
+        view.font = .preferredFont(forTextStyle: .body)
+        view.adjustsFontForContentSizeCategory = true
+        view.textContainerInset = UIEdgeInsets(top: Space.l, left: Space.l, bottom: Space.l, right: Space.l)
+        view.delegate = context.coordinator
+        view.text = text
+        return view
+    }
+
+    func updateUIView(_ view: UITextView, context: Context) {
+        context.coordinator.parent = self
+        if view.text != text { view.text = text }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    final class Coordinator: NSObject, UITextViewDelegate {
+        var parent: SelectableText
+        init(_ parent: SelectableText) { self.parent = parent }
+
+        private func selected(_ view: UITextView, _ range: NSRange) -> String {
+            range.length > 0 ? (view.text as NSString).substring(with: range) : ""
+        }
+
+        func textViewDidChangeSelection(_ view: UITextView) {
+            parent.selection = selected(view, view.selectedRange)
+        }
+
+        func textView(_ view: UITextView, editMenuForTextIn range: NSRange, suggestedActions: [UIMenuElement]) -> UIMenu? {
+            let quote = selected(view, range)
+            guard let onAsk = parent.onAsk, !quote.isEmpty else { return nil }
+            let ask = UIAction(title: "Ask", image: UIImage(systemName: "text.bubble")) { _ in onAsk(quote) }
+            return UIMenu(children: [ask] + suggestedActions)
         }
     }
 }
+#endif
 
 /// A message the server hasn't taken yet: sending, or waiting for the
 /// connection (then it can be taken back into the composer).
@@ -1239,50 +1332,45 @@ extension ItemView {
     }
 }
 
-/// Isolates hover state to a thin wrapper so moving the mouse across rows
-/// during scrolling never invalidates `ItemRow` or re-evaluates `MarkdownBlocks`.
 #if os(macOS)
-private struct MacHoverChrome<Content: View, Actions: View>: View {
-    let enabled: Bool
-    let alignment: Alignment
-    let yOffset: CGFloat
+/// The footer occupies the same space throughout hovering and streaming.
+private struct MacMessageRow<Content: View>: View {
     let content: Content
-    let actions: () -> Actions
+    let actions: [MacMessageAction]
+    let onAction: (MacMessageAction) -> Void
     @State private var hovering = false
 
-    init(enabled: Bool, alignment: Alignment = .topTrailing, yOffset: CGFloat = 0, content: Content, @ViewBuilder actions: @escaping () -> Actions) {
-        self.enabled = enabled
-        self.alignment = alignment
-        self.yOffset = yOffset
-        self.content = content
-        self.actions = actions
-    }
-
     var body: some View {
-        content
-            .overlay(alignment: alignment) {
-                if enabled, hovering {
-                    actions().offset(y: yOffset)
+        // The buttons' own inset is the gap under the message.
+        VStack(alignment: .trailing, spacing: 0) {
+            content
+            Group {
+                if actions.isEmpty {
+                    Color.clear.frame(width: 0).accessibilityHidden(true)
+                } else {
+                    MacHostedMessageActions(actions: actions, hovering: hovering, onAction: onAction)
+                        .frame(width: MacMessageActionsView.width(actionCount: actions.count))
                 }
             }
-            .onHover { hovering = $0 }
+            .frame(height: MacMessageActionsView.buttonSize)
+            .padding(.trailing, Space.xs)
+        }
+        .contentShape(Rectangle())
+        .onHover { hovering = $0 }
     }
 }
 
-private struct MacUserHoverRow<Bubble: View, Actions: View>: View {
-    let bubble: Bubble
-    let actions: () -> Actions
-    @State private var hovering = false
+private struct MacHostedMessageActions: NSViewRepresentable {
+    let actions: [MacMessageAction]
+    let hovering: Bool
+    let onAction: (MacMessageAction) -> Void
 
-    var body: some View {
-        HStack {
-            Spacer(minLength: Space.xxl * 1.5)
-            if hovering {
-                actions()
-            }
-            bubble
-        }
-        .onHover { hovering = $0 }
+    func makeNSView(context: Context) -> MacMessageActionsView { MacMessageActionsView() }
+
+    func updateNSView(_ view: MacMessageActionsView, context: Context) {
+        view.onAction = onAction
+        view.setActions(actions)
+        view.hovering = hovering
     }
 }
 #endif
@@ -1301,6 +1389,12 @@ struct ItemRow: View, @MainActor Equatable {
 
     private var item: ItemView { prepared.item }
     private var coreThreadId: String { core?.view.threadId ?? "" }
+    /// A finished reply of the open thread can be asked about in a side chat
+    /// (not one shown in the side chat itself).
+    private var canAsk: Bool {
+        !item.streaming && item.kind != "user" && !inSideChat && core?.view.canAskSideChat == true
+    }
+    @Environment(\.inSideChat) private var inSideChat
 
     static func == (a: ItemRow, b: ItemRow) -> Bool {
         a.prepared.renderVersion == b.prepared.renderVersion && a.retryBlocked == b.retryBlocked
@@ -1317,7 +1411,7 @@ struct ItemRow: View, @MainActor Equatable {
         }
             .contextMenu { menu }
             #if os(iOS)
-            .sheet(isPresented: $selecting) { SelectTextSheet(text: prepared.selectableBody) }
+            .sheet(isPresented: $selecting) { SelectTextSheet(text: prepared.selectableBody, itemId: canAsk ? item.id : nil) }
             #endif
             .overlay(alignment: .topTrailing) {
                 if item.findMatches > 0 {
@@ -1343,27 +1437,31 @@ struct ItemRow: View, @MainActor Equatable {
             #if os(iOS)
             // The Mac selects message text in place.
             Button {
-                if let selectText { selectText(prepared.selectableBody) } else { selecting = true }
+                let shown = SelectedText(text: prepared.selectableBody, itemId: canAsk ? item.id : nil)
+                if let selectText { selectText(shown) } else { selecting = true }
             } label: { Label("Select Text", systemImage: "selection.pin.in.out") }
             #endif
-            if item.kind == "user" {
+            if item.kind == "user", !inSideChat {
                 Button { actions.send(.editMessage(text: item.text)) } label: { Label("Edit and Send Again", systemImage: "pencil") }
+            }
+            if canAsk {
+                Button { actions.send(.askInSideChat(itemId: item.id, quote: "", question: nil)) } label: { Label("Ask about This Message", systemImage: "text.bubble") }
             }
             if item.canForkHere {
                 // The new thread opens once the server has made it.
-                Button { actions.send(.forkFromItem(itemId: item.id)) } label: { Label("Fork from Here", systemImage: "arrow.triangle.branch") }
+                Button { actions.send(.forkFromItem(itemId: item.id)) } label: { Label("Fork from Here", systemImage: "arrow.branch") }
             }
         case "error":
             Button { Platform.copy(item.title) } label: { Label("Copy Error", systemImage: "doc.on.doc") }
         case "command":
             // The command as run (the line may name only the file it read).
             Button { Platform.copy(item.text.isEmpty ? item.title : item.text) } label: { Label("Copy Command", systemImage: "doc.on.doc") }
-            if let output = item.output { Button { Platform.copy(output) } label: { Label("Copy Output", systemImage: "doc.on.clipboard") } }
+            if let output = item.output { Button { Platform.copy(output) } label: { Label("Copy Output", systemImage: "doc.on.doc") } }
         case "tool":
             let fields = item.fields.map { "\($0.label): \($0.value)" }.joined(separator: "\n")
             let code = item.blocks.map(\.text).joined(separator: "\n")
             Button { Platform.copy([[item.verb, item.title].filter { !$0.isEmpty }.joined(separator: " "), item.text, fields, code, item.output ?? ""].filter { !$0.isEmpty }.joined(separator: "\n\n")) } label: { Label("Copy", systemImage: "doc.on.doc") }
-            if let output = item.output { Button { Platform.copy(output) } label: { Label("Copy Output", systemImage: "doc.on.clipboard") } }
+            if let output = item.output { Button { Platform.copy(output) } label: { Label("Copy Output", systemImage: "doc.on.doc") } }
         case "reasoning":
             Button { Platform.copy(item.text) } label: { Label("Copy Thinking", systemImage: "doc.on.doc") }
         case "file_change":
@@ -1379,7 +1477,7 @@ struct ItemRow: View, @MainActor Equatable {
             }
             Button { Platform.copy(item.diff?.path ?? item.title) } label: { Label("Copy Path", systemImage: "doc.on.doc") }
             if let diff = item.diff {
-                Button { Platform.copy(diff.hunks.flatMap(\.lines).map(\.text).joined(separator: "\n")) } label: { Label("Copy Changed Lines", systemImage: "doc.on.clipboard") }
+                Button { Platform.copy(diff.hunks.flatMap(\.lines).map(\.text).joined(separator: "\n")) } label: { Label("Copy Changed Lines", systemImage: "doc.on.doc") }
             }
         default:
             EmptyView()
@@ -1432,13 +1530,14 @@ struct ItemRow: View, @MainActor Equatable {
             .padding(.horizontal, Space.l)
             .padding(.vertical, Space.m)
             .background(Color.accentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: Radius.bubble, style: .continuous))
-            #if os(macOS)
-            MacUserHoverRow(bubble: bubble) { hoverActions }
-            #else
-            HStack {
+            let row = HStack {
                 Spacer(minLength: Space.xxl * 1.5)
                 bubble
             }
+            #if os(macOS)
+            MacMessageRow(content: row, actions: inSideChat ? [.copy] : [.copy, .edit], onAction: performMessageAction)
+            #else
+            row
             #endif
         case "assistant":
             let body = VStack(alignment: .leading, spacing: Space.s) {
@@ -1448,13 +1547,24 @@ struct ItemRow: View, @MainActor Equatable {
                 if item.streaming, !prepared.caretInline { StreamingCaret() }
             }
             #if os(macOS)
-            MacHoverChrome(enabled: !item.streaming, alignment: .topTrailing, yOffset: -Space.m, content: body) { hoverActions }
+            MacMessageRow(
+                content: body.frame(maxWidth: .infinity, alignment: .leading),
+                actions: item.streaming ? [] : MacMessageAction.reply(canFork: item.canForkHere && !inSideChat, canAsk: canAsk),
+                onAction: performMessageAction
+            )
             #else
             body
             #endif
         case "reasoning":
             Collapsible(title: "Thinking", icon: "brain", startCollapsed: item.collapsed, onLayoutChange: onLayoutChange) {
-                Text(item.text).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
+                #if os(macOS)
+                // Provider output can end in blank lines. Keep them out of the card's measured height.
+                let text = item.text
+                let displayedText = text.lastIndex(where: { !$0.isWhitespace }).map { String(text[...$0]) } ?? ""
+                #else
+                let displayedText = item.text
+                #endif
+                Text(displayedText).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
             }
         case "command", "tool", "file_change":
             StepRow(prepared: prepared, actions: actions, onLayoutChange: onLayoutChange)
@@ -1511,32 +1621,16 @@ struct ItemRow: View, @MainActor Equatable {
         }
     }
 
-    /// Copy (and Edit and Send Again on your own messages) under the
-    /// pointer, on the Mac; the context menu has them too.
-    private var hoverActions: some View {
-        HStack(spacing: Space.xxs) {
-            Button { Platform.copy(item.text) } label: { Image(systemName: "doc.on.doc") }
-                .help("Copy")
-                .accessibilityLabel("Copy")
-            if item.kind == "user" {
-                Button { actions.send(.editMessage(text: item.text)) } label: { Image(systemName: "pencil") }
-                    .help("Edit and Send Again")
-                    .accessibilityLabel("Edit and Send Again")
-            }
-            if item.canForkHere {
-                Button { actions.send(.forkFromItem(itemId: item.id)) } label: { Image(systemName: "arrow.triangle.branch") }
-                    .help("Fork from Here: a new thread that starts from this reply")
-                    .accessibilityLabel("Fork from Here")
-            }
+    #if os(macOS)
+    private func performMessageAction(_ action: MacMessageAction) {
+        switch action {
+        case .copy, .copyMarkdown: Platform.copy(item.text)
+        case .edit: actions.send(.editMessage(text: item.text))
+        case .fork: actions.send(.forkFromItem(itemId: item.id))
+        case .ask: actions.send(.askInSideChat(itemId: item.id, quote: "", question: nil))
         }
-        .buttonStyle(.borderless)
-        .font(TypeRole.meta)
-        .foregroundStyle(.secondary)
-        .padding(.horizontal, Space.s)
-        .padding(.vertical, Space.xs)
-        .background(.regularMaterial, in: Capsule())
-        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5))
     }
+    #endif
 
     /// Long output shows its end; this shows all of it.
     private var showAll: some View {
@@ -1627,7 +1721,7 @@ struct CheckpointRow: View {
     }
 
     @ViewBuilder private func title(_ cp: CheckpointView?) -> some View {
-        Image(systemName: "flag.checkered").foregroundStyle(.secondary).iconColumn()
+        Image(systemName: "flag.checkered").font(IconRole.row).foregroundStyle(.secondary).iconColumn()
         Text(item.title).font(TypeRole.rowTitle).lineLimit(1)
         // A turn that changed nothing has no counts or diff to show.
         if let cp, cp.filesChanged > 0 {
@@ -1694,7 +1788,7 @@ struct StepRow: View {
         HStack(alignment: .firstTextBaseline, spacing: Space.s) {
             // A plain line keeps the chevron's column, so the icons line up.
             DisclosureChevron(open: open ?? false).opacity(open == nil ? 0 : 1)
-            Image(systemName: StepRow.symbol(item.icon, kind: item.kind)).foregroundStyle(iconTint).iconColumn()
+            Image(systemName: StepRow.symbol(item.icon, kind: item.kind)).font(IconRole.row).foregroundStyle(iconTint).iconColumn()
             line(open: open ?? false)
                 .frame(maxWidth: .infinity, alignment: .leading)
             if item.kind == "file_change", let artifactId = item.artifactId, !item.streaming {
@@ -1862,7 +1956,7 @@ struct StepRow: View {
         case "search": return "magnifyingglass"
         case "list": return "folder"
         case "command": return "terminal"
-        case "edit": return "pencil"
+        case "edit": return "pencil.line"
         case "web": return "globe"
         case "fetch": return "link"
         case "mcp": return "puzzlepiece.extension"
@@ -1874,7 +1968,7 @@ struct StepRow: View {
         default:
             switch kind {
             case "command": return "terminal"
-            case "file_change": return "doc.badge.gearshape"
+            case "file_change": return "pencil.line"
             default: return "wrench.and.screwdriver"
             }
         }
@@ -1902,7 +1996,7 @@ struct Collapsible<Content: View>: View {
             } label: {
                 HStack(alignment: .firstTextBaseline, spacing: Space.s) {
                     DisclosureChevron(open: isOpen)
-                    Image(systemName: icon).foregroundStyle(statusColor).iconColumn()
+                    Image(systemName: icon).font(IconRole.row).foregroundStyle(statusColor).iconColumn()
                     Text(title.isEmpty ? "…" : title)
                         .font(monospaced ? TypeRole.mono : TypeRole.rowTitle)
                         .foregroundStyle(status == "interrupted" ? .secondary : .primary)
@@ -2066,7 +2160,7 @@ struct ApprovalBar: View {
     /// A question the agent asked: answered by the next message.
     private func question(_ request: RequestView) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: Space.m) {
-            Image(systemName: "questionmark.bubble.fill").foregroundStyle(Tint.question).iconColumn().accessibilityHidden(true)
+            Image(systemName: "questionmark.bubble.fill").font(IconRole.row).foregroundStyle(Tint.question).iconColumn().accessibilityHidden(true)
             VStack(alignment: .leading, spacing: Space.tight) {
                 Text("Question").font(TypeRole.meta.bold()).foregroundStyle(.secondary)
                 Text(request.prompt).font(.callout).textSelection(.enabled)
@@ -2082,7 +2176,7 @@ struct ApprovalBar: View {
 
     private func prompt(_ request: RequestView) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: Space.m) {
-            Image(systemName: "hand.raised.fill").foregroundStyle(Tint.caution).iconColumn().accessibilityHidden(true)
+            Image(systemName: "hand.raised.fill").font(IconRole.row).foregroundStyle(Tint.caution).iconColumn().accessibilityHidden(true)
             VStack(alignment: .leading, spacing: Space.xxs) {
                 Text(kindLabel(request.kind)).font(TypeRole.meta.bold()).foregroundStyle(.secondary)
                 Text(request.prompt)
@@ -2334,11 +2428,13 @@ struct FindBar: View {
                     .font(TypeRole.meta.monospacedDigit())
                     .foregroundStyle(.secondary)
             }
-            Button { core.update(.findNext(forward: false)) } label: { Image(systemName: "chevron.up").tapTarget(width: true) }
+            Button { core.update(.findNext(forward: false)) } label: { Image(systemName: "chevron.up") }
+                .buttonStyle(.iconCompact)
                 .help("Previous match (⇧⌘G)")
                 .accessibilityLabel("Previous match")
                 .disabled(find.total == 0)
-            Button { core.update(.findNext(forward: true)) } label: { Image(systemName: "chevron.down").tapTarget(width: true) }
+            Button { core.update(.findNext(forward: true)) } label: { Image(systemName: "chevron.down") }
+                .buttonStyle(.iconCompact)
                 .help("Next match (⌘G)")
                 .accessibilityLabel("Next match")
                 .disabled(find.total == 0)
@@ -2380,6 +2476,7 @@ struct MarkdownBlocks: View {
     /// A reply still being written: a caret after its last text.
     var streaming = false
     var onLayoutChange: (() -> Void)? = nil
+    var beforeOpenArtifact: (() -> Void)? = nil
 
     init(preparedSegments: [PreparedMarkdownSegment], blockCount: Int, selectable: Bool = true, streaming: Bool = false, onLayoutChange: (() -> Void)? = nil) {
         self.segments = preparedSegments
@@ -2389,12 +2486,13 @@ struct MarkdownBlocks: View {
         self.onLayoutChange = onLayoutChange
     }
 
-    init(blocks: [MarkdownBlock], selectable: Bool = true, streaming: Bool = false, onLayoutChange: (() -> Void)? = nil) {
+    init(blocks: [MarkdownBlock], selectable: Bool = true, streaming: Bool = false, onLayoutChange: (() -> Void)? = nil, beforeOpenArtifact: (() -> Void)? = nil) {
         self.segments = PreparedMarkdownSegment.build(from: blocks, itemId: "adhoc", version: 0)
         self.blockCount = blocks.count
         self.selectable = selectable
         self.streaming = streaming
         self.onLayoutChange = onLayoutChange
+        self.beforeOpenArtifact = beforeOpenArtifact
     }
 
     /// Whether the caret can sit at the end of the last block's text.
@@ -2410,7 +2508,7 @@ struct MarkdownBlocks: View {
                 case .block(let index, let preparedBlock):
                     // Equatable: while a reply streams, its earlier blocks
                     // aren't laid out again.
-                    MarkdownBlockView(prepared: preparedBlock, caret: streaming && index == blockCount - 1, onLayoutChange: onLayoutChange).equatable()
+                    MarkdownBlockView(prepared: preparedBlock, caret: streaming && index == blockCount - 1, onLayoutChange: onLayoutChange, beforeOpenArtifact: beforeOpenArtifact).equatable()
                 case .table(_, let rows, let columns):
                     MarkdownTable(rows: rows, columns: columns).equatable()
                 }
@@ -2425,10 +2523,19 @@ struct MarkdownBlockView: View, @MainActor Equatable {
     /// Ends with the streaming caret.
     var caret = false
     var onLayoutChange: (() -> Void)? = nil
+    var beforeOpenArtifact: (() -> Void)? = nil
     @Environment(\.core) private var core
     @Environment(\.colorScheme) private var colorScheme
 
     private var block: MarkdownBlock { prepared.block }
+
+    private var openDiagramArtifact: (() -> Void)? {
+        guard let id = block.artifactId, id.hasPrefix("plan-diagram:"), let core, let threadID = core.view.threadId else { return nil }
+        return {
+            beforeOpenArtifact?()
+            core.update(.openArtifact(threadId: threadID, artifactId: id, version: nil, dark: colorScheme == .dark))
+        }
+    }
 
     static func == (a: Self, b: Self) -> Bool {
         a.prepared.cacheKey == b.prepared.cacheKey && a.prepared.block == b.prepared.block && a.caret == b.caret
@@ -2452,7 +2559,7 @@ struct MarkdownBlockView: View, @MainActor Equatable {
                     .font(block.level <= 1 ? .title2.bold() : block.level == 2 ? .title3.bold() : .headline)
                     .padding(.top, Space.xs)
             case "code" where block.fenceClosed && block.language.lowercased() == "mermaid":
-                DiagramPreview(source: block.text)
+                DiagramPreview(source: block.text, openArtifact: openDiagramArtifact)
             case let kind where !caret && block.artifactId != nil && ["html_document", "svg_document", "code"].contains(kind):
                 let artifactId = block.artifactId ?? ""
                 let threadId = core?.view.threadId ?? ""
@@ -2648,6 +2755,7 @@ struct CodeBlock: View, @MainActor Equatable {
                 } label: {
                     Label(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc")
                         .labelStyle(.iconOnly)
+                        .font(IconRole.action)
                         .contentTransition(.symbolEffect(.replace))
                         .foregroundStyle(copied ? Tint.success : .secondary)
                         .frame(minWidth: Size.chip, minHeight: Size.chip)

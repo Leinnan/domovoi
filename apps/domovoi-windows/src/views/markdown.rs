@@ -84,19 +84,33 @@ fn code(block: &MarkdownBlock, draw: &Draw<'_>) -> View {
 fn diagram(block: &MarkdownBlock, draw: &Draw<'_>) -> View {
     let key = diagram_key(&block.text, draw.dark);
     let drawn = draw.diagrams.iter().find(|d| d.key == key);
-    if let Some(picture) = drawn.and_then(|d| d.url.as_deref()).and_then(|url| draw.media.image(url)) {
-        return Border::new()
-            .horizontal_alignment(HorizontalAlignment::Left)
-            .corner_radius(6.0)
-            .content(Image::new().source_data(picture).stretch(Stretch::Uniform).max_width(720.0).max_height(520.0))
-            .into();
+    let url = drawn.and_then(|d| d.url.as_deref());
+    let on_act = draw.on_act.clone();
+    let mut children = vec![];
+    if let Some(id) = block.artifact_id.as_ref().filter(|id| id.starts_with("plan-diagram:")) {
+        let id = id.clone();
+        let open = on_act.clone();
+        children.push(Button::new().content(TextBlock::new().text("Open in Artifacts"))
+            .on_click(move || open.call(Act::OpenDiagramArtifact(id.clone()))).into());
     }
-    let note = match drawn {
-        Some(d) if d.failed => "The server could not draw this diagram.",
-        Some(d) if d.offline => "The diagram is drawn once the server is back.",
-        _ => "Drawing the diagram…",
-    };
-    StackPanel::new().orientation(Orientation::Vertical).spacing(4.0).children(vec![TextBlock::new().text(note).font_size(theme::CAPTION).opacity(0.6).into(), code(block, draw)]).into()
+    if let Some(picture) = url.and_then(|url| draw.media.image(url)) {
+        children.push(Image::new().source_data(picture).stretch(Stretch::Uniform).max_width(720.0).max_height(520.0)
+            .horizontal_alignment(HorizontalAlignment::Left).into());
+        let source = block.text.clone();
+        children.push(Button::new().content(TextBlock::new().text("Copy source"))
+            .on_click(move || on_act.call(Act::Copy(source.clone()))).into());
+    } else {
+        let note = match drawn {
+            Some(d) if d.offline => "The diagram will render when the server reconnects.",
+            Some(d) if d.failed => "The server couldn’t render this diagram.",
+            _ if url.is_some_and(|url| draw.media.gave_up(url)) => "Couldn’t load the diagram image.",
+            _ if url.is_some() => "Loading diagram…",
+            _ => "Rendering diagram…",
+        };
+        children.push(TextBlock::new().text(note).font_size(theme::CAPTION).opacity(0.6).into());
+        children.push(code(block, draw));
+    }
+    StackPanel::new().orientation(Orientation::Vertical).spacing(4.0).children(children).into()
 }
 
 /// The rows of a table, cell under cell.
@@ -166,7 +180,7 @@ pub fn blocks(blocks: &[MarkdownBlock], draw: &Draw<'_>) -> Vec<View> {
     while at < blocks.len() {
         let block = &blocks[at];
         at += 1;
-        if block.artifact_id.is_some() {
+        if block.artifact_id.as_deref().is_some_and(|id| !id.starts_with("plan-diagram:")) {
             out.push(artifact(block));
             continue;
         }

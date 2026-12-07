@@ -4,7 +4,7 @@
 //! issues, and queued messages.
 
 use domovoi_core::Event;
-use domovoi_core::view::{ItemView, RequestView, SecretRequestView, ThreadPageView, WorkLinkView};
+use domovoi_core::view::{ItemView, PendingSendView, RequestView, SecretRequestView, ThreadPageView, WorkLinkView, WorkingActivityView};
 use iced::widget::{Column, Space, button, canvas, column, container, row, text};
 use iced::{Alignment, Background, Border, Element, Length, Padding, Theme};
 
@@ -16,6 +16,9 @@ use crate::ui::tokens::*;
 use crate::ui::widgets as w;
 use crate::scroll;
 use crate::views::{image_viewer, markdown};
+
+/// Widget id of the transcript column (layout tests read its bounds).
+pub const TRANSCRIPT_ID: &str = "transcript-column";
 
 fn core(e: Event) -> Message {
     Message::Core(Box::new(e))
@@ -59,7 +62,7 @@ pub fn status_strip(app: &App) -> Element<'_, Message> {
         r = r.push(w::small_button("Reconnect", w::secondary_style, Some(core(Event::Reconnect))));
     }
 
-    container(r).padding([TIGHT, M]).width(Length::Fill).style(w::banner_style(tone)).into()
+    container(r).padding(BANNER_PAD).width(Length::Fill).style(w::banner_style(tone)).into()
 }
 
 pub fn thread_view<'a>(app: &'a App, thread: &'a ThreadPageView) -> Element<'a, Message> {
@@ -86,18 +89,18 @@ pub fn thread_view<'a>(app: &'a App, thread: &'a ThreadPageView) -> Element<'a, 
                 row![
                     w::themed_icon(Icon::Bell, ICON_SMALL, |c| c.warning),
                     w::muted(if child.relation == "subagent" { "Subagent waiting:" } else { "Thread waiting:" }, TEXT_SMALL),
-                    text(if child.title.is_empty() { "Untitled" } else { child.title.as_str() }).size(TEXT_SMALL).font(fonts::MEDIUM).width(Length::Fill),
+                    text(if child.title.is_empty() { "Untitled" } else { child.title.as_str() }).size(TEXT_SMALL).font(fonts::medium()).width(Length::Fill),
                     w::small_button("Open", w::secondary_style, Some(core(Event::SelectThread { thread_id: child.thread_id.clone() }))),
                 ]
                 .spacing(S)
                 .align_y(Alignment::Center),
             )
-            .padding([TIGHT, M])
+            .padding(BANNER_PAD)
             .style(w::banner_style(|c| c.warning)),
         );
     }
 
-    if thread.can_create_pull_request || thread.pull_request_status.is_some() {
+    if thread.pull_request_status.is_some() {
         has_banners = true;
         banners = banners.push(super::issues::status(thread));
     }
@@ -145,7 +148,7 @@ pub fn thread_view<'a>(app: &'a App, thread: &'a ThreadPageView) -> Element<'a, 
             }
             let mut r = row![
                 w::themed_icon(Icon::CalendarClock, ICON_SMALL, tone),
-                text(title).size(TEXT_SMALL).font(fonts::MEDIUM),
+                text(title).size(TEXT_SMALL).font(fonts::medium()),
                 w::muted(detail_parts.join(" · "), TEXT_CAPTION).width(Length::Fill),
             ]
             .spacing(S)
@@ -158,7 +161,7 @@ pub fn thread_view<'a>(app: &'a App, thread: &'a ThreadPageView) -> Element<'a, 
                 None => Message::OpenSettings(crate::app::SettingsSection::Scheduled),
             };
             r = r.push(w::small_button(if is_bound { "Edit" } else { "View" }, w::ghost_style, Some(edit_msg)));
-            banners = banners.push(container(r).padding([TIGHT, M]).style(w::banner_style(tone)));
+            banners = banners.push(container(r).padding(BANNER_PAD).style(w::banner_style(tone)));
         }
     }
 
@@ -179,7 +182,7 @@ pub fn thread_view<'a>(app: &'a App, thread: &'a ThreadPageView) -> Element<'a, 
                 .push(w::badge_capsule(format!("Scheduled: {}", thread.limit_plan), Some(|c| c.info)))
                 .push(w::small_button("Cancel", w::ghost_style, Some(core(Event::CancelLimitPlan))));
         }
-        banners = banners.push(container(r).padding([TIGHT, M]).style(w::banner_style(|c| c.warning)));
+        banners = banners.push(container(r).padding(BANNER_PAD).style(w::banner_style(|c| c.warning)));
     }
 
     if has_banners {
@@ -196,37 +199,23 @@ pub fn thread_view<'a>(app: &'a App, thread: &'a ThreadPageView) -> Element<'a, 
             (!thread.loading_earlier).then(|| core(Event::LoadEarlier)),
         ));
     }
-    if thread.loading && thread.items.is_empty() {
-        transcript = transcript.push(w::muted("Loading thread…", TEXT_UI));
-    } else if thread.items.is_empty() && thread.pending_sends.is_empty() && thread.queued.is_empty() && !thread.working && thread.background_tasks.is_empty() {
-        transcript = transcript.push(w::empty_state(
-            Icon::MessageSquare,
-            "Ready to work",
-            "Ask your coding agent to inspect files, write code, or run commands.",
-            None,
-        ));
+    // Nothing to scroll: the loading and empty states centre in the whole
+    // transcript area instead (a scrollable would pin them to the top).
+    let nothing_yet = thread.items.is_empty()
+        && thread.pending_sends.is_empty()
+        && thread.queued.is_empty()
+        && thread.pending_requests.is_empty()
+        && thread.secret_requests.is_empty()
+        && !thread.working
+        && thread.background_tasks.is_empty();
+    let placeholder: Option<Element<'a, Message>> = if thread.loading && thread.items.is_empty() {
+        Some(w::loading_state("Loading thread…"))
+    } else if nothing_yet && !thread.has_earlier {
+        Some(w::empty_state(Icon::MessageSquare, "Ready to work", "Ask your coding agent to inspect files, write code, or run commands.", None))
     } else {
-        let mut idx = 0;
-        while idx < thread.items.len() {
-            let item = &thread.items[idx];
-            if !item.group.is_empty() {
-                let grp = &item.group;
-                let start = idx;
-                while idx < thread.items.len() && thread.items[idx].group == *grp {
-                    idx += 1;
-                }
-                transcript = transcript.push(container(tool_group_view(app, &thread.items[start..idx])).id(scroll::item_id(&thread.items[start].id)));
-            } else {
-                let mut el = find_mark(item.find_matches, item.find_active, item_view(app, item));
-                // A reply says when its turn ran in its own footer; other last rows get one here.
-                if item.run_duration_ms > 0 && item.kind != "assistant" {
-                    el = column![el, turn_footer(item)].spacing(XS).into();
-                }
-                transcript = transcript.push(container(el).id(scroll::item_id(&item.id)));
-                idx += 1;
-            }
-        }
-    }
+        transcript = push_rows(app, transcript, &thread.items, thread.can_ask_side_chat);
+        None
+    };
 
     // Working indicator & background tasks
     if thread.working || !thread.background_tasks.is_empty() {
@@ -252,28 +241,19 @@ pub fn thread_view<'a>(app: &'a App, thread: &'a ThreadPageView) -> Element<'a, 
 
     // Offline / outbox pending sends
     for pending in &thread.pending_sends {
-        transcript = transcript.push(
-            container(
-                row![
-                    w::themed_icon(Icon::Clock, ICON_SMALL, |c| c.muted),
-                    text(&pending.text).size(TEXT_SMALL).width(Length::Fill),
-                    w::badge_capsule(&pending.state, None),
-                    w::small_button("Cancel", w::ghost_style, Some(core(Event::CancelSend { id: pending.id.clone() }))),
-                ]
-                .spacing(S)
-                .align_y(Alignment::Center),
-            )
-            .padding(CARD_PAD_COMPACT)
-            .style(w::card_style),
-        );
+        transcript = transcript.push(pending_send_row(pending));
     }
 
-    let scroller = w::scroll(container(transcript).center_x(Length::Fill))
-        .id(scroll::transcript_id())
-        .anchor_bottom()
-        .on_scroll(Message::TranscriptScrolled)
-        .height(Length::Fill);
-    let mut body = iced::widget::stack![scroller];
+    let scroller: Element<'a, Message> = match placeholder {
+        Some(p) => p,
+        None => w::scroll(container(container(transcript).id(TRANSCRIPT_ID).max_width(TRANSCRIPT_MAX_WIDTH)).center_x(Length::Fill))
+            .id(scroll::transcript_id())
+            .anchor_bottom()
+            .on_scroll(Message::TranscriptScrolled)
+            .height(Length::Fill)
+            .into(),
+    };
+    let mut body = iced::widget::stack![scroller].height(Length::Fill);
     if !app.transcript.following {
         let (label, kind) = if app.transcript.unseen { ("New messages", w::Kind::Primary) } else { ("Jump to latest", w::Kind::Secondary) };
         body = body.push(
@@ -282,6 +262,9 @@ pub fn thread_view<'a>(app: &'a App, thread: &'a ThreadPageView) -> Element<'a, 
                 .align_bottom(Length::Fill)
                 .padding(M),
         );
+    }
+    if let Some(p) = crate::views::composer::popover(app) {
+        body = body.push(p);
     }
     main = main.push(body);
     if thread.plan.is_some() || thread.tasks.is_some() {
@@ -303,7 +286,7 @@ fn work_progress<'a>(app: &'a App, t: &'a ThreadPageView) -> Element<'a, Message
         .join(" · ");
     let mut strip = row![
         w::themed_icon(Icon::ListTodo, ICON_SMALL, |c| c.accent),
-        text(if label.is_empty() { "Plan and checklist".to_owned() } else { label }).size(TEXT_SMALL).font(fonts::MEDIUM).width(Length::Fill),
+        text(if label.is_empty() { "Plan and checklist".to_owned() } else { label }).size(TEXT_SMALL).font(fonts::medium()).width(Length::Fill),
     ]
     .spacing(S)
     .align_y(Alignment::Center);
@@ -316,13 +299,15 @@ fn work_progress<'a>(app: &'a App, t: &'a ThreadPageView) -> Element<'a, Message
         if open { "Hide plan and checklist" } else { "Show plan and checklist" },
     );
 
-    let mut col = Column::new().spacing(XS).max_width(TRANSCRIPT_MAX_WIDTH);
+    // The gutter sits inside the max width, as the transcript's does, so the
+    // strip's edges line up with the messages above it.
+    let mut col = Column::new().spacing(XS).padding([0.0, CONTENT_GUTTER]).max_width(TRANSCRIPT_MAX_WIDTH).width(Length::Fill);
     if open {
         let mut details = Column::new().spacing(S);
         if let Some(plan) = &t.plan {
             let mut hdr = row![
                 w::themed_icon(Icon::ClipboardList, ICON, |c| c.violet),
-                text(if plan.label.is_empty() { "Plan" } else { plan.label.as_str() }).size(TEXT_UI).font(fonts::SEMIBOLD).width(Length::Fill),
+                text(if plan.label.is_empty() { "Plan" } else { plan.label.as_str() }).size(TEXT_UI).font(fonts::semibold()).width(Length::Fill),
             ]
             .spacing(S)
             .align_y(Alignment::Center);
@@ -331,7 +316,7 @@ fn work_progress<'a>(app: &'a App, t: &'a ThreadPageView) -> Element<'a, Message
             }
             details = details.push(hdr);
             if !plan.blocks.is_empty() {
-                details = details.push(markdown::render_blocks(&plan.blocks, app.prefs.text_size, app.is_dark(), &app.vm.diagrams, &app.images, Message::Markdown));
+                details = details.push(markdown::render_blocks(&plan.blocks, app.prefs.text_size, app.colors(), &app.vm.diagrams, &app.images, &app.failed_images, Message::Markdown));
             }
         }
         if let Some(tasks) = &t.tasks {
@@ -340,7 +325,7 @@ fn work_progress<'a>(app: &'a App, t: &'a ThreadPageView) -> Element<'a, Message
             }
             let mut hdr = row![
                 w::themed_icon(Icon::ListTodo, ICON_SMALL, |c| c.info),
-                text(format!("Checklist · {}/{}", tasks.done, tasks.total)).size(TEXT_UI).font(fonts::SEMIBOLD),
+                text(format!("Checklist · {}/{}", tasks.done, tasks.total)).size(TEXT_UI).font(fonts::semibold()),
             ]
             .spacing(S)
             .align_y(Alignment::Center);
@@ -357,10 +342,7 @@ fn work_progress<'a>(app: &'a App, t: &'a ThreadPageView) -> Element<'a, Message
         col = col.push(w::card(w::scroll(details).height(Length::Shrink)).max_height(360.0).width(Length::Fill));
     }
     col = col.push(strip);
-    container(col)
-        .center_x(Length::Fill)
-        .padding(Padding { top: XS, bottom: XS, left: CONTENT_GUTTER, right: CONTENT_GUTTER })
-        .into()
+    container(col).center_x(Length::Fill).padding(Padding { top: XS, bottom: XS, left: 0.0, right: 0.0 }).into()
 }
 
 /// A to-do list: done, under way and waiting steps.
@@ -379,14 +361,7 @@ fn todo_steps(todos: &[domovoi_core::view::TodoView]) -> Column<'_, Message> {
 }
 
 fn thread_header<'a>(app: &'a App, t: &'a ThreadPageView) -> Element<'a, Message> {
-    let mut left = row![
-        text(if t.title.is_empty() { "New thread" } else { t.title.as_str() })
-            .size(TEXT_BODY)
-            .font(fonts::SEMIBOLD)
-            .wrapping(text::Wrapping::None),
-    ]
-    .spacing(S)
-    .align_y(Alignment::Center);
+    let mut left = row![w::page_title(if t.title.is_empty() { "New thread" } else { t.title.as_str() })].spacing(S).align_y(Alignment::Center);
 
     if !t.project_title.is_empty() {
         left = left.push(w::badge_capsule(&t.project_title, None));
@@ -427,7 +402,7 @@ fn thread_header<'a>(app: &'a App, t: &'a ThreadPageView) -> Element<'a, Message
     }
     right = right.push(w::icon_button(
         Icon::Search,
-        "Find in thread (Mod+F)",
+        &format!("Find in thread ({})", w::shortcut_label("Mod+F")),
         Some(core(Event::FindInThread { query: app.find_input.clone() })),
     ));
     right = right.push(w::icon_button(
@@ -437,13 +412,7 @@ fn thread_header<'a>(app: &'a App, t: &'a ThreadPageView) -> Element<'a, Message
     ));
     right = right.push(w::icon_button(Icon::Ellipsis, "Thread actions", Some(Message::Overlay(Some(Overlay::ThreadMenu(t.id.clone()))))));
 
-    container(row![left, Space::new().width(Length::Fill), right].spacing(S).align_y(Alignment::Center))
-        .height(SUB_BAR_HEIGHT)
-        .align_y(Alignment::Center)
-        .padding([0.0, CONTENT_GUTTER])
-        .width(Length::Fill)
-        .style(w::surface)
-        .into()
+    w::page_header(left, right)
 }
 
 fn find_bar<'a>(app: &'a App, find: &'a domovoi_core::view::FindView) -> Element<'a, Message> {
@@ -474,7 +443,33 @@ fn find_bar<'a>(app: &'a App, find: &'a domovoi_core::view::FindView) -> Element
     .into()
 }
 
-fn tool_group_view<'a>(app: &'a App, items: &'a [ItemView]) -> Element<'a, Message> {
+/// Transcript rows, a group's steps folded under one header. `asks` offers
+/// Ask on replies (the open thread's own, not a side chat's).
+pub(crate) fn push_rows<'a>(app: &'a App, mut col: Column<'a, Message>, items: &'a [ItemView], asks: bool) -> Column<'a, Message> {
+    let mut idx = 0;
+    while idx < items.len() {
+        let item = &items[idx];
+        if !item.group.is_empty() {
+            let grp = &item.group;
+            let start = idx;
+            while idx < items.len() && items[idx].group == *grp {
+                idx += 1;
+            }
+            col = col.push(container(tool_group_view(app, &items[start..idx], asks)).id(scroll::item_id(&items[start].id)));
+        } else {
+            let mut el = find_mark(item.find_matches, item.find_active, item_view(app, item, asks));
+            // A reply says when its turn ran in its own footer; other last rows get one here.
+            if item.run_duration_ms > 0 && item.kind != "assistant" {
+                el = column![el, turn_footer(item)].spacing(XS).into();
+            }
+            col = col.push(container(el).id(scroll::item_id(&item.id)));
+            idx += 1;
+        }
+    }
+    col
+}
+
+fn tool_group_view<'a>(app: &'a App, items: &'a [ItemView], asks: bool) -> Element<'a, Message> {
     let first = &items[0];
     let grp_id = first.group.clone();
     // A group holding the active find match opens so the match shows.
@@ -489,7 +484,7 @@ fn tool_group_view<'a>(app: &'a App, items: &'a [ItemView]) -> Element<'a, Messa
         row![
             w::themed_icon(chev, ICON_XS, |c| c.muted),
             w::themed_icon(Icon::Layers, ICON_SMALL, |c| c.muted),
-            w::muted(summary, TEXT_SMALL).font(fonts::MEDIUM).width(Length::Fill),
+            w::muted(summary, TEXT_SMALL).font(fonts::medium()).width(Length::Fill),
         ]
         .spacing(S)
         .align_y(Alignment::Center),
@@ -509,7 +504,7 @@ fn tool_group_view<'a>(app: &'a App, items: &'a [ItemView]) -> Element<'a, Messa
     if expanded {
         let mut inner = Column::new().spacing(XS).padding(Padding { left: L, ..Padding::ZERO });
         for item in items {
-            inner = inner.push(container(find_mark(item.find_matches, item.find_active, item_view(app, item))).id(scroll::item_id(&item.id)));
+            inner = inner.push(container(find_mark(item.find_matches, item.find_active, item_view(app, item, asks))).id(scroll::item_id(&item.id)));
         }
         col = col.push(inner);
     }
@@ -521,8 +516,8 @@ fn tool_group_view<'a>(app: &'a App, items: &'a [ItemView]) -> Element<'a, Messa
     container(col).padding([XS, S]).width(Length::Fill).style(w::inset_surface).into()
 }
 
-fn item_view<'a>(app: &'a App, item: &'a ItemView) -> Element<'a, Message> {
-    let dark = app.is_dark();
+fn item_view<'a>(app: &'a App, item: &'a ItemView, asks: bool) -> Element<'a, Message> {
+    let h = app.colors();
     let body_size = app.prefs.text_size;
     match item.kind.as_str() {
         "user" => {
@@ -538,7 +533,7 @@ fn item_view<'a>(app: &'a App, item: &'a ItemView) -> Element<'a, Message> {
             }
             let bubble = container(bubble_col)
                 .padding([M, L])
-                .max_width(680)
+                .max_width(BUBBLE_MAX_WIDTH)
                 .style(|t: &Theme| {
                     let c = colors(t);
                     container::Style {
@@ -548,12 +543,12 @@ fn item_view<'a>(app: &'a App, item: &'a ItemView) -> Element<'a, Message> {
                         ..Default::default()
                     }
                 });
-            let actions = row![
-                w::icon_button_compact(Icon::Copy, "Copy message", Some(Message::CopyText(item.text.clone()))),
-                w::icon_button_compact(Icon::Pencil, "Edit & resend", Some(core(Event::EditMessage { text: item.text.clone() }))),
-            ]
-            .spacing(XXS)
-            .align_y(Alignment::Center);
+            // A side chat's question isn't edited into the thread's composer.
+            let in_side_chat = app.vm.side_chat.as_ref().is_some_and(|sc| sc.items.as_ptr_range().contains(&std::ptr::from_ref(item)));
+            let actions = row![w::icon_button_compact(Icon::Copy, "Copy message", Some(Message::CopyText(item.text.clone())))]
+                .push((!in_side_chat).then(|| w::icon_button_compact(Icon::Pencil, "Edit & resend", Some(core(Event::EditMessage { text: item.text.clone() })))))
+                .spacing(XXS)
+                .align_y(Alignment::Center);
             container(column![bubble, actions].spacing(XXS).align_x(Alignment::End))
                 .width(Length::Fill)
                 .align_x(Alignment::End)
@@ -563,13 +558,13 @@ fn item_view<'a>(app: &'a App, item: &'a ItemView) -> Element<'a, Message> {
             let content: Element<'a, Message> = if item.blocks.is_empty() {
                 text(&item.text).size(body_size).into()
             } else {
-                markdown::render_blocks(&item.blocks, body_size, dark, &app.vm.diagrams, &app.images, Message::Markdown)
+                markdown::render_blocks(&item.blocks, body_size, h, &app.vm.diagrams, &app.images, &app.failed_images, Message::Markdown)
             };
             let mut col = Column::new().spacing(XS).push(content);
             if item.streaming {
                 col = col.push(w::colored("▍", body_size, |c| c.accent));
             }
-            if !item.streaming && (item.artifact_id.is_some() || item.can_fork_here || item.run_duration_ms > 0) {
+            if !item.streaming && (item.artifact_id.is_some() || item.can_fork_here || item.run_duration_ms > 0 || asks) {
                 let mut footer = row![].spacing(S).align_y(Alignment::Center);
                 if item.run_duration_ms > 0 {
                     footer = footer.push(turn_footer(item));
@@ -577,6 +572,17 @@ fn item_view<'a>(app: &'a App, item: &'a ItemView) -> Element<'a, Message> {
                 footer = footer.push(Space::new().width(Length::Fill));
                 if !item.text.is_empty() {
                     footer = footer.push(w::icon_button(Icon::Copy, "Copy reply", Some(Message::CopyText(item.text.clone()))));
+                }
+                if asks {
+                    // Text can't be selected here, so Ask quotes the whole reply.
+                    footer = footer.push(w::with_tooltip(
+                        w::small_button(
+                            "Ask",
+                            w::ghost_style,
+                            Some(core(Event::AskInSideChat { item_id: Some(item.id.clone()), quote: String::new(), question: None })),
+                        ),
+                        "Ask about this reply in a side chat",
+                    ));
                 }
                 if item.can_fork_here {
                     footer = footer.push(w::small_button(
@@ -596,7 +602,7 @@ fn item_view<'a>(app: &'a App, item: &'a ItemView) -> Element<'a, Message> {
                 row![
                     w::themed_icon(chev, ICON_XS, |c| c.faint),
                     w::themed_icon(Icon::Lightbulb, ICON_SMALL, |c| c.muted),
-                    w::muted(if item.title.is_empty() { "Reasoning" } else { item.title.as_str() }, TEXT_SMALL).font(fonts::MEDIUM),
+                    w::muted(if item.title.is_empty() { "Reasoning" } else { item.title.as_str() }, TEXT_SMALL).font(fonts::medium()),
                 ]
                 .spacing(XS)
                 .align_y(Alignment::Center),
@@ -616,7 +622,7 @@ fn item_view<'a>(app: &'a App, item: &'a ItemView) -> Element<'a, Message> {
                 w::themed_icon(Icon::ClipboardList, ICON, |c| c.violet),
                 text(if item.title.is_empty() { "Proposed Plan" } else { item.title.as_str() })
                     .size(TEXT_UI)
-                    .font(fonts::SEMIBOLD)
+                    .font(fonts::semibold())
                     .width(Length::Fill),
             ]
             .spacing(S)
@@ -641,7 +647,7 @@ fn item_view<'a>(app: &'a App, item: &'a ItemView) -> Element<'a, Message> {
             ));
             col = col.push(hdr);
             if !item.blocks.is_empty() {
-                col = col.push(markdown::render_blocks(&item.blocks, body_size, dark, &app.vm.diagrams, &app.images, Message::Markdown));
+                col = col.push(markdown::render_blocks(&item.blocks, body_size, h, &app.vm.diagrams, &app.images, &app.failed_images, Message::Markdown));
             } else if !item.text.is_empty() {
                 col = col.push(text(&item.text).size(body_size));
             }
@@ -651,7 +657,7 @@ fn item_view<'a>(app: &'a App, item: &'a ItemView) -> Element<'a, Message> {
             let mut col = Column::new().spacing(XS).push(
                 row![
                     w::themed_icon(Icon::ListTodo, ICON_SMALL, |c| c.info),
-                    text(if item.title.is_empty() { "Tasks" } else { item.title.as_str() }).size(TEXT_SMALL).font(fonts::SEMIBOLD),
+                    text(if item.title.is_empty() { "Tasks" } else { item.title.as_str() }).size(TEXT_SMALL).font(fonts::semibold()),
                 ]
                 .spacing(XS)
                 .align_y(Alignment::Center),
@@ -666,7 +672,7 @@ fn item_view<'a>(app: &'a App, item: &'a ItemView) -> Element<'a, Message> {
             let mut col = Column::new().spacing(XS);
             let mut hdr = row![
                 w::themed_icon(Icon::GitCommit, ICON_SMALL, |c| c.info),
-                text(&cp.label).size(TEXT_SMALL).font(fonts::SEMIBOLD).width(Length::Fill),
+                text(&cp.label).size(TEXT_SMALL).font(fonts::semibold()).width(Length::Fill),
             ]
             .spacing(S)
             .align_y(Alignment::Center);
@@ -703,7 +709,7 @@ fn item_view<'a>(app: &'a App, item: &'a ItemView) -> Element<'a, Message> {
             let mut r = row![
                 w::themed_icon(Icon::Bot, ICON, |c| c.accent),
                 column![
-                    text(&item.title).size(TEXT_UI).font(fonts::SEMIBOLD),
+                    text(&item.title).size(TEXT_UI).font(fonts::semibold()),
                     w::muted(if item.progress.is_empty() { item.status.as_str() } else { item.progress.as_str() }, TEXT_SMALL),
                 ]
                 .spacing(XXS)
@@ -733,7 +739,7 @@ fn item_view<'a>(app: &'a App, item: &'a ItemView) -> Element<'a, Message> {
                 column![
                     text(if item.title.is_empty() { "Error" } else { item.title.as_str() })
                         .size(TEXT_UI)
-                        .font(fonts::SEMIBOLD),
+                        .font(fonts::semibold()),
                     text(&item.text).size(TEXT_SMALL),
                 ]
                 .spacing(XXS)
@@ -752,7 +758,7 @@ fn item_view<'a>(app: &'a App, item: &'a ItemView) -> Element<'a, Message> {
                 .spacing(S)
                 .align_y(Alignment::Center),
         )
-        .padding([TIGHT, M])
+        .padding(BANNER_PAD)
         .style(w::banner_style(|c| c.info))
         .into(),
         _ => step_row_view(app, item),
@@ -774,12 +780,12 @@ fn step_row_view<'a>(app: &'a App, item: &'a ItemView) -> Element<'a, Message> {
     }
     hdr = hdr.push(w::themed_icon(ic, ICON_SMALL, tone));
     if !item.verb.is_empty() {
-        hdr = hdr.push(w::muted(&item.verb, TEXT_SMALL).font(fonts::MEDIUM));
+        hdr = hdr.push(w::muted(&item.verb, TEXT_SMALL).font(fonts::medium()));
     }
     hdr = hdr.push(
         text(&item.title)
             .size(TEXT_SMALL)
-            .font(if item.mono { fonts::MONO } else { fonts::MEDIUM })
+            .font(if item.mono { fonts::MONO } else { fonts::medium() })
             .width(Length::Fill),
     );
     if !item.subtitle.is_empty() {
@@ -830,7 +836,7 @@ fn step_row_view<'a>(app: &'a App, item: &'a ItemView) -> Element<'a, Message> {
             details = details.push(
                 row![
                     w::faint(&field.label, TEXT_CAPTION).width(Length::Fixed(100.0)),
-                    text(&field.value).size(TEXT_CAPTION).font(if field.mono { fonts::MONO } else { fonts::INTER }).width(Length::Fill),
+                    text(&field.value).size(TEXT_CAPTION).font(if field.mono { fonts::MONO } else { fonts::ui() }).width(Length::Fill),
                 ]
                 .spacing(S),
             );
@@ -879,8 +885,13 @@ fn step_row_view<'a>(app: &'a App, item: &'a ItemView) -> Element<'a, Message> {
 /// A linked pull request (`#12 · Fix login`, with its state) or issue
 /// (`ENG-123 · Login fails`): opens in the browser.
 fn work_link_chip(link: &WorkLinkView) -> Element<'_, Message> {
-    let icon = if link.kind == "pull_request" { Icon::GitPullRequest } else { Icon::CircleDot };
-    let mut chip = row![w::themed_icon(icon, ICON_XS, |c| c.muted), text(&link.label).size(TEXT_SMALL).font(fonts::MEDIUM)].spacing(XS).align_y(Alignment::Center);
+    let is_pr = link.kind == "pull_request";
+    let icon = if is_pr {
+        if link.state == "merged" { Icon::GitMerge } else { Icon::GitPullRequest }
+    } else {
+        Icon::CircleDot
+    };
+    let mut chip = row![w::themed_icon(icon, ICON_XS, |c| c.muted), text(&link.label).size(TEXT_SMALL).font(fonts::medium())].spacing(XS).align_y(Alignment::Center);
     if !link.title.is_empty() {
         chip = chip.push(w::muted(&link.title, TEXT_SMALL));
     }
@@ -893,8 +904,15 @@ fn work_link_chip(link: &WorkLinkView) -> Element<'_, Message> {
         };
         chip = chip.push(w::badge_capsule(link.state.clone(), Some(tone)));
     }
-    let tip = if link.kind == "pull_request" { "Open the pull request in the browser" } else { "Open the issue in the browser" };
-    w::with_tooltip(button(chip).padding([TIGHT, S]).style(w::chip_style(false)).on_press(Message::OpenUrl(link.url.clone())), tip)
+    let (msg, tip) = if is_pr && !link.pr_key.is_empty() {
+        (core(Event::InspectPullRequest { key: link.pr_key.clone() }), "Inspect pull request in Domovoi")
+    } else {
+        (
+            Message::OpenUrl(link.url.clone()),
+            if is_pr { "Open the pull request in the browser" } else { "Open the issue in the browser" },
+        )
+    };
+    w::with_tooltip(button(chip).padding(CHIP_PAD).style(w::chip_style(false)).on_press(msg), tip)
 }
 
 /// A secret the agent asked for: a password field, Save and Decline. What
@@ -903,7 +921,7 @@ fn secret_request_card<'a>(app: &'a App, asked: &'a SecretRequestView) -> Elemen
     let mut col = Column::new().spacing(M).push(
         row![
             w::themed_icon(Icon::Key, ICON, |c| c.warning),
-            text(format!("The agent asks for {}", asked.label)).size(TEXT_UI).font(fonts::SEMIBOLD).width(Length::Fill),
+            text(format!("The agent asks for {}", asked.label)).size(TEXT_UI).font(fonts::semibold()).width(Length::Fill),
         ]
         .spacing(S)
         .align_y(Alignment::Center),
@@ -937,13 +955,13 @@ fn secret_request_card<'a>(app: &'a App, asked: &'a SecretRequestView) -> Elemen
     container(col).padding(CARD_PAD).width(Length::Fill).style(w::card_style).into()
 }
 
-fn pending_request_card<'a>(app: &'a App, req: &'a RequestView) -> Element<'a, Message> {
+pub(crate) fn pending_request_card<'a>(app: &'a App, req: &'a RequestView) -> Element<'a, Message> {
     let is_question = !req.questions.is_empty();
     let tone: w::Tone = if is_question { |c| c.info } else { |c| c.warning };
     let mut col = Column::new().spacing(M).push(
         row![
             w::themed_icon(if is_question { Icon::CircleHelp } else { Icon::Shield }, ICON, tone),
-            text(&req.prompt).size(TEXT_UI).font(fonts::SEMIBOLD).width(Length::Fill),
+            text(&req.prompt).size(TEXT_UI).font(fonts::semibold()).width(Length::Fill),
         ]
         .spacing(S)
         .align_y(Alignment::Center),
@@ -966,7 +984,7 @@ fn pending_request_card<'a>(app: &'a App, req: &'a RequestView) -> Element<'a, M
             if !q.header.is_empty() {
                 q_col = q_col.push(w::heading(&q.header));
             }
-            let mut q_line = row![text(&q.question).size(TEXT_UI).font(fonts::MEDIUM)].spacing(S).align_y(Alignment::Center);
+            let mut q_line = row![text(&q.question).size(TEXT_UI).font(fonts::medium())].spacing(S).align_y(Alignment::Center);
             if q.required {
                 q_line = q_line.push(w::faint("Required", TEXT_CAPTION));
             }
@@ -976,7 +994,7 @@ fn pending_request_card<'a>(app: &'a App, req: &'a RequestView) -> Element<'a, M
                 let mut opt_col = Column::new()
                     .spacing(XXS)
                     .width(Length::Fill)
-                    .push(text(&opt.label).size(TEXT_UI).font(fonts::MEDIUM));
+                    .push(text(&opt.label).size(TEXT_UI).font(fonts::medium()));
                 if !opt.description.is_empty() {
                     opt_col = opt_col.push(w::muted(&opt.description, TEXT_SMALL));
                 }
@@ -1053,14 +1071,14 @@ fn pending_request_card<'a>(app: &'a App, req: &'a RequestView) -> Element<'a, M
         );
     }
 
-    container(col).padding(L).width(Length::Fill).style(w::banner_style(tone)).into()
+    container(col).padding(CARD_PAD).width(Length::Fill).style(w::banner_style(tone)).into()
 }
 
 fn queued_messages_card<'a>(app: &'a App, thread: &'a ThreadPageView) -> Element<'a, Message> {
     let mut col = Column::new().spacing(XS);
     let mut hdr = row![
         w::themed_icon(Icon::Clock, ICON_SMALL, |c| c.info),
-        text(format!("Queued ({})", thread.queued.len())).size(TEXT_SMALL).font(fonts::SEMIBOLD).width(Length::Fill),
+        text(format!("Queued ({})", thread.queued.len())).size(TEXT_SMALL).font(fonts::semibold()).width(Length::Fill),
     ]
     .spacing(S)
     .align_y(Alignment::Center);
@@ -1119,17 +1137,17 @@ pub fn new_thread_view(app: &App) -> Element<'_, Message> {
         .as_deref()
         .and_then(|id| projects.iter().find(|p| p.id == id));
 
-    let mut center_col = Column::new().spacing(L).max_width(640).align_x(Alignment::Center);
+    let mut center_col = Column::new().spacing(L).max_width(FOCUS_COLUMN_WIDTH).align_x(Alignment::Center);
     center_col = center_col.push(
         column![
-            w::themed_icon(Icon::Sparkles, 32.0, |c| c.accent),
+            w::themed_icon(Icon::Sparkles, EMPTY_ICON, |c| c.accent),
             text(
                 selected_proj
                     .map(|p| format!("New thread in {}", p.title))
                     .unwrap_or_else(|| "Start a new thread".into())
             )
             .size(TEXT_TITLE)
-            .font(fonts::SEMIBOLD),
+            .font(fonts::semibold()),
             w::muted("Choose a project and workspace mode, then send your first prompt.", TEXT_UI),
         ]
         .spacing(XS)
@@ -1143,12 +1161,12 @@ pub fn new_thread_view(app: &App) -> Element<'_, Message> {
                     .spacing(S)
                     .align_y(Alignment::Center),
             )
-            .padding([TIGHT, M])
+            .padding(BANNER_PAD)
             .style(w::banner_style(|c| c.info)),
         );
     }
 
-    if !projects.is_empty() {
+    if comp.pr_worktree.is_empty() && !projects.is_empty() {
         let mut proj_row = row![].spacing(XS).align_y(Alignment::Center);
         for p in projects.iter().take(6) {
             let active = app.vm.sidebar.selected_project_id.as_deref() == Some(p.id.as_str());
@@ -1191,7 +1209,7 @@ pub fn new_thread_view(app: &App) -> Element<'_, Message> {
     center_col = center_col.push(ws_row);
 
     column![
-        container(center_col).center(Length::Fill).padding(XL),
+        crate::views::composer::with_popover(app, container(center_col).center(Length::Fill).padding(XL)),
         container(super::issues::chip(app)).padding([XS, CONTENT_GUTTER]),
         crate::views::composer::view(app),
     ]
@@ -1212,7 +1230,7 @@ fn turn_footer(item: &ItemView) -> Element<'_, Message> {
     w::faint(label, TEXT_CAPTION).into()
 }
 
-fn format_duration_ms(ms: i64) -> String {
+pub(crate) fn format_duration_ms(ms: i64) -> String {
     let secs = (ms / 1000).max(0);
     if secs < 60 {
         format!("{secs}s")
@@ -1223,34 +1241,56 @@ fn format_duration_ms(ms: i64) -> String {
     }
 }
 
+/// A message not yet taken by the server, with Cancel.
+pub(crate) fn pending_send_row(pending: &PendingSendView) -> Element<'_, Message> {
+    container(
+        row![
+            w::themed_icon(Icon::Clock, ICON_SMALL, |c| c.muted),
+            text(&pending.text).size(TEXT_SMALL).width(Length::Fill),
+            w::badge_capsule(&pending.state, None),
+            w::small_button("Cancel", w::ghost_style, Some(core(Event::CancelSend { id: pending.id.clone() }))),
+        ]
+        .spacing(S)
+        .align_y(Alignment::Center),
+    )
+    .padding(CARD_PAD_COMPACT)
+    .style(w::card_style)
+    .into()
+}
+
+/// What a turn under way is doing, from the kind of its live item.
+pub(crate) fn activity_title(approval: bool, working: bool, activity: Option<&WorkingActivityView>) -> (&'static str, Icon) {
+    if approval {
+        return ("Waiting for you", Icon::CircleHelp);
+    }
+    match activity.and_then(|a| a.kind.as_deref()) {
+        Some("starting") => ("Starting", Icon::Sparkles),
+        Some("assistant") => ("Writing a reply", Icon::MessageSquare),
+        Some("command") => ("Running a command", Icon::Terminal),
+        Some("file_change") => ("Editing files", Icon::Pencil),
+        Some("tool") => ("Using a tool", Icon::Wrench),
+        Some("reasoning") => ("Thinking", Icon::Lightbulb),
+        _ if !working => ("Working in the background", Icon::Clock),
+        _ => ("Working", Icon::Sparkles),
+    }
+}
+
 /// "Writing a reply · 1m 12s": what the turn under way is doing, from the
 /// kind of its live item, with a pulsing mark (steady while it waits for you).
 fn working_row<'a>(app: &'a App, t: &'a ThreadPageView) -> Element<'a, Message> {
     let approval = t.status == "approval";
-    let (title, ic) = if approval {
-        ("Waiting for you", Icon::CircleHelp)
-    } else {
-        match t.working_activity.as_ref().and_then(|a| a.kind.as_deref()) {
-            Some("starting") => ("Starting", Icon::Sparkles),
-            Some("assistant") => ("Writing a reply", Icon::MessageSquare),
-            Some("command") => ("Running a command", Icon::Terminal),
-            Some("file_change") => ("Editing files", Icon::Pencil),
-            Some("tool") => ("Using a tool", Icon::Wrench),
-            Some("reasoning") => ("Thinking", Icon::Lightbulb),
-            _ if !t.working => ("Working in the background", Icon::Clock),
-            _ => ("Working", Icon::Sparkles),
-        }
-    };
+    let (title, ic) = activity_title(approval, t.working, t.working_activity.as_ref());
     let tone: w::Tone = if approval { |c| c.warning } else { |c| c.accent };
     // A slow breath on the mark's fill while the agent works (the window
     // redraws every second during a turn; see `App::subscription`).
-    let pulse = if approval { 0.13 } else { 0.08 + 0.07 * (1.0 + (app.clock_ms as f32 / 1000.0 * std::f32::consts::PI).sin()) / 2.0 };
+    // Steady under Reduce Motion.
+    let pulse = if approval || app.system.reduced_motion { 0.13 } else { 0.08 + 0.07 * (1.0 + (app.clock_ms as f32 / 1000.0 * std::f32::consts::PI).sin()) / 2.0 };
     let mark = container(w::themed_icon(ic, ICON_SMALL, tone)).center(Length::Fixed(28.0)).style(move |th: &Theme| container::Style {
-        background: Some(Background::Color(alpha(tone(colors(th)), pulse))),
+        background: Some(Background::Color(alpha(tone(&colors(th)), pulse))),
         border: Border { radius: RADIUS_CHIP.into(), ..Border::default() },
         ..Default::default()
     });
-    let mut r = row![mark, text(title).size(TEXT_UI).font(fonts::SEMIBOLD)].spacing(S).align_y(Alignment::Center);
+    let mut r = row![mark, text(title).size(TEXT_UI).font(fonts::semibold())].spacing(S).align_y(Alignment::Center);
     if !approval && t.working && t.working_since_ms > 0 {
         r = r.push(w::faint("·", TEXT_UI)).push(w::muted(format_duration_ms(app.clock_ms - t.working_since_ms), TEXT_UI).font(fonts::MONO));
     }
@@ -1268,7 +1308,7 @@ fn working_row<'a>(app: &'a App, t: &'a ThreadPageView) -> Element<'a, Message> 
 fn background_activity<'a>(app: &'a App, tasks: &'a [domovoi_core::view::BackgroundTaskView]) -> Element<'a, Message> {
     const PREVIEW: usize = 2;
     let expanded = app.background_expanded;
-    let mut col = Column::new().spacing(XS).push(w::muted(format!("Background activity · {}", tasks.len()), TEXT_SMALL).font(fonts::SEMIBOLD));
+    let mut col = Column::new().spacing(XS).push(w::muted(format!("Background activity · {}", tasks.len()), TEXT_SMALL).font(fonts::semibold()));
     for task in tasks.iter().take(if expanded { tasks.len() } else { PREVIEW }) {
         let ic = match task.kind.as_str() {
             "subagent" => Icon::Bot,
@@ -1285,7 +1325,7 @@ fn background_activity<'a>(app: &'a App, tasks: &'a [domovoi_core::view::Backgro
         };
         let mut r = row![
             w::themed_icon(ic, ICON_SMALL, |c| c.accent),
-            column![text(&task.label).size(TEXT_UI).font(fonts::MEDIUM), w::muted(detail, TEXT_SMALL)].spacing(XXS).width(Length::Fill),
+            column![text(&task.label).size(TEXT_UI).font(fonts::medium()), w::muted(detail, TEXT_SMALL)].spacing(XXS).width(Length::Fill),
         ]
         .spacing(S)
         .align_y(Alignment::Center);
@@ -1375,7 +1415,7 @@ impl canvas::Program<Message> for UsageRing {
         };
         let p = self.percent.min(100) as f32 / 100.0;
         if p > 0.0 {
-            frame.stroke(&arc(0.0, p), stroke((self.tone)(c)));
+            frame.stroke(&arc(0.0, p), stroke((self.tone)(&c)));
         }
         if (1..100).contains(&self.tick) {
             let at = self.tick as f32 / 100.0;
@@ -1384,7 +1424,7 @@ impl canvas::Program<Message> for UsageRing {
         if let Some(alert) = self.alert {
             let dot = iced::Point::new(bounds.width - 3.0, 3.0);
             frame.fill(&canvas::Path::circle(dot, 3.5), c.surface);
-            frame.fill(&canvas::Path::circle(dot, 2.5), alert(c));
+            frame.fill(&canvas::Path::circle(dot, 2.5), alert(&c));
         }
         vec![frame.into_geometry()]
     }
@@ -1457,7 +1497,7 @@ fn artifact_card<'a>(app: &'a App, item: &'a ItemView) -> Element<'a, Message> {
             border: Border { radius: RADIUS_CHIP.into(), ..Border::default() },
             ..Default::default()
         }),
-        column![text(title).size(TEXT_UI).font(fonts::SEMIBOLD), w::muted(subtitle, TEXT_SMALL)].spacing(XXS).width(Length::Fill),
+        column![text(title).size(TEXT_UI).font(fonts::semibold()), w::muted(subtitle, TEXT_SMALL)].spacing(XXS).width(Length::Fill),
     ]
     .spacing(M)
     .align_y(Alignment::Center);

@@ -18,21 +18,36 @@ use crate::settings::{self, Typed};
 use domovoi_model::typed::command::{
     ByUser, CheckpointRollback, MessageDispatch, QueueResume, QueuedMessagePromoteToSteer, QueuedRunCancel, QueuedRunEdit, QueuedRunReorder,
     RuntimeRequestRespond, SubagentStop, ThreadArchive, ThreadDelete, ThreadFork, ThreadInteractionModeSet, ThreadMarkUnread, ThreadMergeBack,
-    ThreadMetadataUpdate, ThreadModelSelectionSet, ThreadPin, ThreadRuntimeModeSet, ThreadSettle, ThreadSnooze, ThreadStop, ThreadUnarchive,
-    ThreadUnpin, ThreadUnsettle, ThreadUnsnooze, ThreadUserInputDismiss, ThreadVisit,
+    ThreadMetadataUpdate, ThreadModelSelectionSet, ThreadPin, ThreadPullRequestLink, ThreadRuntimeModeSet, ThreadSettle, ThreadSnooze, ThreadStop,
+    ThreadUnarchive, ThreadUnpin, ThreadUnsettle, ThreadUnsnooze, ThreadUserInputDismiss, ThreadVisit,
 };
 use domovoi_model::typed::{
     self, ActivityRunStatus, Actor, ChatAttachment, CommandId, CreationSource, DispatchMode, ForkSourcePoint, GitStackedAction, ImageAttachment,
     InitialMessage, InteractionMode, IntervalSchedule, MessageRole, ModelFavorite, ModelSelection, OptionSelection, OptionValue, ProjectId,
-    ProviderInstanceId, ProviderModelPreference, ProviderOptionDescriptor, PullRequestListEntry, PullRequestMergeMethod, RunId, RuntimeMode,
-    RuntimeRequestKind, ScheduledTaskSchedule, ServerProviderModel, ServerProviderState, ServerSettings, SourcePlanRef, ThreadId,
-    ThreadLaunchInput, ThreadShell, Timestamp, TurnItem, WorkspaceStrategy,
+    ProviderInstanceId, ProviderModelPreference, ProviderOptionDescriptor, PullRequestLinkSource, PullRequestListEntry, PullRequestMergeMethod,
+    PullRequestMergeability, PullRequestState, RunId, RuntimeMode, RuntimeRequestKind, ScheduledTaskSchedule, ServerProviderModel,
+    ServerProviderState, ServerSettings, SourcePlanRef, ThreadId, ThreadLaunchInput, ThreadShell, Timestamp, TurnItem, WorkspaceStrategy,
 };
 
 pub type Cmd = Command<Effect, Event>;
 
 pub fn send(text: String) -> Cmd {
     Command::notify_shell(SocketOperation::Send { text }).into()
+}
+
+/// `SetProviderEnabled` / `SetProviderSessionImport`: one switch of a
+/// provider instance, written to the server's settings.
+fn set_provider_switch(model: &mut Model, instance_id: &str, switch: &str, on: bool) -> Cmd {
+    let id = ProviderInstanceId::from(instance_id);
+    let driver = model.providers.iter().find(|p| p.instance_id == id).map_or(instance_id, |p| p.driver.as_str()).to_owned();
+    let existing = model.settings.as_ref().and_then(|s| s.provider_instances.as_ref()).and_then(|i| i.get(&id));
+    let request = requests::server_set_provider_switch(instance_id, &driver, switch, on, existing);
+    let saved = call(model, request, Route::Settings);
+    // Switched on: the server looks at its CLI when asked, and sends what it finds.
+    if switch == "enabled" && on {
+        return saved.and(call(model, requests::server_refresh_provider(instance_id), Route::Command("Refresh providers".into())));
+    }
+    saved
 }
 
 pub fn call(model: &mut Model, request: Request, route: Route) -> Cmd {
@@ -117,6 +132,15 @@ pub fn request_asset_urls(model: &mut Model) -> Cmd {
     Command::all(cmds)
 }
 
+/// Adds `text` to the end of the draft kept under `key`, on its own paragraph.
+pub fn append_to_draft(model: &mut Model, key: &str, text: String) {
+    let draft = model.composer.drafts.entry(key.to_owned()).or_default();
+    let trimmed = draft.trim_end().to_owned();
+    *draft = if trimmed.is_empty() { text } else { format!("{trimmed}\n\n{text}") };
+    model.composer.draft_revision += 1;
+    model.drafts_dirty = true;
+}
+
 pub fn uuid() -> String {
     uuid::Uuid::new_v4().to_string()
 }
@@ -126,12 +150,12 @@ pub fn now_iso(model: &Model) -> String {
 }
 
 /// The id of a command made now.
-fn command_id() -> CommandId {
+pub(crate) fn command_id() -> CommandId {
     CommandId::from(uuid())
 }
 
 /// Now, as commands carry it.
-fn now(model: &Model) -> Timestamp {
+pub(crate) fn now(model: &Model) -> Timestamp {
     Timestamp::from(now_iso(model))
 }
 
@@ -162,8 +186,14 @@ pub(crate) fn dispatch(model: &mut Model, command: impl Into<typed::Command>, la
 /// the page moved to another thread is not that thread's to answer.
 fn request_thread(model: &Model, request_id: &str) -> Option<String> {
     let tid = model.selected_thread.as_deref()?;
-    model.held_thread(tid)?.runtime_requests.get(request_id)?;
-    Some(tid.to_owned())
+    if model.held_thread(tid).is_some_and(|t| t.runtime_requests.get(request_id).is_some()) {
+        return Some(tid.to_owned());
+    }
+    // Or the side chat beside it, when it holds the request.
+    let side = model.side_chat.as_ref().filter(|s| s.parent_id == tid)?;
+    let thread = side.thread.as_ref().filter(|t| side.thread_id.as_deref() == Some(t.record.id.as_str()))?;
+    thread.runtime_requests.get(request_id)?;
+    Some(thread.record.id.as_str().to_owned())
 }
 
 /// Answers a secret request of the open thread, once: unlike a command it
@@ -243,6 +273,7 @@ fn subscribe_core(model: &mut Model) -> Cmd {
     if let Some(t) = model.selected_thread.clone() {
         cmds.push(subscribe_thread(model, &t));
     }
+    cmds.push(crate::side_chat::subscribe(model));
     cmds.push(refresh_context(model));
     Command::all(cmds)
 }
@@ -258,6 +289,10 @@ fn resync(model: &mut Model) -> Cmd {
     if let Some(t) = model.selected_thread.clone() {
         cmds.push(unsubscribe(model, &Route::Thread(t.clone())));
         cmds.push(subscribe_thread(model, &t));
+    }
+    if let Some(side) = model.side_chat.as_ref().and_then(|s| s.thread_id.clone()) {
+        cmds.push(unsubscribe(model, &Route::Thread(side)));
+        cmds.push(crate::side_chat::subscribe(model));
     }
     cmds.push(refresh_context(model));
     Command::all(cmds).and(render())
@@ -334,7 +369,10 @@ pub fn reveal_history_match(model: &mut Model, entry_id: &str) -> Cmd {
 }
 
 fn unsubscribe_threads(model: &mut Model, keep: Option<&str>) -> Cmd {
+    let side = model.side_chat.as_ref().and_then(|s| s.thread_id.clone());
     let open: Vec<Route> = model.rpc_routes().into_iter().filter(|route| match route {
+        // The side chat's stream is its own (`side_chat::leave_for` stops it).
+        Route::Thread(thread) if side.as_deref() == Some(thread.as_str()) => false,
         Route::Thread(thread) | Route::ThreadHistory { thread_id: thread, .. } | Route::ThreadItemDetail { thread_id: thread, .. } => {
             Some(thread.as_str()) != keep
         }
@@ -393,8 +431,40 @@ pub fn load_panel_tab(model: &mut Model) -> Cmd {
             Command::done()
         }
         "artifacts" if !model.defer_artifact_history => load_full_transcript(model).and(ensure_active_artifact_loaded(model)),
+        "pr" => ensure_active_pr_loaded(model),
         _ => Command::done(),
     }
+}
+
+fn ensure_active_pr_loaded(model: &mut Model) -> Cmd {
+    let key = model
+        .selected_thread
+        .as_deref()
+        .and_then(|id| model.thread_shell(id))
+        .and_then(|shell| {
+            crate::pull_request_sheet::active_link(shell)
+                .map(|link| crate::pull_request_sheet::link_key(shell, link))
+        })
+        .or_else(|| {
+            let pr = model.panel.git.remote.as_ref()?.pr.as_ref()?;
+            let (_, repo) = crate::pull_request_sheet::parse_pr_url(&pr.url)?;
+            let pid = model
+                .selected_thread
+                .as_deref()
+                .and_then(|id| model.thread_shell(id))
+                .map(|s| s.project_id.as_str())
+                .or(model.selected_project.as_deref())?;
+            Some(format!("{pid}#{repo}#{}", pr.number))
+        });
+    let Some(key) = key else {
+        return Command::done();
+    };
+    if model.pages.pr_selected.as_deref() == Some(key.as_str())
+        && (model.pages.pr_detail.is_some() || model.pages.pr_detail_error.is_none())
+    {
+        return Command::done();
+    }
+    select_pull_request(model, key)
 }
 
 fn ensure_active_artifact_loaded(model: &mut Model) -> Cmd {
@@ -468,7 +538,8 @@ fn load_active_artifact(model: &mut Model) -> Cmd {
 
     if connected {
         let needs_url = !model.panel.artifacts.preview_url.as_ref().is_some_and(|u| {
-            u.matches(&tid, &active_id, version) && u.dark == dark && (u.loading || u.url.is_some())
+            u.matches(&tid, &active_id, version) && u.dark == dark
+                && (u.loading || (u.url.is_some() && u.expires_at.is_none_or(|at| at > model.now_ms)))
         });
         if needs_url {
             let url_req = if kind == "html" && source.is_none()
@@ -492,6 +563,7 @@ fn load_active_artifact(model: &mut Model) -> Cmd {
                     version,
                     dark,
                     url: None,
+                    expires_at: None,
                     loading: true,
                     error: None,
                 });
@@ -956,13 +1028,15 @@ pub fn skill_query(draft: &str) -> Option<(usize, &str)> {
     (boundary && !money && !q.contains(char::is_whitespace) && q.len() <= 80).then_some((start, q))
 }
 
-/// The app's own slash commands (`/model`, `/clear`, `/plan` and
-/// `/fork`): what they take after their name, and what they do.
-pub const BUILTIN_COMMANDS: [(&str, &str, &str); 4] = [
+/// The app's own slash commands (`/model`, `/clear`, `/plan`, `/fork`,
+/// `/side` and `/btw`): what they take after their name, and what they do.
+pub const BUILTIN_COMMANDS: [(&str, &str, &str); 6] = [
     ("model", "[model]", "Switch the model (or pick one)"),
     ("plan", "", "Plan first: turn plan mode on or off"),
     ("fork", "", "Fork this thread into a new one"),
     ("clear", "[message]", "Start a fresh session; earlier messages stay visible"),
+    ("side", "[question]", "Ask a side question in a side chat beside this thread"),
+    ("btw", "[question]", "Same as /side"),
 ];
 
 /// A draft that is one of the app's own commands: its name and what follows.
@@ -1004,6 +1078,15 @@ fn run_builtin(model: &mut Model, name: &str, arg: &str) -> Cmd {
             clear_draft(model);
             let mode = if composer_interaction_mode(model) == "plan" { "default" } else { "plan" };
             update(Event::SetInteractionMode { mode: mode.into() }, model)
+        }
+        "side" | "btw" => {
+            if model.selected_thread.is_none() {
+                model.toast("error", "Open a thread to ask beside it.");
+                return render();
+            }
+            clear_draft(model);
+            let question = (!arg.is_empty()).then(|| arg.to_owned());
+            update(Event::AskInSideChat { item_id: None, quote: String::new(), question }, model)
         }
         "fork" => {
             let Some(tid) = model.selected_thread.clone() else {
@@ -1233,9 +1316,10 @@ pub fn finish_send(model: &mut Model, thread_id: &str, message_id: &str, new_thr
     let shown_title = issue.as_ref().map_or_else(|| launch_title(&text), |draft| draft.label.clone());
     let out = Outgoing { request, message_id: None, route: Route::Launch(thread_id.to_owned()), label: "Start thread".into(), draft_key: key, text: text.clone(), sent_ms: model.now_ms };
     let sent = send_outgoing(model, out);
+    let pr_link = model.composer.pending_pr_link.take();
     // Shown at once, as the server will have it: the thread open, listed,
     // with its first message on its way.
-    model.starting_thread = Some(Launching { issue, id: thread_id.to_owned(), project_id: project.clone(), title: shown_title, message_id: message_id.to_owned(), text });
+    model.starting_thread = Some(Launching { issue, pr_link, id: thread_id.to_owned(), project_id: project.clone(), title: shown_title, message_id: message_id.to_owned(), text });
     open_launching(model, thread_id);
     sent.and(render())
 }
@@ -1267,7 +1351,20 @@ pub fn opened_launched(model: &mut Model, thread_id: &str) -> Cmd {
         return render();
     }
     let visit = ThreadVisit { command_id: command_id(), thread_id: thread_id.into(), visited_at: now(model), opened: Some(true), search_query: None };
-    let cmds = vec![subscribe_thread(model, thread_id), dispatch(model, visit, "Open thread"), refresh_context(model), adopt_terminals(model)];
+    let mut cmds = vec![subscribe_thread(model, thread_id), dispatch(model, visit, "Open thread"), refresh_context(model), adopt_terminals(model)];
+    if let Some(link) = model.starting_thread.as_mut().filter(|l| l.id == thread_id).and_then(|l| l.pr_link.take()) {
+        let cmd = ThreadPullRequestLink {
+            command_id: command_id(),
+            thread_id: thread_id.into(),
+            host: link.host,
+            repository: link.repository,
+            number: link.number,
+            url: link.url,
+            source: PullRequestLinkSource::Manual,
+            repository_web_url: None,
+        };
+        cmds.push(dispatch(model, cmd, "Link pull request"));
+    }
     Command::all(cmds).and(render())
 }
 
@@ -1290,7 +1387,7 @@ pub fn launch_failed(model: &mut Model, thread_id: &str) -> Cmd {
 /// gets the text back into the composer.
 pub const SEND_TIMEOUT_MS: i64 = 90_000;
 
-fn send_outgoing(model: &mut Model, out: Outgoing) -> Cmd {
+pub(crate) fn send_outgoing(model: &mut Model, out: Outgoing) -> Cmd {
     let cmd = call(model, out.request.clone(), out.route.clone());
     model.composer.outbox.push(out);
     cmd
@@ -1349,6 +1446,10 @@ fn expire_outbox(model: &mut Model) -> Cmd {
         if matches!(out.route, Route::Launch(_)) {
             model.composer.sending = false;
         }
+        // A side chat never made: its question and quote go back to it.
+        if let Route::Send(id) = &out.route {
+            let _ = crate::side_chat::fork_failed(model, id, "The server didn't answer.", false);
+        }
         give_back(model, out);
     }
     let back: Vec<Cmd> = late.iter().filter_map(|out| if let Route::Launch(tid) = &out.route { Some(launch_failed(model, tid)) } else { None }).collect();
@@ -1368,6 +1469,11 @@ fn save_sidebar_layout(model: &Model) -> Cmd {
 }
 
 pub fn select_thread(model: &mut Model, thread_id: String) -> Cmd {
+    // A side chat (from a notification or a link) opens beside its thread.
+    if let Some(parent) = crate::side_chat::parent_of(model, &thread_id) {
+        let opened = open_selected_thread(model, parent, false);
+        return opened.and(crate::side_chat::open(model, thread_id));
+    }
     open_selected_thread(model, thread_id, false)
 }
 
@@ -1385,7 +1491,8 @@ fn open_selected_thread(model: &mut Model, thread_id: String, defer_inspector: b
         return render();
     }
     let project = model.thread_shell(&thread_id).map(|t| t.project_id.as_str().to_owned());
-    let mut cmds = vec![unsubscribe_threads(model, Some(&thread_id)), detach_terminals(model)];
+    let mut cmds = vec![crate::side_chat::leave_for(model, Some(&thread_id))];
+    cmds.extend([unsubscribe_threads(model, Some(&thread_id)), detach_terminals(model)]);
     model.route = "thread".into();
     model.held_section = crate::sidebar::hold_for(model, &thread_id);
     model.drafts_dirty = true;
@@ -1440,14 +1547,145 @@ pub(crate) fn reload_pr_review(model: &mut Model, entry: &PullRequestListEntry, 
     call(model, requests::pull_requests_reviews_get(entry), Route::PrReview(key))
 }
 
+/// Resolves a pull request entry by canonical key (`project#repo#number`),
+/// searching the PR list, current selection, issue links, thread PR links, and
+/// the Git panel's branch PR.
+pub(crate) fn resolve_pr_entry(model: &Model, key: &str) -> Option<PullRequestListEntry> {
+    let find = |e: &&PullRequestListEntry| crate::present::pr_key(e) == key;
+    if let Some(entry) = model.pages.prs.iter().find(find).or_else(|| model.pages.pr_entry.as_ref().filter(find)).cloned() {
+        return Some(entry);
+    }
+    if let Some(entry) = crate::issues::related_pull_request(model, key) {
+        return Some(entry);
+    }
+    for shell in &model.threads {
+        for link in shell.pull_requests.iter().flatten() {
+            if link.source == PullRequestLinkSource::StackDismissed {
+                continue;
+            }
+            if crate::pull_request_sheet::link_key(shell, link) == key {
+                let snap = link.snapshot.as_ref();
+                let provider = if link.host.to_ascii_lowercase().contains("gitlab") { "gitlab" } else { "github" };
+                let project_title = model.project(shell.project_id.as_str()).map(|p| p.title.clone()).unwrap_or_default();
+                return Some(PullRequestListEntry {
+                    stack: None,
+                    provider: provider.into(),
+                    host: link.host.clone(),
+                    project_id: shell.project_id.clone(),
+                    project_title,
+                    repository: link.repository.clone(),
+                    number: link.number,
+                    title: snap.map(|s| s.title.clone()).unwrap_or_else(|| format!("#{}", link.number)),
+                    url: link.url.clone(),
+                    author: None,
+                    head_branch: snap.map(|s| s.head_branch.clone()).unwrap_or_default(),
+                    base_branch: snap.map(|s| s.base_branch.clone()).unwrap_or_default(),
+                    state: snap.map_or(PullRequestState::Open, |s| s.state.clone()),
+                    is_draft: snap.is_some_and(|s| s.is_draft),
+                    mergeability: snap.and_then(|s| s.mergeability.clone()).unwrap_or(PullRequestMergeability::Unknown),
+                    additions: snap.and_then(|s| s.additions).unwrap_or(0),
+                    deletions: snap.and_then(|s| s.deletions).unwrap_or(0),
+                    created_at: Timestamp::from(link.linked_at.as_str()),
+                    updated_at: snap.and_then(|s| s.updated_at.clone()).unwrap_or_else(|| Timestamp::from(link.linked_at.as_str())),
+                    observed_at: None,
+                    viewer_review_requested: false,
+                    labels: vec![],
+                    review_decision: snap.and_then(|s| s.review_decision.clone().flatten()),
+                    checks_state: snap.and_then(|s| s.checks_state.clone().flatten()),
+                });
+            }
+        }
+    }
+    if let Some(pr) = model.panel.git.remote.as_ref().and_then(|r| r.pr.as_ref())
+        && let Some((host, repository)) = crate::pull_request_sheet::parse_pr_url(&pr.url)
+    {
+        let pid = model
+            .selected_thread
+            .as_deref()
+            .and_then(|id| model.thread_shell(id))
+            .map(|s| s.project_id.clone())
+            .or_else(|| model.selected_project.as_deref().map(ProjectId::from))?;
+        if format!("{pid}#{repository}#{}", pr.number) == key {
+            let provider = if host.to_ascii_lowercase().contains("gitlab") { "gitlab" } else { "github" };
+            let project_title = model.project(pid.as_str()).map(|p| p.title.clone()).unwrap_or_default();
+            return Some(PullRequestListEntry {
+                stack: None,
+                provider: provider.into(),
+                host,
+                project_id: pid,
+                project_title,
+                repository,
+                number: pr.number,
+                title: pr.title.clone(),
+                url: pr.url.clone(),
+                author: None,
+                head_branch: pr.head_ref.clone(),
+                base_branch: pr.base_ref.clone(),
+                state: PullRequestState::from(pr.state.as_str()),
+                is_draft: pr.is_draft == Some(true),
+                mergeability: PullRequestMergeability::Unknown,
+                additions: 0,
+                deletions: 0,
+                created_at: Timestamp::from(""),
+                updated_at: Timestamp::from(""),
+                observed_at: None,
+                viewer_review_requested: false,
+                labels: vec![],
+                review_decision: None,
+                checks_state: None,
+            });
+        }
+    }
+    None
+}
+
+fn select_pull_request(model: &mut Model, key: String) -> Cmd {
+    let Some(entry) = resolve_pr_entry(model, &key) else { return Command::done() };
+    let previous = model.pages.pr_selected.clone().filter(|previous| previous != &key);
+    let stopped = if let Some(previous) = previous { unsubscribe(model, &Route::PrReviewStream(previous)) } else { Command::done() };
+    let p = &mut model.pages;
+    if p.pr_selected.as_ref() != Some(&key) {
+        p.pr_detail = None;
+        p.pr_summary = None;
+        p.pr_conversation = None;
+        p.pr_linked_threads.clear();
+        p.pr_review = None;
+        p.pr_review_busy = false;
+        p.pr_review_phase_message = None;
+        p.pr_breakdown = None;
+        p.pr_guide = None;
+        p.pr_guide_loading = false;
+        p.pr_guide_error = None;
+        p.pr_files_viewed.clear();
+    }
+    p.pr_entry = Some(entry.clone());
+    p.pr_selected = Some(key.clone());
+    let offline = model.connection != Connection::Connected;
+    p.pr_detail_error = offline.then(|| "Connect to the server to load the pull request.".into());
+    p.pr_conversation_error = p.pr_detail_error.clone();
+    p.pr_detail_revision += 1;
+    p.pr_files = None;
+    p.pr_files_loading = false;
+    p.pr_files_error = None;
+    let revision = p.pr_detail_revision;
+    let detail = call(model, requests::pull_request_detail(&entry), Route::PullRequestDetail(key.clone(), revision));
+    let activity = call(model, requests::pull_request_conversation(&entry), Route::PullRequestConversation(key.clone(), revision));
+    let linked = call(model, requests::pull_request_linked_threads(&entry), Route::PullRequestLinkedThreads(key.clone(), revision));
+    let breakdown = call(model, requests::pull_request_change_breakdown(&entry), Route::PullRequestBreakdown(key.clone(), revision));
+    let guide = call(model, requests::pull_request_review_guide(&entry), Route::PullRequestGuide(key.clone(), revision));
+    let review = reload_pr_review(model, &entry, key.clone());
+    let changes = subscribe(model, requests::pull_requests_reviews_subscribe(&entry), Route::PrReviewStream(key));
+    stopped.and(detail).and(activity).and(linked).and(breakdown).and(guide).and(review).and(changes).and(render())
+}
+
 fn pr_call(model: &mut Model, key: &str, request: impl FnOnce(&PullRequestListEntry) -> Request, done: &str) -> Cmd {
     if model.pages.pr_busy.is_some() { return render(); }
     if model.connection != Connection::Connected {
         model.pages.pr_submission = Some((key.to_owned(), Some("Connect to the server before trying again.".into())));
         return render();
     }
-    let Some(e) = model.pages.prs.iter().find(|p| crate::present::pr_key(p) == key).or_else(|| model.pages.pr_entry.as_ref().filter(|p| crate::present::pr_key(p) == key)) else { return Command::done() };
-    let request = request(e);
+    let Some(e) = resolve_pr_entry(model, key) else { return Command::done() };
+    let request = request(&e);
     model.pages.pr_busy = Some(key.to_owned());
     model.pages.pr_submission = None;
     call(model, request, Route::PullRequestAction { key: key.to_owned(), done: done.to_owned() }).and(render())
@@ -1456,7 +1694,7 @@ fn pr_call(model: &mut Model, key: &str, request: impl FnOnce(&PullRequestListEn
 pub fn start_new_thread(model: &mut Model, project_id: Option<String>) -> Cmd {
     model.composer.existing_worktree = None;
     model.composer.issue_picker = None;
-    let mut cmds = vec![unsubscribe_threads(model, None), detach_terminals(model)];
+    let mut cmds = vec![crate::side_chat::leave_for(model, None), unsubscribe_threads(model, None), detach_terminals(model)];
     if let Some(p) = project_id {
         model.selected_project = Some(p);
     }
@@ -1659,7 +1897,7 @@ pub fn update(event: Event, model: &mut Model) -> Cmd {
         // ---- connection ----
         Event::Launch { surface, device_label, device_os } => crate::environments::launch(model, surface, device_label, device_os),
         // A link or a tap while saved servers load waits for them.
-        Event::ConnectRemote { .. } | Event::OpenLink { .. } | Event::OpenNotification { .. } | Event::RespondFromNotification { .. } | Event::AnswerFromNotification { .. } | Event::RespondToThread { .. } if model.launching => {
+        Event::ConnectRemote { .. } | Event::OpenLink { .. } | Event::OpenNotification { .. } | Event::RespondFromNotification { .. } | Event::AnswerFromNotification { .. } | Event::RespondToThread { .. } | Event::StopThread { .. } if model.launching => {
             model.deferred.push(event);
             Command::done()
         }
@@ -1711,11 +1949,7 @@ pub fn update(event: Event, model: &mut Model) -> Cmd {
         Event::Socket { attempt, .. } if attempt != model.attempt => Command::done(),
         Event::AppendToDraft { text } => {
             let key = model.draft_key();
-            let draft = model.composer.drafts.entry(key).or_default();
-            let trimmed = draft.trim_end().to_owned();
-            *draft = if trimmed.is_empty() { text } else { format!("{trimmed}\n\n{text}") };
-            model.composer.draft_revision += 1;
-            model.drafts_dirty = true;
+            append_to_draft(model, &key, text);
             render()
         }
         Event::EditMessage { text } => {
@@ -1769,7 +2003,8 @@ pub fn update(event: Event, model: &mut Model) -> Cmd {
         Event::NetworkChanged => crate::environments::network_changed(model),
         Event::PushToken { token, environment } => crate::environments::push_token(model, token, environment),
         Event::PushEndpoint { endpoint, p256dh, auth } => crate::environments::push_endpoint(model, endpoint, p256dh, auth),
-        Event::ActivityToken { thread_id, token, environment } => crate::environments::activity_token(model, thread_id, token, environment),
+        Event::ActivityToken { server_id, thread_id, token, environment } => crate::environments::activity_token(model, server_id, thread_id, token, environment),
+        Event::ActivityStartToken { token, environment } => crate::environments::activity_start_token(model, token, environment),
         Event::OpenNotification { environment_id, thread_id } => crate::environments::open_notification(model, environment_id, thread_id),
         Event::RespondFromNotification { environment_id, thread_id, request_id, decision } => {
             // Only the server in use: answering another would switch servers unseen.
@@ -1789,6 +2024,15 @@ pub fn update(event: Event, model: &mut Model) -> Cmd {
             let respond = dispatch(model, respond(&thread_id, &request_id, &decision, None), "Respond");
             respond.and(crate::environments::resume(model))
         }
+        Event::StopThread { environment_id, thread_id } => {
+            // Only the server in use, and only a turn that is under way.
+            let working = model.threads.iter().find(|t| t.id.as_str() == thread_id).is_some_and(|t| t.active_run_id.is_some());
+            if !crate::environments::is_current_server(model, &environment_id) || !working {
+                return Command::done();
+            }
+            let stop = dispatch(model, ThreadStop { command_id: command_id(), thread_id: thread_id.into(), reason: None, stop_delegated_tasks: None }, "Stop");
+            stop.and(crate::environments::resume(model))
+        }
         Event::AnswerFromNotification { environment_id, thread_id, request_id, question_id, text } => {
             let text = text.trim().to_owned();
             if !crate::environments::is_current_server(model, &environment_id) || text.is_empty() {
@@ -1797,7 +2041,7 @@ pub fn update(event: Event, model: &mut Model) -> Cmd {
             let answer = dispatch(model, respond(&thread_id, &request_id, "accept", Some(vec![(question_id, vec![text])])), "Answer");
             answer.and(crate::environments::resume(model))
         }
-        Event::PushRegistered(_) => Command::done(),
+        Event::PushRegistered(res) => crate::environments::push_registered(model, res),
         Event::LoadRemoteAccess => crate::environments::load_remote_access(model),
         Event::SetRemoteAccess { enabled } => crate::environments::set_remote_access(model, enabled),
         Event::CreatePairingLink => crate::environments::create_pairing_link(model),
@@ -1884,6 +2128,13 @@ pub fn update(event: Event, model: &mut Model) -> Cmd {
             });
             if assets_expired {
                 save = save.and(request_asset_urls(model));
+                changed = true;
+            }
+            if model.connection == Connection::Connected && model.panel.open && model.panel.tab == "artifacts"
+                && model.panel.artifacts.mode != "code"
+                && model.panel.artifacts.preview_url.as_ref().and_then(|preview| preview.expires_at).is_some_and(|at| at <= now_ms)
+            {
+                save = save.and(load_active_artifact(model));
                 changed = true;
             }
             // A pairing link past its expiry is of no use: stop showing it.
@@ -2312,6 +2563,7 @@ pub fn update(event: Event, model: &mut Model) -> Cmd {
                 source_point: ForkSourcePoint::LatestStable,
                 title,
                 side_chat: None,
+                interaction_mode: None,
                 created_at: Some(now(model)),
             };
             dispatch(model, fork, "Fork thread")
@@ -2333,10 +2585,21 @@ pub fn update(event: Event, model: &mut Model) -> Cmd {
                 source_point: ForkSourcePoint::Run { run_id },
                 title,
                 side_chat: None,
+                interaction_mode: None,
                 created_at: Some(now(model)),
             };
             dispatch(model, fork, "Fork thread")
         }
+        Event::AskInSideChat { item_id, quote, question } => crate::side_chat::ask(model, item_id, quote, question),
+        Event::OpenSideChat { thread_id } => crate::side_chat::open(model, thread_id),
+        Event::CloseSideChat => crate::side_chat::close(model),
+        Event::DeleteSideChat => crate::side_chat::delete(model),
+        Event::SetSideChatDraft { text } => crate::side_chat::set_draft(model, text),
+        Event::ClearSideChatQuote => crate::side_chat::clear_quote(model),
+        Event::SendSideChat => crate::side_chat::send(model),
+        Event::StopSideChat => crate::side_chat::stop(model),
+        Event::SetSideChatInteractionMode { mode } => crate::side_chat::set_interaction_mode(model, mode),
+        Event::AddSideChatToChat => crate::side_chat::add_to_chat(model),
         Event::MergeBack => {
             let Some(tid) = model.selected_thread.clone() else { return Command::done() };
             let Some(parent) = model.thread_shell(&tid).and_then(|t| t.lineage.parent_thread_id.as_ref()).map(|parent| parent.as_str().to_owned()) else { return Command::done() };
@@ -2686,11 +2949,13 @@ pub fn update(event: Event, model: &mut Model) -> Cmd {
         Event::TogglePanel => {
             model.defer_artifact_history = false;
             model.panel.open = !model.panel.open;
-            if model.panel.tab.is_empty() {
+            // No side chat to show: the panel's first tab.
+            if model.panel.tab.is_empty() || (model.panel.tab == crate::side_chat::PANEL_TAB && model.side_chat.is_none()) {
                 model.panel.tab = "diff".into();
             }
             if model.panel.open { load_panel_tab(model).and(render()) } else { render() }
         }
+        Event::ShowPanel { tab } if tab == crate::side_chat::PANEL_TAB && model.side_chat.is_none() => render(),
         Event::ShowPanel { tab } => {
             let reload = !model.panel.open || model.panel.tab != tab;
             model.panel.open = true;
@@ -2911,13 +3176,14 @@ pub fn update(event: Event, model: &mut Model) -> Cmd {
             }
             model.panel.open = true;
             model.panel.tab = "artifacts".into();
+            model.panel.files.artifact_preview = None;
+            if model.panel.artifacts.mode.is_empty() || artifact_id.starts_with("plan-diagram:") {
+                model.panel.artifacts.mode = "preview".into();
+            }
             model.panel.artifacts.thread_id = Some(thread_id);
             model.panel.artifacts.active_id = Some(artifact_id);
             model.panel.artifacts.active_version = version;
             model.panel.artifacts.dark = dark;
-            if model.panel.artifacts.mode.is_empty() {
-                model.panel.artifacts.mode = "preview".into();
-            }
             load_active_artifact(model).and(render())
         }
         Event::OpenArtifactWorkspacePath { thread_id, path, dark } => {
@@ -2941,6 +3207,11 @@ pub fn update(event: Event, model: &mut Model) -> Cmd {
         }
         Event::SetArtifactViewMode { mode } => {
             model.panel.artifacts.mode = if mode == "code" { "code" } else { "preview" }.into();
+            if model.panel.artifacts.mode == "preview"
+                && model.panel.artifacts.preview_url.as_ref().and_then(|preview| preview.expires_at).is_some_and(|at| at <= model.now_ms)
+            {
+                return load_active_artifact(model).and(render());
+            }
             render()
         }
         Event::CloseArtifact => {
@@ -3208,6 +3479,22 @@ pub fn update(event: Event, model: &mut Model) -> Cmd {
             call(model, request, Route::Settings).and(call(model, requests::server_refresh_providers(true), Route::Command("Refresh providers".into())))
         }
         Event::RemoveProviderInstance { instance_id } => call(model, requests::server_remove_provider_instance(&instance_id), Route::Settings),
+        // The server reads the instance's status again itself and sends it.
+        Event::SetProviderEnabled { instance_id, enabled } => set_provider_switch(model, &instance_id, "enabled", enabled),
+        Event::SetProviderSessionImport { instance_id, enabled } => set_provider_switch(model, &instance_id, "importSessions", enabled),
+        Event::CountImportedSessions { instance_id } => {
+            let imported = model.pages.provider_imported.entry(instance_id.clone()).or_default();
+            *imported = crate::model::ImportedSessions { busy: true, ..Default::default() };
+            call(model, requests::agent_sessions_remove_imported(&instance_id, false, true), Route::ImportedCounted(instance_id)).and(render())
+        }
+        Event::DismissImportedSessions { instance_id } => {
+            model.pages.provider_imported.remove(&instance_id);
+            render()
+        }
+        Event::RemoveImportedSessions { instance_id, include_continued } => {
+            model.pages.provider_imported.entry(instance_id.clone()).or_default().busy = true;
+            call(model, requests::agent_sessions_remove_imported(&instance_id, include_continued, false), Route::ImportedRemoved(instance_id)).and(render())
+        }
         Event::RunStorageCleanup => {
             model.pages.storage_busy = true;
             call(model, requests::server_run_storage_cleanup(), Route::Command("Storage cleanup".into())).and(render())
@@ -3302,8 +3589,9 @@ pub fn update(event: Event, model: &mut Model) -> Cmd {
             | Event::SetAssignIssueToMe { .. }) => crate::issues::update(model, event),
         event @ (Event::PreparePullRequest | Event::GeneratePullRequestDraft | Event::SetPullRequestSheetField { .. }
             | Event::TogglePullRequestFile { .. } | Event::CreatePullRequest | Event::ClosePullRequestSheet
-            | Event::HandReviewCommentsToAgent | Event::StopFollowingPullRequest) => crate::pull_request_sheet::update(model, event),
-        Event::FilterPullRequests { project_id, state, query, involvement } => {
+            | Event::HandReviewCommentsToAgent | Event::WatchPullRequest { .. }
+            | Event::LinkPullRequest { .. } | Event::UnlinkPullRequest { .. }) => crate::pull_request_sheet::update(model, event),
+        Event::FilterPullRequests { project_id, state, query, involvement, checks, review, draft } => {
             let p = &mut model.pages;
             if p.prs_project.as_ref() != Some(&project_id) {
                 p.prs.clear();
@@ -3315,6 +3603,9 @@ pub fn update(event: Event, model: &mut Model) -> Cmd {
             model.pages.prs_state = if matches!(state.as_str(), "open" | "closed" | "merged" | "all") { state } else { "open".into() };
             model.pages.prs_query = query.trim().to_owned();
             model.pages.prs_involvement = involvement;
+            model.pages.prs_checks = checks;
+            model.pages.prs_review = review;
+            model.pages.prs_draft = draft;
             update(Event::LoadPullRequests, model)
         }
         Event::CheckProjectIntegration { project_id } => {
@@ -3330,18 +3621,48 @@ pub fn update(event: Event, model: &mut Model) -> Cmd {
             let p = &mut model.pages;
             let project = p.prs_project.get_or_insert_with(|| model.selected_project.clone().unwrap_or_default());
             let state = if p.prs_state.is_empty() { "open" } else { p.prs_state.as_str() };
-            let request = requests::pull_requests_list((!project.is_empty()).then_some(project.as_str()), state, &p.prs_query, &p.prs_involvement);
+            let request = requests::pull_requests_list(
+                (!project.is_empty()).then_some(project.as_str()),
+                state,
+                &p.prs_query,
+                &p.prs_involvement,
+                &p.prs_checks,
+                &p.prs_review,
+                &p.prs_draft,
+            );
             p.prs_revision += 1;
             let route = Route::PullRequests(p.prs_revision);
             p.prs_loading = model.connection == Connection::Connected;
             p.prs_error = (!p.prs_loading).then(|| "Connect to the server to load pull requests.".into());
-            call(model, request, route).and(render())
+            let sub = if model.connection == Connection::Connected && !model.rpc.has(&Route::PullRequestsRefreshStream) {
+                subscribe(model, requests::pull_requests_subscribe_refreshes(), Route::PullRequestsRefreshStream)
+            } else {
+                Command::done()
+            };
+            call(model, request, route).and(sub).and(render())
+        }
+        Event::InspectPullRequest { key } => {
+            model.panel.open = true;
+            model.panel.tab = "pr".into();
+            if key.is_empty() {
+                ensure_active_pr_loaded(model).and(render())
+            } else {
+                select_pull_request(model, key)
+            }
         }
         Event::PullRequestAction { key, action, merge_method } => {
-            // How it lands goes with a merge only.
-            let method = (action == "merge").then(|| PullRequestMergeMethod::from(if merge_method.is_empty() { "merge" } else { merge_method.as_str() }));
+            let method = matches!(action.as_str(), "merge" | "enable-auto-merge")
+                .then(|| PullRequestMergeMethod::from(if merge_method.is_empty() { "merge" } else { merge_method.as_str() }));
+            let update_method = (action == "update-branch")
+                .then(|| if merge_method.is_empty() { "merge" } else { merge_method.as_str() });
             let done = match action.as_str() {
                 "merge" => "Merged.",
+                "enable-auto-merge" => "Auto-merge enabled.",
+                "disable-auto-merge" => "Auto-merge disabled.",
+                "update-branch" => "Branch updated.",
+                "delete-branch" => "Branch deleted.",
+                "revert" => "Revert pull request created.",
+                "approve-workflows" => "Workflows approved.",
                 "close" => "Closed.",
                 "reopen" => "Reopened.",
                 "ready" => "Marked ready for review.",
@@ -3349,7 +3670,7 @@ pub fn update(event: Event, model: &mut Model) -> Cmd {
                 _ => "Done.",
             };
             let action = typed::PullRequestAction::from(action.as_str());
-            pr_call(model, &key, |pull_request| requests::pull_requests_run_action(pull_request, &action, method.as_ref()), done)
+            pr_call(model, &key, |pull_request| requests::pull_requests_run_action(pull_request, &action, method.as_ref(), update_method), done)
         }
         Event::ReviewPullRequest { key, verdict, body } => {
             let done = match verdict.as_str() {
@@ -3360,13 +3681,45 @@ pub fn update(event: Event, model: &mut Model) -> Cmd {
             pr_call(model, &key, |pull_request| requests::pull_requests_submit_review(pull_request, &verdict, body.trim()), done)
         }
         Event::CommentOnPullRequest { key, body } => pr_call(model, &key, |pull_request| requests::pull_requests_comment(pull_request, body.trim()), "Comment posted."),
+        Event::ReplyToPullRequestThread { key, thread_id, body } => {
+            pr_call(model, &key, |pull_request| requests::pull_requests_reply_to_thread(pull_request, &thread_id, body.trim()), "Reply posted.")
+        }
+        Event::SetPullRequestThreadResolved { key, thread_id, resolved } => {
+            let done = if resolved { "Thread resolved." } else { "Thread reopened." };
+            pr_call(model, &key, |pull_request| requests::pull_requests_set_thread_resolution(pull_request, &thread_id, resolved), done)
+        }
+        Event::SetPullRequestFileViewed { key, path, viewed } => {
+            let Some(entry) = resolve_pr_entry(model, &key) else { return Command::done() };
+            if viewed {
+                model.pages.pr_files_viewed.insert(path.clone());
+            } else {
+                model.pages.pr_files_viewed.remove(&path);
+            }
+            call(
+                model,
+                requests::pull_request_set_file_viewed(&entry, &path, viewed),
+                Route::Command("Mark file viewed".into()),
+            )
+            .and(render())
+        }
+        Event::GeneratePullRequestGuide { key } => {
+            let Some(entry) = resolve_pr_entry(model, &key) else { return Command::done() };
+            if model.connection != Connection::Connected {
+                model.pages.pr_guide_error = Some("Connect to the server to generate a review guide.".into());
+                return render();
+            }
+            model.pages.pr_guide_loading = true;
+            model.pages.pr_guide_error = None;
+            let revision = model.pages.pr_detail_revision;
+            call(model, requests::pull_request_generate_review_guide(&entry), Route::PullRequestGuide(key, revision)).and(render())
+        }
         Event::StartPullRequestThread { key } => {
             if model.pages.pr_busy.is_some() { return render(); }
             if model.connection != Connection::Connected {
                 model.toast("error", "Connect to the server before starting a worktree thread.");
                 return render();
             }
-            let Some(e) = model.pages.prs.iter().find(|p| crate::present::pr_key(p) == key).or_else(|| model.pages.pr_entry.as_ref().filter(|p| crate::present::pr_key(p) == key)) else { return Command::done() };
+            let Some(e) = resolve_pr_entry(model, &key) else { return Command::done() };
             let reference = e.number.to_string();
             let Some(cwd) = model.project(e.project_id.as_str()).map(|p| p.workspace_root.clone()) else {
                 model.toast("error", "That pull request's project isn't on this server.");
@@ -3377,51 +3730,18 @@ pub fn update(event: Event, model: &mut Model) -> Cmd {
         }
         Event::LoadPullRequestFiles { key } => {
             let p = &mut model.pages;
-            let Some(entry) = p.pr_entry.as_ref().filter(|entry| crate::present::pr_key(entry) == key) else { return render() };
+            let Some(entry) = p.pr_entry.as_ref().filter(|entry| crate::present::pr_key(entry) == key).cloned() else { return render() };
             if p.pr_files_loading { return render(); }
             p.pr_files_loading = model.connection == Connection::Connected;
             p.pr_files_error = (!p.pr_files_loading).then(|| "Connect to the server to load changed files.".into());
-            let request = requests::pull_request_changed_files(entry);
-            let route = Route::PullRequestFiles(key, p.pr_detail_revision);
-            call(model, request, route).and(render())
-        }
-        Event::SelectPullRequest { key } => {
-            let p = &model.pages;
-            let find = |e: &&PullRequestListEntry| crate::present::pr_key(e) == key;
-            let Some(entry) = p.prs.iter().find(find).or_else(|| p.pr_entry.as_ref().filter(find)).cloned()
-                .or_else(|| crate::issues::related_pull_request(model, &key)) else { return Command::done() };
-            let previous = model.pages.pr_selected.clone().filter(|previous| previous != &key);
-            let stopped = if let Some(previous) = previous { unsubscribe(model, &Route::PrReviewStream(previous)) } else { Command::done() };
-            let p = &mut model.pages;
-            if p.pr_selected.as_ref() != Some(&key) {
-                p.pr_detail = None;
-                p.pr_summary = None;
-                p.pr_conversation = None;
-                p.pr_linked_thread = None;
-                p.pr_review = None;
-                p.pr_review_busy = false;
-                p.pr_review_phase_message = None;
-            }
-            p.pr_entry = Some(entry.clone());
-            p.pr_selected = Some(key.clone());
-            let offline = model.connection != Connection::Connected;
-            p.pr_detail_error = offline.then(|| "Connect to the server to load the pull request.".into());
-            p.pr_conversation_error = p.pr_detail_error.clone();
-            p.pr_detail_revision += 1;
-            p.pr_files = None;
-            p.pr_files_loading = false;
-            p.pr_files_error = None;
             let revision = p.pr_detail_revision;
-            let detail = call(model, requests::pull_request_detail(&entry), Route::PullRequestDetail(key.clone(), revision));
-            let activity = call(model, requests::pull_request_conversation(&entry), Route::PullRequestConversation(key.clone(), revision));
-            let linked = call(model, requests::pull_request_linked_threads(&entry), Route::PullRequestLinkedThreads(key.clone(), revision));
-            let review = reload_pr_review(model, &entry, key.clone());
-            let changes = subscribe(model, requests::pull_requests_reviews_subscribe(&entry), Route::PrReviewStream(key));
-            stopped.and(detail).and(activity).and(linked).and(review).and(changes).and(render())
+            let files = call(model, requests::pull_request_changed_files(&entry), Route::PullRequestFiles(key.clone(), revision));
+            let viewed = call(model, requests::pull_request_files_viewed(&entry), Route::PullRequestFilesViewed(key, revision));
+            files.and(viewed).and(render())
         }
+        Event::SelectPullRequest { key } => select_pull_request(model, key),
         Event::StartPrReview { key, full } => {
-            let Some(e) = model.pages.prs.iter().find(|p| crate::present::pr_key(p) == key)
-                .or_else(|| model.pages.pr_entry.as_ref().filter(|entry| crate::present::pr_key(entry) == key)).cloned() else { return Command::done() };
+            let Some(e) = resolve_pr_entry(model, &key) else { return Command::done() };
             model.pages.pr_review_busy = true;
             model.pages.pr_review_phase_message = Some("Starting AI review…".into());
             call(model, requests::pull_requests_reviews_start(&e, full), Route::PrReviewAction { key, done: "AI review started.".into() }).and(render())
@@ -3444,9 +3764,38 @@ pub fn update(event: Event, model: &mut Model) -> Cmd {
             )
             .and(render())
         }
+        Event::SetAllPrFindingsSelected { run_id, selected } => {
+            let key = model.pages.pr_selected.clone().unwrap_or_default();
+            let ids: Vec<String> = model
+                .pages
+                .pr_review
+                .as_mut()
+                .map(|review| {
+                    review
+                        .findings
+                        .iter_mut()
+                        .filter(|f| f.selected != selected)
+                        .map(|f| {
+                            f.selected = selected;
+                            f.id.clone()
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let cmds: Vec<Cmd> = ids
+                .into_iter()
+                .map(|finding_id| {
+                    call(
+                        model,
+                        requests::pull_requests_reviews_set_finding_selected(&run_id, &finding_id, selected),
+                        Route::PrReviewAction { key: key.clone(), done: String::new() },
+                    )
+                })
+                .collect();
+            Command::all(cmds).and(render())
+        }
         Event::PublishPrReview { key, run_id } => {
-            let Some(e) = model.pages.prs.iter().find(|p| crate::present::pr_key(p) == key)
-                .or_else(|| model.pages.pr_entry.as_ref().filter(|entry| crate::present::pr_key(entry) == key)).cloned() else { return Command::done() };
+            let Some(e) = resolve_pr_entry(model, &key) else { return Command::done() };
             model.pages.pr_review_busy = true;
             model.pages.pr_review_phase_message = Some("Publishing validated findings…".into());
             call(model, requests::pull_requests_reviews_publish(&e, &run_id), Route::PrReviewAction { key, done: "Review published.".into() }).and(render())

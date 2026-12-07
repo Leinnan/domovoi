@@ -302,7 +302,11 @@ fn row(core: &CoreLink, item: &ItemView, draw: &Draw<'_>) -> View {
                     .on_click(move || core.send(Event::EditMessage { text: text.clone() }))
                     .tooltip("Edit and send again")
             };
-            lines.push(StackPanel::new().orientation(Orientation::Horizontal).horizontal_alignment(HorizontalAlignment::Right).children(vec![act("\u{E8C8}", "Copy the message", draw, Act::Copy(item.text.clone())), edit]).into());
+            lines.push(StackPanel::new().orientation(Orientation::Horizontal).horizontal_alignment(HorizontalAlignment::Right).children(if draw.in_side_chat {
+                vec![act("\u{E8C8}", "Copy the message", draw, Act::Copy(item.text.clone()))]
+            } else {
+                vec![act("\u{E8C8}", "Copy the message", draw, Act::Copy(item.text.clone())), edit]
+            }).into());
             Border::new()
                 .horizontal_alignment(HorizontalAlignment::Right)
                 .max_width(680.0)
@@ -318,13 +322,18 @@ fn row(core: &CoreLink, item: &ItemView, draw: &Draw<'_>) -> View {
             let mut lines: Vec<View> = if item.blocks.is_empty() { vec![text(&item.text, size).into()] } else { markdown::blocks(&item.blocks, draw) };
             if item.streaming {
                 lines.push(TextBlock::new().text("▍").font_size(size).foreground(theme::accent()).into());
-            } else if item.can_fork_here || item.run_duration_ms > 0 {
+            } else if item.can_fork_here || item.run_duration_ms > 0 || draw.can_ask {
                 let mut foot: Vec<View> = Vec::new();
                 if item.run_duration_ms > 0 {
                     foot.push(turn_footer(item));
                 }
                 if !item.text.is_empty() {
                     foot.push(act("\u{E8C8}", "Copy the reply", draw, Act::Copy(item.text.clone())));
+                }
+                if draw.can_ask {
+                    // The whole reply: a text box's selection cannot be read here.
+                    let ask = Event::AskInSideChat { item_id: Some(item.id.clone()), quote: String::new(), question: None };
+                    foot.push(tell(core, "Ask", ask).style(ButtonStyle::Subtle).tooltip("Ask about this reply in a side chat"));
                 }
                 if item.can_fork_here {
                     foot.push(tell(core, "Fork Here", Event::ForkFromItem { item_id: item.id.clone() }).style(ButtonStyle::Subtle).tooltip("A new thread with the conversation up to here"));

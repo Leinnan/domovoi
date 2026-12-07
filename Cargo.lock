@@ -2279,6 +2279,8 @@ dependencies = [
  "keyring",
  "notify-rust",
  "reqwest 0.12.28",
+ "ring",
+ "security-framework 3.7.0",
  "serde_json",
  "tempfile",
  "tokio",
@@ -2297,10 +2299,13 @@ dependencies = [
  "base64 0.22.1",
  "domovoi-desktop-host",
  "domovoi_core",
+ "fontdb",
  "iced",
  "iced_test",
  "image",
  "jiff",
+ "material-colors",
+ "mundy",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
@@ -5457,6 +5462,17 @@ name = "matchit"
 version = "0.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
+
+[[package]]
+name = "material-colors"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "57a5bf6a9d1cf6319a36cebc589b9a681a6b1c699e162f27c020877783579cc7"
+dependencies = [
+ "ahash",
+ "indexmap",
+ "serde",
+]
 
 [[package]]
 name = "maybe-rayon"

@@ -22,39 +22,45 @@ fn core(e: Event) -> Message {
 pub fn view(app: &App) -> Element<'_, Message> {
     let u = &app.vm.usage;
 
-    let top = container(
+    let top = w::page_header(
         row![
-            w::themed_icon(Icon::BarChart2, ICON, |c| c.accent),
-            text("Usage").size(TEXT_BODY).font(fonts::SEMIBOLD),
+            w::themed_icon(Icon::BarChart2, ICON, |c| c.muted),
+            w::page_title("Usage"),
             Space::new().width(S),
             w::segmented(
                 &[(1u32, None, "Today"), (7, None, "7d"), (30, None, "30d"), (90, None, "90d")],
                 u.days.max(1),
                 |days| core(Event::LoadUsage { days }),
             ),
-            Space::new().width(Length::Fill),
-            w::small_button(
-                if u.limits_refreshing { "Refreshing…" } else { "Refresh Limits" },
-                w::secondary_style,
-                (!u.limits_refreshing).then(|| core(Event::RefreshUsageLimits)),
-            ),
         ]
         .spacing(S)
         .align_y(Alignment::Center),
-    )
-    .height(SUB_BAR_HEIGHT)
-    .align_y(Alignment::Center)
-    .padding([0.0, CONTENT_GUTTER])
-    .width(Length::Fill)
-    .style(w::surface);
+        w::small_button(
+            if u.limits_refreshing { "Refreshing…" } else { "Refresh Limits" },
+            w::secondary_style,
+            (!u.limits_refreshing).then(|| core(Event::RefreshUsageLimits)),
+        ),
+    );
 
-    let mut col = Column::new().spacing(L).padding(CONTENT_GUTTER).max_width(1100);
+    // Nothing counted yet: a centred loading or empty state instead of
+    // zeroed cards.
+    let nothing = u.series.is_empty() && u.rows.is_empty() && u.limits.is_empty() && u.source_notices.is_empty() && u.notice.is_empty();
+    if nothing && u.error.is_none() {
+        let body = if u.loading {
+            w::loading_state("Reading usage…")
+        } else {
+            w::empty_state(Icon::BarChart2, "No usage yet", "Token counts, costs and limits appear here once your agents have run.", None)
+        };
+        return column![top, w::divider(), body].height(Length::Fill).into();
+    }
+
+    let mut col = Column::new().spacing(L).padding(CONTENT_GUTTER).max_width(PAGE_MAX_WIDTH);
 
     if let Some(err) = &u.error {
-        col = col.push(container(w::colored(err, TEXT_SMALL, |c| c.danger)).padding(M).width(Length::Fill).style(w::banner_style(|c| c.danger)));
+        col = col.push(container(w::colored(err, TEXT_SMALL, |c| c.danger)).padding(BANNER_PAD).width(Length::Fill).style(w::banner_style(|c| c.danger)));
     }
     if !u.notice.is_empty() {
-        col = col.push(container(w::muted(&u.notice, TEXT_SMALL)).padding(S).width(Length::Fill).style(w::banner_style(|c| c.info)));
+        col = col.push(container(w::muted(&u.notice, TEXT_SMALL)).padding(BANNER_PAD).width(Length::Fill).style(w::banner_style(|c| c.info)));
     }
     // Log sources that couldn't be read in full: the totals may be short.
     for note in &u.source_notices {
@@ -64,7 +70,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
                     .spacing(S)
                     .align_y(Alignment::Center),
             )
-            .padding(S)
+            .padding(BANNER_PAD)
             .width(Length::Fill)
             .style(w::banner_style(|c| c.warning)),
         );
@@ -99,7 +105,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
                     container(Space::new().width(Length::Fill).height(6.0))
                         .width(Length::FillPortion(p.share_percent.min(100) as u16))
                         .style(move |t: &Theme| container::Style {
-                            background: Some(Background::Color(agent_color(&key, colors(t)))),
+                            background: Some(Background::Color(agent_color(&key, &colors(t)))),
                             border: Border { radius: RADIUS_PILL.into(), ..Border::default() },
                             ..Default::default()
                         }),
@@ -140,7 +146,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 w::card(
                     column![
                         w::muted(&sl.label, TEXT_CAPTION),
-                        text(&sl.tokens_label).size(TEXT_UI).font(fonts::SEMIBOLD),
+                        text(&sl.tokens_label).size(TEXT_UI).font(fonts::semibold()),
                         w::faint(format!("{}%", sl.percent), TEXT_CAPTION),
                     ]
                     .spacing(XXS),
@@ -155,7 +161,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
     if !u.limits.is_empty() {
         let mut lim_col = Column::new().spacing(S).push(w::heading("Provider account limits"));
         for pl in &u.limits {
-            let mut hdr = row![text(&pl.provider).size(TEXT_UI).font(fonts::SEMIBOLD).width(Length::Fill)]
+            let mut hdr = row![text(&pl.provider).size(TEXT_UI).font(fonts::semibold()).width(Length::Fill)]
                 .spacing(S)
                 .align_y(Alignment::Center);
             if !pl.checked.is_empty() {
@@ -205,7 +211,7 @@ fn kpi_card<'a>(label: &'a str, value: &'a str, sub: impl Into<String>) -> Eleme
     w::card(
         column![
             w::muted(label, TEXT_CAPTION),
-            text(if value.is_empty() { "—" } else { value }).size(22.0).font(fonts::BOLD),
+            text(if value.is_empty() { "—" } else { value }).size(TEXT_DISPLAY).font(fonts::bold()),
             w::faint(sub, TEXT_CAPTION),
         ]
         .spacing(XXS),
@@ -246,7 +252,7 @@ fn usage_table<'a>(title: &'a str, u: &'a UsageView, by_model: bool) -> Element<
         let num = |v: &'a str| w::muted(if v.is_empty() { "—" } else { v }, TEXT_SMALL).font(fonts::MONO).width(Length::FillPortion(1));
         tbl = tbl.push(
             row![
-                text(first).size(TEXT_SMALL).font(if by_model { fonts::MONO } else { fonts::INTER }).width(Length::FillPortion(3)),
+                text(first).size(TEXT_SMALL).font(if by_model { fonts::MONO } else { fonts::ui() }).width(Length::FillPortion(3)),
                 w::muted(&r.provider, TEXT_SMALL).width(Length::FillPortion(2)),
                 num(&r.input),
                 num(&r.cached),
@@ -316,7 +322,7 @@ impl canvas::Program<Message> for UsageChart {
                     let bh = (prov.tokens as f32 / max_val) * chart_h;
                     if bh > 0.5 {
                         cur_y -= bh;
-                        let c = agent_color(&prov.provider_key, h);
+                        let c = agent_color(&prov.provider_key, &h);
                         frame.fill_rectangle(Point::new(x, cur_y), Size::new(bar_w, bh), c);
                     }
                 }
@@ -333,7 +339,7 @@ impl canvas::Program<Message> for UsageChart {
                     position: Point::new(pad_x, 4.0),
                     color: h.text,
                     size: iced::Pixels(11.0),
-                    font: fonts::SEMIBOLD,
+                    font: fonts::semibold(),
                     ..CanvasText::default()
                 });
             }
@@ -343,7 +349,7 @@ impl canvas::Program<Message> for UsageChart {
                     position: Point::new(x, pad_top + chart_h + 6.0),
                     color: h.faint,
                     size: iced::Pixels(10.0),
-                    font: fonts::INTER,
+                    font: fonts::ui(),
                     ..CanvasText::default()
                 });
             }

@@ -252,7 +252,7 @@ fn examples() -> Vec<Value> {
         on("thread.user-input.dismiss", json!({ "requestId": "q1" })),
         on("checkpoint.rollback", json!({ "restoreFiles": true, "scopeId": "s1", "checkpointId": "cp1" })),
         json!({ "type": "thread.fork", "createdBy": "user", "creationSource": "web", "commandId": "c1", "sourceThreadId": "t1", "targetThreadId": "t2",
-            "sourcePoint": { "type": "run", "runId": "r1" }, "title": "A fork", "sideChat": true, "createdAt": at }),
+            "sourcePoint": { "type": "run", "runId": "r1" }, "title": "A fork", "sideChat": true, "interactionMode": "plan", "createdAt": at }),
         json!({ "type": "thread.fork", "createdBy": "user", "creationSource": "web", "commandId": "c1", "sourceThreadId": "t1", "targetThreadId": "t2",
             "sourcePoint": { "type": "checkpoint", "checkpointId": "cp1" } }),
         json!({ "type": "thread.merge_back", "createdBy": "user", "creationSource": "web", "commandId": "c1", "sourceThreadId": "t2", "targetThreadId": "t1",

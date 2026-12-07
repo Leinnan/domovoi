@@ -103,7 +103,7 @@ fn file_card(core: &CoreLink, file: &DiffFileView, shown: &Shown<'_>) -> View {
 }
 
 /// A file's lines with their numbers before and after the change. A long line scrolls sideways.
-fn lines(core: &CoreLink, file: &DiffFileView, dark: bool) -> View {
+pub(crate) fn lines(core: &CoreLink, file: &DiffFileView, dark: bool) -> View {
     let (added, removed) = (palette::project_rgb("green", dark), palette::project_rgb("red", dark));
     let number = |n: Option<u32>| n.map_or_else(|| "    ".to_owned(), |n| format!("{n:>4}"));
     let mut rows: Vec<View> = Vec::new();

@@ -16,6 +16,9 @@ pub struct ViewModel {
     pub thread: Option<ThreadPageView>,
     pub composer: ComposerView,
     pub panel: PanelView,
+    /// The side chat open beside the thread, shown in the panel's
+    /// `side-chat` tab (a sheet or a screen of its own on phones).
+    pub side_chat: Option<SideChatView>,
     pub palette: Option<PaletteView>,
     pub settings: SettingsView,
     pub pull_requests: PullRequestsView,
@@ -455,6 +458,59 @@ pub struct ThreadPageView {
     /// Scheduled tasks connected to this thread (bound to post into it, or
     /// the new-thread task that started it).
     pub scheduled_tasks: Vec<ThreadScheduledTaskView>,
+    /// A side question can be asked beside this thread: an "Ask" on a
+    /// selection or a reply (`AskInSideChat`), and `/side`.
+    pub can_ask_side_chat: bool,
+    /// Its side chats that were asked something, newest first (`OpenSideChat`).
+    pub side_chats: Vec<ThreadLinkView>,
+}
+
+/// A side chat: a hidden fork of the thread that answers a side question
+/// while the thread keeps working. It starts in plan mode.
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct SideChatView {
+    /// `None` until its first message has it made.
+    pub thread_id: Option<String>,
+    pub parent_thread_id: String,
+    pub parent_title: String,
+    pub title: String,
+    /// The side chat's shell status (`idle` before it exists).
+    pub status: String,
+    pub working: bool,
+    pub loading: bool,
+    pub working_since_ms: i64,
+    pub working_activity: Option<WorkingActivityView>,
+    pub items: Vec<ItemView>,
+    pub pending_requests: Vec<RequestView>,
+    pub pending_sends: Vec<PendingSendView>,
+    /// What is being asked about, until the first message takes it (`ClearSideChatQuote`).
+    pub quote: Option<SideChatQuoteView>,
+    pub draft: String,
+    /// Bumped when the core changed the draft (not as typed): shells set their field.
+    pub draft_revision: u32,
+    /// Bumped when the side chat opens to be typed in: shells focus its composer.
+    pub focus_revision: u32,
+    pub can_send: bool,
+    pub can_stop: bool,
+    /// Its reference can go into the thread's draft (`AddSideChatToChat`).
+    pub can_add_to_chat: bool,
+    pub can_delete: bool,
+    /// `default` | `plan` (`SetSideChatInteractionMode`).
+    pub interaction_mode: String,
+    pub interaction_modes: Vec<ChoiceView>,
+    pub model_label: String,
+    /// The thread's other side chats, newest first, to switch to (`OpenSideChat`).
+    pub others: Vec<ThreadLinkView>,
+}
+
+/// Text quoted into a side chat.
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct SideChatQuoteView {
+    /// The reply it was selected in, when known.
+    pub item_id: Option<String>,
+    pub text: String,
+    /// Its first line, shortened, for a one-line chip.
+    pub preview: String,
 }
 
 /// Summary of a scheduled task connected to the open thread.
@@ -515,6 +571,8 @@ pub struct WorkLinkView {
     /// A pull request's `open` | `draft` | `merged` | `closed`; empty when
     /// not known, and for issues (a link keeps no issue state).
     pub state: String,
+    /// Canonical PR key for in-app inspection (empty for issues or legacy links).
+    pub pr_key: String,
 }
 
 /// The latest plan, with the Markdown blocks used by the transcript.
@@ -563,7 +621,7 @@ pub struct BackgroundTaskView {
 pub struct ThreadLinkView {
     pub thread_id: String,
     pub title: String,
-    /// `fork` | `subagent`
+    /// `fork` | `subagent` | `side_chat`
     pub relation: String,
 }
 
@@ -1134,7 +1192,7 @@ pub struct MentionView {
 #[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct PanelView {
     pub open: bool,
-    /// `diff` | `terminal` | `files` | `git` | `artifacts`
+    /// `diff` | `terminal` | `files` | `git` | `artifacts` | `side-chat`
     pub tab: String,
     pub diff: DiffPanelView,
     pub terminal: TerminalPanelView,
@@ -1213,6 +1271,8 @@ pub struct DiffFileView {
     pub additions: u32,
     pub deletions: u32,
     pub hunks: Vec<DiffHunkView>,
+    /// True when the viewer has marked this file viewed on a pull request.
+    pub viewed: bool,
 }
 
 #[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
@@ -1554,6 +1614,30 @@ pub struct ProviderView {
     pub install: ProviderInstallView,
     /// Its settings, for an editor (`SaveProviderInstance`).
     pub config: ProviderConfigView,
+    /// `SetProviderEnabled` can change `enabled`. Not when the server was
+    /// started without the provider or a policy leaves it out: `message` says why.
+    pub can_switch: bool,
+    /// Sessions of its terminal CLI can be imported as threads (Claude Code, Codex, Pi).
+    pub has_session_import: bool,
+    /// They are (`SetProviderSessionImport`).
+    pub imports_sessions: bool,
+    /// The threads its import made (`CountImportedSessions`, `RemoveImportedSessions`).
+    pub imported: ImportedSessionsView,
+}
+
+/// The threads a provider instance's import made.
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImportedSessionsView {
+    /// A count or a removal is under way.
+    pub busy: bool,
+    /// `removable` and `continued` are a count just made: ask before removing.
+    pub counted: bool,
+    /// Those a removal takes.
+    pub removable: u32,
+    /// Those work went on in here: kept unless the removal includes them.
+    pub continued: u32,
+    /// How the last removal went, or why it could not be done.
+    pub notice: String,
 }
 
 /// A provider's sign-in under way (or as it ended).
@@ -1803,6 +1887,12 @@ pub struct PullRequestsView {
     pub state_filter: String,
     pub query: String,
     pub involvement: String,
+    /// `""` | `"passing"` | `"failing"` | `"pending"`
+    pub checks_filter: String,
+    /// `""` | `"approved"` | `"changes-requested"` | `"review-required"`
+    pub review_filter: String,
+    /// `""` | `"hide"` | `"only"`
+    pub draft_filter: String,
     pub truncated: bool,
     pub project_errors: Vec<String>,
     pub viewers: Vec<String>,
@@ -1826,6 +1916,47 @@ pub struct PullRequestRowView {
     pub age: String,
     pub checks: String,
     pub review_status: String,
+    pub review_requested: bool,
+    pub additions: u32,
+    pub deletions: u32,
+}
+
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct PullRequestLinkedThreadView {
+    pub id: String,
+    pub title: String,
+    pub settled: bool,
+}
+
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct PullRequestReviewThreadView {
+    pub id: String,
+    pub path: String,
+    pub line: u32,
+    pub side: String,
+    pub resolved: bool,
+    pub outdated: bool,
+    pub can_resolve: bool,
+    pub comments: Vec<WorkCommentView>,
+}
+
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct PullRequestGuideStopView {
+    pub title: String,
+    pub summary: String,
+    pub attention_kind: String,
+    pub attention_note: String,
+    pub files: Vec<String>,
+    pub questions: Vec<String>,
+}
+
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct PullRequestGuideView {
+    /// `idle` | `running` | `ready` | `failed`
+    pub status: String,
+    pub is_stale: bool,
+    pub error: Option<String>,
+    pub stops: Vec<PullRequestGuideStopView>,
 }
 
 #[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
@@ -1853,13 +1984,18 @@ pub struct PullRequestDetailView {
     pub author: String,
     pub review_status: String,
     pub merge_status: String,
+    pub reviewers: Vec<String>,
+    pub labels: Vec<String>,
+    pub behind_by: u32,
+    pub update_methods: Vec<String>,
+    pub auto_merge_enabled: bool,
     pub allowed_actions: Vec<String>,
     pub merge_methods: Vec<String>,
     pub review_verdicts: Vec<String>,
     pub can_comment: bool,
-    pub linked_thread_id: Option<String>,
-    pub linked_thread_title: Option<String>,
+    pub linked_threads: Vec<PullRequestLinkedThreadView>,
     pub conversation: Vec<WorkCommentView>,
+    pub review_threads: Vec<PullRequestReviewThreadView>,
     pub conversation_loading: bool,
     pub conversation_error: Option<String>,
     pub conversation_truncated: bool,
@@ -1869,6 +2005,8 @@ pub struct PullRequestDetailView {
     pub files_loaded: bool,
     pub files_truncated: bool,
     pub files_error: Option<String>,
+    pub review_guide: Option<PullRequestGuideView>,
+    pub breakdown_summary: String,
 }
 
 #[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
@@ -1911,6 +2049,7 @@ pub struct PrReviewFindingView {
     pub line: u32,
     pub side: String,
     pub evidence_quotes: Vec<String>,
+    pub counter_evidence: String,
     pub selected: bool,
     pub source_stage: String,
 }
@@ -1934,12 +2073,15 @@ pub struct PrReviewView {
     pub error: Option<String>,
     pub can_publish: bool,
     pub busy: bool,
+    pub usage_summary: String,
 }
 
 #[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct CheckView {
     pub name: String,
     pub status: String,
+    pub description: String,
+    pub required: bool,
     pub url: String,
 }
 
@@ -2157,12 +2299,20 @@ pub struct PullRequestFileView {
 
 #[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct PullRequestStatusView {
-    pub pr_status_label: String,
+    /// Canonical PR key (`projectId#owner/repo#number`) for in-app inspection.
+    pub pr_status_key: String,
+    pub pr_status_number: u32,
+    pub pr_status_title: String,
+    /// `open` | `draft` | `merged` | `closed` | ``
+    pub pr_status_state: String,
     pub pr_status_url: String,
+    /// Only populated while the pull request is open or draft.
     pub pr_status_checks: Option<String>,
+    /// Only populated while the pull request is open or draft.
     pub pr_status_review: Option<String>,
     pub pr_status_following: bool,
-    pub pr_status_has_comments: bool,
+    /// Number of unresolved review threads (0 when merged or closed).
+    pub pr_status_unresolved_count: u32,
 }
 
 #[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]

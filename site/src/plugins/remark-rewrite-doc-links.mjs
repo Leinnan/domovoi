@@ -5,6 +5,7 @@ const PUBLISHED_SLUGS = new Set([
   'features',
   'security-and-privacy',
   'remote-access',
+  'configuration',
   'platforms',
   'windows',
   'upgrading',

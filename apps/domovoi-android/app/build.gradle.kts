@@ -1,12 +1,28 @@
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
+    alias(libs.plugins.roborazzi)
 }
 
 val domovoiAbi = providers.gradleProperty("domovoiAbi").orNull?.takeUnless { it == "all" }
 require(domovoiAbi == null || domovoiAbi in setOf("arm64-v8a", "x86_64")) {
     "domovoiAbi must be all, arm64-v8a, or x86_64"
 }
+
+// The app carries the workspace's version (`[workspace.package]` in the root Cargo.toml), as the
+// server and the other apps do. The store's build number follows from it (0.1.0 is 100, 1.2.3 is
+// 10203) unless a build gives its own: -PdomovoiVersionCode=… or DOMOVOI_VERSION_CODE.
+val workspaceVersion: String = rootProject.file("../../Cargo.toml").readLines()
+    .dropWhile { it.trim() != "[workspace.package]" }
+    .firstNotNullOfOrNull { Regex("""^version\s*=\s*"([^"]+)"""").find(it.trim())?.groupValues?.get(1) }
+    ?: error("no [workspace.package] version in the root Cargo.toml")
+val workspaceVersionCode: Int = (providers.gradleProperty("domovoiVersionCode").orNull ?: System.getenv("DOMOVOI_VERSION_CODE"))?.toInt()
+    ?: workspaceVersion.substringBefore('-').split('.').map { it.toInt() }.let { (major, minor, patch) -> major * 10_000 + minor * 100 + patch }
+
+// The release key, from the environment: a keystore's path and its passwords never live in the
+// repository. Without them a release build is signed with the debug key, which installs on a
+// device or an emulator but is no build to publish.
+val releaseKeystore: String? = System.getenv("DOMOVOI_KEYSTORE")?.takeIf { it.isNotEmpty() }
 
 android {
     namespace = "com.crayen.domovoi"
@@ -17,15 +33,30 @@ android {
         applicationId = "com.crayen.domovoi"
         minSdk = 29
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = workspaceVersionCode
+        versionName = workspaceVersion
         if (domovoiAbi != null) ndk.abiFilters.add(domovoiAbi)
+    }
+
+    signingConfigs {
+        if (releaseKeystore != null) {
+            create("release") {
+                storeFile = file(releaseKeystore)
+                storePassword = System.getenv("DOMOVOI_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("DOMOVOI_KEY_ALIAS")
+                // A PKCS12 keystore has one password for both.
+                keyPassword = System.getenv("DOMOVOI_KEY_PASSWORD") ?: System.getenv("DOMOVOI_KEYSTORE_PASSWORD")
+            }
+        }
     }
 
     buildTypes {
         release {
-            isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("debug")
+            // R8 shrinks and renames; what it must leave alone is in proguard-rules.pro.
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
         }
     }
     buildFeatures {
@@ -42,7 +73,15 @@ android {
     }
     testOptions {
         unitTests.isReturnDefaultValues = true
+        // The screenshot tests draw real screens (Robolectric), which read the app's resources.
+        unitTests.isIncludeAndroidResources = true
     }
+}
+
+// The screens as last recorded (`just android-screenshots`), which
+// `just android-test` compares what is drawn now against.
+roborazzi {
+    outputDir.set(file("src/test/screenshots"))
 }
 
 kotlin {
@@ -93,4 +132,7 @@ dependencies {
     testImplementation(libs.coroutines.test)
     testImplementation(libs.okhttp.mockwebserver)
     testImplementation(libs.org.json)
+    testImplementation(libs.robolectric)
+    testImplementation(libs.roborazzi)
+    testImplementation(libs.roborazzi.compose)
 }

@@ -168,7 +168,13 @@ pub fn hold_for(model: &Model, thread_id: &str) -> Option<(String, Section)> {
 
 /// How a thread relates to the one it came from: `fork`, `subagent` or empty.
 pub fn relation(t: &ThreadShell) -> &str {
-    if t.lineage.parent_thread_id.is_none() { "" } else { t.lineage.relationship_to_parent.as_ref().map_or("", ParentRelationship::as_str) }
+    if t.lineage.parent_thread_id.is_none() {
+        ""
+    } else if t.lineage.side_chat == Some(true) {
+        "side_chat"
+    } else {
+        t.lineage.relationship_to_parent.as_ref().map_or("", ParentRelationship::as_str)
+    }
 }
 
 /// `import:<instance>:<session>` threads came from Claude Code, Codex or Pi.
@@ -256,12 +262,11 @@ pub(crate) fn status_label(model: &Model, t: &ThreadShell) -> String {
     }
 }
 
-/// The thread's pull request (linked by hand first, else its branch's) and
-/// its state: `("#12", "open")`.
+/// The thread's pull request (watched/open first, matching the thread header)
+/// and its state: `("#12", "open")`.
 pub(crate) fn pull_request_badge(t: &ThreadShell) -> (String, String) {
-    // A stack member the user dismissed stays as a tombstone, not a link.
-    if let Some(link) = t.pull_requests.iter().flatten().find(|link| link.source != domovoi_model::typed::PullRequestLinkSource::StackDismissed) {
-        let state = link.snapshot.as_ref().map(|s| if s.is_draft && s.state.as_str() == "open" { "draft" } else { s.state.as_str() }).unwrap_or_default();
+    if let Some(link) = crate::pull_request_sheet::active_link(t) {
+        let state = crate::pull_request_sheet::link_state(link);
         return (format!("#{}", link.number), state.to_owned());
     }
     match t.linked_pull_request.clone().flatten().or_else(|| t.branch_pull_request.clone().flatten()) {
@@ -312,7 +317,8 @@ pub fn thread_rows<'a>(model: &'a Model, threads: impl IntoIterator<Item = &'a T
 
 // A subagent's thread is opened from its row in the parent thread.
 pub(crate) fn is_live_thread(thread: &ThreadShell) -> bool {
-    thread.deleted_at.is_none() && thread.archived_at.is_none() && relation(thread) != "subagent"
+    // Subagents and side chats are opened from the thread they belong to.
+    thread.deleted_at.is_none() && thread.archived_at.is_none() && !matches!(relation(thread), "subagent" | "side_chat")
 }
 
 pub(crate) fn live_threads(model: &Model) -> impl Iterator<Item = &ThreadShell> {
@@ -432,7 +438,7 @@ fn sections(model: &Model, labels: &Labels, live: &[&ThreadShell], q: &str, matc
         by.entry(section_of(model, t)).or_default().push(t);
     }
     if !model.unread_only {
-        let archived = model.archived.iter().filter(|t| t.deleted_at.is_none() && relation(t) != "subagent" && matches(t));
+        let archived = model.archived.iter().filter(|t| t.deleted_at.is_none() && !matches!(relation(t), "subagent" | "side_chat") && matches(t));
         by.entry(Section::Archived).or_default().extend(archived);
     }
     let searching = !q.is_empty();

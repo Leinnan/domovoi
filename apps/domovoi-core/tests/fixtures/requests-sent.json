@@ -1683,6 +1683,10 @@
           "state": "open"
         },
         "rpc": "pullRequests.list"
+      },
+      {
+        "payload": {},
+        "rpc": "pullRequests.subscribeRefreshes"
       }
     ]
   },
@@ -1705,6 +1709,15 @@
           "projectId": "p1",
           "repository": "o/calc"
         },
+        "rpc": "pullRequests.changeBreakdown"
+      },
+      {
+        "payload": {
+          "host": "github.com",
+          "number": 12,
+          "projectId": "p1",
+          "repository": "o/calc"
+        },
         "rpc": "pullRequests.detail"
       },
       {
@@ -1715,6 +1728,15 @@
           "repository": "o/calc"
         },
         "rpc": "pullRequests.linkedThreads"
+      },
+      {
+        "payload": {
+          "host": "github.com",
+          "number": 12,
+          "projectId": "p1",
+          "repository": "o/calc"
+        },
+        "rpc": "pullRequests.reviewGuide"
       },
       {
         "payload": {
@@ -1768,6 +1790,15 @@
           "projectId": "p1",
           "repository": "o/calc"
         },
+        "rpc": "pullRequests.changeBreakdown"
+      },
+      {
+        "payload": {
+          "host": "github.com",
+          "number": 12,
+          "projectId": "p1",
+          "repository": "o/calc"
+        },
         "rpc": "pullRequests.detail"
       },
       {
@@ -1778,6 +1809,15 @@
           "repository": "o/calc"
         },
         "rpc": "pullRequests.linkedThreads"
+      },
+      {
+        "payload": {
+          "host": "github.com",
+          "number": 12,
+          "projectId": "p1",
+          "repository": "o/calc"
+        },
+        "rpc": "pullRequests.reviewGuide"
       },
       {
         "payload": {
@@ -1835,6 +1875,15 @@
           "projectId": "p1",
           "repository": "o/calc"
         },
+        "rpc": "pullRequests.changeBreakdown"
+      },
+      {
+        "payload": {
+          "host": "github.com",
+          "number": 12,
+          "projectId": "p1",
+          "repository": "o/calc"
+        },
         "rpc": "pullRequests.detail"
       },
       {
@@ -1845,6 +1894,15 @@
           "repository": "o/calc"
         },
         "rpc": "pullRequests.linkedThreads"
+      },
+      {
+        "payload": {
+          "host": "github.com",
+          "number": 12,
+          "projectId": "p1",
+          "repository": "o/calc"
+        },
+        "rpc": "pullRequests.reviewGuide"
       },
       {
         "payload": {
@@ -1901,6 +1959,15 @@
           "projectId": "p1",
           "repository": "o/calc"
         },
+        "rpc": "pullRequests.changeBreakdown"
+      },
+      {
+        "payload": {
+          "host": "github.com",
+          "number": 12,
+          "projectId": "p1",
+          "repository": "o/calc"
+        },
         "rpc": "pullRequests.detail"
       },
       {
@@ -1911,6 +1978,15 @@
           "repository": "o/calc"
         },
         "rpc": "pullRequests.linkedThreads"
+      },
+      {
+        "payload": {
+          "host": "github.com",
+          "number": 12,
+          "projectId": "p1",
+          "repository": "o/calc"
+        },
+        "rpc": "pullRequests.reviewGuide"
       },
       {
         "payload": {
@@ -1969,6 +2045,15 @@
           "projectId": "p1",
           "repository": "o/calc"
         },
+        "rpc": "pullRequests.changeBreakdown"
+      },
+      {
+        "payload": {
+          "host": "github.com",
+          "number": 12,
+          "projectId": "p1",
+          "repository": "o/calc"
+        },
         "rpc": "pullRequests.detail"
       },
       {
@@ -1979,6 +2064,15 @@
           "repository": "o/calc"
         },
         "rpc": "pullRequests.linkedThreads"
+      },
+      {
+        "payload": {
+          "host": "github.com",
+          "number": 12,
+          "projectId": "p1",
+          "repository": "o/calc"
+        },
+        "rpc": "pullRequests.reviewGuide"
       },
       {
         "payload": {
@@ -2035,6 +2129,15 @@
           "projectId": "p1",
           "repository": "o/calc"
         },
+        "rpc": "pullRequests.changeBreakdown"
+      },
+      {
+        "payload": {
+          "host": "github.com",
+          "number": 12,
+          "projectId": "p1",
+          "repository": "o/calc"
+        },
         "rpc": "pullRequests.detail"
       },
       {
@@ -2045,6 +2148,15 @@
           "repository": "o/calc"
         },
         "rpc": "pullRequests.linkedThreads"
+      },
+      {
+        "payload": {
+          "host": "github.com",
+          "number": 12,
+          "projectId": "p1",
+          "repository": "o/calc"
+        },
+        "rpc": "pullRequests.reviewGuide"
       },
       {
         "payload": {
@@ -2126,6 +2238,19 @@
       {
         "payload": {
           "commandId": "made-77",
+          "host": "github.com",
+          "number": 12,
+          "repository": "o/calc",
+          "source": "manual",
+          "threadId": "made-76",
+          "type": "thread.pull-request.link",
+          "url": ""
+        },
+        "rpc": "orchestration.dispatchCommand"
+      },
+      {
+        "payload": {
+          "commandId": "made-78",
           "opened": true,
           "threadId": "made-76",
           "type": "thread.visit",
@@ -2147,10 +2272,10 @@
     "sent": [
       {
         "payload": {
-          "commandId": "made-78",
+          "commandId": "made-79",
           "createWorkspaceRootIfMissing": false,
           "defaultModelSelection": null,
-          "projectId": "made-79",
+          "projectId": "made-80",
           "title": "new",
           "type": "project.create",
           "workspaceRoot": "/work/new"
@@ -2175,7 +2300,7 @@
     "sent": [
       {
         "payload": {
-          "commandId": "made-80",
+          "commandId": "made-81",
           "projectId": "p1",
           "title": "Renamed",
           "type": "project.update"
@@ -2189,7 +2314,7 @@
     "sent": [
       {
         "payload": {
-          "commandId": "made-81",
+          "commandId": "made-82",
           "projectId": "p-site",
           "type": "project.delete"
         },
@@ -2231,10 +2356,10 @@
     "sent": [
       {
         "payload": {
-          "commandId": "made-82",
+          "commandId": "made-83",
           "createWorkspaceRootIfMissing": false,
           "defaultModelSelection": null,
-          "projectId": "made-83",
+          "projectId": "made-84",
           "title": "calc",
           "type": "project.create",
           "workspaceRoot": "/w/calc"
@@ -2249,7 +2374,7 @@
       {
         "payload": {
           "expectedWorkspaceRoot": "/w/calc",
-          "projectId": "made-83"
+          "projectId": "made-84"
         },
         "rpc": "agentSessions.import"
       }
@@ -2949,7 +3074,7 @@
     "sent": [
       {
         "payload": {
-          "commandId": "made-84",
+          "commandId": "made-85",
           "runtimeMode": "full-access",
           "threadId": "t1",
           "type": "thread.runtime-mode.set"
@@ -2982,6 +3107,47 @@
         },
         "http": "POST",
         "path": "/api/domovoi/push/activities"
+      }
+    ]
+  },
+  {
+    "step": "the token that starts live activities",
+    "sent": [
+      {
+        "body": {
+          "environment": "sandbox",
+          "start": true,
+          "token": "starter-1"
+        },
+        "http": "POST",
+        "path": "/api/domovoi/push/activities"
+      }
+    ]
+  },
+  {
+    "step": "a live activity is over",
+    "sent": [
+      {
+        "body": {
+          "environment": "sandbox",
+          "threadId": "t1",
+          "token": "activity-1"
+        },
+        "http": "DELETE",
+        "path": "/api/domovoi/push/activities"
+      }
+    ]
+  },
+  {
+    "step": "stop a turn from its live activity",
+    "sent": [
+      {
+        "payload": {
+          "commandId": "made-86",
+          "threadId": "t1",
+          "type": "thread.stop"
+        },
+        "rpc": "orchestration.dispatchCommand"
       }
     ]
   },
@@ -3054,7 +3220,7 @@
       },
       {
         "payload": {
-          "commandId": "made-85",
+          "commandId": "made-87",
           "opened": true,
           "threadId": "t1",
           "type": "thread.visit",
@@ -3134,7 +3300,7 @@
       },
       {
         "payload": {
-          "commandId": "made-86",
+          "commandId": "made-88",
           "settledAt": "2026-11-18T11:06:40.000Z",
           "threadId": "t1",
           "type": "thread.settle"
@@ -3225,12 +3391,12 @@
     "sent": [
       {
         "payload": {
-          "commandId": "made-87",
+          "commandId": "made-89",
           "creationSource": "web",
           "generateTitle": true,
           "initialMessage": {
             "attachments": [],
-            "messageId": "made-88",
+            "messageId": "made-90",
             "text": ""
           },
           "interactionMode": "plan",
@@ -3250,7 +3416,7 @@
           },
           "projectId": "p1",
           "runtimeMode": "full-access",
-          "threadId": "made-89",
+          "threadId": "made-91",
           "title": "New thread",
           "workspaceStrategy": {
             "baseRef": "main",
@@ -3266,9 +3432,9 @@
     "sent": [
       {
         "payload": {
-          "commandId": "made-90",
+          "commandId": "made-92",
           "opened": true,
-          "threadId": "made-89",
+          "threadId": "made-91",
           "type": "thread.visit",
           "visitedAt": "2026-11-18T11:06:40.000Z"
         },
@@ -3277,7 +3443,7 @@
       {
         "payload": {
           "requestCompletionMarker": true,
-          "threadId": "made-89"
+          "threadId": "made-91"
         },
         "rpc": "orchestration.subscribeThread"
       }

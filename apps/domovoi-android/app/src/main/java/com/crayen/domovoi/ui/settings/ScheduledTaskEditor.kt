@@ -17,6 +17,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.DatePicker
+import androidx.compose.material3.DatePickerDialog
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExposedDropdownMenuAnchorType
@@ -29,11 +31,15 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SelectableDates
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TimePicker
+import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -41,14 +47,33 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import com.crayen.domovoi.app.ScheduledTaskEdit
 import com.crayen.domovoi.app.ScheduledThreadChoiceView
 import com.crayen.domovoi.app.ScheduledTaskView
 import com.crayen.domovoi.ui.theme.Space
+import com.crayen.domovoi.ui.tools.sectionHeading
+import java.time.DayOfWeek
+import java.time.Instant
+import java.time.LocalDate
 import java.time.LocalDateTime
+import java.time.LocalTime
+import java.time.OffsetDateTime
 import java.time.ZoneId
+import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
+import java.time.format.FormatStyle
+import java.time.format.TextStyle
+import java.time.temporal.ChronoUnit
+import java.util.Locale
+import com.crayen.domovoi.ui.common.isLargeText
 
 /** How often a task can run: the same short list as the Apple apps. */
 val scheduleIntervals = listOf(5 to "5 minutes", 15 to "15 minutes", 30 to "30 minutes", 60 to "hour", 180 to "3 hours", 360 to "6 hours", 720 to "12 hours", 1440 to "day", 10080 to "week")
@@ -86,17 +111,71 @@ fun duplicateScheduledTask(t: ScheduledTaskView) = editedScheduledTask(t).copy(
     name = if (t.name.isEmpty()) "" else "${t.name} Copy",
 )
 
-private val localMinute: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
+/** `timeOfDay` ("HH:MM", the hour padded or not) as a time; 9:00 where it doesn't read as one. */
+internal fun timeOfDay(text: String): LocalTime {
+    val parts = text.trim().split(":").map { it.toIntOrNull() }
+    return runCatching { LocalTime.of(parts.getOrNull(0) ?: 9, parts.getOrNull(1) ?: 0) }.getOrDefault(LocalTime.of(9, 0))
+}
 
-/** `runAt` (ISO with an offset) as the editor shows it, in this device's zone. */
-private fun shownRunAt(iso: String): String = runCatching {
-    java.time.OffsetDateTime.parse(iso).atZoneSameInstant(ZoneId.systemDefault()).toLocalDateTime().format(localMinute)
-}.getOrDefault(LocalDateTime.now().plusHours(1).withSecond(0).withNano(0).format(localMinute))
+/** A time as the server reads one: "HH:MM", in ASCII digits whatever the locale's are. */
+internal fun timeOfDayText(time: LocalTime): String = "%02d:%02d".format(Locale.ROOT, time.hour, time.minute)
 
-/** What the editor's "yyyy-MM-dd HH:mm" says, as ISO with this device's offset; empty if it doesn't parse. */
-private fun isoRunAt(shown: String): String = runCatching {
-    LocalDateTime.parse(shown.trim(), localMinute).atZone(ZoneId.systemDefault()).toOffsetDateTime().format(DateTimeFormatter.ISO_OFFSET_DATE_TIME)
-}.getOrDefault("")
+/** A time as this device shows one, by its 12- or 24-hour setting. */
+internal fun shownTime(time: LocalTime, is24Hour: Boolean, locale: Locale): String =
+    time.format(DateTimeFormatter.ofPattern(if (is24Hour) "HH:mm" else "h:mm a", locale))
+
+/** `runAt` (ISO with an offset) in this device's zone, to the minute; an hour from `now` when there is none. */
+internal fun localRunAt(iso: String, now: LocalDateTime = LocalDateTime.now()): LocalDateTime = runCatching {
+    OffsetDateTime.parse(iso).atZoneSameInstant(ZoneId.systemDefault()).toLocalDateTime()
+}.getOrDefault(now.plusHours(1)).truncatedTo(ChronoUnit.MINUTES)
+
+/** A date and time on this device as ISO with its offset there. */
+internal fun isoRunAt(at: LocalDateTime, zone: ZoneId = ZoneId.systemDefault()): String =
+    at.atZone(zone).toOffsetDateTime().format(DateTimeFormatter.ISO_OFFSET_DATE_TIME)
+
+/** `at`, or the minute after `now` when it has passed: a one-off run can't be set in the past. */
+internal fun notPast(at: LocalDateTime, now: LocalDateTime): LocalDateTime =
+    if (at.isAfter(now)) at else now.truncatedTo(ChronoUnit.MINUTES).plusMinutes(1)
+
+/** A schedule's day number as a day of the week: 0 is Sunday, as the server counts. */
+internal fun scheduleDay(index: Int): DayOfWeek = DayOfWeek.SUNDAY.plus(index.toLong())
+
+private val workdays = listOf<UByte>(1u, 2u, 3u, 4u, 5u)
+private val weekendDays = listOf<UByte>(0u, 6u)
+
+/**
+ * The days of a fixed-time schedule as the summary says them: "every day",
+ * "on weekdays", "on weekends", else the locale's full day names from Sunday
+ * on ("on Mondays and Thursdays").
+ */
+internal fun scheduleDaysText(weekdays: List<UByte>, locale: Locale): String {
+    val sorted = weekdays.distinct().sorted()
+    return when {
+        sorted.isEmpty() || sorted.size == 7 -> "every day"
+        sorted == workdays -> "on weekdays"
+        sorted == weekendDays -> "on weekends"
+        else -> {
+            // Only English makes "every Monday" by adding an s to the day.
+            val plural = if (locale.language == "en") "s" else ""
+            val names = sorted.filter { it < 7u }.map { scheduleDay(it.toInt()).getDisplayName(TextStyle.FULL, locale) + plural }
+            "on " + if (names.size < 2) names.joinToString() else "${names.dropLast(1).joinToString(", ")} and ${names.last()}"
+        }
+    }
+}
+
+/**
+ * When a draft runs, as its summary starts: "Runs on Mondays and Thursdays at
+ * 09:00 (Europe/Warsaw)". `runAt` is a one-off's moment as the editor shows it.
+ */
+internal fun scheduleWhenText(t: ScheduledTaskEdit, runAt: String, serverTimeZone: String, locale: Locale, is24Hour: Boolean = true): String = when (t.scheduleKind) {
+    "fixed_time" -> "Runs ${scheduleDaysText(t.weekdays, locale)} at ${shownTime(timeOfDay(t.timeOfDay), is24Hour, locale)}" + if (serverTimeZone.isEmpty()) "" else " ($serverTimeZone)"
+    "once" -> "Runs once on $runAt"
+    "interval" -> "Runs every ${scheduleIntervals.firstOrNull { it.first == t.intervalMinutes.toInt() }?.second ?: "${t.intervalMinutes} minutes"}"
+    else -> "Runs on webhook requests"
+}
+
+/** The picker the editor has open. */
+private enum class Picking { Time, RunDate, RunTime }
 
 /**
  * Creates or changes a scheduled task: when it runs (at a time on chosen days,
@@ -120,22 +199,22 @@ fun ScheduledTaskEditorSheet(
     var t by remember { mutableStateOf(start) }
     // The bound thread's permissions as changed here (saved to the thread); null: as they are.
     var threadMode by remember { mutableStateOf<String?>(null) }
-    var runAt by remember { mutableStateOf(shownRunAt(start.runAt)) }
-    val days = listOf("S", "M", "T", "W", "T", "F", "S")
-    val timeOk = Regex("^([01]?\\d|2[0-3]):[0-5]\\d$").matches(t.timeOfDay.trim())
+    var runAt by remember { mutableStateOf(localRunAt(start.runAt)) }
+    var picking by remember { mutableStateOf<Picking?>(null) }
+    val locale = LocalConfiguration.current.locales[0]
+    val is24Hour = android.text.format.DateFormat.is24HourFormat(LocalContext.current)
+    val runDate = runAt.toLocalDate().format(DateTimeFormatter.ofLocalizedDate(FormatStyle.MEDIUM).withLocale(locale))
+    val runTime = shownTime(runAt.toLocalTime(), is24Hour, locale)
     // A task already bound in this project can't be unbound by leaving the
     // thread out (the server keeps the one it has), so it picks one.
     val firstRunStartsThread = start.id.isEmpty() || start.threadId.isEmpty() || t.projectId != start.projectId
+    // Large text: what shares a row at the usual sizes (four segments, a date beside a time) would be cut.
+    val largeText = isLargeText()
     val complete = t.name.isNotBlank() && t.prompt.isNotBlank() && t.projectId.isNotEmpty() &&
-        (t.threadMode == "new_thread" || t.threadId.isNotEmpty() || firstRunStartsThread) &&
-        when (t.scheduleKind) {
-            "fixed_time" -> timeOk
-            "once" -> isoRunAt(runAt).isNotEmpty()
-            else -> true
-        }
+        (t.threadMode == "new_thread" || t.threadId.isNotEmpty() || firstRunStartsThread)
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
         Column(Modifier.padding(horizontal = Space.xl).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(Space.m)) {
-            Text(if (t.id.isEmpty()) "New scheduled task" else "Edit task", style = MaterialTheme.typography.titleLarge)
+            Text(if (t.id.isEmpty()) "New scheduled task" else "Edit task", style = MaterialTheme.typography.titleLarge, modifier = Modifier.sectionHeading())
             OutlinedTextField(t.name, { t = t.copy(name = it) }, label = { Text("Name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
             OutlinedTextField(t.prompt, { t = t.copy(prompt = it) }, label = { Text("Prompt") }, minLines = 3, modifier = Modifier.fillMaxWidth())
             if (t.scheduleKind == "webhook") {
@@ -154,35 +233,56 @@ fun ScheduledTaskEditorSheet(
                 Text("Tap a token above to insert request fields into the prompt.", style = MaterialTheme.typography.bodySmall)
             }
 
-            Text("When", style = MaterialTheme.typography.titleSmall)
+            Text("When", style = MaterialTheme.typography.titleSmall, modifier = Modifier.sectionHeading())
             val kinds = listOf("fixed_time" to "Schedule", "once" to "Once", "interval" to "Repeat", "webhook" to "Webhook")
-            SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+            // Chips that wrap in place of the segments, whose labels would be cut.
+            if (largeText) FlowRow(horizontalArrangement = Arrangement.spacedBy(Space.xs)) {
+                kinds.forEach { (kind, label) -> FilterChip(selected = t.scheduleKind == kind, onClick = { t = t.copy(scheduleKind = kind) }, label = { Text(label) }) }
+            } else SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
                 kinds.forEachIndexed { i, (kind, label) ->
                     SegmentedButton(selected = t.scheduleKind == kind, onClick = { t = t.copy(scheduleKind = kind) }, shape = SegmentedButtonDefaults.itemShape(i, kinds.size)) { Text(label, maxLines = 1) }
                 }
             }
             when (t.scheduleKind) {
                 "fixed_time" -> {
-                    OutlinedTextField(t.timeOfDay, { t = t.copy(timeOfDay = it) }, label = { Text(if (serverTimeZone.isEmpty()) "Time (HH:MM)" else "Time (HH:MM · $serverTimeZone)") }, isError = !timeOk, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    PickerField("Time", shownTime(timeOfDay(t.timeOfDay), is24Hour, locale), supporting = if (serverTimeZone.isEmpty()) null else "Times use $serverTimeZone, the server's time zone.") { picking = Picking.Time }
                     val sortedDays = t.weekdays.sorted()
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(Space.xs)) {
                         FilterChip(selected = sortedDays.isEmpty() || sortedDays.size == 7, onClick = { t = t.copy(weekdays = emptyList()) }, label = { Text("Every day") })
-                        FilterChip(selected = sortedDays == listOf<UByte>(1u, 2u, 3u, 4u, 5u), onClick = { t = t.copy(weekdays = listOf(1u, 2u, 3u, 4u, 5u)) }, label = { Text("Weekdays") })
-                        FilterChip(selected = sortedDays == listOf<UByte>(0u, 6u), onClick = { t = t.copy(weekdays = listOf(0u, 6u)) }, label = { Text("Weekends") })
+                        FilterChip(selected = sortedDays == workdays, onClick = { t = t.copy(weekdays = workdays) }, label = { Text("Weekdays") })
+                        FilterChip(selected = sortedDays == weekendDays, onClick = { t = t.copy(weekdays = weekendDays) }, label = { Text("Weekends") })
                     }
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(Space.xs)) {
-                        days.forEachIndexed { i, d ->
+                        (0..6).forEach { i ->
+                            val day = scheduleDay(i)
                             val on = t.weekdays.contains(i.toUByte())
-                            FilterChip(selected = on, onClick = { t = t.copy(weekdays = if (on) t.weekdays - i.toUByte() else t.weekdays + i.toUByte()) }, label = { Text(d) })
+                            FilterChip(
+                                selected = on,
+                                onClick = { t = t.copy(weekdays = if (on) t.weekdays - i.toUByte() else t.weekdays + i.toUByte()) },
+                                // Read out as the whole day name; the chip itself says whether it is selected.
+                                label = { Text(day.getDisplayName(TextStyle.SHORT, locale), Modifier.clearAndSetSemantics { contentDescription = day.getDisplayName(TextStyle.FULL, locale) }) },
+                            )
                         }
                     }
                 }
-                "once" -> OutlinedTextField(runAt, { runAt = it }, label = { Text("At (yyyy-MM-dd HH:mm)") }, isError = isoRunAt(runAt).isEmpty(), singleLine = true, modifier = Modifier.fillMaxWidth())
+                "once" -> {
+                    // A run in the past never happens: said here, for a task whose time has gone by.
+                    val passed = !runAt.isAfter(LocalDateTime.now())
+                    if (largeText) {
+                        // One under the other, each with the whole width for its value.
+                        PickerField("Date", runDate, Modifier.fillMaxWidth(), isError = passed) { picking = Picking.RunDate }
+                        PickerField("Time", runTime, Modifier.fillMaxWidth(), isError = passed) { picking = Picking.RunTime }
+                    } else Row(horizontalArrangement = Arrangement.spacedBy(Space.s)) {
+                        PickerField("Date", runDate, Modifier.weight(1.4f), isError = passed) { picking = Picking.RunDate }
+                        PickerField("Time", runTime, Modifier.weight(1f), isError = passed) { picking = Picking.RunTime }
+                    }
+                    if (passed) Text("That time has passed.", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                }
                 "interval" -> Choice("Every", scheduleIntervals.map { it.first.toString() to it.second }, t.intervalMinutes.toString()) { t = t.copy(intervalMinutes = it.toUInt()) }
                 else -> Text("Runs on each request to the task's URL, shown once it is saved.", style = MaterialTheme.typography.bodyMedium)
             }
 
-            Text("Where", style = MaterialTheme.typography.titleSmall)
+            Text("Where", style = MaterialTheme.typography.titleSmall, modifier = Modifier.sectionHeading())
             Choice("Project", projects, t.projectId) { t = t.copy(projectId = it, threadId = "") }
             Choice("Thread", scheduledThreadModes, t.threadMode) { t = t.copy(threadMode = it) }
             val threads = threadsOf(t.projectId)
@@ -201,7 +301,7 @@ fun ScheduledTaskEditorSheet(
                 if (t.workspace == "worktree") OutlinedTextField(t.baseBranch, { t = t.copy(baseBranch = it) }, label = { Text("Base branch") }, singleLine = true, modifier = Modifier.fillMaxWidth())
             }
 
-            Text("Agent", style = MaterialTheme.typography.titleSmall)
+            Text("Agent", style = MaterialTheme.typography.titleSmall, modifier = Modifier.sectionHeading())
             val permissions = listOf("approval-required" to "Ask first", "auto-accept-edits" to "Accept edits", "full-access" to "Full access")
             if (bound) {
                 val thread = threads.firstOrNull { it.id == t.threadId }
@@ -224,22 +324,7 @@ fun ScheduledTaskEditorSheet(
             Toggle("Enabled", t.enabled) { t = t.copy(enabled = it) }
 
             val summary = buildString {
-                val whenText = when (t.scheduleKind) {
-                    "fixed_time" -> {
-                        val sorted = t.weekdays.sorted()
-                        val d = when {
-                            sorted.isEmpty() || sorted.size == 7 -> "every day"
-                            sorted == listOf<UByte>(1u, 2u, 3u, 4u, 5u) -> "on weekdays"
-                            sorted == listOf<UByte>(0u, 6u) -> "on weekends"
-                            else -> "on chosen days"
-                        }
-                        val tz = if (serverTimeZone.isEmpty()) "" else " ($serverTimeZone)"
-                        "Runs $d at ${t.timeOfDay.trim()}$tz"
-                    }
-                    "once" -> "Runs once at $runAt"
-                    "interval" -> "Runs every ${scheduleIntervals.firstOrNull { it.first == t.intervalMinutes.toInt() }?.second ?: "${t.intervalMinutes} minutes"}"
-                    else -> "Runs on webhook requests"
-                }
+                val whenText = scheduleWhenText(t, "$runDate at $runTime", serverTimeZone, locale, is24Hour)
                 val whereText = when {
                     t.threadMode == "new_thread" -> "in a new thread"
                     t.threadId.isEmpty() -> "in the thread its first run starts"
@@ -253,7 +338,7 @@ fun ScheduledTaskEditorSheet(
                 TextButton(onClick = onDismiss) { Text("Cancel") }
                 Button(onClick = {
                     val changed = threadMode?.takeIf { bound && it != threads.firstOrNull { c -> c.id == t.threadId }?.runtimeMode }
-                    save(t.copy(name = t.name.trim(), prompt = t.prompt.trim(), timeOfDay = t.timeOfDay.trim(), runAt = if (t.scheduleKind == "once") isoRunAt(runAt) else ""), changed)
+                    save(t.copy(name = t.name.trim(), prompt = t.prompt.trim(), timeOfDay = timeOfDayText(timeOfDay(t.timeOfDay)), runAt = if (t.scheduleKind == "once") isoRunAt(runAt) else ""), changed)
                 }, enabled = complete) {
                     Text(if (t.id.isEmpty()) "Create" else "Save")
                 }
@@ -261,6 +346,72 @@ fun ScheduledTaskEditorSheet(
             Spacer(Modifier.height(Space.xl))
         }
     }
+    when (picking) {
+        Picking.Time -> TimeDialog(timeOfDay(t.timeOfDay), onDismiss = { picking = null }) { t = t.copy(timeOfDay = timeOfDayText(it)); picking = null }
+        // Today with a time that has gone by moves to the next minute, as a date picker bounded at now does.
+        Picking.RunDate -> DateDialog(runAt.toLocalDate(), onDismiss = { picking = null }) { runAt = notPast(it.atTime(runAt.toLocalTime()), LocalDateTime.now()); picking = null }
+        Picking.RunTime -> TimeDialog(runAt.toLocalTime(), passed = { !runAt.toLocalDate().atTime(it).isAfter(LocalDateTime.now()) }, onDismiss = { picking = null }) { runAt = runAt.toLocalDate().atTime(it); picking = null }
+        null -> {}
+    }
+}
+
+/** A field that shows a picked value and opens its picker when tapped. */
+@Composable
+private fun PickerField(label: String, value: String, modifier: Modifier = Modifier, isError: Boolean = false, supporting: String? = null, onClick: () -> Unit) {
+    Box(modifier) {
+        OutlinedTextField(
+            value, {}, readOnly = true, label = { Text(label) }, isError = isError, singleLine = true,
+            supportingText = supporting?.let { { Text(it) } },
+            modifier = Modifier.fillMaxWidth().clearAndSetSemantics {},
+        )
+        // Over the field: a read-only text field takes no clicks of its own. It speaks for the field too, as one button.
+        Box(Modifier.matchParentSize().clickable(role = Role.Button, onClick = onClick).semantics { contentDescription = listOfNotNull(label, value, supporting).joinToString(", ") })
+    }
+}
+
+/** A clock that opens at `start`; a time `passed` says has gone by can't be chosen. */
+@Composable
+private fun TimeDialog(start: LocalTime, passed: (LocalTime) -> Boolean = { false }, onDismiss: () -> Unit, pick: (LocalTime) -> Unit) {
+    val state = rememberTimePickerState(initialHour = start.hour, initialMinute = start.minute, is24Hour = android.text.format.DateFormat.is24HourFormat(LocalContext.current))
+    val late = passed(LocalTime.of(state.hour, state.minute))
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Time") },
+        text = {
+            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(Space.s)) {
+                TimePicker(state)
+                if (late) Text("That time has passed.", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+            }
+        },
+        confirmButton = { TextButton(enabled = !late, onClick = { pick(LocalTime.of(state.hour, state.minute)) }) { Text("Done") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
+}
+
+/** A calendar that opens at `start`, from today on: a one-off run can't be on a day that has passed. */
+@Composable
+private fun DateDialog(start: LocalDate, onDismiss: () -> Unit, pick: (LocalDate) -> Unit) {
+    val today = remember { LocalDate.now() }
+    // The picker counts its days in UTC.
+    val utc = { day: LocalDate -> day.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli() }
+    val state = rememberDatePickerState(
+        initialSelectedDateMillis = utc(if (start.isBefore(today)) today else start),
+        selectableDates = remember {
+            object : SelectableDates {
+                override fun isSelectableDate(utcTimeMillis: Long) = utcTimeMillis >= utc(today)
+                override fun isSelectableYear(year: Int) = year >= today.year
+            }
+        },
+    )
+    DatePickerDialog(
+        onDismissRequest = onDismiss,
+        confirmButton = {
+            TextButton(enabled = state.selectedDateMillis != null, onClick = {
+                state.selectedDateMillis?.let { pick(Instant.ofEpochMilli(it).atZone(ZoneOffset.UTC).toLocalDate()) }
+            }) { Text("Done") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    ) { DatePicker(state) }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -291,9 +442,9 @@ private fun ThreadChoice(threads: List<ScheduledThreadChoiceView>, firstRunStart
     val shown = threads.find { it.id == selected }?.title?.ifEmpty { "New thread" }
         ?: if (selected.isEmpty()) (if (firstRunStartsThread) "Started by the first run" else "Choose…") else "A thread not on this device"
     Box(Modifier.fillMaxWidth()) {
-        OutlinedTextField(shown, {}, readOnly = true, label = { Text("Which thread") }, modifier = Modifier.fillMaxWidth())
-        // Over the field: a read-only text field takes no clicks of its own.
-        Box(Modifier.matchParentSize().clickable { query = ""; open = true })
+        OutlinedTextField(shown, {}, readOnly = true, label = { Text("Which thread") }, modifier = Modifier.fillMaxWidth().clearAndSetSemantics {})
+        // Over the field: a read-only text field takes no clicks of its own. It speaks for the field too, as one button.
+        Box(Modifier.matchParentSize().clickable(role = Role.Button) { query = ""; open = true }.semantics { contentDescription = "Which thread, $shown" })
     }
     if (open) {
         val matching = threads.filter { query.isBlank() || it.title.contains(query.trim(), ignoreCase = true) }
@@ -308,15 +459,16 @@ private fun ThreadChoice(threads: List<ScheduledThreadChoiceView>, firstRunStart
                             ListItem(
                                 headlineContent = { Text("Start one with the first run") },
                                 supportingContent = { Text("Later runs go to the thread it starts.") },
-                                modifier = Modifier.clickable { open = false; pick("") },
+                                modifier = Modifier.clickable(role = Role.Button) { open = false; pick("") },
                             )
                         }
                         items(matching, key = { it.id }) { c ->
                             ListItem(
                                 headlineContent = { Text(c.title.ifEmpty { "New thread" }, maxLines = 2) },
                                 supportingContent = { if (c.detail.isNotEmpty()) Text(c.detail) },
-                                trailingContent = { if (c.id == selected) Text("✓") },
-                                modifier = Modifier.clickable { open = false; pick(c.id) },
+                                // The tick is for the eye; TalkBack hears "selected".
+                                trailingContent = { if (c.id == selected) Text("✓", Modifier.clearAndSetSemantics {}) },
+                                modifier = Modifier.clickable(role = Role.Button) { open = false; pick(c.id) }.semantics { if (c.id == selected) this.selected = true },
                             )
                         }
                         if (matching.isEmpty()) item("none") { Text("No thread of this project is called that.", modifier = Modifier.padding(Space.m)) }
@@ -330,8 +482,9 @@ private fun ThreadChoice(threads: List<ScheduledThreadChoiceView>, firstRunStart
 
 @Composable
 private fun Toggle(label: String, on: Boolean, set: (Boolean) -> Unit) {
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+    // One element for TalkBack (the label, on or off); the switch keeps the touch.
+    Row(Modifier.fillMaxWidth().switchRow(on, set = set), verticalAlignment = Alignment.CenterVertically) {
         Text(label, Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
-        Switch(checked = on, onCheckedChange = set)
+        Switch(checked = on, onCheckedChange = set, modifier = Modifier.clearAndSetSemantics {})
     }
 }

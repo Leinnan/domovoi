@@ -7,6 +7,7 @@ struct ThreadScreen: View {
     let open: (Screen) -> Void
     @State private var confirmDelete = false
     @State private var artifacts = false
+    @State private var inspectingPr = false
     @State private var progress = false
     @State private var artifactJump: String?
     @State private var renaming = false
@@ -75,6 +76,14 @@ struct ThreadScreen: View {
                 }
                 Section {
                     Button { open(.diff) } label: { Label("Changes", systemImage: "plus.forwardslash.minus") }
+                    Button {
+                        let key = thread?.pullRequestStatus?.prStatusKey ?? ""
+                        core.update(.inspectPullRequest(key: key))
+                        inspectingPr = true
+                    } label: { Label("Pull Request", systemImage: "arrow.triangle.pull") }
+                    if thread?.canCreatePullRequest == true {
+                        Button { core.update(.preparePullRequest) } label: { Label("Create Pull Request…", systemImage: "plus.circle") }
+                    }
                     Button { open(.terminal) } label: { Label("Terminal", systemImage: "terminal") }
                     Button { open(.files) } label: { Label("Files", systemImage: "folder") }
                     Button { open(.git) } label: { Label("Git", systemImage: "arrow.triangle.branch") }
@@ -125,8 +134,20 @@ struct ThreadScreen: View {
                         Button {
                             forking = true
                             core.update(.forkThread(threadId: thread.id))
-                        } label: { Label("Fork Thread", systemImage: "arrow.triangle.branch") }
+                        } label: { Label("Fork Thread", systemImage: "arrow.branch") }
                         .disabled(!thread.canFork)
+                        if thread.canAskSideChat {
+                            Button { core.update(.askInSideChat(itemId: nil, quote: "", question: nil)) } label: {
+                                Label("New Side Chat", systemImage: "text.bubble")
+                            }
+                        }
+                        if !thread.sideChats.isEmpty {
+                            Menu {
+                                ForEach(thread.sideChats, id: \.threadId) { side in
+                                    Button(side.title) { core.update(.openSideChat(threadId: side.threadId)) }
+                                }
+                            } label: { Label("Side Chats", systemImage: "bubble.left.and.text.bubble.right") }
+                        }
                         if thread.canMergeBack, let parent = thread.parent {
                             Button { core.update(.mergeBack) } label: { Label("Merge Back into “\(parent.title)”", systemImage: "arrow.uturn.left") }
                         }
@@ -160,8 +181,10 @@ struct ThreadScreen: View {
                 }
                 // One per thread (as on the Mac): another thread starts at its
                 // own end (or where it was read), not with this one's scroll state.
-                ThreadPullRequestControls(core: core, showSheet: false)
-                WorkLinksStrip(links: thread.links)
+                ThreadPullRequestControls(core: core, showSheet: false) { key in
+                    core.update(.inspectPullRequest(key: key))
+                    inspectingPr = true
+                }
                 ThreadScheduledTasksStrip(
                     core: core,
                     tasks: thread.scheduledTasks,
@@ -239,6 +262,29 @@ struct ThreadScreen: View {
         .onChange(of: core.view.connection.state) { _, state in
             if state != "connected", thread == nil || thread?.items.isEmpty == true && thread?.loading == true { slow = true }
         }
+        .sheet(isPresented: $inspectingPr) {
+            NavigationStack {
+                PullRequestInspectorPane(
+                    core: core,
+                    openThread: { id in
+                        inspectingPr = false
+                        open(.thread(id))
+                    },
+                    onExpand: {
+                        inspectingPr = false
+                        open(.pullRequests)
+                    }
+                )
+                .navigationTitle("Pull Request")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Done") { inspectingPr = false }
+                    }
+                }
+            }
+            .presentationDetents([.large])
+        }
         .sheet(isPresented: $artifacts, onDismiss: {
             core.update(.closeArtifact)
             core.update(.closeArtifactFile)
@@ -260,6 +306,17 @@ struct ThreadScreen: View {
         }
         .sheet(isPresented: $progress) {
             WorkProgressPanel(core: core, threadID: threadId) { progress = false }
+        }
+        // A side chat sits over the thread, which stays in view (and keeps going) above it.
+        .sheet(isPresented: Binding(
+            get: { core.view.sideChat?.parentThreadId == threadId },
+            set: { if !$0 { core.update(.closeSideChat) } }
+        )) {
+            if let chat = core.view.sideChat {
+                SideChatPane(core: core, chat: chat)
+                    .presentationDetents([.medium, .large])
+                    .presentationBackgroundInteraction(.enabled(upThrough: .medium))
+            }
         }
         .onChange(of: threadId) { progress = false }
         .navigationTitle(title)
@@ -410,7 +467,7 @@ struct NewThreadScreen: View {
                 Label("New worktree", systemImage: "arrow.triangle.branch").tag("worktree")
             }
         } label: {
-            chipLabel(composer.workspaceRequired ? "Choose workspace" : composer.workspaceMode == "worktree" ? "New worktree" : "Current checkout", composer.workspaceMode == "worktree" ? "arrow.triangle.branch" : "laptopcomputer")
+            chipLabel(composer.workspaceRequired ? "Choose workspace" : composer.workspaceMode == "worktree" ? "New worktree" : "Current checkout", composer.workspaceMode == "worktree" ? "arrow.triangle.branch" : "folder")
         }
         .accessibilityLabel("Workspace")
     }
@@ -423,7 +480,7 @@ struct NewThreadScreen: View {
             )) {
                 ForEach(composer.branches, id: \.self) { Text($0).tag($0) }
             }
-        } label: { chipLabel("from \(composer.baseBranch ?? "HEAD")", "point.topleft.down.to.point.bottomright.curvepath") }
+        } label: { chipLabel("from \(composer.baseBranch ?? "HEAD")", "arrow.triangle.branch") }
         .accessibilityLabel("Start from branch")
     }
 }

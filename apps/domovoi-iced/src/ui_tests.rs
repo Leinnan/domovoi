@@ -1,5 +1,7 @@
-//! Headless UI integration & visual snapshot tests driven by `iced_test`.
-//! Snapshots are written to `target/ui-snapshots/*.png`.
+//! Headless UI integration tests driven by `iced_test`, plus review captures:
+//! `capture` writes PNGs to `target/ui-snapshots/` for a person to look at.
+//! Captures are not compared with anything (font rasterization differs per
+//! OS, so baselines would not travel); layout is checked by geometry asserts.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,19 +17,22 @@ use crate::host::{self, HostMsg};
 use domovoi_desktop_host::SecureStore;
 use crate::ui::theme::Appearance;
 
-fn snapshot(app: &App, name: &str) {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/ui-snapshots");
+fn snapshot_dir() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/ui-snapshots")
+}
+
+/// Renders `app` at its `window_size` and writes `<name>-<renderer>.png` for review.
+fn capture(app: &App, name: &str) {
+    let dir = snapshot_dir();
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join(name);
-    for e in std::fs::read_dir(&dir).unwrap().flatten() {
-        if e.file_name().to_string_lossy().starts_with(name) {
-            let _ = std::fs::remove_file(e.path());
-        }
+    // `matches_image` only writes when no file exists, so clear this name's last capture.
+    for renderer in ["wgpu", "tiny-skia"] {
+        let _ = std::fs::remove_file(dir.join(format!("{name}-{renderer}.png")));
     }
     let theme = app.theme();
-    let mut ui = Simulator::with_size(crate::ui::fonts::settings(), Size::new(1440.0, 900.0), crate::views::view(app));
+    let mut ui = Simulator::with_size(crate::ui::fonts::settings(), app.window_size, crate::views::view(app));
     let snap = ui.snapshot(&theme).unwrap();
-    assert!(snap.matches_image(&path).unwrap());
+    snap.matches_image(dir.join(name)).unwrap();
 }
 
 fn click(app: &mut App, label: &str) {
@@ -39,6 +44,41 @@ fn click(app: &mut App, label: &str) {
     for m in messages {
         let _ = app.update(m);
     }
+}
+
+#[test]
+fn plan_diagram_loads_when_visible_and_opens_its_artifact() {
+    use crate::views::markdown::{MdAction, render_blocks};
+    use iced::widget::{Space, column, scrollable};
+
+    let (app, _) = App::new();
+    let block = MarkdownBlock {
+        kind: "code".into(),
+        language: "mermaid".into(),
+        text: "flowchart LR\nA-->B".into(),
+        fence_closed: true,
+        artifact_id: Some("plan-diagram:test:1".into()),
+        ..Default::default()
+    };
+    let blocks = [block];
+    let render = || render_blocks(&blocks, 14.0, app.colors(), &[], &app.images, &app.failed_images, |action| action);
+    let redraw = || iced::Event::Window(iced::window::Event::RedrawRequested(iced::time::Instant::now()));
+    let size = Size::new(560.0, 360.0);
+    let mut hidden = Simulator::with_size(crate::ui::fonts::settings(), size, scrollable(column![
+        Space::new().height(900.0),
+        render(),
+    ]));
+    hidden.simulate([redraw()]);
+    assert!(hidden.into_messages().next().is_none());
+
+    let mut visible = Simulator::with_size(crate::ui::fonts::settings(), size, render());
+    visible.simulate([redraw(), redraw()]);
+    visible.click("Open in Artifacts").unwrap();
+    let actions: Vec<_> = visible.into_messages().collect();
+    assert!(matches!(actions.as_slice(), [
+        MdAction::LoadDiagram { source, .. },
+        MdAction::OpenArtifact { artifact_id, code: false },
+    ] if source == "flowchart LR\nA-->B" && artifact_id == "plan-diagram:test:1"), "{actions:?}");
 }
 
 fn sample_connected_vm() -> ViewModel {
@@ -398,34 +438,62 @@ fn sample_connected_vm() -> ViewModel {
 }
 
 #[test]
+#[cfg(target_os = "macos")]
+fn keychain_denial_holds_pairing_link_until_one_explicit_retry() {
+    let (mut app, _) = App::new();
+    let (retry, mut attempts) = tokio::sync::mpsc::channel(1);
+    let _ = app.update(Message::Host(HostMsg::StoreBlocked {
+        error: host::StoreOpenError::KeychainUnavailable,
+        retry,
+    }));
+    let link = "domovoi://connect?code=test";
+    let _ = app.update(Message::DeepLink(link.into()));
+    assert_eq!(app.pending_deep_link.as_deref(), Some(link));
+    assert!(app.host.is_none());
+    assert_eq!(attempts.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty));
+    {
+        let mut ui = Simulator::with_size(crate::ui::fonts::settings(), app.window_size, crate::views::view(&app));
+        assert!(ui.find("Keychain Access Needed").is_ok());
+        assert!(ui.find("Connect to a Domovoi server").is_err());
+    }
+
+    click(&mut app, "Retry");
+    let _ = app.update(Message::RetryStore);
+    assert_eq!(attempts.try_recv(), Ok(()));
+    assert!(attempts.try_recv().is_err());
+    assert!(matches!(app.store_startup, crate::app::StoreStartup::Checking));
+    assert_eq!(app.pending_deep_link.as_deref(), Some(link));
+}
+
+#[test]
 fn desktop_ui_screens_and_snapshots() {
     let (mut app, _) = App::new();
     app.prefs.appearance = Appearance::Dark;
 
     // 1. Connect screen (Dark + Light + Remote tab click)
-    snapshot(&app, "01-connect-dark");
+    capture(&app, "01-connect-dark");
     click(&mut app, "Remote link (iroh)");
     assert_eq!(app.connect.mode, ConnectMode::Remote);
     app.prefs.appearance = Appearance::Light;
-    snapshot(&app, "01b-connect-light");
+    capture(&app, "01b-connect-light");
 
     // 2. Main connected workspace with Diff panel (Dark + Light)
     app.prefs.appearance = Appearance::Dark;
     app.vm = sample_connected_vm();
-    snapshot(&app, "02-workspace-diff-dark");
+    capture(&app, "02-workspace-diff-dark");
     app.prefs.appearance = Appearance::Light;
-    snapshot(&app, "02b-workspace-diff-light");
+    capture(&app, "02b-workspace-diff-light");
 
     // 3. Terminal canvas & SVG Artifact panel
     app.prefs.appearance = Appearance::Dark;
     app.vm.panel.tab = "terminal".into();
-    snapshot(&app, "03-terminal-dark");
+    capture(&app, "03-terminal-dark");
     app.vm.panel.tab = "artifacts".into();
-    snapshot(&app, "04-artifact-svg-dark");
+    capture(&app, "04-artifact-svg-dark");
 
     // 4. Usage page with stacked canvas chart
     app.vm.route = "usage".into();
-    snapshot(&app, "05-usage-dark");
+    capture(&app, "05-usage-dark");
 
     // 5. Settings: Companion + Remote Access QR
     app.vm.route = "thread".into();
@@ -433,9 +501,9 @@ fn desktop_ui_screens_and_snapshots() {
         .ok()
         .map(|d| (app.vm.settings.remote.link.clone(), d));
     let _ = app.update(Message::OpenSettings(SettingsSection::Access));
-    snapshot(&app, "06-settings-remote-qr");
+    capture(&app, "06-settings-remote-qr");
     let _ = app.update(Message::OpenSettings(SettingsSection::Companion));
-    snapshot(&app, "07-settings-companion");
+    capture(&app, "07-settings-companion");
 
     // 6. Composer popover & Command Palette
     let _ = app.update(Message::Overlay(None));
@@ -482,15 +550,15 @@ fn sidebar_row_marks_and_artifact_files() {
         ..Default::default()
     });
     app.vm.panel.tab = "files".into();
-    snapshot(&app, "08-sidebar-marks-files-root");
+    capture(&app, "08-sidebar-marks-files-root");
     app.vm.panel.tab = "artifacts".into();
-    snapshot(&app, "09-artifacts-streaming");
+    capture(&app, "09-artifacts-streaming");
     app.vm.panel.files.artifact_preview = Some(FilePreviewView {
         path: "dashboard.html".into(),
         text: "<!doctype html>\n<title>Relay dashboard</title>".into(),
         ..Default::default()
     });
-    snapshot(&app, "10-artifact-file-preview");
+    capture(&app, "10-artifact-file-preview");
 
     // A Git LFS file whose object isn't on the server: its card offers Fetch,
     // and pressing it asks the core to fetch it.
@@ -512,7 +580,7 @@ fn sidebar_row_marks_and_artifact_files() {
         }),
         ..Default::default()
     });
-    snapshot(&app, "11-files-lfs-not-downloaded");
+    capture(&app, "11-files-lfs-not-downloaded");
     let mut ui = Simulator::with_size(crate::ui::fonts::settings(), Size::new(1440.0, 900.0), crate::views::view(&app));
     ui.click("Fetch").unwrap();
     let fetch = ui.into_messages().any(|m| matches!(m, Message::Core(e) if matches!(*e, Event::FetchLfsObject { ref path } if path == "assets/hero.png")));
@@ -582,7 +650,7 @@ fn transcript_follows_scrolls_and_nudges() {
     }
     let _ = app.transcript.after_render::<Message>(app.vm.thread.as_ref());
     assert!(app.transcript.following);
-    snapshot(&app, "11-working-background-usage");
+    capture(&app, "11-working-background-usage");
 
     // Wheel up over the transcript: it stops following and offers the way back.
     let messages: Vec<Message> = {
@@ -596,7 +664,7 @@ fn transcript_follows_scrolls_and_nudges() {
         let _ = app.update(m);
     }
     assert!(!app.transcript.following);
-    snapshot(&app, "12-transcript-scrolled-up");
+    capture(&app, "12-transcript-scrolled-up");
 
     // A new reply while reading above: a nudge, which jumps back down.
     app.vm.thread.as_mut().unwrap().items.push(ItemView { id: "r60".into(), kind: "assistant".into(), text: "Done.".into(), ..Default::default() });
@@ -660,12 +728,12 @@ fn transcript_images_open_in_the_viewer() {
     loaded(&mut app, &viewed[1].url, colors[1]);
     let _ = app.update(Message::Host(HostMsg::ImageFailed { url: viewed[2].url.clone() }));
     assert!(app.failed_images.contains(&viewed[2].url));
-    snapshot(&app, "13-transcript-images");
+    capture(&app, "13-transcript-images");
 
     // Three show; the third says two more, and opens the viewer on itself.
     click(&mut app, "+2");
     assert_eq!(viewer_index(&app), Some(2));
-    snapshot(&app, "14-image-viewer");
+    capture(&app, "14-image-viewer");
 
     // ←/→ stop at the ends; Home/End and the filmstrip jump.
     let key = |app: &mut App, k: ViewerKey| {
@@ -684,7 +752,7 @@ fn transcript_images_open_in_the_viewer() {
     assert_eq!(viewer_index(&app), Some(1));
     // The image still loading says so.
     let _ = app.update(Message::ShowImage(4));
-    snapshot(&app, "15-image-viewer-loading");
+    capture(&app, "15-image-viewer-loading");
     let _ = app.update(Message::Escape);
     assert!(app.overlay.is_none());
     // Closed, the keys do nothing.
@@ -694,13 +762,13 @@ fn transcript_images_open_in_the_viewer() {
     // Open, a group shows each step's images instead of the strip, and the
     // failed one offers Retry, which asks again.
     let _ = app.update(Message::ToggleGroup("g1".into()));
-    snapshot(&app, "16-step-images-retry");
+    capture(&app, "16-step-images-retry");
     click(&mut app, "Retry");
     assert!(!app.failed_images.contains(&viewed[2].url));
 
     // A thumbnail's menu opens the viewer where it was.
     let _ = app.update(Message::Overlay(Some(Overlay::ImageMenu { images: five.clone(), index: 3 })));
-    snapshot(&app, "17-image-menu");
+    capture(&app, "17-image-menu");
     click(&mut app, "Open");
     assert_eq!(viewer_index(&app), Some(3));
 }
@@ -810,7 +878,7 @@ fn required_questions_hold_submit_until_answered() {
         ],
         ..Default::default()
     }];
-    snapshot(&app, "18-question-required-unanswered");
+    capture(&app, "18-question-required-unanswered");
 
     // Nothing answered: Submit sends nothing, and neither does Enter in the optional field.
     let pressed = messages_after_click(&app, "Submit Answer");
@@ -821,7 +889,7 @@ fn required_questions_hold_submit_until_answered() {
 
     // Answering it lets Submit through, which hands over the answers.
     click(&mut app, "SQLite");
-    snapshot(&app, "19-question-required-answered");
+    capture(&app, "19-question-required-answered");
     let pressed = messages_after_click(&app, "Submit Answer");
     assert!(pressed.iter().any(|m| matches!(m, Message::QuestionSubmit { request_id } if request_id == "req-q")), "{pressed:?}");
     for m in pressed {
@@ -874,12 +942,12 @@ fn plan_and_checklist_strip_and_turn_rows() {
             },
         ];
     }
-    snapshot(&app, "20-progress-strip-closed");
+    capture(&app, "20-progress-strip-closed");
 
     // The strip opens on the plan and the to-dos; Implement carries it out and closes it.
     click(&mut app, "Plan: relay reconnects · Tasks 2/4 · Write the tests");
     assert_eq!(app.progress_open.as_deref(), Some("t1"));
-    snapshot(&app, "21-progress-strip-open");
+    capture(&app, "21-progress-strip-open");
     let pressed = messages_after_click(&app, "Implement Plan");
     assert!(pressed.iter().any(|m| matches!(m, Message::ImplementPlan(id) if id == "plan-1")), "{pressed:?}");
     for m in pressed {
@@ -914,11 +982,11 @@ fn secret_requests_take_a_hidden_value_and_links_open_in_the_browser() {
             sending: false,
         }];
         t.links = vec![
-            WorkLinkView { kind: "pull_request".into(), label: "#42".into(), title: "Iced client".into(), url: "https://github.com/o/r/pull/42".into(), state: "open".into() },
-            WorkLinkView { kind: "issue".into(), label: "ENG-7".into(), title: "Desktop app".into(), url: "https://linear.app/o/issue/ENG-7".into(), state: String::new() },
+            WorkLinkView { kind: "pull_request".into(), label: "#42".into(), title: "Iced client".into(), url: "https://github.com/o/r/pull/42".into(), state: "open".into(), pr_key: String::new() },
+            WorkLinkView { kind: "issue".into(), label: "ENG-7".into(), title: "Desktop app".into(), url: "https://linear.app/o/issue/ENG-7".into(), state: String::new(), pr_key: String::new() },
         ];
     }
-    snapshot(&app, "26-secret-request-empty");
+    capture(&app, "26-secret-request-empty");
 
     // Nothing typed: Save sends nothing.
     let pressed = messages_after_click(&app, "Save Secret");
@@ -926,7 +994,7 @@ fn secret_requests_take_a_hidden_value_and_links_open_in_the_browser() {
 
     // Typed: shown as dots, and never in a message's debug output.
     let _ = app.update(Message::SecretChanged { item_id: "s1".into(), value: crate::app::SecretText("sk-test-123".into()) });
-    snapshot(&app, "27-secret-request-typed");
+    capture(&app, "27-secret-request-typed");
     let pressed = messages_after_click(&app, "Save Secret");
     assert!(pressed.iter().any(|m| matches!(m, Message::SecretSubmit { item_id } if item_id == "s1")), "{pressed:?}");
     let typed = Message::SecretChanged { item_id: "s1".into(), value: crate::app::SecretText("sk-test-123".into()) };
@@ -967,7 +1035,7 @@ fn connect_screen_offers_the_server_on_this_computer() {
 
     // First run: nothing saved, and a server runs here.
     app.vm.connection = ConnectionView { state: "disconnected".into(), local_server: Some(local_server()), link_request: None, ..Default::default() };
-    snapshot(&app, "28-connect-local-server-first-run");
+    capture(&app, "28-connect-local-server-first-run");
     // The card's Connect is the first on the screen, above the form's.
     let pressed = messages_after_click(&app, "Connect");
     assert!(matches!(pressed.as_slice(), [Message::ConnectLocal]), "{pressed:?}");
@@ -976,7 +1044,7 @@ fn connect_screen_offers_the_server_on_this_computer() {
     app.vm = sample_connected_vm();
     app.vm.connection.local_server = Some(local_server());
     let _ = app.update(Message::ShowAddServer(true));
-    snapshot(&app, "29-connect-local-server-above-saved");
+    capture(&app, "29-connect-local-server-above-saved");
     let mut ui = Simulator::with_size(crate::ui::fonts::settings(), Size::new(1440.0, 900.0), crate::views::view(&app));
     let mut top_of = |shown: &str| ui.find(shown).unwrap().visible_bounds().unwrap().y;
     let (card, line, caption, saved) = (top_of("SERVER ON THIS COMPUTER"), top_of("Piotr’s MacBook Pro · http://127.0.0.1:13773"), top_of("No pairing code needed."), top_of("SAVED SERVERS"));
@@ -1023,7 +1091,7 @@ fn a_link_from_outside_asks_before_anything_connects() {
         link_name: "Build box".into(),
         known_label: String::new(),
     });
-    snapshot(&app, "30-link-dialog-new-server");
+    capture(&app, "30-link-dialog-new-server");
     let mut ui = Simulator::with_size(crate::ui::fonts::settings(), Size::new(1440.0, 900.0), crate::views::view(&app));
     for shown in ["Connect to a new server?", "Server key", "9c41e07ab2…", "Name in the link", "Build box"] {
         assert!(ui.find(shown).is_ok(), "{shown}");
@@ -1062,7 +1130,7 @@ fn a_link_from_outside_asks_before_anything_connects() {
         link_name: "Totally Mac Studio".into(),
         known_label: "Mac Studio".into(),
     });
-    snapshot(&app, "31-link-dialog-saved-server");
+    capture(&app, "31-link-dialog-saved-server");
     let mut ui = Simulator::with_size(crate::ui::fonts::settings(), Size::new(1440.0, 900.0), crate::views::view(&app));
     for shown in ["Connect to Mac Studio?", "Server key", "3f2a9c8b7d…", "Saved here as", "Mac Studio"] {
         assert!(ui.find(shown).is_ok(), "{shown}");
@@ -1096,10 +1164,19 @@ fn sidebar_grouping_add_menu_and_right_click_thread_actions() {
         );
     }
 
-    // Footer "Add…" button opens SidebarAddMenu with all workspace/scratch items.
-    click(&mut app, "Add…");
+    // Row 1 split dropdown opens SidebarAddMenu with all workspace/scratch items (no footer).
+    {
+        let messages: Vec<Message> = {
+            let mut ui = Simulator::with_size(crate::ui::fonts::settings(), Size::new(1440.0, 900.0), crate::views::view(&app));
+            ui.click(iced::widget::Id::new(crate::views::sidebar::ADD_MENU_ID)).unwrap();
+            ui.into_messages().collect()
+        };
+        for m in messages {
+            let _ = app.update(m);
+        }
+    }
     assert_eq!(app.overlay, Some(Overlay::SidebarAddMenu));
-    snapshot(&app, "32-sidebar-add-menu");
+    capture(&app, "32-sidebar-add-menu");
     {
         let mut ui = Simulator::with_size(crate::ui::fonts::settings(), Size::new(1440.0, 900.0), crate::views::view(&app));
         for item in ["New Project…", "Browse Server Folders…", "Import Agent Sessions…", "New Scratch Thread"] {
@@ -1107,6 +1184,15 @@ fn sidebar_grouping_add_menu_and_right_click_thread_actions() {
         }
     }
     let _ = app.update(Message::Overlay(None));
+
+    // Top-bar Server menu exposes "All Servers’ Terminals" toggle (relocated from removed footer).
+    let _ = app.update(Message::Overlay(Some(Overlay::ServerMenu)));
+    click(&mut app, "All Servers’ Terminals");
+    assert!(app.all_terminal_servers, "ServerMenu toggle should enable all_terminal_servers");
+    assert_eq!(app.overlay, None, "toggling All Servers’ Terminals should close ServerMenu");
+    // Sidebar's All Servers header offers a 1-click "This Server" dismiss button.
+    click(&mut app, "This Server");
+    assert!(!app.all_terminal_servers);
 
     // Right-clicking a sidebar thread row opens ThreadMenu for that thread.
     let row_center = {
@@ -1130,7 +1216,7 @@ fn sidebar_grouping_add_menu_and_right_click_thread_actions() {
     // Project grouping view with nested threads and earlier sessions toggle.
     app.vm.sidebar.grouping = "project".into();
     app.vm.sidebar.projects[0].earlier_count = 3;
-    snapshot(&app, "33-sidebar-project-grouping");
+    capture(&app, "33-sidebar-project-grouping");
 }
 
 #[test]
@@ -1142,7 +1228,7 @@ fn settings_scope_grouping_and_server_switching() {
     // Open Servers tab under THIS DEVICE and verify both scope headers appear.
     let _ = app.update(Message::OpenSettings(SettingsSection::Servers));
     assert_eq!(app.overlay, Some(Overlay::Settings(SettingsSection::Servers)));
-    snapshot(&app, "34-settings-servers");
+    capture(&app, "34-settings-servers");
     {
         let mut ui = Simulator::with_size(crate::ui::fonts::settings(), Size::new(1440.0, 900.0), crate::views::view(&app));
         for label in ["THIS DEVICE", "SERVER", "Appearance", "Servers", "SAVED SERVERS", "Configure"] {
@@ -1154,7 +1240,7 @@ fn settings_scope_grouping_and_server_switching() {
     let _ = app.update(Message::OpenSettings(SettingsSection::Providers));
     let _ = app.update(Message::ToggleSettingsServerPicker);
     assert!(app.settings_server_picker_open);
-    snapshot(&app, "35-settings-server-switcher");
+    capture(&app, "35-settings-server-switcher");
 
     // Selecting another server closes the picker while staying on Providers in Settings.
     let _ = app.update(Message::SelectSettingsServer("e2".into()));
@@ -1172,7 +1258,36 @@ fn project_work_has_separate_details_and_confirms_merge() {
     let (mut app, _) = App::new();
     app.vm = sample_connected_vm();
     app.vm.route = "pull-requests".into();
-    app.vm.pull_requests = PullRequestsView {
+    app.vm.pull_requests = sample_pull_requests();
+    capture(&app, "22-pull-requests-overview");
+    let messages = messages_after_click(&app, "Merge…");
+    assert!(messages.iter().any(|message| matches!(message,
+        Message::Overlay(Some(Overlay::ConfirmPullRequest { method, .. })) if method == "squash")));
+    for message in messages { let _ = app.update(message); }
+    capture(&app, "23-pull-request-merge-confirmation");
+
+    app.overlay = None;
+    app.window_size = Size::new(900.0, 780.0);
+    app.vm.route = "issues".into();
+    app.vm.issues.issue_project = Some("p1".into());
+    let issue = IssueRowView {
+        issue_id: "calc-issue-8".into(),
+        issue_label: "#8 Handle blank input".into(),
+        issue_state: "Open".into(),
+        issue_source: "github.com · acme/calc".into(),
+        linked_thread_id: Some("t1".into()),
+        ..Default::default()
+    };
+    app.vm.issues.issue_rows = vec![issue.clone()];
+    app.vm.issues.issue_selected = Some(issue);
+    app.work_show_detail = true;
+    let mut ui = Simulator::with_size(crate::ui::fonts::settings(), app.window_size, crate::views::view(&app));
+    assert!(ui.find("Back to List").is_ok());
+    assert!(ui.find("Open Thread").is_ok());
+}
+
+fn sample_pull_requests() -> PullRequestsView {
+    PullRequestsView {
         state_filter: "open".into(),
         items: vec![PullRequestRowView {
             key: "calc-12".into(),
@@ -1195,30 +1310,423 @@ fn project_work_has_separate_details_and_confirms_merge() {
             ..Default::default()
         }),
         ..Default::default()
-    };
-    snapshot(&app, "22-pull-requests-overview");
-    let messages = messages_after_click(&app, "Merge…");
-    assert!(messages.iter().any(|message| matches!(message,
-        Message::Overlay(Some(Overlay::ConfirmPullRequest { method, .. })) if method == "squash")));
-    for message in messages { let _ = app.update(message); }
-    snapshot(&app, "23-pull-request-merge-confirmation");
+    }
+}
 
-    app.overlay = None;
-    app.window_size = Size::new(900.0, 780.0);
-    app.vm.route = "issues".into();
-    app.vm.issues.issue_project = Some("p1".into());
-    let issue = IssueRowView {
+fn sample_issue() -> IssueRowView {
+    IssueRowView {
         issue_id: "calc-issue-8".into(),
         issue_label: "#8 Handle blank input".into(),
         issue_state: "Open".into(),
         issue_source: "github.com · acme/calc".into(),
         linked_thread_id: Some("t1".into()),
         ..Default::default()
+    }
+}
+
+/// Every main screen in both modes at the default and the minimum window
+/// size, for before/after review of design changes (`target/ui-snapshots/design-*`).
+#[test]
+fn design_capture_matrix() {
+    type Setup = fn(&mut App);
+    let screens: [(&str, Setup); 7] = [
+        ("connect", |app| app.vm = ViewModel::default()),
+        ("thread", |app| app.vm.route = "thread".into()),
+        ("new-thread", |app| {
+            app.vm.route = "thread".into();
+            app.vm.thread = None;
+        }),
+        ("pull-requests", |app| {
+            app.vm.route = "pull-requests".into();
+            app.vm.pull_requests = sample_pull_requests();
+        }),
+        ("issues", |app| {
+            app.vm.route = "issues".into();
+            app.vm.issues.issue_project = Some("p1".into());
+            app.vm.issues.issue_rows = vec![sample_issue()];
+            app.vm.issues.issue_selected = Some(sample_issue());
+        }),
+        ("usage", |app| app.vm.route = "usage".into()),
+        ("settings", |app| {
+            let _ = app.update(Message::OpenSettings(SettingsSection::Appearance));
+        }),
+    ];
+    for (name, setup) in screens {
+        for (mode, appearance) in [("dark", Appearance::Dark), ("light", Appearance::Light)] {
+            for size in [Size::new(1440.0, 900.0), Size::new(840.0, 560.0)] {
+                let (mut app, _) = App::new();
+                app.vm = sample_connected_vm();
+                app.prefs.appearance = appearance;
+                app.window_size = size;
+                setup(&mut app);
+                capture(&app, &format!("design-{name}-{mode}-{}", size.width));
+            }
+        }
+    }
+}
+
+/// The System accent palette with a few platform accents, Increase Contrast,
+/// and choosing it in Settings → Appearance.
+#[test]
+fn system_accent_palette_follows_the_os_accent() {
+    use crate::ui::system::SystemPrefs;
+    use crate::ui::theme::{PaletteChoice, colors, rgb_u32};
+
+    let (mut app, _) = App::new();
+    app.vm = sample_connected_vm();
+    let _ = app.update(Message::OpenSettings(SettingsSection::Appearance));
+    let messages = messages_after_click(&app, "System accent");
+    assert!(messages.iter().any(|m| matches!(m, Message::Palette(PaletteChoice::SystemAccent))));
+    for m in messages {
+        let _ = app.update(m);
+    }
+    assert_eq!(app.prefs.palette, PaletteChoice::SystemAccent);
+    // No accent reported yet: seeded from Hearth's ember.
+    assert_eq!(app.colors().accent, crate::ui::theme::DARK.accent);
+
+    let _ = app.update(Message::SystemPrefs(SystemPrefs { accent: Some(rgb_u32(0x007AFF)), ..Default::default() }));
+    capture(&app, "system-accent-settings-dark");
+    let _ = app.update(Message::Overlay(None));
+    for (name, accent) in [("blue", 0x007AFF), ("pink", 0xF74F9E), ("green", 0x62BA46)] {
+        for (mode, appearance) in [("dark", Appearance::Dark), ("light", Appearance::Light)] {
+            app.prefs.appearance = appearance;
+            let _ = app.update(Message::SystemPrefs(SystemPrefs { accent: Some(rgb_u32(accent)), ..Default::default() }));
+            // The theme carries the generated palette to every style.
+            assert_eq!(colors(&app.theme()), app.colors());
+            capture(&app, &format!("system-accent-{name}-{mode}"));
+        }
+    }
+    let _ = app.update(Message::SystemPrefs(SystemPrefs { accent: Some(rgb_u32(0x007AFF)), high_contrast: true, ..Default::default() }));
+    capture(&app, "system-accent-blue-light-high-contrast");
+    app.prefs.palette = PaletteChoice::Hearth;
+    capture(&app, "hearth-light-high-contrast");
+}
+
+// Layout geometry: the spacing pass's promises, checked on real layouts.
+
+fn simulator(app: &App) -> Simulator<'_, Message> {
+    Simulator::with_size(crate::ui::fonts::settings(), app.window_size, crate::views::view(app))
+}
+
+fn bounds_of_id(app: &App, id: &'static str) -> iced::Rectangle {
+    simulator(app).find(iced::widget::Id::new(id)).unwrap_or_else(|e| panic!("{id}: {e:?}")).bounds()
+}
+
+/// Bounds of the first text reading `content` whose top is at or below `min_y`
+/// (skips the top bar's tab of the same name).
+fn bounds_of_text(app: &App, content: &str, min_y: f32) -> iced::Rectangle {
+    use iced_test::selector::Candidate;
+    simulator(app)
+        .find(|c: Candidate<'_>| match c {
+            Candidate::Text { content: t, bounds, .. } if t == content && bounds.y >= min_y => Some(bounds),
+            _ => None,
+        })
+        .unwrap_or_else(|e| panic!("{content}: {e:?}"))
+}
+
+fn near(a: f32, b: f32) -> bool {
+    (a - b).abs() <= 0.5
+}
+
+#[test]
+fn composer_lines_up_with_the_transcript() {
+    use crate::ui::tokens::CONTENT_GUTTER;
+    for size in [Size::new(1440.0, 900.0), Size::new(840.0, 560.0), Size::new(2200.0, 1000.0)] {
+        let (mut app, _) = App::new();
+        app.vm = sample_connected_vm();
+        app.vm.route = "thread".into();
+        app.window_size = size;
+        let transcript = bounds_of_id(&app, crate::views::thread::TRANSCRIPT_ID);
+        let card = bounds_of_id(&app, crate::views::composer::CARD_ID);
+        // Both keep the gutter inside the same max width, so the card's edges are
+        // the transcript content's edges.
+        assert!(near(card.x, transcript.x + CONTENT_GUTTER), "{size:?}: card {card:?} transcript {transcript:?}");
+        assert!(near(card.width, transcript.width - 2.0 * CONTENT_GUTTER), "{size:?}: card {card:?} transcript {transcript:?}");
+    }
+}
+
+#[test]
+fn settings_dialog_fits_every_window() {
+    use crate::ui::tokens::{SETTINGS_H, SETTINGS_W};
+    for size in [Size::new(840.0, 560.0), Size::new(1000.0, 700.0), Size::new(1440.0, 900.0)] {
+        let (mut app, _) = App::new();
+        app.vm = sample_connected_vm();
+        app.window_size = size;
+        let _ = app.update(Message::OpenSettings(SettingsSection::Appearance));
+        let d = bounds_of_id(&app, crate::views::settings::DIALOG_ID);
+        assert!(d.x >= 0.0 && d.y >= 0.0 && d.x + d.width <= size.width && d.y + d.height <= size.height, "{size:?}: {d:?}");
+        assert!(d.width <= SETTINGS_W && d.height <= SETTINGS_H, "{size:?}: {d:?}");
+    }
+    // Full size where it fits.
+    let (mut app, _) = App::new();
+    app.vm = sample_connected_vm();
+    app.window_size = Size::new(1440.0, 900.0);
+    let _ = app.update(Message::OpenSettings(SettingsSection::Appearance));
+    let d = bounds_of_id(&app, crate::views::settings::DIALOG_ID);
+    assert!(near(d.width, SETTINGS_W) && near(d.height, SETTINGS_H), "{d:?}");
+}
+
+#[test]
+fn empty_states_centre_in_their_area() {
+    use crate::ui::tokens::{STATUS_BAR, SUB_BAR_HEIGHT, TOP_BAR};
+    type Setup = fn(&mut App);
+    let cases: [(&str, &str, Setup); 2] = [
+        ("thread", "Ready to work", |app| {
+            app.vm.route = "thread".into();
+            if let Some(t) = app.vm.thread.as_mut() {
+                t.items.clear();
+                t.pending_sends.clear();
+                t.queued.clear();
+                t.pending_requests.clear();
+                t.secret_requests.clear();
+                t.background_tasks.clear();
+                t.working = false;
+                t.loading = false;
+                t.has_earlier = false;
+            }
+        }),
+        ("usage", "No usage yet", |app| {
+            app.vm.route = "usage".into();
+            app.vm.usage = UsageView::default();
+        }),
+    ];
+    for (name, title, setup) in cases {
+        let (mut app, _) = App::new();
+        app.vm = sample_connected_vm();
+        app.window_size = Size::new(1440.0, 900.0);
+        setup(&mut app);
+        let t = bounds_of_text(&app, title, TOP_BAR + SUB_BAR_HEIGHT);
+        // The area under the page header and above the status bar (the thread's
+        // composer takes some of it, hence the tolerance).
+        let top = TOP_BAR + SUB_BAR_HEIGHT;
+        let bottom = app.window_size.height - STATUS_BAR;
+        let centre = (top + bottom) / 2.0;
+        let mid = t.y + t.height / 2.0;
+        assert!((mid - centre).abs() < (bottom - top) / 5.0, "{name}: title at {mid}, area centre {centre}");
+    }
+}
+
+#[test]
+fn page_titles_share_one_baseline() {
+    use crate::ui::tokens::TOP_BAR;
+    type Setup = fn(&mut App);
+    let pages: [(&str, Setup); 3] = [
+        ("Usage", |app| app.vm.route = "usage".into()),
+        ("Pull Requests", |app| {
+            app.vm.route = "pull-requests".into();
+            app.vm.pull_requests = sample_pull_requests();
+        }),
+        ("Issues", |app| {
+            app.vm.route = "issues".into();
+            app.vm.issues.issue_project = Some("p1".into());
+            app.vm.issues.issue_rows = vec![sample_issue()];
+        }),
+    ];
+    let mut tops = Vec::new();
+    for (title, setup) in pages {
+        let (mut app, _) = App::new();
+        app.vm = sample_connected_vm();
+        app.window_size = Size::new(1440.0, 900.0);
+        setup(&mut app);
+        let b = bounds_of_text(&app, title, TOP_BAR + 1.0);
+        tops.push((title, b.y, b.height));
+    }
+    let (_, y0, h0) = tops[0];
+    for (title, y, h) in &tops {
+        assert!(near(*y, y0) && near(*h, h0), "{title} title at y={y} h={h}, Usage at y={y0} h={h0}: {tops:?}");
+    }
+}
+
+#[test]
+fn main_column_keeps_its_minimum_width() {
+    use crate::ui::tokens::{MAIN_MIN, PANEL_MAX, SIDEBAR_MAX};
+    for width in [840.0, 1000.0, 1200.0, 1440.0, 1800.0] {
+        let (mut app, _) = App::new();
+        app.vm = sample_connected_vm();
+        app.vm.route = "thread".into();
+        app.vm.panel.open = true;
+        app.prefs.show_sidebar = true;
+        app.prefs.sidebar_width = SIDEBAR_MAX;
+        app.prefs.panel_width = PANEL_MAX;
+        app.window_size = Size::new(width, 900.0);
+        let main = bounds_of_id(&app, crate::views::MAIN_ID);
+        assert!(main.width >= MAIN_MIN - 0.5, "window {width}: main {main:?}, panes {:?}", app.pane_widths());
+        // Saved widths stay as the person left them.
+        assert_eq!((app.prefs.sidebar_width, app.prefs.panel_width), (SIDEBAR_MAX, PANEL_MAX));
+        // Wide windows show both panes at their saved widths.
+        if width >= 1800.0 {
+            assert_eq!(app.pane_widths(), (Some(SIDEBAR_MAX), Some(PANEL_MAX)));
+        }
+    }
+    // At the minimum window the sidebar makes way for an open panel, and the
+    // sidebar button brings it back by closing the panel.
+    let (mut app, _) = App::new();
+    app.vm = sample_connected_vm();
+    app.vm.route = "thread".into();
+    app.vm.panel.open = true;
+    app.window_size = Size::new(840.0, 560.0);
+    let (sidebar, panel) = app.pane_widths();
+    assert!(sidebar.is_none() && panel.is_some(), "{:?}", app.pane_widths());
+    let task = app.update(Message::ToggleSidebar);
+    assert!(app.prefs.show_sidebar, "the preference is untouched");
+    assert!(task.units() > 0, "closes the panel");
+    // Routes without a panel keep the sidebar.
+    app.vm.route = "usage".into();
+    assert!(app.pane_widths().0.is_some());
+}
+
+/// Our top bar as the title bar: its empty space moves the window, its
+/// controls still click, and drawn chrome adds the window buttons.
+#[test]
+fn top_bar_doubles_as_the_title_bar() {
+    use crate::ui::chrome::Chrome;
+    use crate::ui::tokens::TOP_BAR;
+    for chrome in [Chrome::Overlay, Chrome::Drawn, Chrome::Native] {
+        let (mut app, _) = App::new();
+        app.vm = sample_connected_vm();
+        app.vm.route = "thread".into();
+        app.chrome = chrome;
+        app.window_size = Size::new(1440.0, 900.0);
+        let messages: Vec<Message> = {
+            let mut ui = simulator(&app);
+            // Empty space between the route tabs and the command palette.
+            ui.point_at(iced::Point::new(820.0, TOP_BAR / 2.0));
+            let _ = ui.simulate(iced_test::simulator::click());
+            ui.into_messages().collect()
+        };
+        let dragged = messages.iter().any(|m| matches!(m, Message::WindowDrag));
+        assert_eq!(dragged, chrome != Chrome::Native, "{chrome:?}: {messages:?}");
+        // A control in the bar still gets its click.
+        let messages = messages_after_click(&app, "Command palette");
+        assert!(!messages.iter().any(|m| matches!(m, Message::WindowDrag)), "{chrome:?}: {messages:?}");
+        if chrome == Chrome::Drawn {
+            // Close is the window's top-right corner.
+            let messages: Vec<Message> = {
+                let mut ui = simulator(&app);
+                ui.point_at(iced::Point::new(1440.0 - 10.0, TOP_BAR / 2.0));
+                let _ = ui.simulate(iced_test::simulator::click());
+                ui.into_messages().collect()
+            };
+            assert!(messages.iter().any(|m| matches!(m, Message::CloseRequested)), "{messages:?}");
+            capture(&app, "chrome-drawn-dark");
+        }
+    }
+}
+
+#[test]
+fn unified_two_row_sidebar_layout_ellipsis_and_hover() {
+    use crate::ui::tokens::{SIDEBAR_DEFAULT, TOP_BAR};
+
+    let (mut app, _) = App::new();
+    app.prefs.appearance = Appearance::Dark;
+    app.prefs.sidebar_width = SIDEBAR_DEFAULT;
+    app.window_size = Size::new(1440.0, 900.0);
+    app.vm = sample_connected_vm();
+
+    let long_title = "Client Update Checks and Infrastructure Configurability Audit Across All Remote Harnesses";
+    let sb = &mut app.vm.sidebar;
+    sb.sections[0].rows[0].title = long_title.into();
+    sb.sections[0].rows[0].status_label = "Plan ready".into();
+    sb.sections[0].rows[0].plan_ready = true;
+    sb.sections[0].rows[0].source = "Claude Code".into();
+
+    let mut plain_row = sb.sections[1].rows[0].clone();
+    plain_row.id = "t3".into();
+    plain_row.title = "Plain thread without badges".into();
+    plain_row.status = "idle".into();
+    plain_row.status_label.clear();
+    plain_row.age = "4m".into();
+    plain_row.plan_ready = false;
+    plain_row.pull_request.clear();
+    plain_row.source.clear();
+    sb.sections[1].rows.push(plain_row);
+
+    // 1. Compact 2-row header leaves Inbox near the top and removes the footer.
+    {
+        let mut ui = simulator(&app);
+        let inbox_bounds = ui.find("Inbox").unwrap().visible_bounds().unwrap();
+        assert!(
+            inbox_bounds.y < TOP_BAR + 96.0,
+            "Inbox header should sit compactly below the 2-row header, got y={}",
+            inbox_bounds.y
+        );
+        assert!(ui.find("Add…").is_err(), "sidebar footer Add… button should be removed");
+        assert!(ui.find("All Servers").is_err(), "sidebar footer All Servers button should be removed");
+
+        // 2. Compact source mark "CC" replaces full "Claude Code" pill, and redundant "Plan" pill is hidden when status is "Plan ready".
+        let cc_bounds = ui.find("CC").unwrap().visible_bounds().unwrap();
+        assert!(cc_bounds.x < SIDEBAR_DEFAULT, "CC source mark should render inside the sidebar");
+        assert!(ui.find("Claude Code").is_err(), "full Claude Code pill should not appear in sidebar");
+        let plan_in_sidebar = ui
+            .find("Plan")
+            .ok()
+            .and_then(|t| t.visible_bounds())
+            .is_some_and(|b| b.x < SIDEBAR_DEFAULT);
+        assert!(!plan_in_sidebar, "redundant Plan pill should be omitted in sidebar when status already reads Plan ready");
+
+        // 3. Long title ellipsizes cleanly within the sidebar without overlapping "Plan ready".
+        let title_bounds = ui.find(long_title).unwrap().visible_bounds().unwrap();
+        let status_bounds = ui.find("Plan ready").unwrap().visible_bounds().unwrap();
+        assert!(
+            title_bounds.x + title_bounds.width <= status_bounds.x + 0.5,
+            "ellipsized title ({title_bounds:?}) must not overlap status label ({status_bounds:?})"
+        );
+        assert!(
+            status_bounds.x + status_bounds.width <= SIDEBAR_DEFAULT,
+            "status label ({status_bounds:?}) must stay inside sidebar width {SIDEBAR_DEFAULT}"
+        );
+
+        // 4. Uniform row height between badged row and plain row (zero badge inflation).
+        let badged_title_y = title_bounds.y;
+        let running_title_y = ui.find("Audit iroh relay reconnects").unwrap().visible_bounds().unwrap().y;
+        let plain_title_y = ui.find("Plain thread without badges").unwrap().visible_bounds().unwrap().y;
+        let row_pitch = plain_title_y - running_title_y;
+        assert!(
+            row_pitch <= 50.0,
+            "tightened 2-line sidebar row pitch should be <= 50 px, got {row_pitch} (badged_y={badged_title_y})"
+        );
+    }
+
+    // 5. Hovering a thread row swaps its trailing timestamp for quick actions with zero vertical shift.
+    let before_hover_y = {
+        let mut ui = simulator(&app);
+        ui.find("Plain thread without badges").unwrap().visible_bounds().unwrap().y
     };
-    app.vm.issues.issue_rows = vec![issue.clone()];
-    app.vm.issues.issue_selected = Some(issue);
-    app.work_show_detail = true;
-    let mut ui = Simulator::with_size(crate::ui::fonts::settings(), app.window_size, crate::views::view(&app));
-    assert!(ui.find("Back to List").is_ok());
-    assert!(ui.find("Open Thread").is_ok());
+    let _ = app.update(Message::HoverThread("t3".into()));
+    {
+        let mut ui = simulator(&app);
+        let after_hover_y = ui.find("Plain thread without badges").unwrap().visible_bounds().unwrap().y;
+        assert!((before_hover_y - after_hover_y).abs() <= 0.5, "hover quick-actions must not shift row height");
+        assert!(ui.find("4m").is_err(), "timestamp should be swapped out on hover");
+    }
+    capture(&app, "34-sidebar-hover-and-ellipsis");
+
+    // 6. Project mode shows collapsible Needs You section for approval threads and hover-reveals project actions.
+    let _ = app.update(Message::HoverThreadExit("t3".into()));
+    app.vm.sidebar.grouping = "project".into();
+    {
+        let mut ui = simulator(&app);
+        assert!(ui.find("Needs You").is_ok(), "Project mode should pin a Needs You section for approval threads");
+    }
+    let _ = app.update(Message::ToggleNeedsYou);
+    assert!(!app.needs_you_expanded);
+    let _ = app.update(Message::ToggleNeedsYou);
+    let _ = app.update(Message::HoverProject("p1".into()));
+    app.prefs.appearance = Appearance::Light;
+    capture(&app, "35-sidebar-project-light");
+}
+
+/// Review captures in the system UI font. It sets the process-wide font, so
+/// it runs on its own: `cargo test -p domovoi-iced -- --ignored system_font`.
+#[test]
+#[ignore = "sets the process-wide UI font; run alone with --ignored"]
+fn system_font_captures() {
+    crate::ui::fonts::init(crate::ui::prefs::UiFont::System);
+    let (mut app, _) = App::new();
+    app.vm = sample_connected_vm();
+    app.vm.route = "thread".into();
+    app.window_size = Size::new(1440.0, 900.0);
+    capture(&app, "system-font-thread");
+    let _ = app.update(Message::OpenSettings(SettingsSection::Appearance));
+    capture(&app, "system-font-settings");
 }

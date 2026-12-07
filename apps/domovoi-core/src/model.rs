@@ -93,6 +93,17 @@ pub struct AssetDetail {
     pub height: u32,
 }
 
+/// A Live Activity's push token, and the server whose thread it shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActivityRegistration {
+    /// The server's own id (empty: the one in use when it was registered).
+    pub server_id: String,
+    pub thread_id: String,
+    pub token: String,
+    /// The APNs host: `sandbox` or `production`.
+    pub environment: String,
+}
+
 #[derive(Default)]
 pub struct Model {
     pub now_ms: i64,
@@ -183,8 +194,13 @@ pub struct Model {
     pub push_token: Option<(String, String)>,
     /// This device's UnifiedPush endpoint and Web Push keys (`p256dh`, `auth`).
     pub push_endpoint: Option<(String, String, String)>,
-    /// Live Activities of this server's threads: (thread, push token, APNs host).
-    pub activity_tokens: Vec<(String, String, String)>,
+    /// The Live Activities under way, each registered with its own server.
+    pub activity_tokens: Vec<ActivityRegistration>,
+    /// This device's token that starts Live Activities, and its APNs host.
+    pub activity_start_token: Option<(String, String)>,
+    /// Whether the server in use can push (it says so when a token is
+    /// registered); `None` until it has.
+    pub push_configured: Option<bool>,
 
     pub connection: Connection,
     /// The HTTP base of the active environment: its URL, or the tunnel's
@@ -272,6 +288,14 @@ pub struct Model {
     pub held_section: Option<(String, crate::sidebar::Section)>,
     /// A thread asked for (a fork) that opens once the server lists it.
     pub open_when_created: Option<String>,
+    /// The side chat open beside the selected thread (the panel's
+    /// `side-chat` tab), with its own stream and records.
+    pub side_chat: Option<SideChat>,
+    /// Side chats being made, by their fork's command id: the first message
+    /// goes once the server has made the thread (even if the pane closed).
+    pub side_forks: HashMap<String, SideFork>,
+    /// Bumped each time a side chat opens to be typed in: shells focus its composer.
+    pub side_chat_focus: u32,
 
     pub search: Search,
     pub find: Find,
@@ -315,9 +339,19 @@ pub struct Model {
 /// They are kept, not just their addresses: a record that left the thread
 /// stays where it is, and no later one can be mistaken for it.
 /// A thread sent to be started, before the server has it (`Model::starting_thread`).
+/// A pull request prepared for a new thread, linked once the thread is created.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingPrLink {
+    pub host: String,
+    pub repository: String,
+    pub number: u64,
+    pub url: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Launching {
     pub issue: Option<crate::issues::IssueDraft>,
+    pub pr_link: Option<PendingPrLink>,
     pub id: String,
     pub project_id: String,
     pub title: String,
@@ -555,6 +589,8 @@ pub struct Composer {
     /// A new thread goes into this checked-out worktree (a pull request's):
     /// path, branch, and how the composer names it.
     pub existing_worktree: Option<(String, String, String)>,
+    /// The pull request to link to the new thread once it launches.
+    pub pending_pr_link: Option<PendingPrLink>,
     pub base_branch: Option<String>,
     pub branches: Vec<String>,
     pub branches_cwd: String,
@@ -658,6 +694,7 @@ pub struct ArtifactPreviewUrl {
     pub version: u32,
     pub dark: bool,
     pub url: Option<String>,
+    pub expires_at: Option<i64>,
     pub loading: bool,
     pub error: Option<String>,
 }
@@ -789,6 +826,17 @@ pub struct ScheduledRun {
     pub error: Option<String>,
 }
 
+/// The threads a provider instance's import made (`agentSessions.removeImported`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ImportedSessions {
+    /// A count or a removal is under way.
+    pub busy: bool,
+    /// As last counted: those a removal takes, and those work went on in here.
+    pub counted: Option<(u64, u64)>,
+    /// How the last removal went (or why it or the count failed).
+    pub notice: String,
+}
+
 #[derive(Default)]
 pub struct Pages {
     pub pull_request_sheet: Option<crate::pull_request_sheet::Sheet>,
@@ -797,6 +845,8 @@ pub struct Pages {
     /// Each provider instance's sign-in and managed install, as last reported.
     pub provider_auth: std::collections::BTreeMap<String, domovoi_model::typed::ProviderAuthState>,
     pub provider_install: std::collections::BTreeMap<String, domovoi_model::typed::ProviderInstallState>,
+    /// Each provider instance's imported threads, as last counted or removed.
+    pub provider_imported: std::collections::BTreeMap<String, ImportedSessions>,
     pub scheduled: Vec<ScheduledTask>,
     pub scheduled_time_zone: String,
     /// Set once `LoadSettings("scheduled")` has been requested, gating the
@@ -827,16 +877,24 @@ pub struct Pages {
     pub pr_detail_error: Option<String>,
     pub pr_conversation: Option<domovoi_model::typed::PullRequestConversation>,
     pub pr_conversation_error: Option<String>,
-    pub pr_linked_thread: Option<domovoi_model::typed::PullRequestLinkedThread>,
+    pub pr_linked_threads: Vec<domovoi_model::typed::PullRequestLinkedThread>,
     pub pr_detail_revision: u32,
     pub pr_files: Option<(Vec<crate::view::DiffFileView>, bool)>,
+    pub pr_files_viewed: std::collections::BTreeSet<String>,
     pub pr_files_loading: bool,
     pub pr_files_error: Option<String>,
+    pub pr_breakdown: Option<domovoi_model::typed::PullRequestChangeBreakdown>,
+    pub pr_guide: Option<domovoi_model::typed::PullRequestReviewGuideResult>,
+    pub pr_guide_loading: bool,
+    pub pr_guide_error: Option<String>,
     pub prs_revision: u32,
     pub prs_project: Option<String>,
     pub prs_state: String,
     pub prs_query: String,
     pub prs_involvement: String,
+    pub prs_checks: String,
+    pub prs_review: String,
+    pub prs_draft: String,
     pub prs_truncated: bool,
     pub prs_project_errors: Vec<String>,
     pub prs_viewers: Vec<String>,
@@ -887,8 +945,58 @@ pub struct Changes {
     frame_wide: bool,
     /// Counts the updates that changed the composer and nothing else.
     composer: u64,
+    /// Counts the updates that changed the side chat and nothing else.
+    side_chat: u64,
     /// The update being applied said how far it reaches.
     scoped: bool,
+}
+
+/// A side chat beside the selected thread: a hidden fork that answers a
+/// question about it while it keeps working.
+#[derive(Default)]
+pub struct SideChat {
+    /// The thread it is beside.
+    pub parent_id: String,
+    /// `None` until its first message has it made.
+    pub thread_id: Option<String>,
+    /// Its records, once its stream sent them (always whole: side chats are short).
+    pub thread: Option<Thread>,
+    /// The last sequence applied to `thread`, to resume after a reconnect.
+    pub sequence: u64,
+    pub loading: bool,
+    /// What was selected to ask about, until the first message takes it.
+    pub quote: Option<SideQuote>,
+    /// The interaction mode it is made with (`plan` unless changed first).
+    pub interaction_mode: String,
+    /// Whether the panel was open, and its tab, before the side chat took it.
+    pub pane_before: Option<(bool, String)>,
+}
+
+impl SideChat {
+    /// Where its draft is kept: under its thread, or under its parent before it exists.
+    pub fn draft_key(&self) -> String {
+        self.thread_id.clone().unwrap_or_else(|| format!("side:{}", self.parent_id))
+    }
+}
+
+/// Text selected in a reply (or a whole reply) to ask about.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SideQuote {
+    pub item_id: Option<String>,
+    pub text: String,
+}
+
+/// A side chat being made: its first message waits for the fork.
+#[derive(Clone, Debug)]
+pub struct SideFork {
+    pub parent_id: String,
+    pub target: String,
+    pub message_id: String,
+    /// The message as sent: the quote, then the question.
+    pub text: String,
+    /// What was typed, given back with the quote if the fork fails.
+    pub question: String,
+    pub quote: Option<SideQuote>,
 }
 
 /// More rows than change between two views; a view further behind than
@@ -929,6 +1037,19 @@ impl Changes {
     pub fn composer(&mut self) {
         self.composer += 1;
         self.scoped = true;
+    }
+
+    /// The update being applied (or the frame, if it reaches no further)
+    /// changes the side chat and nothing else in the view.
+    pub fn side_chat(&mut self) {
+        self.side_chat += 1;
+        self.scoped = true;
+    }
+
+    /// How many side-chat-only changes there were: a view built at another
+    /// count builds its side chat again.
+    pub fn side_chat_mark(&self) -> u64 {
+        self.side_chat
     }
 
     /// The update being applied changes nothing the view shows.
@@ -1033,6 +1154,9 @@ impl Model {
             tunnel: std::mem::take(&mut self.tunnel),
             push_token: self.push_token.take(),
             push_endpoint: self.push_endpoint.take(),
+            // Other servers' activities go on, and are theirs again on the way back.
+            activity_tokens: std::mem::take(&mut self.activity_tokens),
+            activity_start_token: self.activity_start_token.take(),
             toast_counter: self.toast_counter,
             companion_beat: (String::new(), self.companion_beat.1),
             // Counters keep counting, so no stale reply can match a new attempt.
@@ -1082,9 +1206,16 @@ impl Model {
         if std::mem::take(&mut pages.pr_files_loading) {
             pages.pr_files_error = Some("The connection dropped while loading changed files.".into());
         }
+        if std::mem::take(&mut pages.pr_guide_loading) {
+            pages.pr_guide_error = Some("The connection dropped while loading the review guide.".into());
+        }
         if pages.pr_selected.is_some() {
-            pages.pr_detail_error = Some("The connection to the server dropped.".into());
-            pages.pr_conversation_error = pages.pr_detail_error.clone();
+            if pages.pr_detail.is_none() && pages.pr_detail_error.is_none() {
+                pages.pr_detail_error = Some("The connection to the server dropped.".into());
+            }
+            if pages.pr_conversation.is_none() && pages.pr_conversation_error.is_none() {
+                pages.pr_conversation_error = Some("The connection to the server dropped.".into());
+            }
         }
         if let Some(integration) = pages.integration.as_mut().filter(|status| status.status == "checking") {
             integration.status = "failed".into();
@@ -1098,6 +1229,9 @@ impl Model {
         }
         self.pages.usage_limits_refreshing = false;
         self.pages.storage_busy = false;
+        for imported in self.pages.provider_imported.values_mut() {
+            imported.busy = false;
+        }
         self.pages.remote_busy = false;
         self.panel.git.busy = false;
         self.panel.diff.loading = false;

@@ -3,7 +3,7 @@
 //! and Send / Steer / Stop / Force Stop actions.
 
 use domovoi_core::Event;
-use iced::widget::{Column, Space, button, column, container, row, text, text_editor};
+use iced::widget::{Column, button, column, container, row, text, text_editor};
 use iced::{Alignment, Background, Border, Element, Length, Padding, Theme};
 
 use crate::app::{App, ComposerPopover, Message};
@@ -12,6 +12,9 @@ use crate::ui::icons::Icon;
 use crate::ui::theme::{alpha, colors};
 use crate::ui::tokens::*;
 use crate::ui::widgets as w;
+
+/// Widget id of the composer card (layout tests read its bounds).
+pub const CARD_ID: &str = "composer-card";
 
 fn core(e: Event) -> Message {
     Message::Core(Box::new(e))
@@ -64,22 +67,38 @@ fn composer_key(cx: &KeyContext, kp: text_editor::KeyPress) -> Option<text_edito
     Binding::from_key_press(kp)
 }
 
+/// The popover over the bottom of the area above the composer (mentions,
+/// skills, slash commands, or an option picker), laid out as an overlay so
+/// opening it does not shift the transcript. `None` when nothing is open.
+pub fn popover(app: &App) -> Option<Element<'_, Message>> {
+    let comp = &app.vm.composer;
+    let pop = if let Some(m) = comp.mention.as_ref().filter(|m| !m.suggestions.is_empty()) {
+        mentions_popover(m)
+    } else if !comp.skills.is_empty() {
+        commands_popover(&comp.skills, "$", app.command_highlight, |name| core(Event::PickSkill { name }))
+    } else if !comp.slash_commands.is_empty() {
+        commands_popover(&comp.slash_commands, "/", app.command_highlight, |name| core(Event::PickSlashCommand { name }))
+    } else {
+        option_popover(app, app.composer_popover?)
+    };
+    let col = Column::new().push(pop).padding(Padding { top: 0.0, bottom: XS, left: CONTENT_GUTTER, right: CONTENT_GUTTER }).max_width(TRANSCRIPT_MAX_WIDTH).width(Length::Fill);
+    Some(container(col).center_x(Length::Fill).align_bottom(Length::Fill).into())
+}
+
+/// `content` with the composer popover, when one is open, over its bottom edge.
+pub fn with_popover<'a>(app: &'a App, content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    match popover(app) {
+        Some(p) => iced::widget::stack![content.into(), p].height(Length::Fill).into(),
+        None => content.into(),
+    }
+}
+
 pub fn view(app: &App) -> Element<'_, Message> {
     let comp = &app.vm.composer;
     let planning = comp.interaction_mode == "plan";
 
-    let mut stack_col = Column::new().spacing(S).max_width(TRANSCRIPT_MAX_WIDTH).width(Length::Fill);
-
-    // Popover above composer: mentions, skills, slash commands, or option pickers.
-    if let Some(m) = comp.mention.as_ref().filter(|m| !m.suggestions.is_empty()) {
-        stack_col = stack_col.push(mentions_popover(m));
-    } else if !comp.skills.is_empty() {
-        stack_col = stack_col.push(commands_popover(&comp.skills, "$", app.command_highlight, |name| core(Event::PickSkill { name })));
-    } else if !comp.slash_commands.is_empty() {
-        stack_col = stack_col.push(commands_popover(&comp.slash_commands, "/", app.command_highlight, |name| core(Event::PickSlashCommand { name })));
-    } else if let Some(pop) = app.composer_popover {
-        stack_col = stack_col.push(option_popover(app, pop));
-    }
+    // Gutter inside the max width, matching the transcript's edges.
+    let mut stack_col = Column::new().spacing(S).padding([0.0, CONTENT_GUTTER]).max_width(TRANSCRIPT_MAX_WIDTH).width(Length::Fill);
 
     // Main composer card
     let mut panel_col = Column::new().spacing(S);
@@ -146,10 +165,15 @@ pub fn view(app: &App) -> Element<'_, Message> {
         .on_action(Message::DraftAction)
         .key_binding(move |kp| composer_key(&key_cx, kp))
         .size(app.prefs.text_size)
-        .padding([S, M])
+        .padding([XS, XS])
         .min_height(56.0)
         .max_height(200.0)
-        .style(w::editor_style);
+        // The composer card is the frame: the field itself draws none.
+        .style(|t: &Theme, status| iced::widget::text_editor::Style {
+            background: Background::Color(iced::Color::TRANSPARENT),
+            border: Border::default(),
+            ..w::editor_style(t, status)
+        });
     panel_col = panel_col.push(editor);
 
     if let Some(err) = &app.attachment_error {
@@ -182,7 +206,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
         button(
             row![
                 w::themed_icon(Icon::Cpu, ICON_SMALL, |c| c.accent),
-                text(model_label).size(TEXT_SMALL).font(fonts::MEDIUM),
+                text(model_label).size(TEXT_SMALL).font(fonts::medium()),
                 w::themed_icon(Icon::ChevronDown, ICON_XS, |c| c.muted),
             ]
             .spacing(XS)
@@ -203,7 +227,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
             .map(|e| e.label.as_str())
             .unwrap_or(&comp.effort_label);
         controls = controls.push(
-            button(text(eff_label).size(TEXT_SMALL).font(fonts::MEDIUM))
+            button(text(eff_label).size(TEXT_SMALL).font(fonts::medium()))
                 .padding(CHIP_PAD)
                 .style(w::chip_style(app.composer_popover == Some(ComposerPopover::Effort)))
                 .on_press(Message::ComposerPopover(Some(ComposerPopover::Effort))),
@@ -215,7 +239,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
             button(
                 row![
                     w::themed_icon(Icon::ClipboardList, ICON_XS, move |c| if planning { c.violet } else { c.muted }),
-                    text("Plan").size(TEXT_SMALL).font(fonts::MEDIUM),
+                    text("Plan").size(TEXT_SMALL).font(fonts::medium()),
                 ]
                 .spacing(XS)
                 .align_y(Alignment::Center),
@@ -240,7 +264,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
             button(
                 row![
                     w::themed_icon(Icon::Shield, ICON_XS, move |c| if is_full { c.danger } else { c.muted }),
-                    text(perm_label).size(TEXT_SMALL).font(fonts::MEDIUM),
+                    text(perm_label).size(TEXT_SMALL).font(fonts::medium()),
                 ]
                 .spacing(XS)
                 .align_y(Alignment::Center),
@@ -260,7 +284,10 @@ pub fn view(app: &App) -> Element<'_, Message> {
         );
     }
 
-    controls = controls.push(Space::new().width(Length::Fill));
+    // The chips wrap onto a second line in a narrow column; the send and
+    // stop actions stay on the trailing edge.
+    let chips = controls;
+    let mut controls = row![].spacing(XS).align_y(Alignment::Center);
 
     if !app.draft.text().trim().is_empty() {
         controls = controls.push(w::icon_button(Icon::Archive, "Stash draft", Some(core(Event::StashDraft))));
@@ -301,13 +328,14 @@ pub fn view(app: &App) -> Element<'_, Message> {
         ));
     }
 
-    panel_col = panel_col.push(controls);
+    panel_col = panel_col.push(row![chips.width(Length::Fill).wrap().vertical_spacing(XS), controls].spacing(S).align_y(Alignment::End));
 
     if !comp.send_hint.is_empty() {
         panel_col = panel_col.push(w::faint(&comp.send_hint, TEXT_CAPTION));
     }
 
     let card = container(panel_col)
+        .id(CARD_ID)
         .padding(M)
         .width(Length::Fill)
         .style(move |t: &Theme| {
@@ -328,7 +356,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
 
     container(stack_col)
         .center_x(Length::Fill)
-        .padding(Padding { top: XS, bottom: L, left: CONTENT_GUTTER, right: CONTENT_GUTTER })
+        .padding(Padding { top: XS, bottom: L, left: 0.0, right: 0.0 })
         .into()
 }
 
@@ -340,7 +368,7 @@ fn mentions_popover(m: &domovoi_core::view::MentionView) -> Element<'_, Message>
             w::list_row(
                 row![
                     w::themed_icon(if entry.directory { Icon::Folder } else { Icon::FileText }, ICON_SMALL, |c| c.muted),
-                    text(&entry.name).size(TEXT_UI).font(fonts::MEDIUM),
+                    text(&entry.name).size(TEXT_UI).font(fonts::medium()),
                     w::faint(&entry.path, TEXT_SMALL).width(Length::Fill),
                 ]
                 .spacing(S)
@@ -419,7 +447,7 @@ fn option_popover(app: &App, pop: ComposerPopover) -> Element<'_, Message> {
                 col = col.push(w::divider());
                 for tr in &comp.traits {
                     let mut tr_row = row![
-                        column![text(&tr.label).size(TEXT_SMALL).font(fonts::MEDIUM), w::faint(&tr.description, TEXT_CAPTION)]
+                        column![text(&tr.label).size(TEXT_SMALL).font(fonts::medium()), w::faint(&tr.description, TEXT_CAPTION)]
                             .width(Length::Fill),
                     ]
                     .spacing(S)
@@ -489,7 +517,7 @@ fn option_popover(app: &App, pop: ComposerPopover) -> Element<'_, Message> {
             let mut col = Column::new().spacing(XS).push(w::heading("Provider limits"));
             for w_lim in &comp.limits {
                 let mut line = row![
-                    text(&w_lim.label).size(TEXT_SMALL).font(fonts::MEDIUM).width(Length::Fill),
+                    text(&w_lim.label).size(TEXT_SMALL).font(fonts::medium()).width(Length::Fill),
                     w::colored(format!("{}%", w_lim.percent), TEXT_SMALL, if w_lim.high { |c| c.warning } else { |c| c.muted }),
                 ]
                 .spacing(S)
@@ -511,7 +539,7 @@ fn model_row(m: &domovoi_core::view::ModelRowView) -> Element<'_, Message> {
     let mut info = Column::new()
         .spacing(XXS)
         .width(Length::Fill)
-        .push(text(&m.name).size(TEXT_UI).font(if m.chosen { fonts::SEMIBOLD } else { fonts::INTER }));
+        .push(text(&m.name).size(TEXT_UI).font(if m.chosen { fonts::semibold() } else { fonts::ui() }));
     if !m.detail.is_empty() {
         info = info.push(w::faint(&m.detail, TEXT_CAPTION));
     }

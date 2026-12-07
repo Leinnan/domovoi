@@ -200,7 +200,7 @@ pub fn config(id: &str) -> Config {
         gcp_project: text("gcpProject"),
         gcp_location: text("gcpLocation"),
         binary_path: text("binaryPath"),
-        enabled: configured.as_ref().and_then(|i| i.enabled).or(c["enabled"].as_bool()).unwrap_or(true),
+        enabled: crate::provider_switch::of(id).on(),
         display_name: configured.and_then(|i| i.display_name).filter(|n| !n.trim().is_empty()),
         extra: id != BUILT_IN,
     }
@@ -755,7 +755,7 @@ pub async fn probe(id: &str) -> Option<ServerProvider> {
     let mut v = base_entry(id, &config);
     let configured = crate::providers::instance(id).is_some();
     if !config.enabled {
-        v.message = Some("Antigravity is disabled in Domovoi's settings.".into());
+        v.message = crate::provider_switch::of(id).message("Antigravity").or_else(|| Some("Antigravity is disabled in Domovoi's settings.".into()));
         return Some(v);
     }
     match resolve(&config).await {

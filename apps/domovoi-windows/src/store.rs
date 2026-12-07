@@ -11,8 +11,8 @@ use std::rc::Rc;
 
 use domovoi_core::delta::{ThreadChange, ThreadPatch, ViewDelta};
 use domovoi_core::view::{
-    AgentSessionsView, ComposerView, ConnectionView, DiagramView, FolderBrowserView, IssuesView, ItemView, PaletteView, PanelView, PullRequestsView, SettingsView, SidebarView,
-    ThreadPageView, ToastView, UsageView,
+    AgentSessionsView, ComposerView, ConnectionView, DiagramView, FolderBrowserView, IssuesView, ItemView, PaletteView, PanelView, PullRequestsView, SettingsView, SideChatView,
+    SidebarView, ThreadPageView, ToastView, UsageView,
 };
 
 #[derive(Default)]
@@ -22,6 +22,8 @@ pub struct Store {
     pub thread: Option<Thread>,
     pub composer: Rc<ComposerView>,
     pub toast: Option<Rc<ToastView>>,
+    /// The side chat beside the thread, while one is open.
+    pub side_chat: Option<Rc<SideChatView>>,
     pub route: Rc<str>,
     /// The server's folders, as the folder dialog walks them.
     pub folder_browser: Rc<FolderBrowserView>,
@@ -77,6 +79,7 @@ pub struct Changed {
     pub diagrams: bool,
     pub panel: bool,
     pub palette: bool,
+    pub side_chat: bool,
 }
 
 impl Store {
@@ -90,6 +93,7 @@ impl Store {
             diagrams: delta.diagrams.is_some(),
             panel: delta.panel.is_some(),
             palette: delta.palette.is_some(),
+            side_chat: delta.side_chat.is_some(),
         };
         if let Some(connection) = delta.connection {
             self.connection = Rc::new(connection);
@@ -107,6 +111,9 @@ impl Store {
         }
         if let Some(change) = delta.toast {
             self.toast = change.toast.map(Rc::new);
+        }
+        if let Some(change) = delta.side_chat {
+            self.side_chat = change.side_chat.map(Rc::new);
         }
         if let Some(route) = delta.route {
             self.route = route.into();

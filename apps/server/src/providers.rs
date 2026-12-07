@@ -361,6 +361,23 @@ pub(crate) fn base_entry(instance_id: &str) -> ServerProvider {
     v
 }
 
+/// The entry of an instance that is switched off: its CLI is not looked at.
+/// One the server was started without shows that no setting turns it on.
+pub(crate) fn switched_off(mut v: ServerProvider, switch: crate::provider_switch::Switch) -> ServerProvider {
+    let label = v.display_name.clone().unwrap_or_else(|| v.instance_id.as_str().to_owned());
+    v.enabled = false;
+    v.installed = false;
+    v.status = ServerProviderState::Disabled;
+    v.message = switch.message(&label);
+    v.slash_commands = Some(vec![]);
+    v.skills = Some(vec![]);
+    if switch.off == Some(crate::provider_switch::Off::StartUp) {
+        v.availability = Some(domovoi_model::typed::ServerProviderAvailability::Unavailable);
+        v.unavailable_reason = v.message.clone();
+    }
+    v
+}
+
 fn finish(mut v: ServerProvider, version: Option<String>, auth: ServerProviderAuth, unauth_message: &str, missing_message: &str) -> ServerProvider {
     let installed = version.is_some();
     let authenticated = auth.status == ServerProviderAuthStatus::Authenticated;
@@ -902,6 +919,11 @@ fn overlay(current: &mut [ServerProvider]) {
             crate::antigravity::overlay(p);
             continue;
         }
+        // Switched off: nothing of it is read, and limits of before are not shown.
+        if !p.enabled && p.status == ServerProviderState::Disabled {
+            p.usage_limits = None;
+            continue;
+        }
         match p.instance_id.as_str() {
             CLAUDE => {
                 p.slash_commands = Some(claude_commands());
@@ -935,13 +957,18 @@ fn acp_model(slug: &str, name: &str) -> ServerProviderModel {
 /// scratch folder, `initialize`, then `session/new` for its models; then
 /// stopped. `force` probes again within the 15 minutes.
 pub async fn probe_acp(id: &str, config: &domovoi_model::typed::ProviderInstanceConfig, force: bool) -> ServerProvider {
-    if !force && let Some((at, kept)) = crate::util::locked(&ACP_PROBES).get(id).cloned() && at.elapsed() < ACP_PROBE_FRESH {
-        return kept;
-    }
     let c = config.config.clone().unwrap_or(Value::Null);
     let name = config.display_name.clone().or_else(|| c["agentId"].as_str().map(str::to_owned)).unwrap_or_else(|| id.to_owned());
     let mut v = entry(id, "acpRegistry", &name);
-    v.enabled = config.enabled != Some(false);
+    let switch = crate::provider_switch::of(id);
+    if !switch.on() {
+        // Its agent is not started to be asked, and what it said before is not kept.
+        crate::util::locked(&ACP_PROBES).remove(id);
+        return switched_off(v, switch);
+    }
+    if !force && let Some((at, kept)) = crate::util::locked(&ACP_PROBES).get(id).cloned() && at.elapsed() < ACP_PROBE_FRESH {
+        return kept;
+    }
     let probed = tokio::time::timeout(std::time::Duration::from_secs(60), probe_acp_agent(id)).await.unwrap_or_else(|_| Err("The ACP agent did not answer within a minute.".into()));
     match probed {
         Ok((agent, models, authenticated)) => {
@@ -1012,19 +1039,30 @@ impl ProviderRegistry {
         let mut current = self.statuses.read().await.clone();
         let wanted = |id: &str| only.is_none_or(|o| o == id);
         let mut fresh = Vec::new();
+        // An instance that is switched off is listed as such, and nothing of
+        // its CLI is run (`crate::provider_switch`).
+        let switches = crate::provider_switch::current();
         if wanted(CODEX) {
-            fresh.push(probe_codex().await);
+            let switch = switches.of(CODEX);
+            fresh.push(if switch.on() { probe_codex().await } else { switched_off(base_entry(CODEX), switch) });
         }
         if wanted(CLAUDE) {
-            fresh.push(probe_claude(only == Some(CLAUDE)).await);
+            let switch = switches.of(CLAUDE);
+            fresh.push(if switch.on() { probe_claude(only == Some(CLAUDE)).await } else { switched_off(base_entry(CLAUDE), switch) });
         }
         if wanted(OPENCODE) {
-            if let Some(o) = probe_opencode().await {
+            let switch = switches.of(OPENCODE);
+            if !switch.on() {
+                fresh.push(switched_off(entry(OPENCODE, OPENCODE, "OpenCode"), switch));
+            } else if let Some(o) = probe_opencode().await {
                 fresh.push(o);
             }
         }
         if wanted(PI) {
-            if let Some(p) = probe_pi().await {
+            let switch = switches.of(PI);
+            if !switch.on() {
+                fresh.push(switched_off(entry(PI, PI, "Pi"), switch));
+            } else if let Some(p) = probe_pi().await {
                 fresh.push(p);
             }
         }

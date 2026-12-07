@@ -2,10 +2,18 @@ import App
 import SwiftUI
 import UserNotifications
 
+/// The one core of the process. It outlives any scene: iOS also starts the
+/// app in the background, with no scene at all, for a Live Activity's button
+/// or a push, and the core must be there for those.
+@MainActor
+enum AppRuntime {
+    static let core = Core()
+}
+
 @main
 struct DomovoiIOSApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var delegate
-    @StateObject private var core = Core()
+    @StateObject private var core = AppRuntime.core
     @Environment(\.scenePhase) private var scenePhase
     @State private var network = NetworkWatcher()
 
@@ -101,7 +109,33 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
             UNNotificationCategory(identifier: "APPROVAL", actions: [allow, session, decline], intentIdentifiers: []),
             UNNotificationCategory(identifier: "QUESTION", actions: [answer], intentIdentifiers: []),
         ])
+        // Started in the background: no scene will come to start the core.
+        if application.applicationState == .background { startInBackground() }
         return true
+    }
+
+    /// The app was started without a scene (a Live Activity's button, a
+    /// push): the core connects for a moment, answers what was asked of it
+    /// and brings the widgets and activities up to date, then rests.
+    private func startInBackground() {
+        let core = AppRuntime.core
+        core.launch()
+        attach(core)
+        core.enterBackground()
+        Task { await SystemSurfaces.shared.followInBackground(core) }
+    }
+
+    /// An alert push also wakes the app (`content-available`): a moment to
+    /// bring the widgets and Live Activities up to date.
+    func application(_ application: UIApplication, didReceiveRemoteNotification userInfo: [AnyHashable: Any], fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void) {
+        guard application.applicationState != .active else { return completionHandler(.noData) }
+        let core = AppRuntime.core
+        core.wakeInBackground()
+        nonisolated(unsafe) let done = completionHandler
+        Task {
+            await SystemSurfaces.shared.followInBackground(core, seconds: 15)
+            done(.newData)
+        }
     }
 
     nonisolated static let allowAction = "ALLOW"
@@ -141,8 +175,9 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
 
     func attach(_ core: Core) {
         self.core = core
-        ApprovalIntentHandler.respond = { [weak core] thread, server, decision in
-            core?.respondToThread(thread: thread, server: server.isEmpty ? nil : server, decision: decision)
+        ActivityAnswers.deliver = { [weak core] answer in
+            guard let core else { return }
+            SystemSurfaces.shared.deliver(answer, core: core)
         }
         if let token = pendingToken {
             core.update(.pushToken(token: token, environment: Self.apsEnvironment))

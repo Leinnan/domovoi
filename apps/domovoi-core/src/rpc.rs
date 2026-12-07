@@ -30,6 +30,7 @@ pub enum Route {
     DatabaseStorage,
     GitAction(String),
     PrReviewStream(String),
+    PullRequestsRefreshStream,
     // Unary calls
     /// Fire-and-forget: a failure shows `label` with the server's message.
     Command(String),
@@ -47,6 +48,9 @@ pub enum Route {
     /// `project.create` for an import, then its sessions.
     ImportProject { path: String, project_id: String },
     ImportSessions(String),
+    /// `agentSessions.removeImported` for a provider instance: its count, and the removal.
+    ImportedCounted(String),
+    ImportedRemoved(String),
     Browse(u32),
     SearchThreads(u32),
     FindInThread(u32),
@@ -88,10 +92,15 @@ pub enum Route {
     IssueResolve(u64),
     PreparePullRequest(String, bool),
     PullRequests(u32),
+    PullRequestListStats(u32),
     PullRequestDetail(String, u32),
     PullRequestConversation(String, u32),
     PullRequestLinkedThreads(String, u32),
     PullRequestFiles(String, u32),
+    PullRequestFilesViewed(String, u32),
+    PullRequestBreakdown(String, u32),
+    PullRequestGuide(String, u32),
+    PullRequestResolveLink(String),
     ProjectIntegration(String, u32),
     PrReview(String),
     PrReviewAction { key: String, done: String },

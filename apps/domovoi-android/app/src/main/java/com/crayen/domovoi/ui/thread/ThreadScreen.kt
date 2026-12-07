@@ -1,9 +1,18 @@
 package com.crayen.domovoi.ui.thread
 
-import android.Manifest
-import android.os.Build
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.collectAsState
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.distinctUntilChanged
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.material.icons.outlined.Merge
+import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.fadeIn
@@ -14,10 +23,19 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.Checklist
+import androidx.compose.material.icons.outlined.Description
+import androidx.compose.material.icons.outlined.Link
+import androidx.compose.material.icons.outlined.MergeType
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Switch
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import com.crayen.domovoi.app.PlanProgressView
@@ -58,6 +76,7 @@ import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.KeyboardArrowUp
 import androidx.compose.material.icons.outlined.Laptop
 import androidx.compose.material.icons.outlined.MoreVert
+import androidx.compose.material.icons.outlined.QuestionAnswer
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material.icons.outlined.UnfoldMore
@@ -87,11 +106,9 @@ import androidx.compose.material3.AssistChip
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.withFrameNanos
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -99,6 +116,10 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -112,15 +133,25 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.stateDescription
 import com.crayen.domovoi.app.SessionUsageView
 import com.crayen.domovoi.ui.common.LimitWindowRow
 import com.crayen.domovoi.ui.common.PercentBar
 import com.crayen.domovoi.ui.common.limitColor
 import com.crayen.domovoi.ui.common.ArtifactGallery
 import com.crayen.domovoi.ui.common.ConnectionBanner
+import com.crayen.domovoi.ui.common.rememberNotificationAccess
 import com.crayen.domovoi.ui.common.EmptyState
+import com.crayen.domovoi.ui.common.Haptic
+import com.crayen.domovoi.ui.common.haptic
 import com.crayen.domovoi.ui.common.ProjectIconTile
 import com.crayen.domovoi.ui.common.copyText
 import com.crayen.domovoi.ui.common.watch
@@ -131,14 +162,23 @@ import com.crayen.domovoi.ui.theme.LocalTints
 import com.crayen.domovoi.ui.theme.Mono
 import com.crayen.domovoi.ui.theme.Space
 import kotlinx.coroutines.delay
+import com.crayen.domovoi.ui.common.isLargeText
 
 /** A thread: transcript, then what it waits for, then the composer. */
 @Composable
 fun ThreadScreen(core: Core, threadId: String, nav: Navigator, snackbars: SnackbarHostState, showBack: Boolean) {
-    val page by core.view.thread.watch()
+    // The thread without its rows: a streamed token changes a row, and only the transcript
+    // below (`ThreadTranscript`) is redrawn for it, not the bars and menus built here.
+    val page by core.view.threadChrome.watch()
+    val hasItems by core.view.threadHasItems.watch()
     val connection by core.view.connection.watch()
     val sidebar by core.view.sidebar.watch()
     val retryBlocked by core.view.retryBlocked.watch()
+    // Slices of the panel and the settings: neither redraws the thread for what it doesn't show.
+    val scripts by remember(core) { core.view.panel.map { it.git.scripts }.distinctUntilChanged() }
+        .collectAsState(remember(core) { core.view.panel.value.git.scripts })
+    val scheduledTasks by remember(core) { core.view.settings.map { it.scheduledTasks }.distinctUntilChanged() }
+        .collectAsState(remember(core) { core.view.settings.value.scheduledTasks })
     val thread = page?.takeIf { it.id == threadId }
     var slow by remember(threadId) { mutableStateOf(false) }
     var renaming by remember { mutableStateOf(false) }
@@ -153,6 +193,7 @@ fun ThreadScreen(core: Core, threadId: String, nav: Navigator, snackbars: Snackb
     var progress by remember(threadId) { mutableStateOf(false) }
     var contextDetails by remember { mutableStateOf(false) }
     var info by remember { mutableStateOf(false) }
+    var linkingPr by remember { mutableStateOf(false) }
     val context = LocalContext.current
 
     LaunchedEffect(threadId) {
@@ -167,10 +208,10 @@ fun ThreadScreen(core: Core, threadId: String, nav: Navigator, snackbars: Snackb
         if (t == null || t.id != threadId || (t.loading && t.items.isEmpty())) slow = true
     }
     LaunchedEffect(connection.state) {
-        if (connection.state != "connected" && (thread == null || (thread.items.isEmpty() && thread.loading))) slow = true
+        if (connection.state != "connected" && (thread == null || (!hasItems && thread.loading))) slow = true
     }
     // The transcript's first frame: an artifacts pane the selection held back may load now.
-    val transcriptShown = thread != null && thread.items.isNotEmpty()
+    val transcriptShown = thread != null && hasItems
     LaunchedEffect(threadId, transcriptShown) {
         if (!transcriptShown) return@LaunchedEffect
         withFrameNanos { }
@@ -182,7 +223,8 @@ fun ThreadScreen(core: Core, threadId: String, nav: Navigator, snackbars: Snackb
         if (forking && id != null && id != threadId) { forking = false; nav.show(Screen.Thread(id)) }
     }
     val dark = isSystemInDarkTheme()
-    val actions = remember(nav, threadId, dark) {
+    val canAsk = thread?.canAskSideChat == true
+    val actions = remember(nav, threadId, dark, canAsk) {
         TranscriptActions(
             send = core::update,
             openThread = { nav.show(Screen.Thread(it)) },
@@ -201,17 +243,53 @@ fun ThreadScreen(core: Core, threadId: String, nav: Navigator, snackbars: Snackb
                 core.update(Event.OpenArtifactFile(threadId, path))
                 nav.open(Screen.Artifacts)
             },
+            askInSideChat = if (canAsk) { itemId, quote -> core.update(Event.AskInSideChat(itemId, quote, null)) } else null,
         )
     }
     val isScratch = thread != null && sidebar.projects.firstOrNull { it.id == thread.projectId }?.isScratch == true
 
+    // A tap when the turn ends while this thread is watched (`Platform.turnFinished`), a firmer one when it failed.
+    // Away from it, the core's notification says so instead. Collected here and not read from the page above:
+    // once per change from working to not, whatever redraws (a streamed token does not), and never for a thread
+    // opened, or come back to, with its turn already over: each time the screen is resumed starts from what it finds.
+    val view = LocalView.current
+    val lifecycle = LocalLifecycleOwner.current
+    LaunchedEffect(core, threadId, lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            var wasWorking: Boolean? = null
+            core.view.thread.map { page -> page?.takeIf { it.id == threadId }?.let { it.working to (it.status == "failed") } }
+                .distinctUntilChanged()
+                .collect { now ->
+                    if (wasWorking == true && now?.first == false) view.haptic(if (now?.second == true) Haptic.TurnFailed else Haptic.TurnFinished)
+                    wasWorking = now?.first
+                }
+        }
+    }
+
+    // Ctrl+Enter allows what the agent waits for. Never plain Enter: one meant for the message box must not approve a command.
+    val allowKey = Modifier.onPreviewKeyEvent { e ->
+        val waiting = thread?.pendingRequests?.firstOrNull { it.kind != "user_input" }
+        if (waiting != null && e.type == KeyEventType.KeyDown && e.isCtrlPressed && (e.key == Key.Enter || e.key == Key.NumPadEnter)) {
+            // Felt like the Allow button it stands for.
+            view.haptic(Haptic.Confirmed)
+            core.update(Event.Respond(waiting.id, "accept"))
+            true
+        } else false
+    }
+    // Large text: the bar grows to hold the title and the line under it, which its usual height cuts at the largest sizes.
+    val barHeight = if (isLargeText()) with(LocalDensity.current) {
+        maxOf(TopAppBarDefaults.TopAppBarExpandedHeight, MaterialTheme.typography.titleMedium.lineHeight.toDp() + MaterialTheme.typography.labelMedium.lineHeight.toDp() + Space.s)
+    } else TopAppBarDefaults.TopAppBarExpandedHeight
     Scaffold(
+        modifier = allowKey,
         topBar = {
             TopAppBar(
+                expandedHeight = barHeight,
                 navigationIcon = { if (showBack) IconButton(onClick = nav::back) { Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Back") } },
                 title = {
                     // A tap shows where the thread works: project, branch, worktree, folder.
-                    Column(Modifier.clickable(enabled = thread != null, onClickLabel = "Thread info") { info = true }) {
+                    // The screen's heading, and a button, for a screen reader.
+                    Column(Modifier.semantics { heading() }.clickable(enabled = thread != null, role = Role.Button, onClickLabel = "Thread info") { info = true }) {
                         Text(thread?.title ?: "Thread", maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium)
                         thread?.let { t ->
                             val sub = listOfNotNull(t.projectTitle.ifEmpty { null }, t.branch).joinToString(" · ")
@@ -226,7 +304,8 @@ fun ThreadScreen(core: Core, threadId: String, nav: Navigator, snackbars: Snackb
                             core.update(Event.ShowPanel("artifacts"))
                             nav.open(Screen.Artifacts)
                         }) {
-                            BadgedBox(badge = { Badge { Text("${thread.artifactCount}") } }) {
+                            // The count is in the icon's name already.
+                            BadgedBox(badge = { Badge(Modifier.clearAndSetSemantics {}) { Text("${thread.artifactCount}") } }) {
                                 Icon(Icons.Outlined.AutoAwesome, "Artifacts (${thread.artifactCount})")
                             }
                         }
@@ -234,11 +313,45 @@ fun ThreadScreen(core: Core, threadId: String, nav: Navigator, snackbars: Snackb
                     IconButton(onClick = { nav.open(Screen.Diff) }) { Icon(Icons.Outlined.Difference, "Changes") }
                     IconButton(onClick = { nav.open(Screen.Terminal) }) { Icon(Icons.Outlined.Terminal, "Terminal") }
                     Box {
-                        IconButton(onClick = { menu = true }) { Icon(Icons.Outlined.MoreVert, "More") }
+                        IconButton(onClick = { menu = true }) { Icon(Icons.Outlined.MoreVert, "Thread actions") }
                         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                             DropdownMenuItem(text = { Text("Files") }, leadingIcon = { Icon(Icons.Outlined.Folder, null) }, onClick = { menu = false; nav.open(Screen.Files) })
                             DropdownMenuItem(text = { Text("Git") }, leadingIcon = { Icon(Icons.AutoMirrored.Outlined.CallSplit, null) }, onClick = { menu = false; nav.open(Screen.Git) })
+                            // The project's scripts: one runs in the terminal, which opens.
+                            scripts.forEach { script ->
+                                DropdownMenuItem(
+                                    text = { Text("Run ${script.name}", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                    leadingIcon = { Icon(Icons.Outlined.PlayArrow, null) },
+                                    onClick = { menu = false; core.update(Event.RunScript(script.id)); nav.open(Screen.Terminal) },
+                                )
+                            }
                             if (thread != null) {
+                                // The thread's pull request; with none linked yet, the project's.
+                                val pr = thread.pullRequestStatus?.prStatusKey.orEmpty()
+                                if (pr.isNotEmpty() || thread.projectId.isNotEmpty()) {
+                                    DropdownMenuItem(
+                                        text = { Text(if (pr.isNotEmpty()) "Pull Request" else "Pull Requests") },
+                                        leadingIcon = { Icon(Icons.Outlined.Merge, null) },
+                                        onClick = {
+                                            menu = false
+                                            if (pr.isNotEmpty()) { core.update(Event.InspectPullRequest(pr)); nav.open(Screen.RelatedPullRequest(pr)) } else nav.open(Screen.PullRequests)
+                                        },
+                                    )
+                                }
+                                if (thread.canCreatePullRequest) {
+                                    DropdownMenuItem(
+                                        text = { Text("Create Pull Request…") },
+                                        leadingIcon = { Icon(Icons.Outlined.MergeType, null) },
+                                        onClick = { menu = false; core.update(Event.PreparePullRequest) },
+                                    )
+                                }
+                                if (thread.projectId.isNotEmpty()) {
+                                    DropdownMenuItem(
+                                        text = { Text("Link Pull Request…") },
+                                        leadingIcon = { Icon(Icons.Outlined.Link, null) },
+                                        onClick = { menu = false; linkingPr = true },
+                                    )
+                                }
                                 HorizontalDivider()
                                 DropdownMenuItem(
                                     text = { Text(if (thread.artifactCount > 0u) "Artifacts (${thread.artifactCount})" else "Artifacts") },
@@ -249,6 +362,20 @@ fun ThreadScreen(core: Core, threadId: String, nav: Navigator, snackbars: Snackb
                                         nav.open(Screen.Artifacts)
                                     },
                                 )
+                                if (canAsk) {
+                                    DropdownMenuItem(
+                                        text = { Text("New side chat") }, leadingIcon = { Icon(Icons.Outlined.QuestionAnswer, null) },
+                                        onClick = { menu = false; core.update(Event.AskInSideChat(null, "", null)) },
+                                    )
+                                }
+                                // Side chats asked beside this thread: one reopens in the panel.
+                                thread.sideChats.forEach { chat ->
+                                    DropdownMenuItem(
+                                        text = { Text("Side chat: ${chat.title}", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                        leadingIcon = { Icon(Icons.Outlined.QuestionAnswer, null) },
+                                        onClick = { menu = false; core.update(Event.OpenSideChat(chat.threadId)) },
+                                    )
+                                }
                                 DropdownMenuItem(text = { Text("Find in thread") }, leadingIcon = { Icon(Icons.Outlined.Search, null) }, onClick = { menu = false; core.update(Event.FindInThread("")) })
                                 DropdownMenuItem(text = { Text("Rename") }, onClick = { menu = false; renaming = true })
                                 DropdownMenuItem(text = { Text(if (thread.pinned) "Unpin" else "Pin") }, onClick = { menu = false; core.update(Event.PinThread(thread.id, !thread.pinned)) })
@@ -293,7 +420,7 @@ fun ThreadScreen(core: Core, threadId: String, nav: Navigator, snackbars: Snackb
                                     DropdownMenuItem(text = { Text("Merge back into “${parent.title}”") }, leadingIcon = { Icon(Icons.AutoMirrored.Outlined.Undo, null) }, onClick = { menu = false; core.update(Event.MergeBack) })
                                 }
                                 DropdownMenuItem(
-                                    text = { Text("Regenerate title") }, leadingIcon = { Icon(Icons.Outlined.AutoAwesome, null) }, enabled = thread.items.isNotEmpty(),
+                                    text = { Text("Regenerate title") }, leadingIcon = { Icon(Icons.Outlined.AutoAwesome, null) }, enabled = hasItems,
                                     onClick = { menu = false; core.update(Event.RegenerateTitle(thread.id)) },
                                 )
                                 if (thread.worktreePath != null && isScratch) {
@@ -338,38 +465,32 @@ fun ThreadScreen(core: Core, threadId: String, nav: Navigator, snackbars: Snackb
         Column(Modifier.fillMaxSize().padding(top = padding.calculateTopPadding())) {
             ConnectionBanner(core)
             thread?.find?.let { FindBar(it, core::update) }
-            thread?.let { ThreadPullRequestControls(core, it) }
-            thread?.links?.let { WorkLinksStrip(it) }
+            thread?.let { t ->
+                ThreadWorkBar(
+                    core = core,
+                    thread = t,
+                    onInspectPr = { key ->
+                        core.update(Event.InspectPullRequest(key))
+                        nav.open(Screen.RelatedPullRequest(key))
+                    },
+                    onLinkPr = { linkingPr = true },
+                )
+            }
             thread?.scheduledTasks?.takeIf { it.isNotEmpty() }?.let { tasks ->
-                FlowRow(
-                    Modifier.fillMaxWidth().padding(horizontal = Space.l, vertical = Space.xs),
-                    horizontalArrangement = Arrangement.spacedBy(Space.xs),
-                ) {
-                    tasks.forEach { task ->
-                        val label = buildString {
-                            if (task.relation != "bound") append("From ")
-                            append(task.name.ifEmpty { "Scheduled task" })
-                            if (task.relation == "bound") {
-                                if (!task.enabled) append(" · Paused")
-                                else if (task.runState.isNotEmpty()) append(" · ${task.runState}")
-                                else com.crayen.domovoi.ui.common.nextRunLabel(task.nextRun, task.nextRunAt, task.enabled, task.scheduleKind)?.let { append(" · $it") }
-                                    ?: run { if (task.schedule.isNotEmpty()) append(" · ${task.schedule}") }
-                            }
-                        }
-                        AssistChip(
-                            onClick = {
-                                core.update(Event.LoadSettings("scheduled"))
-                                inspectingTaskId = task.id
-                            },
-                            leadingIcon = { Icon(Icons.Outlined.CalendarMonth, null, modifier = Modifier.size(16.dp)) },
-                            label = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                        )
-                    }
-                }
+                // The whole tasks, for Edit: asked for once the strip shows.
+                LaunchedEffect(threadId) { core.update(Event.LoadSettings("scheduled")) }
+                ThreadScheduledTasks(
+                    tasks, scheduledTasks, core::update,
+                    onOpen = { id ->
+                        core.update(Event.LoadSettings("scheduled"))
+                        inspectingTaskId = id
+                    },
+                    onEdit = { task -> scheduling = com.crayen.domovoi.ui.settings.editedScheduledTask(task) },
+                )
             }
             when {
-                thread != null -> Transcript(
-                    thread, retryBlocked, actions,
+                thread != null -> ThreadTranscript(
+                    core, threadId, retryBlocked, actions,
                     modifier = Modifier.weight(1f).fillMaxWidth(),
                     contentPadding = PaddingValues(bottom = padding.calculateBottomPadding()),
                     artifactJump = artifactJump,
@@ -393,7 +514,10 @@ fun ThreadScreen(core: Core, threadId: String, nav: Navigator, snackbars: Snackb
         }
     }
     if (progress && thread != null) {
-        WorkProgressSheet(thread.plan, thread.tasks, onDismiss = { progress = false }) { planId ->
+        WorkProgressSheet(thread.plan, thread.tasks, onDismiss = { progress = false }, onOpenArtifact = { id, version, code ->
+            progress = false
+            actions.openArtifact(id, version, code)
+        }) { planId ->
             progress = false
             core.update(Event.ImplementPlan(planId))
         }
@@ -408,6 +532,33 @@ fun ThreadScreen(core: Core, threadId: String, nav: Navigator, snackbars: Snackb
         ) { contextDetails = false }
     }
     if (info && thread != null) ThreadInfoDialog(thread) { info = false }
+    if (linkingPr) {
+        var prRef by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { linkingPr = false },
+            title = { Text("Link Pull Request") },
+            text = {
+                OutlinedTextField(
+                    value = prRef,
+                    onValueChange = { prRef = it },
+                    label = { Text("PR URL or #number") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val trimmed = prRef.trim()
+                        if (trimmed.isNotEmpty()) core.update(Event.LinkPullRequest(trimmed))
+                        linkingPr = false
+                    },
+                    enabled = prRef.isNotBlank(),
+                ) { Text("Link") }
+            },
+            dismissButton = { TextButton(onClick = { linkingPr = false }) { Text("Cancel") } },
+        )
+    }
     scheduling?.let { draft -> com.crayen.domovoi.ui.settings.ScheduledTaskEditorFor(core, draft) { scheduling = null } }
     inspectingTaskId?.let { id ->
         com.crayen.domovoi.ui.settings.ScheduledTaskDetailSheet(
@@ -446,6 +597,19 @@ fun ThreadScreen(core: Core, threadId: String, nav: Navigator, snackbars: Snackb
             dismissButton = { TextButton(onClick = { deleting = false }) { Text("Cancel") } },
         )
     }
+}
+
+/**
+ * The transcript of the thread on screen, with its rows. The one reader of the
+ * whole page here: each streamed token gives a new one, and redraws this and
+ * nothing around it.
+ */
+@Composable
+private fun ThreadTranscript(core: Core, threadId: String, retryBlocked: Boolean, actions: TranscriptActions, modifier: Modifier, contentPadding: PaddingValues, artifactJump: String?) {
+    val page by core.view.thread.watch()
+    val thread = page?.takeIf { it.id == threadId }
+    // Between two reads the page can be another thread's for a frame: its place is kept.
+    if (thread == null) Box(modifier) else Transcript(thread, retryBlocked, actions, modifier = modifier, contentPadding = contentPadding, artifactJump = artifactJump)
 }
 
 /** Where the thread works: its project, branch, worktree and folder (each copied with a tap). */
@@ -512,7 +676,7 @@ private fun UsageMeter(usage: SessionUsageView, onClick: () -> Unit) {
         else -> null
     }
     Row(
-        Modifier.clip(MaterialTheme.shapes.small).clickable(onClickLabel = "Usage details", onClick = onClick).padding(horizontal = Space.xs, vertical = Space.s)
+        Modifier.clip(MaterialTheme.shapes.small).clickable(role = Role.Button, onClickLabel = "Usage details", onClick = onClick).padding(horizontal = Space.xs, vertical = Space.s)
             .semantics(mergeDescendants = true) { contentDescription = usageSummary(usage).joinToString(". ") },
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.xs),
     ) {
@@ -569,7 +733,7 @@ private fun UsageDetailsSheet(usage: SessionUsageView, onCompact: () -> Unit, on
             verticalArrangement = Arrangement.spacedBy(Space.m),
         ) {
             usage.context?.let { context ->
-                Text("Context", style = MaterialTheme.typography.titleMedium)
+                Text("Context", style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { heading() })
                 Text(context.label, style = MaterialTheme.typography.bodyLarge, color = contextColor(context, MaterialTheme.colorScheme.onSurface))
                 if (context.maxTokens > 0uL) {
                     PercentBar(context.percent, contextColor(context, MaterialTheme.colorScheme.primary), tick = context.compactAtPercent)
@@ -599,7 +763,7 @@ private fun UsageDetailsSheet(usage: SessionUsageView, onCompact: () -> Unit, on
             usage.limits?.let { limits ->
                 if (usage.context != null) HorizontalDivider()
                 Row(verticalAlignment = Alignment.Bottom) {
-                    Text("${limits.provider} limits", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                    Text("${limits.provider} limits", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f).semantics { heading() })
                     if (usage.limitsChecked.isNotEmpty()) {
                         Text(
                             if (usage.limitsChecked == "now") "Updated now" else "Updated ${usage.limitsChecked} ago",
@@ -646,7 +810,8 @@ private fun WaitingChildBanner(child: ThreadLinkView, modifier: Modifier = Modif
             Icon(Icons.Filled.PanTool, null, tint = tint, modifier = Modifier.size(16.dp))
             Text(
                 "$relation waiting: ${child.title.ifEmpty { "Untitled" }}",
-                style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f),
+                // Large text: up to three lines before the title is cut.
+                style = MaterialTheme.typography.bodyMedium, maxLines = if (isLargeText()) 3 else 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f),
             )
             TextButton(onClick = open) { Text("Open") }
         }
@@ -659,12 +824,13 @@ private fun WorkProgressStrip(plan: PlanProgressView?, tasks: TaskProgressView?,
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainer,
         shape = MaterialTheme.shapes.medium,
-        modifier = modifier.fillMaxWidth().padding(horizontal = Space.m, vertical = Space.xxs).clip(MaterialTheme.shapes.medium).clickable(onClickLabel = "Show plan and checklist", onClick = onClick),
+        modifier = modifier.fillMaxWidth().padding(horizontal = Space.m, vertical = Space.xxs).clip(MaterialTheme.shapes.medium).clickable(role = Role.Button, onClickLabel = "Show plan and checklist", onClick = onClick),
     ) {
         Column(Modifier.padding(horizontal = Space.m, vertical = Space.xs), verticalArrangement = Arrangement.spacedBy(Space.xxs)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.s)) {
                 Icon(Icons.Outlined.Checklist, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(14.dp))
-                Text(listOfNotNull(plan?.label, tasks?.label).joinToString(" · "), style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                // Large text: the line wraps rather than losing its end.
+                Text(listOfNotNull(plan?.label, tasks?.label).joinToString(" · "), style = MaterialTheme.typography.labelMedium, maxLines = if (isLargeText()) 3 else 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
             }
             if (tasks != null && tasks.total > 0u) {
                 LinearProgressIndicator(
@@ -695,7 +861,11 @@ private fun FindBar(find: FindView, send: (Event) -> Unit) {
                 colors = TextFieldDefaults.colors(focusedContainerColor = Color.Transparent, unfocusedContainerColor = Color.Transparent, focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent),
                 modifier = Modifier.weight(1f).focusRequester(focus),
             )
-            if (find.query.isNotEmpty()) Text(if (find.total == 0u) "No matches" else "${find.active} of ${find.total}", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            // Said as it changes: the count is the answer to what was typed.
+            if (find.query.isNotEmpty()) Text(
+                if (find.total == 0u) "No matches" else "${find.active} of ${find.total}", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+            )
             IconButton(onClick = { send(Event.FindNext(false)) }, enabled = find.total > 0u) { Icon(Icons.Outlined.KeyboardArrowUp, "Previous match") }
             IconButton(onClick = { send(Event.FindNext(true)) }, enabled = find.total > 0u) { Icon(Icons.Outlined.KeyboardArrowDown, "Next match") }
             IconButton(onClick = { send(Event.CloseFind) }) { Icon(Icons.Outlined.Close, "Close find") }
@@ -711,13 +881,13 @@ fun NewThreadScreen(core: Core, nav: Navigator, snackbars: SnackbarHostState, sh
     val route by core.view.route.watch()
     val threadId by core.view.threadId.watch()
     val project = sidebar.projects.firstOrNull { it.id == sidebar.selectedProjectId }
-    val askNotifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
+    val notifications = rememberNotificationAccess()
     val startId = remember { threadId }
     // Sent: the thread's own screen takes over, and now hearing it finished makes sense.
     LaunchedEffect(threadId, route) {
         val id = threadId
         if (id != null && id != startId && route == "thread") {
-            if (Build.VERSION.SDK_INT >= 33) askNotifications.launch(Manifest.permission.POST_NOTIFICATIONS)
+            notifications.askOnce()
             nav.show(Screen.Thread(id))
         }
     }
@@ -747,7 +917,7 @@ fun NewThreadScreen(core: Core, nav: Navigator, snackbars: SnackbarHostState, sh
             }
             Text(project?.let { "What should we do in ${it.title}?" } ?: "Pick a project to start", style = MaterialTheme.typography.titleLarge, textAlign = TextAlign.Center)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(Space.s, Alignment.CenterHorizontally), verticalArrangement = Arrangement.spacedBy(Space.s)) {
-                ChoiceChip(project?.title ?: "Project", Icons.Outlined.Folder, sidebar.projects.map { it.id to it.title }) { core.update(Event.NewThread(it)) }
+                ChoiceChip(project?.title ?: "Project", Icons.Outlined.Folder, sidebar.projects.map { it.id to it.title }, what = "Project") { core.update(Event.NewThread(it)) }
                 if (composer.prWorktree.isEmpty()) {
                     val worktree = composer.workspaceMode == "worktree"
                     if (!composer.workspaceRequired) {
@@ -755,29 +925,48 @@ fun NewThreadScreen(core: Core, nav: Navigator, snackbars: SnackbarHostState, sh
                             if (worktree) "New worktree" else "Current checkout",
                             if (worktree) Icons.AutoMirrored.Outlined.CallSplit else Icons.Outlined.Laptop,
                             listOf("local" to "Current checkout", "worktree" to "New worktree"),
+                            what = "Workspace",
                         ) { core.update(Event.SetWorkspaceMode(it)) }
                     }
                     if (worktree && composer.branches.isNotEmpty()) {
-                        ChoiceChip("from ${composer.baseBranch ?: "HEAD"}", Icons.AutoMirrored.Outlined.CallSplit, composer.branches.map { it to it }) { core.update(Event.SetBaseBranch(it)) }
+                        ChoiceChip("from ${composer.baseBranch ?: "HEAD"}", Icons.AutoMirrored.Outlined.CallSplit, composer.branches.map { it to it }, what = "Start from branch") { core.update(Event.SetBaseBranch(it)) }
                     }
                 } else {
-                    AssistChip(onClick = {}, label = { Text(composer.prWorktree) }, leadingIcon = { Icon(Icons.AutoMirrored.Outlined.CallSplit, null, modifier = Modifier.size(18.dp)) })
+                    Surface(
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        shape = RoundedCornerShape(8.dp),
+                    ) {
+                        Row(
+                            Modifier.padding(horizontal = Space.m, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(Space.xs),
+                        ) {
+                            Icon(Icons.AutoMirrored.Outlined.CallSplit, null, modifier = Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSecondaryContainer)
+                            Text(composer.prWorktree, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSecondaryContainer)
+                        }
+                    }
                 }
             }
             if (!composer.workspaceRequired) Text(
-                if (composer.workspaceMode == "worktree") "A new worktree keeps the agent's changes apart from your checkout." else "The agent works in your current checkout.",
+                when {
+                    composer.prWorktree.isNotEmpty() -> "This thread will open in the pull request's worktree."
+                    composer.workspaceMode == "worktree" -> "A new worktree keeps the agent's changes apart from your checkout."
+                    else -> "The agent works in your current checkout."
+                },
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center,
             )
         }
     }
 }
 
+/** A chip that opens a list of choices. `what` names what it chooses for a screen reader ("Project"), which then hears the label as its value. */
 @Composable
-private fun ChoiceChip(label: String, icon: androidx.compose.ui.graphics.vector.ImageVector, choices: List<Pair<String, String>>, pick: (String) -> Unit) {
+private fun ChoiceChip(label: String, icon: androidx.compose.ui.graphics.vector.ImageVector, choices: List<Pair<String, String>>, what: String? = null, pick: (String) -> Unit) {
     var open by remember { mutableStateOf(false) }
     Box {
         AssistChip(
             onClick = { open = true },
+            modifier = if (what != null) Modifier.semantics { contentDescription = what; stateDescription = label } else Modifier,
             label = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 220.dp)) },
             leadingIcon = { Icon(icon, null, modifier = Modifier.size(18.dp)) },
             trailingIcon = { Icon(Icons.Outlined.UnfoldMore, null, modifier = Modifier.size(16.dp)) },
@@ -791,7 +980,11 @@ private fun ChoiceChip(label: String, icon: androidx.compose.ui.graphics.vector.
 
 @Composable
 private fun WorkProgressSheet(
-    plan: PlanProgressView?, tasks: TaskProgressView?, onDismiss: () -> Unit, implement: (String) -> Unit,
+    plan: PlanProgressView?,
+    tasks: TaskProgressView?,
+    onDismiss: () -> Unit,
+    onOpenArtifact: (String, UInt?, Boolean) -> Unit,
+    implement: (String) -> Unit,
 ) {
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Row(
@@ -808,7 +1001,7 @@ private fun WorkProgressSheet(
         ) {
             if (plan != null) {
                 Text(plan.label, style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { heading() })
-                MarkdownBlocks(plan.blocks)
+                MarkdownBlocks(plan.blocks, onOpenArtifact = onOpenArtifact)
                 if (plan.canImplement) {
                     Button(onClick = { implement(plan.planId) }) { Text("Implement plan") }
                 }
@@ -941,85 +1134,337 @@ fun IssueResultLabel(issue: com.crayen.domovoi.app.IssueRowView) {
 }
 
 @Composable
-private fun ThreadPullRequestControls(core: Core, thread: com.crayen.domovoi.app.ThreadPageView) {
-    val uri = androidx.compose.ui.platform.LocalUriHandler.current
+private fun ThreadWorkBar(
+    core: Core,
+    thread: ThreadPageView,
+    onInspectPr: (String) -> Unit,
+    onLinkPr: () -> Unit,
+) {
     val pr = thread.pullRequestStatus
-    Column(Modifier.padding(horizontal = Space.s)) {
+    if (pr == null && thread.links.isEmpty()) return
+    val uri = LocalUriHandler.current
+    val tints = LocalTints.current
+    Column(Modifier.fillMaxWidth().padding(vertical = Space.xs), verticalArrangement = Arrangement.spacedBy(Space.xs)) {
         if (pr != null) {
-            TextButton(onClick = { uri.openUri(pr.prStatusUrl) }) { Text(pr.prStatusLabel) }
-            val state = listOfNotNull(pr.prStatusChecks, pr.prStatusReview).joinToString(" · ")
-            if (state.isNotEmpty()) Text(state, style = MaterialTheme.typography.labelSmall)
-            if (pr.prStatusHasComments) {
-                TextButton(onClick = { core.update(Event.HandReviewCommentsToAgent) }) { Text("Send review to agent") }
+            val isOpen = pr.prStatusState == "open" || pr.prStatusState == "draft"
+            val stateColor = when (pr.prStatusState) {
+                "merged" -> tints.plan
+                "closed" -> MaterialTheme.colorScheme.error
+                "draft" -> MaterialTheme.colorScheme.onSurfaceVariant
+                else -> tints.success
             }
-            if (pr.prStatusFollowing) {
-                TextButton(onClick = { core.update(Event.StopFollowingPullRequest) }) { Text("Stop following") }
+            val stateLabel = when (pr.prStatusState) {
+                "draft" -> "#${pr.prStatusNumber} Draft"
+                "merged" -> "#${pr.prStatusNumber} Merged"
+                "closed" -> "#${pr.prStatusNumber} Closed"
+                "open" -> "#${pr.prStatusNumber} Open"
+                else -> "#${pr.prStatusNumber}"
+            }
+            var actionsMenu by remember(pr.prStatusKey) { mutableStateOf(false) }
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                shape = MaterialTheme.shapes.medium,
+                tonalElevation = 1.dp,
+                modifier = Modifier.fillMaxWidth().padding(horizontal = Space.m),
+            ) {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clickable(role = Role.Button, onClickLabel = "Open pull request") {
+                            if (pr.prStatusKey.isNotEmpty()) onInspectPr(pr.prStatusKey)
+                            else if (pr.prStatusUrl.isNotEmpty()) uri.openUri(pr.prStatusUrl)
+                        }
+                        .padding(horizontal = Space.m, vertical = Space.s),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(Space.s),
+                ) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.xs)) {
+                            Surface(color = stateColor.copy(alpha = 0.16f), shape = CircleShape) {
+                                Row(
+                                    Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Icon(Icons.Outlined.MergeType, null, tint = stateColor, modifier = Modifier.size(13.dp))
+                                    Text(stateLabel, style = MaterialTheme.typography.labelSmall, color = stateColor, fontWeight = FontWeight.SemiBold)
+                                }
+                            }
+                            if (pr.prStatusTitle.isNotEmpty()) {
+                                Text(
+                                    pr.prStatusTitle,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                        }
+                        val hasMeta = !pr.prStatusChecks.isNullOrEmpty() || !pr.prStatusReview.isNullOrEmpty() || pr.prStatusUnresolvedCount > 0u || (isOpen && pr.prStatusFollowing)
+                        if (hasMeta) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(Space.xs),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                pr.prStatusChecks?.takeIf { it.isNotEmpty() }?.let { checks ->
+                                    val cColor = when (checks) {
+                                        "passing" -> tints.success
+                                        "failing" -> MaterialTheme.colorScheme.error
+                                        "pending" -> tints.caution
+                                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                    }
+                                    Surface(color = cColor.copy(alpha = 0.14f), shape = CircleShape) {
+                                        Text(checks, style = MaterialTheme.typography.labelSmall, color = cColor, modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp))
+                                    }
+                                }
+                                pr.prStatusReview?.takeIf { it.isNotEmpty() }?.let { review ->
+                                    val rColor = when (review) {
+                                        "approved" -> tints.success
+                                        "changes-requested" -> MaterialTheme.colorScheme.error
+                                        else -> tints.caution
+                                    }
+                                    Surface(color = rColor.copy(alpha = 0.14f), shape = CircleShape) {
+                                        Text(review, style = MaterialTheme.typography.labelSmall, color = rColor, modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp))
+                                    }
+                                }
+                                if (pr.prStatusUnresolvedCount > 0u) {
+                                    Surface(color = tints.caution.copy(alpha = 0.14f), shape = CircleShape) {
+                                        Text(
+                                            "${pr.prStatusUnresolvedCount} review comment${if (pr.prStatusUnresolvedCount == 1u) "" else "s"}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = tints.caution,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                        )
+                                    }
+                                }
+                                if (isOpen && pr.prStatusFollowing) {
+                                    Surface(color = MaterialTheme.colorScheme.primaryContainer, shape = CircleShape) {
+                                        Text("Watching", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onPrimaryContainer, modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (pr.prStatusUnresolvedCount > 0u) {
+                        FilledTonalButton(
+                            onClick = { core.update(Event.HandReviewCommentsToAgent) },
+                            contentPadding = PaddingValues(horizontal = Space.m, vertical = 4.dp),
+                        ) {
+                            Text("Fix Review", style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
+                    Box {
+                        IconButton(onClick = { actionsMenu = true }, modifier = Modifier.size(32.dp)) {
+                            Icon(Icons.Outlined.MoreVert, "Pull request actions", modifier = Modifier.size(18.dp))
+                        }
+                        DropdownMenu(expanded = actionsMenu, onDismissRequest = { actionsMenu = false }) {
+                            if (pr.prStatusKey.isNotEmpty()) {
+                                DropdownMenuItem(
+                                    text = { Text("Inspect Pull Request") },
+                                    leadingIcon = { Icon(Icons.Outlined.MergeType, null) },
+                                    onClick = { actionsMenu = false; onInspectPr(pr.prStatusKey) },
+                                )
+                            }
+                            if (pr.prStatusUrl.isNotEmpty()) {
+                                DropdownMenuItem(
+                                    text = { Text("Open in Browser") },
+                                    leadingIcon = { Icon(Icons.AutoMirrored.Outlined.OpenInNew, null) },
+                                    onClick = { actionsMenu = false; uri.openUri(pr.prStatusUrl) },
+                                )
+                            }
+                            if (isOpen && pr.prStatusKey.isNotEmpty()) {
+                                HorizontalDivider()
+                                if (pr.prStatusFollowing) {
+                                    DropdownMenuItem(
+                                        text = { Text("Stop Watching") },
+                                        onClick = { actionsMenu = false; core.update(Event.WatchPullRequest(pr.prStatusKey, "")) },
+                                    )
+                                } else {
+                                    DropdownMenuItem(
+                                        text = { Text("Watch Checks") },
+                                        onClick = { actionsMenu = false; core.update(Event.WatchPullRequest(pr.prStatusKey, "checks")) },
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Watch Until Merged") },
+                                        onClick = { actionsMenu = false; core.update(Event.WatchPullRequest(pr.prStatusKey, "merged")) },
+                                    )
+                                }
+                            }
+                            HorizontalDivider()
+                            DropdownMenuItem(
+                                text = { Text("Link Pull Request…") },
+                                leadingIcon = { Icon(Icons.Outlined.Link, null) },
+                                onClick = { actionsMenu = false; onLinkPr() },
+                            )
+                            if (thread.canCreatePullRequest) {
+                                DropdownMenuItem(
+                                    text = { Text("Create Pull Request…") },
+                                    onClick = { actionsMenu = false; core.update(Event.PreparePullRequest) },
+                                )
+                            }
+                            if (pr.prStatusKey.isNotEmpty()) {
+                                DropdownMenuItem(
+                                    text = { Text("Unlink Pull Request", color = MaterialTheme.colorScheme.error) },
+                                    onClick = { actionsMenu = false; core.update(Event.UnlinkPullRequest(pr.prStatusKey)) },
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
-        if (thread.canCreatePullRequest && pr == null) {
-            TextButton(onClick = { core.update(Event.PreparePullRequest) }) { Text("Create pull request") }
+        if (thread.links.isNotEmpty()) {
+            WorkLinksStrip(thread.links, onInspectPr = onInspectPr)
         }
     }
 }
 
 @Composable
 fun PullRequestReviewDialog(core: Core) {
-    val thread by core.view.thread.watch()
+    val thread by core.view.threadChrome.watch()
     val sheet = thread?.pullRequestSheet ?: return
-    val uri = androidx.compose.ui.platform.LocalUriHandler.current
+    val uri = LocalUriHandler.current
     fun field(field: String, value: String) = core.update(Event.SetPullRequestSheetField(field, value))
-    AlertDialog(
-        onDismissRequest = { core.update(Event.ClosePullRequestSheet) },
-        title = { Text("Create pull request") },
-        text = {
-            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(Space.s)) {
-                sheet.prSheetBranch?.let { Text("$it → ${sheet.prSheetBase}") }
-                sheet.prSheetRepository?.let { Text(it) }
-                sheet.prSheetNotice?.let { Text(it) }
-                sheet.prSheetProgress?.let { Text(it) }
+    val subtitle = listOfNotNull(
+        sheet.prSheetRepository?.takeIf { it.isNotEmpty() },
+        sheet.prSheetBranch?.let { "$it → ${sheet.prSheetBase}" },
+    ).joinToString(" · ")
+    ModalBottomSheet(onDismissRequest = { core.update(Event.ClosePullRequestSheet) }) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .imePadding()
+                .padding(horizontal = Space.xl),
+            verticalArrangement = Arrangement.spacedBy(Space.m),
+        ) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.s)) {
+                Icon(Icons.Outlined.MergeType, null, tint = MaterialTheme.colorScheme.primary)
+                Column(Modifier.weight(1f)) {
+                    Text("Create Pull Request", style = MaterialTheme.typography.titleLarge, modifier = Modifier.semantics { heading() })
+                    if (subtitle.isNotEmpty()) {
+                        Text(subtitle, style = MaterialTheme.typography.labelMedium, fontFamily = Mono, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+                IconButton(onClick = { core.update(Event.ClosePullRequestSheet) }) { Icon(Icons.Outlined.Close, "Close") }
+            }
+            if (sheet.prSheetLoading || sheet.prSheetGenerating) {
+                LinearProgressIndicator(Modifier.fillMaxWidth())
+            }
+            sheet.prSheetProgress?.takeIf { it.isNotEmpty() }?.let {
+                Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            sheet.prSheetNotice?.takeIf { it.isNotEmpty() }?.let { notice ->
+                Surface(color = MaterialTheme.colorScheme.errorContainer, shape = MaterialTheme.shapes.small, modifier = Modifier.fillMaxWidth()) {
+                    Text(notice, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onErrorContainer, modifier = Modifier.padding(Space.m))
+                }
+            }
+            Column(
+                Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(Space.m),
+            ) {
                 val existing = sheet.prSheetExistingUrl
                 if (existing != null) {
-                    TextButton(onClick = { uri.openUri(existing) }) { Text("Open existing pull request") }
+                    Button(onClick = { uri.openUri(existing) }, modifier = Modifier.fillMaxWidth()) {
+                        Text("Open Existing Pull Request")
+                    }
                 } else {
-                    OutlinedTextField(sheet.prSheetTitle, { field("title", it) }, label = { Text("Title") }, singleLine = true)
-                    OutlinedTextField(sheet.prSheetBody, { field("body", it) }, label = { Text("Description") }, minLines = 3)
-                    sheet.prSheetLinkedTicket?.let { Text("Ticket $it") }
+                    OutlinedTextField(
+                        sheet.prSheetTitle,
+                        { field("title", it) },
+                        label = { Text("Title") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        sheet.prSheetBody,
+                        { field("body", it) },
+                        label = { Text("Description") },
+                        minLines = 4,
+                        maxLines = 8,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    sheet.prSheetLinkedTicket?.let {
+                        Text("Linked ticket: $it", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                    }
                     sheet.prSheetTicket?.let { ticket ->
-                        OutlinedTextField(ticket, { field("ticket", it) }, label = { Text("Ticket number (optional)") }, singleLine = true)
+                        OutlinedTextField(
+                            ticket,
+                            { field("ticket", it) },
+                            label = { Text("Ticket number (optional)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
                     }
-                    if (sheet.prSheetTemplates.size > 1) {
-                        ChoiceChip(sheet.prSheetTemplate ?: "Choose a PR template", Icons.AutoMirrored.Outlined.CallSplit, sheet.prSheetTemplates.map { it to it }) {
-                            field("template", it)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(Space.s), verticalArrangement = Arrangement.spacedBy(Space.xs)) {
+                        if (sheet.prSheetTemplates.size > 1) {
+                            ChoiceChip(sheet.prSheetTemplate ?: "Choose a PR template", Icons.Outlined.Description, sheet.prSheetTemplates.map { it to it }) {
+                                field("template", it)
+                            }
                         }
-                    }
-                    if (sheet.prSheetTicket != null || sheet.prSheetLinkedTicket != null) {
-                        TextButton(onClick = { core.update(Event.GeneratePullRequestDraft) }, enabled = sheet.prSheetCanGenerate) {
-                            Text(if (sheet.prSheetGenerating) "Generating…" else "Generate with AI")
+                        if (sheet.prSheetBases.isNotEmpty()) {
+                            ChoiceChip("Base: ${sheet.prSheetBase}", Icons.AutoMirrored.Outlined.CallSplit, sheet.prSheetBases.map { it to it }) { field("base", it) }
                         }
-                    }
-                    if (sheet.prSheetBases.isNotEmpty()) {
-                        ChoiceChip("Base: ${sheet.prSheetBase}", Icons.AutoMirrored.Outlined.CallSplit, sheet.prSheetBases.map { it to it }) { field("base", it) }
+                        if (sheet.prSheetTicket != null || sheet.prSheetLinkedTicket != null) {
+                            FilledTonalButton(onClick = { core.update(Event.GeneratePullRequestDraft) }, enabled = sheet.prSheetCanGenerate) {
+                                Icon(Icons.Outlined.AutoAwesome, null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.size(6.dp))
+                                Text(if (sheet.prSheetGenerating) "Generating…" else "Generate with AI")
+                            }
+                        }
                     }
                     if (sheet.prSheetSupportsDraft) {
-                        TextButton(onClick = { field("draft", (!sheet.prSheetDraft).toString()) }) { Text(if (sheet.prSheetDraft) "✓ Draft" else "Draft") }
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Text("Create as Draft Pull Request", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+                            Switch(checked = sheet.prSheetDraft, onCheckedChange = { field("draft", it.toString()) }, modifier = Modifier.semantics { contentDescription = "Create as Draft Pull Request" })
+                        }
                     }
-                    sheet.prSheetFiles.forEach { file ->
-                        TextButton(onClick = { core.update(Event.TogglePullRequestFile(file.prFilePath)) }) {
-                            Text(if (file.prFileSelected) "✓ ${file.prFilePath}" else file.prFilePath)
+                    if (sheet.prSheetFiles.isNotEmpty()) {
+                        val selectedCount = sheet.prSheetFiles.count { it.prFileSelected }
+                        Text(
+                            "Uncommitted files ($selectedCount/${sheet.prSheetFiles.size})",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        sheet.prSheetFiles.forEach { file ->
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    // One checkbox to a screen reader, named by the file: the row says so, and the box drawn in it keeps quiet.
+                                    .toggleable(value = file.prFileSelected, role = Role.Checkbox) { core.update(Event.TogglePullRequestFile(file.prFilePath)) }
+                                    .padding(vertical = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(Space.xs),
+                            ) {
+                                Checkbox(
+                                    checked = file.prFileSelected,
+                                    onCheckedChange = { core.update(Event.TogglePullRequestFile(file.prFilePath)) },
+                                    modifier = Modifier.clearAndSetSemantics {},
+                                )
+                                Text(file.prFilePath, fontFamily = Mono, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.StartEllipsis, modifier = Modifier.weight(1f))
+                            }
                         }
                     }
                 }
             }
-        },
-        confirmButton = {
-            TextButton(onClick = { core.update(Event.CreatePullRequest) }, enabled = sheet.prSheetCanCreate) {
-                Text(when {
-                    sheet.prSheetLoading -> "Working…"
-                    sheet.prSheetFiles.any { it.prFileSelected } -> "Commit, Push & Create PR"
-                    else -> "Create Pull Request"
-                })
+            Row(Modifier.fillMaxWidth().padding(bottom = Space.l), horizontalArrangement = Arrangement.spacedBy(Space.s)) {
+                OutlinedButton(onClick = { core.update(Event.ClosePullRequestSheet) }, modifier = Modifier.weight(1f)) {
+                    Text("Close")
+                }
+                if (sheet.prSheetExistingUrl == null) {
+                    Button(
+                        onClick = { core.update(Event.CreatePullRequest) },
+                        enabled = sheet.prSheetCanCreate,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text(when {
+                            sheet.prSheetLoading -> "Working…"
+                            sheet.prSheetFiles.any { it.prFileSelected } -> "Commit, Push & Create PR"
+                            else -> "Create Pull Request"
+                        })
+                    }
+                }
             }
-        },
-        dismissButton = { TextButton(onClick = { core.update(Event.ClosePullRequestSheet) }) { Text("Close") } },
-    )
+        }
+    }
 }

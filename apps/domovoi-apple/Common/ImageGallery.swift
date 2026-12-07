@@ -39,7 +39,11 @@ private struct ImageGalleryPresenter: ViewModifier {
         #if os(iOS)
         content.fullScreenCover(item: $gallery) { ImageGalleryView(gallery: $0).environment(\.notice, notice) }
         #else
-        content.sheet(item: $gallery) { ImageGalleryView(gallery: $0).frame(minWidth: 640, minHeight: 520).environment(\.notice, notice) }
+        content.sheet(item: $gallery) {
+            ImageGalleryView(gallery: $0)
+                .environment(\.notice, notice)
+                .adaptivePreviewSheet()
+        }
         #endif
     }
 }
@@ -221,6 +225,7 @@ private enum GalleryPage {
 /// one showing. On iPhone a tap hides the controls and a swipe down closes it.
 struct ImageGalleryView: View {
     let gallery: ImageGallery
+    private let thumbnailSide: CGFloat = 40
     @State private var index: Int
     /// The pages loaded around the one showing.
     @State private var pages: [Int: GalleryPage]
@@ -364,25 +369,30 @@ struct ImageGalleryView: View {
                 if case .ready(let file, let picture)? = pages[index], let current {
                     ImageActionItems(file: file, name: current.name, preview: picture)
                         .labelStyle(.iconOnly)
-                        .buttonStyle(.borderless)
+                        .buttonStyle(.icon)
                 }
                 Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
             }
             .padding(Space.m)
-            ZStack {
-                Color.black
-                macPage(index).id(index)
+            VStack(spacing: 0) {
+                ZStack {
+                    Color.black
+                    macPage(index).id(index)
+                }
+                .overlay(alignment: .top) { toasts }
                 if images.count > 1 {
-                    HStack {
+                    HStack(spacing: Space.s) {
                         pageButton("chevron.left", "Previous Image", -1).disabled(index == 0)
-                        Spacer()
+                        filmstrip
+                            .frame(maxWidth: CGFloat(images.count) * (thumbnailSide + Space.xs) - Space.xs + 2 * Space.l)
                         pageButton("chevron.right", "Next Image", 1).disabled(index == images.count - 1)
                     }
-                    .padding(Space.m)
+                    .padding(.horizontal, Space.l)
+                    .frame(maxWidth: .infinity)
+                    .background(Color.black)
                 }
             }
-            .overlay(alignment: .top) { toasts }
-            if images.count > 1 { filmstrip.background(Color.black) }
+            .environment(\.colorScheme, .dark)
         }
         .focusable()
         .focusEffectDisabled()
@@ -397,26 +407,22 @@ struct ImageGalleryView: View {
         if images.indices.contains(i) {
             switch pages[i] {
             case .ready(_, let picture)?:
-                ZoomingImage(image: picture)
+                ZoomingImage(image: picture, limitsFitToNativePixels: true)
                     .accessibilityLabel("Image \(images[i].name)")
                     .accessibilityValue(images.count > 1 ? "\(i + 1) of \(images.count)" : "")
             case .failed?:
                 failure(i)
             case nil:
-                ProgressView()
+                ProgressView().tint(.white)
             }
         }
     }
 
     private func pageButton(_ symbol: String, _ label: String, _ delta: Int) -> some View {
         Button { step(delta) } label: {
-            Image(systemName: symbol)
-                .font(.title2.weight(.semibold))
-                .frame(width: Size.tap, height: Size.tap)
-                .glassPanel(in: Circle())
+            Label(label, systemImage: symbol).labelStyle(.iconOnly)
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel(label)
+        .buttonStyle(.icon)
         .help(label)
     }
     #endif
@@ -442,7 +448,7 @@ struct ImageGalleryView: View {
                         Button {
                             withAnimation(.snappy) { index = i }
                         } label: {
-                            ThumbnailImage(image: images[i], side: 40)
+                            ThumbnailImage(image: images[i], side: thumbnailSide)
                                 .opacity(i == index ? 1 : 0.55)
                                 .overlay {
                                     if i == index {
@@ -630,6 +636,9 @@ final class ZoomingScrollView: UIScrollView, UIScrollViewDelegate {
 /// edges.
 struct ZoomingImage: View {
     let image: NSImage
+    var limitsFitToNativePixels = false
+    @Environment(\.mainWindowMetrics) private var windowMetrics
+    @Environment(\.displayScale) private var displayScale
     @State private var scale: CGFloat = 1
     @State private var settled: CGFloat = 1
     @State private var offset: CGSize = .zero
@@ -639,17 +648,18 @@ struct ZoomingImage: View {
         GeometryReader { geo in
             let box = geo.size
             let fitted = fit(image.size, in: box)
+            let bounds = panBounds(fitted, box)
             Image(nsImage: image).resizable().scaledToFit()
                 .frame(width: fitted.width, height: fitted.height)
                 .scaleEffect(scale)
-                .offset(offset)
+                .offset(bounded(offset, within: bounds))
                 .frame(width: box.width, height: box.height)
                 .contentShape(Rectangle())
                 .gesture(
                     MagnifyGesture()
                         .onChanged { value in
                             scale = min(6, max(1, settled * value.magnification))
-                            offset = bounded(offset, fitted, box)
+                            offset = bounded(offset, within: panBounds(fitted, box))
                         }
                         .onEnded { _ in
                             settled = scale
@@ -660,7 +670,9 @@ struct ZoomingImage: View {
                 .gesture(
                     DragGesture()
                         .onChanged { value in
-                            offset = bounded(CGSize(width: dragged.width + value.translation.width, height: dragged.height + value.translation.height), fitted, box)
+                            let proposed = CGSize(width: dragged.width + value.translation.width,
+                                                  height: dragged.height + value.translation.height)
+                            offset = bounded(proposed, within: panBounds(fitted, box))
                         }
                         .onEnded { _ in dragged = offset },
                     including: scale > 1 ? .all : .subviews
@@ -674,28 +686,50 @@ struct ZoomingImage: View {
                             scale = 2.5
                             // The point clicked stays under the pointer.
                             let point = CGSize(width: location.x - box.width / 2, height: location.y - box.height / 2)
-                            offset = bounded(CGSize(width: point.width * (1 - scale), height: point.height * (1 - scale)), fitted, box)
+                            let proposed = CGSize(width: point.width * (1 - scale), height: point.height * (1 - scale))
+                            offset = bounded(proposed, within: panBounds(fitted, box))
                         }
                         settled = scale
                         dragged = offset
                     }
                 }
+                .onChange(of: bounds) { _, bounds in
+                    offset = bounded(offset, within: bounds)
+                    dragged = bounded(dragged, within: bounds)
+                }
                 .accessibilityAddTraits(.isImage)
         }
-        .padding(Space.l)
         .clipped()
+        .padding(limitsFitToNativePixels ? Space.s : Space.l)
     }
 
     private func fit(_ size: CGSize, in box: CGSize) -> CGSize {
         guard size.width > 0, size.height > 0, box.width > 0, box.height > 0 else { return box }
-        let scale = min(box.width / size.width, box.height / size.height, 2)
+        let fitLimit = limitsFitToNativePixels ? nativePixelLimit(for: size) : 2
+        let scale = min(box.width / size.width, box.height / size.height, fitLimit)
         return CGSize(width: size.width * scale, height: size.height * scale)
     }
 
-    private func bounded(_ offset: CGSize, _ fitted: CGSize, _ box: CGSize) -> CGSize {
-        let x = max(0, (fitted.width * scale - box.width) / 2)
-        let y = max(0, (fitted.height * scale - box.height) / 2)
-        return CGSize(width: min(x, max(-x, offset.width)), height: min(y, max(-y, offset.height)))
+    private func nativePixelLimit(for size: CGSize) -> CGFloat {
+        // A bitmap can have different pixel densities on its two axes.
+        let pixelScale = image.representations.reduce(CGFloat.zero) { best, representation in
+            let horizontal = CGFloat(representation.pixelsWide) / size.width
+            let vertical = CGFloat(representation.pixelsHigh) / size.height
+            return max(best, min(horizontal, vertical))
+        }
+        // The native sheet shares its parent window's backing scale.
+        let backingScale = windowMetrics?.backingScale ?? displayScale
+        return pixelScale > 0 ? pixelScale / backingScale : .infinity
+    }
+
+    private func panBounds(_ fitted: CGSize, _ box: CGSize) -> CGSize {
+        CGSize(width: max(0, (fitted.width * scale - box.width) / 2),
+               height: max(0, (fitted.height * scale - box.height) / 2))
+    }
+
+    private func bounded(_ offset: CGSize, within bounds: CGSize) -> CGSize {
+        CGSize(width: min(bounds.width, max(-bounds.width, offset.width)),
+               height: min(bounds.height, max(-bounds.height, offset.height)))
     }
 }
 #endif

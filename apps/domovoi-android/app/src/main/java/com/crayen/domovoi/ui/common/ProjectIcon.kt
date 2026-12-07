@@ -34,6 +34,7 @@ import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -42,6 +43,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -102,11 +105,16 @@ fun ProjectIconTile(icon: ProjectIconView, core: Core, size: Dp = 28.dp) {
             }
         }
     }
-    Box(Modifier.size(size).clip(RoundedCornerShape(size * 0.25f))) {
-        if (icon.imageUrl == null) glyph()
-        else SubcomposeAsyncImage(
-            model = icon.imageUrl, contentDescription = null, contentScale = ContentScale.Fit,
-            modifier = Modifier.fillMaxSize(), loading = { glyph() }, error = { glyph() },
-        )
+    // The tile keeps its size whatever the system's text size, so its letters or emoji
+    // keep theirs too (drawn as at the usual size): larger, the tile's edge would cut them.
+    val density = LocalDensity.current
+    CompositionLocalProvider(LocalDensity provides Density(density.density, fontScale = 1f)) {
+        Box(Modifier.size(size).clip(RoundedCornerShape(size * 0.25f))) {
+            if (icon.imageUrl == null) glyph()
+            else SubcomposeAsyncImage(
+                model = icon.imageUrl, contentDescription = null, contentScale = ContentScale.Fit,
+                modifier = Modifier.fillMaxSize(), loading = { glyph() }, error = { glyph() },
+            )
+        }
     }
 }

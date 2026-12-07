@@ -8,6 +8,9 @@
 //! - `DOMOVOI_LIVE_CLAUDE_MODEL` (e.g. `claude-haiku-5-5`) for `claude`,
 //! - `DOMOVOI_LIVE_CODEX_MODEL` for `codex`,
 //! - `DOMOVOI_LIVE_ANTIGRAVITY_MODEL` (e.g. `gemini-3.8-flash`) for `agy`,
+//! - `DOMOVOI_LIVE_PI_ACCOUNT_MODEL` (e.g. `openai-codex/gpt-5.6-luna`) for `pi`
+//!   on a subscription login (`DOMOVOI_LIVE_PI_MODEL` is the free local model
+//!   of `a_live_pi_turn_asks_before_running_a_command`, outside this module),
 //!
 //! found on PATH, or named by `DOMOVOI_CODEX_BINARY`. The CLIs run as this
 //! user, signed in as they are. `just live claude` runs them with
@@ -25,6 +28,9 @@
 //! Codex signed in with a ChatGPT plan runs the turns these tests send; its
 //! scheduled run needs `DOMOVOI_LIVE_CODEX_SUBSCRIPTION=always` (or an API
 //! key signed in).
+//!
+//! Pi's one test ([`pi_account_limits`]) runs one short turn on the login its
+//! model names, on a server with every other provider turned off.
 //!
 //! A model decides for itself, so these ask for little and check what any
 //! correct answer has: an approval asked for, a command's output, a word
@@ -44,6 +50,7 @@ fn live(instance: &'static str) -> Option<Live> {
         "claudeAgent" => "DOMOVOI_LIVE_CLAUDE_MODEL",
         "codex" => "DOMOVOI_LIVE_CODEX_MODEL",
         "antigravity" => "DOMOVOI_LIVE_ANTIGRAVITY_MODEL",
+        "pi" => "DOMOVOI_LIVE_PI_ACCOUNT_MODEL",
         _ => return None,
     };
     let model = std::env::var(var).ok().filter(|m| !m.is_empty())?;
@@ -86,10 +93,20 @@ pub fn binary(var: &str, name: &str) -> PathBuf {
 
 /// A server running the real CLIs.
 pub fn start_live(name: &str) -> Server {
+    start_live_with(name, |_| vec![])
+}
+
+/// A server running the real CLIs, with more variables in its environment
+/// (made from its folder).
+fn start_live_with(name: &str, env: impl Fn(&std::path::Path) -> Vec<(&'static str, String)>) -> Server {
     let dir = std::env::temp_dir().join(format!("domovoi-provider-turns-live-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("live"), "").unwrap();
+    let env = env(&dir);
+    if !env.is_empty() {
+        std::fs::write(dir.join("extra-env"), env.iter().map(|(k, v)| format!("{k}={v}\n")).collect::<String>()).unwrap();
+    }
     for _ in 0..5 {
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         for d in ["w", "out"] {
@@ -672,6 +689,52 @@ mod antigravity {
         };
     }
     scenarios!(command_after_approval, subagent, agent_tools, text_generation, restart_continuation, image_attachment, scheduled_run, edits_and_reads, stop_then_resume, subagent_batch);
+}
+
+mod pi {
+    #[tokio::test(flavor = "multi_thread")]
+    async fn account_limits() {
+        if let Some(p) = super::live("pi") {
+            super::pi_account_limits(p).await
+        }
+    }
+}
+
+/// A pi turn on a subscription login (`openai-codex/...`, `anthropic/...`)
+/// leaves that account's limits under Pi: what the bundled extension passes
+/// on from the requests pi makes, with nothing asked for them. No other
+/// provider runs, and pi's session file stays in the test's folder.
+async fn pi_account_limits(p: Live) {
+    let account = p.model.split_once('/').map(|(account, _)| account.to_owned()).expect("DOMOVOI_LIVE_PI_ACCOUNT_MODEL names a pi provider: <provider>/<model>");
+    let server = start_live_with("pi-limits", |dir| {
+        vec![
+            ("DOMOVOI_PI_BINARY", binary("DOMOVOI_PI_BINARY", "pi").to_string_lossy().into_owned()),
+            ("DOMOVOI_DISABLED_PROVIDERS", "codex,claudeAgent,opencode,antigravity".to_owned()),
+            ("PI_CODING_AGENT_SESSION_DIR", dir.join("pi-sessions").to_string_lossy().into_owned()),
+        ]
+    });
+    let (mut ws, _) = ready(&server, &p).await;
+    launch(&mut ws, &p, "t1", "Reply with the word LIMITS and nothing else.", "approval-required", "default").await;
+    let (all, _) = settle(&mut ws, "t1", 1).await;
+    assert!(reply(&all, "t1", 1).contains("LIMITS"), "{}", transcript(&all));
+    let config = call(&mut ws, &fresh_id("c"), "server.getConfig", json!({})).await;
+    let listed = config["exit"]["value"]["providers"].as_array().cloned().unwrap_or_default();
+    for off in ["codex", "claudeAgent"] {
+        let status = listed.iter().find(|x| x["instanceId"] == off).map(|x| x["status"].clone());
+        assert_eq!(status, Some(json!("disabled")), "{off} stayed off");
+    }
+    let pi = listed.iter().find(|x| x["instanceId"] == "pi").unwrap_or_else(|| panic!("no pi provider: {config}"));
+    let windows = pi["usageLimits"]["windows"].as_array().cloned().unwrap_or_default();
+    eprintln!("pi's limit windows: {}", serde_json::to_string_pretty(&windows).unwrap());
+    assert!(!windows.is_empty(), "the account's limits arrived: {}", pi["usageLimits"]);
+    for w in &windows {
+        assert!(w["id"].as_str().is_some_and(|id| id.starts_with(&format!("{account}:"))), "named for the account: {w}");
+        assert_eq!(w["providerIds"], json!([account]), "{w}");
+        assert!(w["usedPercent"].as_f64().is_some_and(|used| (0.0..=100.0).contains(&used)), "{w}");
+        assert!(w["resetsAt"].is_string(), "{w}");
+    }
+    let sessions = std::fs::read_dir(server.dir.join("pi-sessions")).map(|d| d.count()).unwrap_or(0);
+    assert!(sessions > 0, "pi's session file stayed in the test's folder");
 }
 
 /// Antigravity's edit is shown at its line, and a file it reads through the

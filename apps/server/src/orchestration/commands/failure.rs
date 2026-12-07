@@ -100,6 +100,9 @@ pub enum Refusal {
     NoForkSource(#[from] NoForkSource),
     #[error("Only a fork can be merged back, and only into the thread it came from.")]
     NotAForkOfTarget,
+    /// A side chat is asked for beside a thread that cannot have one.
+    #[error("{0}")]
+    SideChatNotAllowed(&'static str),
 }
 
 impl From<rusqlite::Error> for Refusal {

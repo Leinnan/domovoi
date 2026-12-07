@@ -17,12 +17,16 @@
 //! ids, a new thread's id) are named by their order before hashing.
 
 use crux_core::App;
+use crux_core::bridge::{BincodeFfiFormat, FfiFormat};
 use crux_http::protocol::{HttpResponse, HttpResult};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use domovoi_core::rpc::Route;
 use domovoi_core::socket::{SocketEvent, SocketOperation};
 use domovoi_core::store::{StoreOperation, StoreOutput};
+use domovoi_core::delta::ViewDelta;
 use domovoi_core::view::ViewModel;
 use domovoi_core::{Effect, Event, Model, DomovoiApp};
 use domovoi_model::typed::{RecordKind, Thread, ThreadStreamItem};
@@ -80,6 +84,8 @@ struct Walk<'a> {
     steps: usize,
     /// Answers since the last step that found no open request to answer.
     unasked: usize,
+    /// How many steps carried each label, to name their fixtures.
+    labels: HashMap<String, usize>,
     sink: &'a mut dyn FnMut(Step),
 }
 
@@ -90,7 +96,7 @@ impl<'a> Walk<'a> {
         let mut ticket = sample("auth.ws-ticket");
         ticket["protocol"] = serde_json::json!(domovoi_model::PROTOCOL_VERSION);
         http.insert("/api/auth/websocket-ticket/rpc".to_owned(), (200, ticket));
-        Self { name: name.to_owned(), model: Model::default(), store: HashMap::new(), http, sent: vec![], saved: vec![], refused: vec![], given: HashSet::new(), made: vec![], steps: 0, unasked: 0, sink }
+        Self { name: name.to_owned(), model: Model::default(), store: HashMap::new(), http, sent: vec![], saved: vec![], refused: vec![], given: HashSet::new(), made: vec![], steps: 0, unasked: 0, labels: HashMap::new(), sink }
     }
 
     /// A client connected to a server, at `NOW`.
@@ -260,6 +266,9 @@ impl<'a> Walk<'a> {
     fn step(&mut self, label: &str) {
         self.steps += 1;
         let id = format!("{}#{:04}:{label}", self.name, self.steps);
+        if let Some(folder) = fixture_dir() {
+            self.fixture(folder, label);
+        }
         if std::mem::take(&mut self.unasked) > 0 && std::env::var("DOMOVOI_WALK_UNASKED").is_ok() {
             println!("    an answer no request was open for, before {id}");
         }
@@ -298,11 +307,40 @@ impl<'a> Walk<'a> {
         (self.sink)(Step { id, parts, sent, saved, refused: std::mem::take(&mut self.refused) });
     }
 
+    /// Writes the view as a shell first reads it (a `ViewDelta` carrying every
+    /// part, in the FFI's bincode) to `folder`, named after the walk and the
+    /// step's label: `session1.thread-shown.bin`, and `.2`, `.3` for a label
+    /// used again. Ordinals stay out of the name, so a step added to a walk
+    /// renames nothing after it.
+    fn fixture(&mut self, folder: &Path, label: &str) {
+        let plain = |text: &str| -> String { text.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect::<String>().split('-').filter(|word| !word.is_empty()).collect::<Vec<_>>().join("-") };
+        let walk = plain(self.name.rsplit(':').next().unwrap_or(&self.name));
+        let used = self.labels.entry(label.to_owned()).or_default();
+        *used += 1;
+        let name = if *used == 1 { format!("{walk}.{}.bin", plain(label)) } else { format!("{walk}.{}.{used}.bin", plain(label)) };
+        let mut bytes = Vec::new();
+        BincodeFfiFormat::serialize(&mut bytes, &ViewDelta::between(None, &self.view())).expect("a view serializes");
+        std::fs::write(folder.join(name), bytes).expect("a fixture written");
+    }
+
     /// An event, then a step named after it.
     fn go(&mut self, label: &str, event: Event) {
         self.ev(event);
         self.step(label);
     }
+}
+
+/// Where the walks write their views for the shells' screenshot tests
+/// (`DOMOVOI_FIXTURE_DIR`), if anywhere.
+fn fixture_dir() -> Option<&'static Path> {
+    static FOLDER: OnceLock<Option<PathBuf>> = OnceLock::new();
+    FOLDER
+        .get_or_init(|| {
+            let folder = std::env::var_os("DOMOVOI_FIXTURE_DIR").map(PathBuf::from)?;
+            std::fs::create_dir_all(&folder).expect("the fixture folder");
+            Some(folder)
+        })
+        .as_deref()
 }
 
 /// When the walks happen: after everything in the recordings and the export.
@@ -1333,6 +1371,17 @@ fn what_the_walks_send_is_read_by_the_server() {
     println!("{commands} commands and launches sent by the walks, {} not read as sent", refused.len());
     assert!(commands > 0, "the walks send commands");
     assert!(refused.is_empty(), "the server would not read these as sent:\n{}", refused.join("\n"));
+}
+
+/// The views of the walks, written for the shells' screenshot tests: one file
+/// per step in the folder `DOMOVOI_FIXTURE_DIR` names (`just android-fixtures`).
+/// Nothing to do without it.
+#[test]
+fn views_for_the_shells() {
+    let Some(folder) = fixture_dir() else { return };
+    let mut written = 0usize;
+    steps(&mut |_| written += 1);
+    println!("{written} views written to {}", folder.display());
 }
 
 /// What the view of a server's whole thread list costs, with no thread open:

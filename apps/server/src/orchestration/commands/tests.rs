@@ -518,6 +518,7 @@ fn fork(command: &str, source: &str, target: &str) -> Command {
         source_point: ForkSourcePoint::LatestStable,
         title: None,
         side_chat: None,
+        interaction_mode: None,
         created_at: None,
     }
     .into()
@@ -609,6 +610,67 @@ async fn switching_provider_hands_over_the_thread_and_a_fork_merges_back() {
     let handoff = t1.context_handoffs.iter().find(|h| Some(&h.id) == run.context_handoff_id.as_ref()).expect("a merge-back handoff");
     assert_eq!(handoff.strategy, HandoffStrategy::ForkDeltaSummary);
     assert!(handoff.summary_text.contains("it works"));
+}
+
+fn side_chat(command: &str, source: &str, target: &str) -> Command {
+    ThreadFork {
+        created_by: Actor::User,
+        creation_source: CreationSource::Web,
+        command_id: command.into(),
+        source_thread_id: source.into(),
+        target_thread_id: target.into(),
+        source_point: ForkSourcePoint::LatestStable,
+        title: Some("Side chat".into()),
+        side_chat: Some(true),
+        interaction_mode: Some(InteractionMode::Plan),
+        created_at: None,
+    }
+    .into()
+}
+
+#[tokio::test]
+async fn a_side_chat_plans_beside_its_parent_and_goes_with_it() {
+    let (o, _fx) = setup();
+    o.launch_thread(launch("t1")).await.unwrap();
+    finish_run(&o, "t1", "Added the search bar.");
+    o.dispatch(side_chat("s-1", "t1", "s1")).await.unwrap();
+    let s1 = o.store.app_thread("s1").unwrap().unwrap();
+    assert_eq!(json!(s1.lineage), json!({ "parentThreadId": "t1", "relationshipToParent": "fork", "rootThreadId": "t1", "sideChat": true }));
+    assert_eq!((s1.title.as_str(), &s1.interaction_mode), ("Side chat", &InteractionMode::Plan), "it starts in plan mode");
+    assert_eq!(o.store.app_thread("t1").unwrap().unwrap().interaction_mode, InteractionMode::Default, "the parent keeps its mode");
+    assert_eq!((s1.pull_requests.as_ref(), s1.guest_share.as_ref(), s1.limit_recovery.as_ref()), (None, Some(&None), Some(&None)));
+
+    // No side chat of a side chat.
+    let nested = o.dispatch(side_chat("s-2", "s1", "s2")).await.unwrap_err();
+    assert!(matches!(nested.refusal, Refusal::SideChatNotAllowed(_)), "{nested}");
+
+    // An unused side chat is deleted only if unused.
+    let unused = |command: &str, thread: &str| -> Command { ThreadDelete { command_id: command.into(), thread_id: thread.into(), only_if_unused: Some(true) }.into() };
+    o.dispatch(side_chat("s-3", "t1", "s3")).await.unwrap();
+    o.dispatch(say("s1", "1", None)).await.unwrap();
+    o.dispatch(unused("d-s1", "s1")).await.unwrap();
+    assert!(o.store.app_thread("s1").unwrap().unwrap().deleted_at.is_none(), "a side chat that ran is kept");
+    o.dispatch(unused("d-s3", "s3")).await.unwrap();
+    assert!(o.store.app_thread("s3").unwrap().unwrap().deleted_at.is_some(), "an unused one goes");
+
+    // Archived with its parent and back with it; one archived on its own stays archived.
+    o.dispatch(side_chat("s-4", "t1", "s4")).await.unwrap();
+    o.dispatch(ThreadArchive { command_id: "a-s4".into(), thread_id: "s4".into() }.into()).await.unwrap();
+    // Archived at another time than its parent (times are to the millisecond).
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    o.dispatch(ThreadArchive { command_id: "a-t1".into(), thread_id: "t1".into() }.into()).await.unwrap();
+    let archived = |id: &str| o.store.app_thread(id).unwrap().unwrap().archived_at;
+    assert_eq!(archived("s1"), archived("t1"));
+    assert!(archived("t1").is_some());
+    o.dispatch(domovoi_model::typed::command::ThreadUnarchive { command_id: "u-t1".into(), thread_id: "t1".into() }.into()).await.unwrap();
+    assert_eq!((archived("t1"), archived("s1")), (None, None));
+    assert!(archived("s4").is_some(), "archived on its own, it stays so");
+
+    // Deleted with its parent.
+    o.dispatch(ThreadDelete { command_id: "d-t1".into(), thread_id: "t1".into(), only_if_unused: None }.into()).await.unwrap();
+    for id in ["t1", "s1", "s4"] {
+        assert!(o.store.app_thread(id).unwrap().unwrap().deleted_at.is_some(), "{id} is deleted");
+    }
 }
 
 #[tokio::test]

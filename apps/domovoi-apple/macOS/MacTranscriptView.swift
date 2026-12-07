@@ -377,6 +377,15 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
             lastWorking = thread.working
         }
 
+        // Replies offer Ask once a turn has finished: refresh the native cells showing.
+        if !isThreadSwitch, previousChrome?.canAskSideChat != thread.canAskSideChat {
+            tableView.enumerateAvailableRowViews { rowView, row in
+                if row < entries.count, let cell = rowView.view(atColumn: 0) as? NativeProseCellView {
+                    reconfigure(cell: cell, for: entries[row], row: row)
+                }
+            }
+        }
+
         if jumpToEndToken != lastJumpToEndToken {
             lastJumpToEndToken = jumpToEndToken
             jumpToEnd(animated: !reduceMotion)
@@ -1087,9 +1096,11 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
             configureNativeProse(cell: prose, prepared: prepared)
         } else if let user = cell as? NativeUserBubbleCellView, entry.isNativeUserEligible, case .line(.item(let prepared)) = entry {
             configureNativeUser(cell: user, prepared: prepared)
-        } else if let hosted = cell as? HostedTranscriptCellView {
+        } else if let hosted = cell as? HostedTranscriptCellView,
+                  !entry.isNativeProseEligible, !entry.isNativeUserEligible {
             configureHosted(cell: hosted, entry: entry, force: true)
         } else {
+            // Streaming completion and search can change the cell type used to measure the row.
             tableView.reloadData(forRowIndexes: IndexSet(integer: row), columnIndexes: IndexSet(integer: 0))
         }
     }
@@ -1106,7 +1117,10 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
             },
             onFork: { [weak core] itemId in
                 core?.update(.forkFromItem(itemId: itemId))
-            }
+            },
+            onAsk: currentChrome?.canAskSideChat == true && !prepared.item.streaming
+                ? { [weak core] itemId, quote in core?.update(.askInSideChat(itemId: itemId, quote: quote, question: nil)) }
+                : nil
         )
     }
 
@@ -1244,7 +1258,7 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
             case "user":
                 let textLines = max(1, (item.text.count / charsPerLine) + 1)
                 let imageH: CGFloat = item.images.isEmpty ? 0 : (item.images.count == 1 ? 188 : 104)
-                return CGFloat(textLines) * 20 * scale + imageH + 44
+                return CGFloat(textLines) * 20 * scale + imageH + 44 + MacMessageActionsView.rowHeight
             case "assistant":
                 var est: CGFloat = 0
                 for block in item.blocks {
@@ -1261,7 +1275,7 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
                         est += CGFloat(lines) * 20 * scale + Space.m
                     }
                 }
-                return max(32, est)
+                return max(32, est) + MacMessageActionsView.rowHeight
             default:
                 return 48
             }

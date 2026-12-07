@@ -1,8 +1,11 @@
 //! `agentSessions.scan` / `agentSessions.import` over [`crate::agent_sessions`].
 //! Both read files, so they run on the blocking pool.
+//! `agentSessions.removeImported` deletes the threads an instance's import made.
 
 use crate::agent_sessions::{self as sessions, Failure, ScanEnv};
 use crate::state::ConnCtx;
+use domovoi_model::typed::AgentSessionRemoveImportedResult;
+use domovoi_model::typed::command::{Command, ThreadDelete};
 use domovoi_rpc::Router;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
@@ -13,6 +16,52 @@ use std::sync::Arc;
 struct ImportInput {
     project_id: String,
     expected_workspace_root: Option<String>,
+}
+
+/// `agentSessions.removeImported`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoveImportedInput {
+    instance_id: String,
+    /// Also the threads work went on in here. Without it they are kept.
+    #[serde(default)]
+    include_continued: bool,
+    /// Count only; nothing is removed.
+    #[serde(default)]
+    dry_run: bool,
+}
+
+/// Deletes the imported threads of an instance as `thread.delete` does (they
+/// can no longer be opened, and a later import does not bring them back).
+/// Those work went on in here are kept unless `include_continued`; a
+/// `dry_run` only counts.
+pub(crate) async fn remove_imported_of(state: &crate::state::SharedState, instance: &str, include_continued: bool, dry_run: bool) -> Result<AgentSessionRemoveImportedResult, Failure> {
+    let store = state.store.clone();
+    let of = instance.to_owned();
+    let threads = tokio::task::spawn_blocking(move || sessions::imported_threads(&store, &of)).await.map_err(Failure::read_projects)??;
+    let kept = if include_continued { 0 } else { threads.iter().filter(|(_, continued)| *continued).count() };
+    let chosen: Vec<&String> = threads.iter().filter(|(_, continued)| include_continued || !continued).map(|(id, _)| id).collect();
+    if dry_run {
+        return Ok(AgentSessionRemoveImportedResult { removed_count: chosen.len() as u64, kept_continued_count: kept as u64 });
+    }
+    let mut removed = 0;
+    for id in chosen {
+        let command = Command::ThreadDelete(Box::new(ThreadDelete {
+            command_id: format!("remove-imported:{}", crate::util::new_uuid()).into(),
+            thread_id: id.as_str().into(),
+            only_if_unused: None,
+        }));
+        match state.orchestrator.dispatch(command).await {
+            Ok(_) => removed += 1,
+            Err(refused) => tracing::warn!(thread = %id, "an imported thread was not removed: {refused:?}"),
+        }
+    }
+    tracing::info!(instance, removed, kept, "removed imported sessions");
+    Ok(AgentSessionRemoveImportedResult { removed_count: removed, kept_continued_count: kept as u64 })
+}
+
+async fn remove_imported(ctx: Arc<ConnCtx>, input: RemoveImportedInput) -> Result<AgentSessionRemoveImportedResult, Failure> {
+    remove_imported_of(&ctx.state, &input.instance_id, input.include_continued, input.dry_run).await
 }
 
 async fn env(ctx: &ConnCtx) -> ScanEnv {
@@ -36,4 +85,5 @@ pub fn register(r: Router<ConnCtx>) -> Router<ConnCtx> {
         .await
         .map_err(Failure::read_projects)?
     })
+    .unary("agentSessions.removeImported", remove_imported)
 }

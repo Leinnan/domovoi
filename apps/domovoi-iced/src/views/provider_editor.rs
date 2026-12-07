@@ -3,7 +3,7 @@
 
 use domovoi_core::app::ProviderInstanceEdit;
 use domovoi_core::view::{ChoiceView, ProviderView};
-use iced::widget::{Column, checkbox, row};
+use iced::widget::{Column, row};
 use iced::{Alignment, Element, Length};
 
 use crate::app::{Message, Overlay, SettingsSection};
@@ -77,7 +77,7 @@ fn update(d: &ProviderDraft, f: impl FnOnce(&mut ProviderDraft)) -> Message {
 }
 
 fn field<'a>(label: &'a str, control: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
-    row![w::muted(label, TEXT_SMALL).width(Length::Fixed(110.0)), control.into()].spacing(S).align_y(Alignment::Center).into()
+    row![w::muted(label, TEXT_SMALL).width(Length::Fixed(FORM_LABEL_W)), control.into()].spacing(S).align_y(Alignment::Center).into()
 }
 
 pub fn view(d: &ProviderDraft) -> Element<'_, Message> {
@@ -111,11 +111,11 @@ pub fn view(d: &ProviderDraft) -> Element<'_, Message> {
             .push(field("GCP location", w::input("us-central1", &e.gcp_location).on_input(move |v| update(d, |n| n.edit.gcp_location = v))));
     }
     col = col.push(field("Binary path", w::input("Automatic", &e.binary_path).on_input(move |v| update(d, |n| n.edit.binary_path = v))));
-    col = col.push(checkbox(e.enabled).label("Enabled").text_size(TEXT_UI).on_toggle(move |on| update(d, |n| n.edit.enabled = on)));
+    col = col.push(w::checkbox(e.enabled).label("Enabled").on_toggle(move |on| update(d, |n| n.edit.enabled = on)));
 
     let actions = w::dialog_actions(vec![
         w::label_button("Cancel", w::secondary_style, Some(back)).into(),
         w::label_button(if d.is_new() { "Add" } else { "Save" }, w::primary_style, d.can_save().then_some(Message::SubmitOverlay)).into(),
     ]);
-    w::dialog(col.push(actions), 520.0).into()
+    w::dialog(col.push(actions), DIALOG_L).into()
 }

@@ -876,3 +876,13 @@ pub struct AgentSessionImportResult {
     pub imported_count: u64,
     pub skipped_count: u64,
 }
+
+/// What `agentSessions.removeImported` answers: the imported threads of a
+/// provider instance it removed (with `dryRun`, would remove), and those it
+/// kept because work went on in them here.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentSessionRemoveImportedResult {
+    pub removed_count: u64,
+    pub kept_continued_count: u64,
+}

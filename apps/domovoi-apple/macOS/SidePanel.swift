@@ -6,11 +6,13 @@ struct SidePanel: View {
     @ObservedObject var core: Core
 
     private var panel: PanelView { core.view.panel }
+    /// The side chat's tab shows while one is open.
+    private var tabs: [PanelTab] { core.view.sideChat == nil ? PanelTab.all : PanelTab.all + [PanelTab.sideChat] }
 
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: Space.xxs) {
-                ForEach(PanelTab.all, id: \.id) { tab in
+                ForEach(tabs, id: \.id) { tab in
                     PanelTabButton(tab: tab, selected: panel.tab == tab.id || (tab.id == "diff" && !PanelTab.ids.contains(panel.tab))) {
                         core.update(.showPanel(tab: tab.id))
                     }
@@ -19,6 +21,13 @@ struct SidePanel: View {
             .padding(Space.s)
             Divider()
             switch panel.tab {
+            case PanelTab.sideChat.id where core.view.sideChat != nil:
+                if let chat = core.view.sideChat { SideChatPane(core: core, chat: chat) }
+            case "pr":
+                PullRequestInspectorPane(
+                    core: core,
+                    onExpand: { core.update(.showRoute(route: "pull-requests")) }
+                )
             case "artifacts": ArtifactPane(core: core, artifacts: panel.artifacts)
             case "terminal": TerminalPane(core: core, terminal: panel.terminal)
             case "files": FilesPane(core: core, files: panel.files)
@@ -40,12 +49,14 @@ struct PanelTab {
 
     static let all = [
         PanelTab(id: "diff", title: "Diff", icon: "plus.forwardslash.minus", shortcut: "⌘⇧D"),
+        PanelTab(id: "pr", title: "PR", icon: "arrow.triangle.pull", shortcut: "⌥⌘P"),
         PanelTab(id: "artifacts", title: "Artifacts", icon: "sparkles.rectangle.stack", shortcut: "⌘⇧A"),
         PanelTab(id: "terminal", title: "Terminal", icon: "terminal", shortcut: "⌘⇧T"),
         PanelTab(id: "files", title: "Files", icon: "folder", shortcut: "⌘⇧E"),
         PanelTab(id: "git", title: "Git", icon: "arrow.triangle.branch", shortcut: "⌥⌘G"),
     ]
-    static let ids = Set(all.map(\.id))
+    static let sideChat = PanelTab(id: "side-chat", title: "Side Chat", icon: "text.bubble", shortcut: "⇧⌘L")
+    static let ids = Set((all + [sideChat]).map(\.id))
 }
 
 private struct PanelTabButton: View {
@@ -89,12 +100,13 @@ struct DiffPane: View {
                 .labelsHidden()
                 Spacer()
                 Button { core.update(.selectDiffSource(source: diff.selectedSource)) } label: { Image(systemName: "arrow.clockwise") }
-                    .buttonStyle(.borderless)
+                    .buttonStyle(.icon)
                     .help("Refresh")
                     .accessibilityLabel("Refresh diff")
             }
-            .padding(.horizontal, Space.m)
-            .padding(.vertical, Space.s)
+            .padding(.leading, Space.m)
+            .padding(.trailing, Space.s)
+            .padding(.vertical, Space.xs)
             Divider()
             if diff.loading {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -223,30 +235,34 @@ struct FilesPane: View {
                             .help("Open in Artifacts preview")
                         }
                         if preview.editable, !preview.loading, preview.error == nil, edit.path != preview.path {
-                            Button { edit.begin(preview) } label: { Image(systemName: "pencil") }
-                                .buttonStyle(.borderless)
+                            Button { edit.begin(preview) } label: { Image(systemName: "pencil").font(IconRole.pencil) }
+                                .buttonStyle(.icon)
                                 .help("Edit this file")
                                 .accessibilityLabel("Edit file")
                         }
                         if preview.error == nil {
-                            Button { FilesPane.addToMessage(preview.path, core: core) } label: { Image(systemName: "text.bubble") }
-                                .buttonStyle(.borderless)
+                            Button { FilesPane.addToMessage(preview.path, core: core) } label: { Image(systemName: "at") }
+                                .buttonStyle(.icon)
                                 .help("Ask about this file (mentions it in the message)")
                                 .accessibilityLabel("Ask about this file")
                         }
                         if preview.imageUrl != nil {
                             Button { Platform.copy(preview.path) } label: { Image(systemName: "doc.on.doc") }
-                                .buttonStyle(.borderless)
+                                .buttonStyle(.icon)
                                 .help("Copy the file path")
                                 .accessibilityLabel("Copy file path")
                         } else if !preview.loading, preview.error == nil {
                             Button { Platform.copy(preview.text) } label: { Image(systemName: "doc.on.doc") }
-                                .buttonStyle(.borderless)
+                                .buttonStyle(.icon)
                                 .help("Copy the file's text")
                                 .accessibilityLabel("Copy file text")
                         }
                     }
-                    .padding(Space.s)
+                    // The buttons set the bar's height.
+                    .padding(.leading, Space.s)
+                    .padding(.trailing, Space.xs)
+                    .padding(.vertical, Space.xs)
+                    .frame(minHeight: Size.iconButton + Space.xs * 2)
                     Divider()
                     if let lfs = preview.lfs, !preview.loading, preview.error == nil {
                         LfsCard(lfs: lfs) { core.update(.fetchLfsObject(path: preview.path)) }
@@ -418,14 +434,27 @@ struct GitPane: View {
                             Text("↑\(git.ahead) ↓\(git.behind)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                         }
                         Button { core.update(.refreshGit) } label: { Image(systemName: "arrow.clockwise") }
-                            .buttonStyle(.borderless)
+                            .buttonStyle(.icon)
                             .help("Refresh")
                             .accessibilityLabel("Refresh git status")
                     }
                     if let pr = git.pullRequest {
-                        Link(destination: URL(string: pr.url) ?? URL(string: "about:blank")!) {
-                            Label("#\(pr.number) \(pr.title)", systemImage: "arrow.triangle.pull")
+                        Button {
+                            if !pr.key.isEmpty {
+                                core.update(.inspectPullRequest(key: pr.key))
+                            } else if let url = URL(string: pr.url) {
+                                NSWorkspace.shared.open(url)
+                            }
+                        } label: {
+                            HStack(spacing: Space.s) {
+                                PrStateBadge(state: pr.state, draft: pr.draft, number: pr.number)
+                                Text(pr.title).lineLimit(1)
+                                Spacer()
+                                Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
+                            }
+                            .contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
                     }
                 }
                 Section("Changes (+\(git.insertions) −\(git.deletions))") {
@@ -457,7 +486,9 @@ struct GitPane: View {
                     HStack {
                         Button("Push") { run("push") }.disabled(!git.hasRemote || git.ahead == 0 && git.hasUpstream)
                         Button("Pull") { core.update(.gitPull) }.disabled(!git.hasUpstream || git.behind == 0)
-                        Button("Create PR") { run("create_pr") }.disabled(!git.hasRemote)
+                        if git.pullRequest == nil {
+                            Button("Create PR…") { core.update(.preparePullRequest) }.disabled(!git.hasRemote || git.branch == nil)
+                        }
                         if git.busy { ProgressView().controlSize(.small) }
                     }
                 }

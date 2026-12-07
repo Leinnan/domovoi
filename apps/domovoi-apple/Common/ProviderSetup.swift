@@ -78,6 +78,7 @@ struct ProviderSetupRows: View {
         if provider.config.editable {
             Button("Edit Settings…") { edit(.of(provider)) }
         }
+        ProviderSwitchRows(provider: provider, update: update)
     }
 
     /// Domovoi's own install of the agent: offered when none is found, or to update the one it made.
@@ -106,6 +107,51 @@ struct ProviderSetupRows: View {
                 Text(i.message).font(TypeRole.meta).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
         }
+    }
+}
+
+/// Whether a provider is on, whether the sessions of its terminal CLI are
+/// imported as threads, and the removal of those already imported (counted
+/// first, then asked about in place).
+struct ProviderSwitchRows: View {
+    let provider: ProviderView
+    let update: (Event) -> Void
+
+    private var id: String { provider.instanceId }
+
+    var body: some View {
+        // Off, the server leaves the provider's CLI alone and runs nothing on it.
+        // Not changeable when the server was started without it: its message says so.
+        Toggle("Enabled", isOn: Binding(get: { provider.enabled }, set: { update(.setProviderEnabled(instanceId: id, enabled: $0)) }))
+            .disabled(!provider.canSwitch)
+        if provider.hasSessionImport {
+            Toggle("Import Terminal Sessions", isOn: Binding(get: { provider.importsSessions }, set: { update(.setProviderSessionImport(instanceId: id, enabled: $0)) }))
+                .disabled(!provider.enabled)
+            let imported = provider.imported
+            if imported.counted {
+                Text(question(imported)).font(TypeRole.meta).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                if imported.removable > 0 {
+                    Button("Remove", role: .destructive) { update(.removeImportedSessions(instanceId: id, includeContinued: false)) }
+                }
+                if imported.continued > 0 {
+                    Button("Remove All, Continued Too", role: .destructive) { update(.removeImportedSessions(instanceId: id, includeContinued: true)) }
+                }
+                Button("Cancel", role: .cancel) { update(.dismissImportedSessions(instanceId: id)) }
+            } else {
+                Button("Remove Imported Sessions…", role: .destructive) { update(.countImportedSessions(instanceId: id)) }
+                    .disabled(imported.busy)
+                if !imported.notice.isEmpty {
+                    Text(imported.notice).font(TypeRole.meta).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+
+    private func question(_ imported: ImportedSessionsView) -> String {
+        let sessions = imported.removable == 1 ? "1 imported session" : "\(imported.removable) imported sessions"
+        if imported.removable == 0 && imported.continued == 0 { return "There are no imported sessions to remove." }
+        if imported.continued == 0 { return "Remove \(sessions)? They can't be brought back." }
+        return "Remove \(sessions)? \(imported.continued) more that you continued here can be kept. Removed sessions can't be brought back."
     }
 }
 

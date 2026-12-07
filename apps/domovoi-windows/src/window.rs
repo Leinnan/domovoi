@@ -19,7 +19,7 @@ use domovoi_desktop_host::attach;
 use domovoi_desktop_host::prefs::{Appearance, Prefs, WindowFrame};
 use windows_reactor::{
     Border, Button, ButtonStyle, Callback, CharacterEventInfo, Color, ColorScheme, Component, ComponentContext, ComponentTimer, ContentDialogExt as _, ContentDialogResult, DroppedData,
-    ElementObservation, ElementRef, Grid, GridLength, HorizontalAlignment, Image, Key, KeyEventInfo, RoutedCallback, ScrollPosition, ScrollViewer, Stretch, TextBlock, TextBox,
+    ElementObservation, ElementRef, Grid, GridLength, HorizontalAlignment, Image, InputModifiers, Key, KeyEventInfo, RoutedCallback, ScrollPosition, ScrollViewer, Stretch, TextBlock, TextBox,
     Thickness, TitleBar, VerticalAlignment, View, ViewContext, VirtualKey, WindowBackdrop, WindowConstraints, WindowPlacement, WindowSize, WindowTheme, WindowVisuals,
 };
 
@@ -152,6 +152,16 @@ pub struct MainWindow {
     /// The terminal on screen, and that it gets the keyboard once it is drawn.
     terminal_shown: Option<String>,
     focus_terminal: bool,
+    /// The side chat's message box, its keys and its rows.
+    side_field: ElementRef<TextBox>,
+    on_side_keys: RoutedCallback<KeyEventInfo>,
+    side_scroll: ElementRef<ScrollViewer>,
+    /// Once the side chat is drawn: its box gets the keyboard, its rows go to their end.
+    focus_side: bool,
+    side_scroll_due: bool,
+    side_timer: Option<ComponentTimer>,
+    /// How many rows the side chat had, to tell when more came.
+    side_rows_seen: usize,
     /// The projects whose earlier sessions are shown.
     earlier: HashSet<String>,
     smoke: bool,
@@ -233,6 +243,8 @@ pub enum Message {
     PaletteQuery(Rc<str>),
     PaletteKey(VirtualKey),
     FocusPalette,
+    /// The side chat was drawn again: whether its box takes the keyboard.
+    SideChatDrawn(bool),
 }
 
 impl MainWindow {
@@ -246,6 +258,7 @@ impl MainWindow {
     fn absorb(&mut self) {
         let Some(core) = self.core.clone() else { return };
         let (mut sidebar_changed, mut settings_changed, mut thread_changed, mut panel_changed, mut palette_changed) = (false, false, false, false, false);
+        let mut side_chat_changed = false;
         for event in core.take() {
             match event {
                 HostEvent::Delta(delta) => {
@@ -258,6 +271,7 @@ impl MainWindow {
                     settings_changed |= changed.settings;
                     panel_changed |= changed.panel;
                     palette_changed |= changed.palette;
+                    side_chat_changed |= changed.side_chat;
                     if changed.composer && self.store.composer.draft_revision != self.draft_revision {
                         self.draft_revision = self.store.composer.draft_revision;
                         self.draft = self.store.composer.draft.clone();
@@ -265,8 +279,9 @@ impl MainWindow {
                         self.caret_to_end = !self.draft.is_empty();
                     }
                     thread_changed |= changed.thread || changed.diagrams;
-                    if changed.thread {
-                        self.pending.prune(self.store.thread.as_ref().map(|t| &*t.page));
+                    if changed.thread || changed.side_chat {
+                        let side = self.store.side_chat.as_ref().map_or(&[][..], |side| &side.pending_requests[..]);
+                        self.pending.prune(self.store.thread.as_ref().map(|t| &*t.page), side);
                     }
                 }
                 HostEvent::OpenThreadFromNotification { environment_id, thread_id } => core.send(Event::OpenNotification { environment_id, thread_id }),
@@ -299,6 +314,14 @@ impl MainWindow {
             }
             self.terminal_shown = on_screen;
             self.fit_terminal();
+        }
+        if side_chat_changed {
+            let side = self.store.side_chat.clone();
+            self.focus_side |= self.panel.sync_side_chat(side.as_deref());
+            // More rows, or a reply still being written: its end stays in sight.
+            let rows = side.as_ref().map_or(0, |side| side.items.len() + side.pending_sends.len());
+            self.side_scroll_due |= rows != self.side_rows_seen || side.as_ref().is_some_and(|side| side.working);
+            self.side_rows_seen = rows;
         }
         if palette_changed {
             let mode = self.store.palette.as_ref().map(|p| p.mode.clone());
@@ -433,13 +456,24 @@ impl MainWindow {
                 self.transcript.shown = self.transcript.shown.max(entries.len() - at);
             }
         }
-        // Mermaid blocks that are finished: once each, and again when the core says (a new connection).
+        self.request_diagrams(core);
+    }
+
+    fn request_diagrams(&mut self, core: &CoreLink) {
+        let Some(thread) = &self.store.thread else {
+            self.diagram_loads.clear();
+            return;
+        };
+        let entries = transcript::entries(&thread.rows);
         let (_, shown) = transcript::window(&entries, self.transcript.shown);
         let rows = shown.iter().flat_map(|entry| match entry {
-            transcript::Entry::Row(row) => std::slice::from_ref(*row).iter().collect::<Vec<_>>(),
+            transcript::Entry::Row(row) => vec![*row],
             transcript::Entry::Group(steps) => steps.iter().map(|s| &**s).collect(),
         });
-        for (key, source) in transcript::diagrams_in(rows, self.dark) {
+        let plan = thread.page.plan.as_ref().filter(|_| self.transcript.progress_open);
+        let diagrams = transcript::diagrams_in(rows, plan, self.dark);
+        self.diagram_loads.retain(|(key, _)| diagrams.iter().any(|(wanted, _)| wanted == key));
+        for (key, source) in diagrams {
             let drawn = self.store.diagrams.iter().find(|d| d.key == key);
             let asked_under = match drawn {
                 None => String::new(),
@@ -448,7 +482,10 @@ impl MainWindow {
                     None => continue,
                 },
             };
-            if self.diagram_loads.insert((key.clone(), asked_under)) {
+            let load = (key.clone(), asked_under);
+            if !self.diagram_loads.contains(&load) {
+                self.diagram_loads.retain(|(previous, _)| previous != &key);
+                self.diagram_loads.insert(load);
                 core.send(Event::LoadDiagram { key, source: source.to_owned(), dark: self.dark });
             }
         }
@@ -565,6 +602,7 @@ impl MainWindow {
             }
             Act::Progress => {
                 self.transcript.progress_open = !self.transcript.progress_open;
+                self.refresh_pictures();
                 // The page is shorter with the plan open: one that was at its end stays there.
                 self.scroll_due |= self.transcript.following;
             }
@@ -587,6 +625,11 @@ impl MainWindow {
                 if let Some(thread_id) = self.store.thread.as_ref().map(|t| t.page.id.clone()) {
                     self.send(Event::ShowPanel { tab: "artifacts".into() });
                     self.send(Event::OpenArtifactFile { thread_id, path });
+                }
+            }
+            Act::OpenDiagramArtifact(artifact_id) => {
+                if let Some(thread_id) = self.store.thread.as_ref().map(|t| t.page.id.clone()) {
+                    self.send(Event::OpenArtifact { thread_id, artifact_id, version: None, dark: self.dark });
                 }
             }
             Act::Diff(source) => {
@@ -617,6 +660,7 @@ impl MainWindow {
     /// Asks for the pictures the page shows now (more of it was opened).
     fn refresh_pictures(&mut self) {
         if let Some(core) = self.core.clone() {
+            self.request_diagrams(&core);
             let pictures = self.thread_pictures();
             self.media.set_keys(self.thread_picture_keys());
             self.media.refresh(&core, &self.store.sidebar, &self.store.settings, &pictures);
@@ -913,6 +957,11 @@ impl MainWindow {
             ("env-forget", id) => self.overlay = Overlay::ForgetServer { id: id.to_owned(), label: server() },
             ("env-add", _) => self.overlay = Overlay::AddServer { link: String::new(), url: String::new(), code: String::new() },
             ("thread-delete", id) => self.overlay = Overlay::DeleteThread { thread_id: id.to_owned(), title: thread_title() },
+            ("side-chat-delete", _) => {
+                if let Some(side) = self.store.side_chat.as_ref().filter(|side| side.can_delete) {
+                    self.overlay = Overlay::DeleteSideChat { title: side.title.clone() };
+                }
+            }
             ("add", "browse") => {
                 self.overlay = Overlay::FolderBrowser { path: String::new() };
                 self.send(Event::BrowseFolders { path: String::new() });
@@ -1136,6 +1185,23 @@ impl Component for MainWindow {
             reaction_timer: None,
             terminal_shown: None,
             focus_terminal: false,
+            side_field: ElementRef::new(),
+            on_side_keys: {
+                let sender = context.sender();
+                // Enter sends; Shift+Enter is the box's own new line.
+                RoutedCallback::new(move |info: KeyEventInfo| {
+                    let send = info.key == VirtualKey::ENTER && !info.modifiers.contains(InputModifiers::SHIFT);
+                    if send {
+                        let _ = sender.send(Message::Panel(panel::Act::SendSide));
+                    }
+                    send
+                })
+            },
+            side_scroll: ElementRef::new(),
+            focus_side: false,
+            side_scroll_due: false,
+            side_timer: None,
+            side_rows_seen: 0,
         }
     }
 
@@ -1164,6 +1230,11 @@ impl Component for MainWindow {
                 }
                 if std::mem::take(&mut self.focus_palette) {
                     self.focus_timer = Some(context.set_local_timeout(Duration::from_millis(60), || Message::FocusPalette));
+                }
+                let side_focus = std::mem::take(&mut self.focus_side);
+                if std::mem::take(&mut self.side_scroll_due) || side_focus {
+                    // After the panel is drawn: a side chat just opened has no box before.
+                    self.side_timer = Some(context.set_local_timeout(Duration::from_millis(60), move || Message::SideChatDrawn(side_focus)));
                 }
             }
             Message::Handle(window) => {
@@ -1275,8 +1346,18 @@ impl Component for MainWindow {
                 };
             }
             Message::Pending(edit) => {
+                // The side chat's questions are answered as the thread's are.
+                let side = self.store.side_chat.clone();
+                let asked = match &edit {
+                    pending::Edit::Submit { request_id } => side.as_ref().and_then(|side| side.pending_requests.iter().find(|r| r.id == *request_id)),
+                    _ => None,
+                };
                 let page = self.store.thread.as_ref().map(|t| Rc::clone(&t.page));
-                if let Some(event) = self.pending.apply(edit, page.as_deref()) {
+                let event = match asked {
+                    Some(request) => self.pending.submit(request),
+                    None => self.pending.apply(edit, page.as_deref()),
+                };
+                if let Some(event) = event {
                     self.send(event);
                 }
             }
@@ -1393,6 +1474,13 @@ impl Component for MainWindow {
                     self.send(event);
                 }
             }
+            Message::SideChatDrawn(focus) => {
+                self.side_timer = None;
+                if focus {
+                    _ = self.side_field.request_focus();
+                }
+                _ = self.side_scroll.request_scroll_to(None, Some(1.0e7), false, |_| {});
+            }
             Message::FocusPalette => {
                 self.focus_timer = None;
                 _ = self.palette_field.request_focus();
@@ -1479,10 +1567,20 @@ impl Component for MainWindow {
             (Some(core), None) => {
                 // The pages beside the threads take the thread's place, and need no composer or panel.
                 let beside_threads = matches!(&*self.store.route, "issues" | "pull-requests" | "usage");
-                let draw = transcript::Draw { size: f64::from(self.prefs.text_size), dark: self.dark, media: &self.media, diagrams: &self.store.diagrams, state: &self.transcript, on_act: &on_act };
+                let draw = transcript::Draw {
+                    size: f64::from(self.prefs.text_size),
+                    dark: self.dark,
+                    media: &self.media,
+                    diagrams: &self.store.diagrams,
+                    state: &self.transcript,
+                    on_act: &on_act,
+                    can_ask: self.store.thread.as_ref().is_some_and(|t| t.page.can_ask_side_chat),
+                    in_side_chat: false,
+                };
+                let pending_hooks = pending::Hooks { on_edit: context.callback(Message::Pending), on_open: context.callback(Message::OpenUrl), size: f64::from(self.prefs.text_size), dark: self.dark };
                 let main = match &self.store.thread {
                     _ if &*self.store.route == "issues" => crate::views::issues::page(core, &self.store.issues, &self.store.sidebar, &context.callback(Message::OpenUrl)),
-                    _ if &*self.store.route == "pull-requests" => pull_requests::page(core, &self.store.pull_requests, &self.pulls, &draw, &context.callback(Message::Pulls)),
+                    _ if &*self.store.route == "pull-requests" => pull_requests::page(core, &self.store.pull_requests, &self.store.sidebar, &self.pulls, &draw, &context.callback(Message::Pulls)),
                     _ if &*self.store.route == "usage" => usage::page(core, &self.store.usage, self.dark, &context.callback(Message::OpenUrl)),
                     Some(open) => thread::thread(
                         core,
@@ -1492,7 +1590,7 @@ impl Component for MainWindow {
                         &self.pending,
                         &draw,
                         thread::Hooks {
-                            pending: &pending::Hooks { on_edit: context.callback(Message::Pending), on_open: context.callback(Message::OpenUrl), size: f64::from(self.prefs.text_size), dark: self.dark },
+                            pending: &pending_hooks,
                             on_menu: context.callback(Message::Menu),
                             scroll: &self.scroll,
                         },
@@ -1581,15 +1679,34 @@ impl Component for MainWindow {
                 let beside = self.store.panel.open && !beside_threads;
                 if beside {
                     let on_panel = context.callback(Message::Panel);
+                    let on_pulls = context.callback(Message::Pulls);
+                    let on_menu = context.callback(Message::Menu);
                     let shown = panel::Shown {
                         panel: &self.store.panel,
+                        size: (self.panel_width(), self.size.height - TITLE_BAR - theme::GAP),
                         thread_id: self.store.thread.as_ref().map(|t| t.page.id.as_str()),
+                        can_create_pr: self.store.thread.as_ref().is_some_and(|t| t.page.can_create_pull_request),
+                        pull_requests: &self.store.pull_requests,
+                        pulls_state: &self.pulls,
+                        on_pulls: &on_pulls,
+                        draw: &draw,
                         state: &self.panel,
                         media: &self.media,
                         dark: self.dark,
                         on_act: &on_panel,
+                        side_chat: self.store.side_chat.as_deref(),
+                        pending: &self.pending,
+                        pending_hooks: &pending_hooks,
+                        on_menu: &on_menu,
                     };
-                    let hooks = panel::Hooks { terminal: &self.terminal, on_keys: self.on_terminal_keys.clone(), on_chars: self.on_terminal_chars.clone() };
+                    let hooks = panel::Hooks {
+                        terminal: &self.terminal,
+                        on_keys: self.on_terminal_keys.clone(),
+                        on_chars: self.on_terminal_chars.clone(),
+                        side_field: &self.side_field,
+                        on_side_keys: self.on_side_keys.clone(),
+                        side_scroll: &self.side_scroll,
+                    };
                     columns.push(card(2, 0.0, panel::panel(core, &shown, hooks)));
                 }
                 Grid::new()

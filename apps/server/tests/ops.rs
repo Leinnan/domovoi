@@ -352,6 +352,98 @@ fn doctor_sees_a_running_server() {
     assert_eq!(check(&report, "database")["status"], "ok", "{report}");
 }
 
+/// `domovoi-server providers <args>` on `home`: its exit code, what it printed and what it complained of.
+fn providers(home: &Path, port: u16, args: &[&str]) -> (i32, String, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_domovoi-server"))
+        .env("DOMOVOI_NO_SHELL_ENV", "1")
+        .env_remove("DOMOVOI_DISABLED_PROVIDERS")
+        .args(["--home-dir", home.to_str().unwrap(), "--port", &port.to_string(), "providers"])
+        .args(args)
+        .output()
+        .unwrap();
+    (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+/// The row of provider `id` in `providers list --json`.
+fn provider_row(home: &Path, port: u16, id: &str) -> Value {
+    let (code, out, err) = providers(home, port, &["list", "--json"]);
+    assert_eq!(code, 0, "{out}{err}");
+    let rows: Value = serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out}"));
+    rows.as_array().unwrap().iter().find(|row| row["id"] == id).cloned().unwrap_or_else(|| panic!("no {id} in {rows}"))
+}
+
+fn stored_settings(home: &Path) -> Value {
+    serde_json::from_slice(&std::fs::read(home.join("userdata").join("settings.json")).unwrap()).unwrap()
+}
+
+#[test]
+fn providers_are_switched_in_the_settings_file_when_no_server_runs() {
+    let home = temp_home("providers-stopped");
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let (code, out, err) = providers(&home, port, &["disable", "pi"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("No server is running") && out.contains("saved for the next start"), "{out}");
+    assert_eq!(stored_settings(&home)["providerInstances"]["pi"], serde_json::json!({ "driver": "pi", "enabled": false }));
+    let row = provider_row(&home, port, "pi");
+    assert_eq!((&row["enabled"], &row["importSessions"], &row["offBy"]), (&Value::Bool(false), &Value::Bool(false), &Value::from("settings")), "{row}");
+    assert!(row.get("status").is_none(), "no server, no status: {row}");
+
+    let (code, out, err) = providers(&home, port, &["import", "codex", "off"]);
+    assert_eq!(code, 0, "{out}{err}");
+    let row = provider_row(&home, port, "codex");
+    assert_eq!((&row["enabled"], &row["importSessions"]), (&Value::Bool(true), &Value::Bool(false)), "{row}");
+    let (code, out, err) = providers(&home, port, &["enable", "pi"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert_eq!(provider_row(&home, port, "pi")["enabled"], true);
+    // The table: one line a provider under its header.
+    let (_, table, _) = providers(&home, port, &["list"]);
+    assert!(table.lines().any(|line| line.split_whitespace().collect::<Vec<_>>() == ["codex", "codex", "yes", "no", "-"]), "{table}");
+
+    // What cannot be done says why and changes nothing.
+    let before = stored_settings(&home);
+    let (code, _, err) = providers(&home, port, &["disable", "pie"]);
+    assert!(code != 0 && err.contains("No provider is called pie") && err.contains("claudeAgent"), "{err}");
+    let (code, _, err) = providers(&home, port, &["import", "opencode", "off"]);
+    assert!(code != 0 && err.contains("no terminal sessions to import"), "{err}");
+    let (code, _, err) = providers(&home, port, &["remove-imported", "codex"]);
+    assert!(code != 0 && err.contains("no server is running"), "{err}");
+    assert_eq!(stored_settings(&home), before);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn providers_are_switched_through_a_running_server() {
+    let (server, _ws) = start_signed_in("providers-running", &[]).await;
+    let (home, port) = (server.home.clone(), server.port);
+    let row = provider_row(&home, port, "codex");
+    assert_eq!((&row["enabled"], &row["importSessions"]), (&Value::Bool(true), &Value::Bool(true)), "{row}");
+    assert!(row["status"].is_string(), "a running server says how the provider is: {row}");
+
+    let (code, out, err) = providers(&home, port, &["disable", "codex"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(!out.contains("No server is running"), "{out}");
+    assert!(out.lines().any(|line| line.split_whitespace().collect::<Vec<_>>() == ["codex", "codex", "no", "no", "disabled", "settings"]), "{out}");
+    assert_eq!(stored_settings(&home)["providerInstances"]["codex"]["enabled"], false);
+    let row = provider_row(&home, port, "codex");
+    assert_eq!((&row["status"], &row["offBy"], &row["message"]), (&Value::from("disabled"), &Value::from("settings"), &Value::from("Codex is disabled in Domovoi's settings.")), "{row}");
+
+    // Import is asked for while the provider is off: saved, and said to wait for it.
+    let (code, out, err) = providers(&home, port, &["import", "codex", "on"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("not imported until it is turned on"), "{out}");
+    let (code, out, err) = providers(&home, port, &["enable", "codex"]);
+    assert_eq!(code, 0, "{out}{err}");
+    let row = provider_row(&home, port, "codex");
+    assert_eq!((&row["enabled"], &row["importSessions"]), (&Value::Bool(true), &Value::Bool(true)), "{row}");
+    assert!(row.get("offBy").is_none(), "{row}");
+
+    let (code, out, err) = providers(&home, port, &["remove-imported", "codex"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("codex has no imported sessions to remove."), "{out}");
+    let (code, _, err) = providers(&home, port, &["disable", "pie"]);
+    assert!(code != 0 && err.contains("No provider is called pie"), "{err}");
+}
+
 type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 /// The server started with `env`, and a socket signed in with its startup code.

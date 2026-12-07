@@ -115,6 +115,46 @@ fun ProviderSetup(p: ProviderView, update: (Event) -> Unit, edit: (ProviderEditi
             }
         }
         if (p.config.editable) TextButton(onClick = { edit(editedProvider(p)) }) { Text("Edit settings") }
+        ProviderSwitches(p, update, note)
+    }
+}
+
+/**
+ * Whether the server uses the provider at all, whether it imports the sessions of the provider's
+ * terminal CLI, and the removal of those already imported.
+ */
+@Composable
+private fun ProviderSwitches(p: ProviderView, update: (Event) -> Unit, note: @Composable (String) -> Unit) {
+    val id = p.instanceId
+    // Off, the server leaves the provider's CLI alone and runs nothing on it. Not changeable when
+    // the server was started without it: the provider's message says so.
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text("Enabled", Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
+        Switch(checked = p.enabled, onCheckedChange = { update(Event.SetProviderEnabled(id, it)) }, enabled = p.canSwitch)
+    }
+    if (!p.hasSessionImport) return
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text("Import terminal sessions", Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
+        Switch(checked = p.importsSessions, onCheckedChange = { update(Event.SetProviderSessionImport(id, it)) }, enabled = p.enabled)
+    }
+    val imported = p.imported
+    if (imported.counted) {
+        val sessions = if (imported.removable == 1u) "1 imported session" else "${imported.removable} imported sessions"
+        note(
+            when {
+                imported.removable == 0u && imported.continued == 0u -> "There are no imported sessions to remove."
+                imported.continued == 0u -> "Remove $sessions? They can't be brought back."
+                else -> "Remove $sessions? ${imported.continued} more that you continued here can be kept. Removed sessions can't be brought back."
+            },
+        )
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(Space.s)) {
+            if (imported.removable > 0u) TextButton(onClick = { update(Event.RemoveImportedSessions(id, false)) }) { Text("Remove", color = MaterialTheme.colorScheme.error) }
+            if (imported.continued > 0u) TextButton(onClick = { update(Event.RemoveImportedSessions(id, true)) }) { Text("Remove all, continued too", color = MaterialTheme.colorScheme.error) }
+            TextButton(onClick = { update(Event.DismissImportedSessions(id)) }) { Text("Cancel") }
+        }
+    } else {
+        TextButton(onClick = { update(Event.CountImportedSessions(id)) }, enabled = !imported.busy) { Text("Remove imported sessions…", color = MaterialTheme.colorScheme.error) }
+        if (imported.notice.isNotEmpty()) note(imported.notice)
     }
 }
 

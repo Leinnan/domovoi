@@ -257,7 +257,7 @@ struct PreparedStepGroup: @unchecked Sendable {
             self.turnFooter = nil
         }
         if items.contains(where: { $0.item.kind == "file_change" }) {
-            self.icon = "pencil"
+            self.icon = "pencil.line"
         } else if items.contains(where: { $0.item.icon == "command" }) {
             self.icon = "terminal"
         } else if items.contains(where: { ["read", "search", "list"].contains($0.item.icon) }) {

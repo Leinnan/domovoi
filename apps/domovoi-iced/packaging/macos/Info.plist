@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- Info.plist of "Domovoi Desktop.app" (the Iced app); `just desktop-package` fills in @VERSION@ and @BUILD@. -->
+<!-- Info.plist of "Domovoi Desktop.app" (the Iced app); `just package-mac-iced` fills in @VERSION@ and @BUILD@. -->
 <plist version="1.0">
 <dict>
 	<key>CFBundleDevelopmentRegion</key>
@@ -14,6 +14,8 @@
 	<key>CFBundleIdentifier</key>
 	<string>com.crayen.domovoi.desktop</string>
 	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
+	<key>CFBundleIconName</key>
 	<string>AppIcon</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>

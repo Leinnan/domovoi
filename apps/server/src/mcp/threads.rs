@@ -129,6 +129,8 @@ fn list(c: &Call<'_>) -> Result<Value, String> {
         .into_iter()
         .filter(|t| t.project_id.as_str() == c.caller.project_id && t.id.as_str() != c.caller.thread_id && t.deleted_at.is_none())
         .filter(|t| c.flag("includeSubagents") || !is_subagent_child(t))
+        // Side chats are the user's asides: read one by its id, not listed.
+        .filter(|t| t.lineage.side_chat != Some(true))
         .filter(|t| title.as_ref().is_none_or(|q| t.title.to_lowercase().contains(q)))
         .filter(|t| c.args["settled"].as_bool().is_none_or(|want| t.settled_at.as_ref().and_then(Option::as_ref).is_some() == want))
         .filter(|t| c.args["snoozed"].as_bool().is_none_or(|want| t.snoozed_until.as_ref().and_then(Option::as_ref).is_some() == want))

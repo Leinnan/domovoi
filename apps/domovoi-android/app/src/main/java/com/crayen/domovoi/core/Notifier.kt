@@ -22,6 +22,9 @@ import com.crayen.domovoi.DomovoiApp
 import com.crayen.domovoi.app.NotifyOperation
 import com.crayen.domovoi.app.QuestionView
 import com.crayen.domovoi.app.ThreadPageView
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 /**
  * Posts the core's notifications (a thread needs approval, finished or
@@ -53,10 +56,19 @@ class Notifier(private val context: Context) {
     val allowed: Boolean
         get() = ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
 
-    fun post(note: NotifyOperation, foreground: Boolean, page: ThreadPageView?) {
+    /** A notice had nowhere to go: the app may ask to post them (once, from a screen). */
+    private val _wanted = MutableStateFlow(false)
+    val wanted: StateFlow<Boolean> = _wanted.asStateFlow()
+
+    /**
+     * `asked` is the question the notice can answer by typing, when whoever
+     * sent it knows (a push carries it); else the thread's page says, if it
+     * is the one open.
+     */
+    fun post(note: NotifyOperation, foreground: Boolean, page: ThreadPageView?, asked: Pair<String, QuestionView>? = null) {
         if (foreground) haptic(note.body)
-        if (!allowed) return
-        build(note, page?.takeIf { it.id == note.threadId }?.let(::answerable))
+        if (!allowed) { _wanted.value = true; return }
+        build(note, asked ?: page?.takeIf { it.id == note.threadId }?.let(::answerable))
     }
 
     /** The thread page changed: a question notified before its page showed
@@ -88,7 +100,8 @@ class Notifier(private val context: Context) {
             .setOnlyAlertOnce(quiet)
         note.requestId?.let { request ->
             builder.addAction(0, "Decline", action(note, request, "decline", id))
-            builder.addAction(0, "Allow", action(note, request, "accept", id))
+            builder.addAction(allowing("Allow for session", action(note, request, "acceptForSession", id)))
+            builder.addAction(allowing("Allow", action(note, request, "accept", id)))
         }
         unanswerable.remove(note.threadId)
         if (approval && note.requestId == null) {
@@ -101,6 +114,8 @@ class Notifier(private val context: Context) {
                 unanswerable[note.threadId] = note
             }
         }
+        // Checked here too: `pageShown` rebuilds a notification long after `post` looked.
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return
         manager.notify(id, builder.build())
     }
 
@@ -122,6 +137,8 @@ class Notifier(private val context: Context) {
             .addRemoteInput(input)
             .setSemanticAction(NotificationCompat.Action.SEMANTIC_ACTION_REPLY)
             .setAllowGeneratedReplies(false)
+            // Whoever holds a locked phone doesn't answer for its owner.
+            .setAuthenticationRequired(true)
             .build()
     }
 
@@ -154,6 +171,14 @@ class Notifier(private val context: Context) {
     }
 
     companion object {
+        /**
+         * An action that lets the agent go on: from the lock screen it asks
+         * for the device to be unlocked first (`.authenticationRequired` on
+         * iOS). Declining needs no unlock.
+         */
+        fun allowing(title: String, intent: PendingIntent): NotificationCompat.Action =
+            NotificationCompat.Action.Builder(0, title, intent).setAuthenticationRequired(true).build()
+
         /**
          * The pending question a notification can answer: a `user_input`
          * request with one question that takes free text (as the server's

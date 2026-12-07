@@ -785,6 +785,13 @@ impl PiSession {
                 return;
             }
             "select" | "confirm" | "input" | "editor" => {}
+            // What Domovoi's extension passes on of an account's limits.
+            "setStatus" if r["statusKey"] == crate::usage_limits::PI_LIMITS_STATUS => {
+                if let Some(status) = r["statusText"].as_str().and_then(|text| serde_json::from_str::<Value>(text).ok()) {
+                    crate::usage_limits::merge_shown(&turn.instance, crate::usage_limits::pi_windows(&status));
+                }
+                return;
+            }
             // setStatus, setWidget, setTitle, set_editor_text: a terminal's furniture.
             _ => return,
         }

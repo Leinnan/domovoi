@@ -1,13 +1,14 @@
 //! The status bar icon: Domovoi's keeper's lantern with a hearth flame inside
-//! (the single-colour glyph from tools/icons.py), with a mark for the state,
-//! drawn at start (no image assets). The lantern sits low and to the left so
-//! the mark has the top-right corner. The glyph is black or white to match the
-//! bar, with a green dot when a device is connected and a red exclamation mark
-//! on an error. macOS gets a template image (which the system tints) while
-//! there is no mark to colour.
+//! (optically tuned for 16–22pt from the geometry in `tools/icons.py`), with a
+//! bottom-right badge for the state, drawn at start (no image assets). The
+//! lantern stays centred in all states, and badges carve a transparent knockout
+//! halo so they remain crisp over the plinth corner. The glyph is black or
+//! white to match the bar, with a green dot when a device is connected and a
+//! red exclamation badge on an error. macOS gets a template image (which the
+//! system tints) while there is no mark to colour.
 
 use super::model::IconKind;
-use tiny_skia::{Color, FillRule, LineCap, Paint, PathBuilder, Pixmap, Stroke, Transform};
+use tiny_skia::{BlendMode, Color, FillRule, LineCap, Paint, PathBuilder, Pixmap, Stroke, Transform};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Style {
@@ -27,7 +28,7 @@ enum Op {
 /// RGBA pixels of a `size`×`size` icon.
 pub fn render(kind: IconKind, style: Style, size: u32) -> Vec<u8> {
     let mut pixmap = Pixmap::new(size, size).expect("a non-empty icon");
-    // Drawn on a 44-unit grid.
+    // Drawn on a 44-unit grid (22×22pt @2x on macOS, scaled for 64px elsewhere).
     let scale = Transform::from_scale(size as f32 / 44.0, size as f32 / 44.0);
     let (r, g, b) = if style == Style::OnDark { (255, 255, 255) } else { (0, 0, 0) };
     // Off: the same glyph, faded.
@@ -36,13 +37,13 @@ pub fn render(kind: IconKind, style: Style, size: u32) -> Vec<u8> {
     glyph.set_color_rgba8(r, g, b, glyph_alpha);
     glyph.anti_alias = true;
 
-    // Keeper's lantern monochrome glyph mirrored from tools/icons.py:
-    // bail ring + tapered lantern frame with arched window cutout + hearth flame.
-    // Mapped from the 1024 grid (centre 512, 484) onto the low-left of the
-    // 44-unit grid (scale 0.046, centred at 16.5, 25.5) so the top-right stays
-    // clear for the connected/error badge.
-    const S: f32 = 0.046;
-    let map = |(x, y): (f32, f32)| (16.5 + (x - 512.0) * S, 25.5 + (y - 484.0) * S);
+    // Optically tuned 16–22pt keeper's lantern derived from tools/icons.py:
+    // wider silhouette, sturdier walls, enlarged bail ring and clearer flame
+    // separation so it carries the same visual weight as neighbouring menu bar
+    // glyphs. Mapped from the 1024 grid (midpoint 512, 478; height 728) to the
+    // optical centre of the 44-unit grid (22.0, 21.6) at scale 0.0475.
+    const S: f32 = 0.0475;
+    let map = |(x, y): (f32, f32)| (22.0 + (x - 512.0) * S, 21.6 + (y - 478.0) * S);
     let trace = |builder: &mut PathBuilder, start: (f32, f32), ops: &[Op]| {
         let (x, y) = map(start);
         builder.move_to(x, y);
@@ -63,8 +64,8 @@ pub fn render(kind: IconKind, style: Style, size: u32) -> Vec<u8> {
 
     // 1. Top bail ring (filled even-odd separately so the ring/cap overlap never cancels out).
     let mut ring = PathBuilder::new();
-    for radius in [56.0_f32, 22.0] {
-        let (cx, cy) = map((512.0, 186.0));
+    for radius in [68.0_f32, 30.0] {
+        let (cx, cy) = map((512.0, 182.0));
         if let Some(oval) = tiny_skia::Rect::from_xywh(cx - radius * S, cy - radius * S, 2.0 * radius * S, 2.0 * radius * S) {
             ring.push_oval(oval);
         }
@@ -75,76 +76,99 @@ pub fn render(kind: IconKind, style: Style, size: u32) -> Vec<u8> {
 
     // 2. Tapered lantern body with arched window cut out by the even-odd rule.
     let mut frame = PathBuilder::new();
-    trace(&mut frame, (457.2, 248.4), &[
-        Op::Cubic((487.5, 234.9), (536.5, 234.9), (566.8, 248.4)),
-        Op::Line((761.9, 335.1)),
-        Op::Cubic((773.0, 340.0), (773.7, 349.4), (763.6, 356.0)),
-        Op::Line((752.1, 363.5)),
-        Op::Cubic((746.5, 367.1), (741.5, 375.3), (740.9, 381.9)),
-        Op::Line((707.1, 744.1)),
-        Op::Cubic((706.5, 750.7), (710.8, 758.5), (716.6, 761.6)),
-        Op::Line((732.1, 769.6)),
-        Op::Cubic((740.9, 774.3), (748.0, 786.1), (748.0, 796.0)),
-        Op::Line((748.0, 810.0)),
-        Op::Cubic((748.0, 825.5), (735.5, 838.0), (720.0, 838.0)),
-        Op::Line((304.0, 838.0)),
-        Op::Cubic((288.5, 838.0), (276.0, 825.5), (276.0, 810.0)),
-        Op::Line((276.0, 796.0)),
-        Op::Cubic((276.0, 786.1), (283.1, 774.3), (291.9, 769.6)),
-        Op::Line((307.4, 761.6)),
-        Op::Cubic((313.2, 758.5), (317.5, 750.7), (316.9, 744.1)),
-        Op::Line((283.1, 381.9)),
-        Op::Cubic((282.5, 375.3), (277.5, 367.1), (271.9, 363.5)),
-        Op::Line((260.4, 356.0)),
-        Op::Cubic((250.3, 349.4), (251.0, 340.0), (262.1, 335.1)),
+    trace(&mut frame, (452.79, 252.29), &[
+        Op::Cubic((485.49, 238.88), (538.51, 238.88), (571.21, 252.29)),
+        Op::Line((801.80, 346.89)),
+        Op::Cubic((814.06, 351.92), (814.62, 361.25), (803.06, 367.73)),
+        Op::Line((786.22, 377.16)),
+        Op::Cubic((779.47, 380.94), (773.36, 390.24), (772.57, 397.93)),
+        Op::Line((737.43, 740.07)),
+        Op::Cubic((736.64, 747.76), (741.44, 757.11), (748.16, 760.95)),
+        Op::Line((760.64, 768.08)),
+        Op::Cubic((770.23, 773.56), (778.00, 786.95), (778.00, 798.00)),
+        Op::Line((778.00, 812.00)),
+        Op::Cubic((778.00, 828.57), (764.57, 842.00), (748.00, 842.00)),
+        Op::Line((276.00, 842.00)),
+        Op::Cubic((259.43, 842.00), (246.00, 828.57), (246.00, 812.00)),
+        Op::Line((246.00, 798.00)),
+        Op::Cubic((246.00, 786.95), (253.77, 773.56), (263.36, 768.08)),
+        Op::Line((275.84, 760.95)),
+        Op::Cubic((282.56, 757.11), (287.36, 747.76), (286.57, 740.07)),
+        Op::Line((251.43, 397.93)),
+        Op::Cubic((250.64, 390.24), (244.53, 380.94), (237.78, 377.16)),
+        Op::Line((220.94, 367.73)),
+        Op::Cubic((209.38, 361.25), (209.94, 351.92), (222.20, 346.89)),
     ]);
-    // Arched window cutout (MONO_WINDOW_PATH).
-    trace(&mut frame, (512.0, 394.0), &[
-        Op::Cubic((597.1, 394.0), (684.0, 462.9), (684.0, 548.0)),
-        Op::Line((660.0, 720.0)),
-        Op::Cubic((660.0, 733.3), (649.3, 744.0), (636.0, 744.0)),
-        Op::Line((388.0, 744.0)),
-        Op::Cubic((374.7, 744.0), (364.0, 733.3), (364.0, 720.0)),
-        Op::Line((340.0, 548.0)),
-        Op::Cubic((340.0, 462.9), (426.9, 394.0), (512.0, 394.0)),
+    // Arched window cutout.
+    trace(&mut frame, (512.0, 404.0), &[
+        Op::Cubic((601.47, 404.0), (698.0, 476.53), (698.0, 566.0)),
+        Op::Line((672.0, 716.0)),
+        Op::Cubic((672.0, 730.36), (660.36, 742.0), (646.0, 742.0)),
+        Op::Line((378.0, 742.0)),
+        Op::Cubic((363.64, 742.0), (352.0, 730.36), (352.0, 716.0)),
+        Op::Line((326.0, 566.0)),
+        Op::Cubic((326.0, 476.53), (422.53, 404.0), (512.0, 404.0)),
     ]);
     if let Some(path) = frame.finish() {
         pixmap.fill_path(&path, &glyph, FillRule::EvenOdd, scale, None);
     }
 
-    // 3. Solid hearth flame inside the lantern window (MONO_FLAME_PATH).
+    // 3. Solid hearth flame inside the lantern window.
     let mut flame = PathBuilder::new();
-    trace(&mut flame, (512.0, 476.0), &[
-        Op::Cubic((530.2, 522.8), (588.0, 569.6), (588.0, 623.4)),
-        Op::Cubic((588.0, 698.3), (553.0, 710.0), (512.0, 710.0)),
-        Op::Cubic((471.0, 710.0), (436.0, 698.3), (436.0, 623.4)),
-        Op::Cubic((436.0, 569.6), (493.8, 522.8), (512.0, 476.0)),
+    trace(&mut flame, (512.0, 480.0), &[
+        Op::Cubic((531.68, 526.0), (594.0, 572.0), (594.0, 624.9)),
+        Op::Cubic((594.0, 698.5), (556.28, 710.0), (512.0, 710.0)),
+        Op::Cubic((467.72, 710.0), (430.0, 698.5), (430.0, 624.9)),
+        Op::Cubic((430.0, 572.0), (492.32, 526.0), (512.0, 480.0)),
     ]);
     if let Some(path) = flame.finish() {
         pixmap.fill_path(&path, &glyph, FillRule::Winding, scale, None);
     }
 
+    let mut clear = Paint::default();
+    clear.blend_mode = BlendMode::Clear;
+    clear.anti_alias = true;
+
     let mut mark = Paint::default();
     mark.anti_alias = true;
     match kind {
         IconKind::Connected => {
+            // Transparent knockout halo around the bottom-right status dot.
+            if let Some(halo) = PathBuilder::from_circle(35.0, 35.0, 7.8) {
+                pixmap.fill_path(&halo, &clear, FillRule::Winding, scale, None);
+            }
             // A filled dot: green where colour is allowed.
             mark.set_color(if style == Style::Template { Color::BLACK } else { Color::from_rgba8(52, 199, 89, 255) });
-            if let Some(dot) = PathBuilder::from_circle(35.0, 11.0, 6.5) {
+            if let Some(dot) = PathBuilder::from_circle(35.0, 35.0, 5.5) {
                 pixmap.fill_path(&dot, &mark, FillRule::Winding, scale, None);
             }
         }
         IconKind::Error => {
-            // An exclamation mark: red where colour is allowed.
-            mark.set_color(if style == Style::Template { Color::BLACK } else { Color::from_rgba8(255, 69, 58, 255) });
-            let mut bang = PathBuilder::new();
-            bang.move_to(38.5, 3.5);
-            bang.line_to(38.5, 11.5);
-            if let Some(path) = bang.finish() {
-                pixmap.stroke_path(&path, &mark, &Stroke { width: 4.2, line_cap: LineCap::Round, ..Default::default() }, scale, None);
+            // Transparent knockout halo around the bottom-right error badge.
+            if let Some(halo) = PathBuilder::from_circle(35.0, 35.0, 9.4) {
+                pixmap.fill_path(&halo, &clear, FillRule::Winding, scale, None);
             }
-            if let Some(dot) = PathBuilder::from_circle(38.5, 17.5, 2.4) {
-                pixmap.fill_path(&dot, &mark, FillRule::Winding, scale, None);
+            // A circular badge: red with a crisp white exclamation mark where
+            // colour is allowed, or black with a punched-out mark as a template.
+            mark.set_color(if style == Style::Template { Color::BLACK } else { Color::from_rgba8(255, 69, 58, 255) });
+            if let Some(badge) = PathBuilder::from_circle(35.0, 35.0, 7.2) {
+                pixmap.fill_path(&badge, &mark, FillRule::Winding, scale, None);
+            }
+            let mut bang_paint = Paint::default();
+            bang_paint.anti_alias = true;
+            if style == Style::Template {
+                bang_paint.blend_mode = BlendMode::Clear;
+            } else {
+                bang_paint.set_color(Color::WHITE);
+            }
+            let mut bang = PathBuilder::new();
+            bang.move_to(35.0, 31.4);
+            bang.line_to(35.0, 35.4);
+            if let Some(path) = bang.finish() {
+                pixmap.stroke_path(&path, &bang_paint, &Stroke { width: 2.4, line_cap: LineCap::Round, ..Default::default() }, scale, None);
+            }
+            if let Some(dot) = PathBuilder::from_circle(35.0, 38.8, 1.35) {
+                pixmap.fill_path(&dot, &bang_paint, FillRule::Winding, scale, None);
             }
         }
         IconKind::On | IconKind::Off => {}
@@ -201,7 +225,46 @@ mod tests {
         assert!(opaque(&icons[1]) > 150);
         assert!(opaque(&icons[2]) > opaque(&icons[1]), "the dot adds pixels");
         // A template image is black with alpha only.
-        assert!(icons[2].chunks(4).all(|p| p[0] == 0 && p[1] == 0 && p[2] == 0));
+        for icon in &icons {
+            assert!(icon.chunks(4).all(|p| p[0] == 0 && p[1] == 0 && p[2] == 0));
+        }
+    }
+
+    #[test]
+    fn lantern_is_centered_and_stable_across_states() {
+        const SIZE: u32 = 44;
+        let on = render(IconKind::On, Style::Template, SIZE);
+        let connected = render(IconKind::Connected, Style::Template, SIZE);
+        let error = render(IconKind::Error, Style::Template, SIZE);
+
+        let alpha = |buf: &[u8], x: u32, y: u32| buf[((y * SIZE + x) * 4 + 3) as usize];
+
+        let (mut min_x, mut max_x, mut min_y, mut max_y) = (SIZE, 0, SIZE, 0);
+        for y in 0..SIZE {
+            for x in 0..SIZE {
+                if alpha(&on, x, y) > 200 {
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        let canvas_mid = (SIZE - 1) as f32 / 2.0;
+        let cx = (min_x + max_x) as f32 / 2.0;
+        let cy = (min_y + max_y) as f32 / 2.0;
+        assert!((cx - canvas_mid).abs() <= 0.5, "lantern horizontal centre {cx} drifted from {canvas_mid} (x={min_x}..={max_x})");
+        assert!((cy - canvas_mid).abs() <= 1.0, "lantern vertical centre {cy} drifted from {canvas_mid} (y={min_y}..={max_y})");
+        assert!(min_y >= 3 && max_y <= SIZE - 4, "lantern needs breathing room (y={min_y}..={max_y})");
+
+        // Top half stays byte-for-byte identical when badges appear at bottom-right.
+        let half = (SIZE * (SIZE / 2) * 4) as usize;
+        assert_eq!(&on[..half], &connected[..half], "connected badge must not shift the lantern");
+        assert_eq!(&on[..half], &error[..half], "error badge must not shift the lantern");
+
+        // The knockout halo clears the plinth corner between the badge and lantern.
+        assert!(alpha(&on, 28, 37) > 200, "expected solid plinth at (28, 37)");
+        assert!(alpha(&connected, 28, 37) < 30, "expected transparent halo cutout at (28, 37)");
     }
 
     #[test]

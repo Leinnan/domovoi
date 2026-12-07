@@ -149,6 +149,7 @@ struct ArtifactPane: View {
     @State private var quickEdit = ""
     @State private var savingWorkspace = false
     @State private var savePath = ""
+    @State private var diagramZoom: Double = 1
 
     private var previewDark: Bool { forceTheme ?? (colorScheme == .dark) }
     private var threadId: String { core.view.threadId ?? "" }
@@ -179,8 +180,8 @@ struct ArtifactPane: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .onChange(of: artifacts.active?.id) { runtimeError = nil }
-        .onChange(of: artifacts.active?.version) { runtimeError = nil }
+        .onChange(of: artifacts.active?.id) { runtimeError = nil; diagramZoom = 1 }
+        .onChange(of: artifacts.active?.version) { runtimeError = nil; diagramZoom = 1 }
         .onChange(of: previewDark) { _, dark in
             if artifacts.active != nil {
                 core.update(.refreshArtifactPreview(dark: dark))
@@ -242,7 +243,7 @@ struct ArtifactPane: View {
                         } label: {
                             Image(systemName: "doc.text")
                         }
-                        .buttonStyle(.borderless)
+                        .buttonStyle(.icon)
                         .help("View the workspace file")
                         .accessibilityLabel("View the workspace file")
                     }
@@ -252,7 +253,7 @@ struct ArtifactPane: View {
                         } label: {
                             Image(systemName: "arrow.turn.down.right")
                         }
-                        .buttonStyle(.borderless)
+                        .buttonStyle(.icon)
                         .help("Jump to message")
                     }
                 }
@@ -310,7 +311,7 @@ struct ArtifactPane: View {
                 #if os(macOS)
                 if close == nil {
                     Button { popout = true } label: { Image(systemName: "arrow.up.left.and.arrow.down.right") }
-                        .buttonStyle(.borderless)
+                        .buttonStyle(.icon)
                         .help("Expand artifact")
                 }
                 #endif
@@ -342,7 +343,7 @@ struct ArtifactPane: View {
                             Image(systemName: interactive ? "bolt.shield.fill" : "shield")
                                 .foregroundStyle(interactive ? Color.accentColor : .secondary)
                         }
-                        .buttonStyle(.borderless)
+                        .buttonStyle(.icon)
                         .help(interactive ? "Offline sandbox interactivity ON (click for static)" : "Static preview (click to enable offline scripts)")
                     }
                     Button {
@@ -350,7 +351,7 @@ struct ArtifactPane: View {
                     } label: {
                         Image(systemName: previewDark ? "moon.fill" : "sun.max")
                     }
-                    .buttonStyle(.borderless)
+                    .buttonStyle(.icon)
                     .help(previewDark ? "Switch preview to light theme" : "Switch preview to dark theme")
                 } else {
                     Button {
@@ -401,9 +402,9 @@ struct ArtifactPane: View {
                 core.update(.refreshArtifactPreview(dark: previewDark))
             }
         } label: {
-            Image(systemName: "ellipsis.circle")
+            Image(systemName: "ellipsis.circle").iconGlyph()
         }
-        .buttonStyle(.borderless)
+        .iconMenu()
         .accessibilityLabel("Artifact actions")
     }
 
@@ -447,8 +448,18 @@ struct ArtifactPane: View {
         switch active.kind {
         case "mermaid":
             if let urlStr = active.previewUrl, let url = URL(string: urlStr) {
-                ServerArtifactWebView(url: url, onError: { runtimeError = $0 })
-                    .id(urlStr)
+                VStack {
+                    HStack {
+                        Button("Zoom out", systemImage: "minus.magnifyingglass") { diagramZoom = max(1, diagramZoom / 1.4) }
+                            .disabled(diagramZoom <= 1)
+                        Button("Zoom in", systemImage: "plus.magnifyingglass") { diagramZoom = min(4, diagramZoom * 1.4) }
+                            .disabled(diagramZoom >= 4)
+                        Button("Fit") { diagramZoom = 1 }
+                    }
+                    .padding(Space.s)
+                    ServerArtifactWebView(url: url, onError: { runtimeError = $0 }, diagramZoom: diagramZoom)
+                        .id(urlStr)
+                }
             } else {
                 DiagramPreview(source: active.source, expanded: true)
             }
@@ -520,7 +531,9 @@ struct ArtifactPane: View {
             .buttonStyle(.borderedProminent)
             .controlSize(.small)
             Button { runtimeError = nil } label: { Image(systemName: "xmark") }
-                .buttonStyle(.borderless)
+                .buttonStyle(.iconCompact)
+                .help("Dismiss")
+                .accessibilityLabel("Dismiss error")
         }
         .padding(.horizontal, Space.m)
         .padding(.vertical, Space.s)
@@ -575,7 +588,7 @@ struct WorkspaceArtifactFile: View {
         VStack(spacing: 0) {
             HStack(spacing: Space.s) {
                 Button { core.update(.closeArtifactFile) } label: { Image(systemName: "chevron.left") }
-                    .buttonStyle(.borderless)
+                    .buttonStyle(.icon)
                     .help("Back to the artifacts")
                     .accessibilityLabel("Back")
                 Text(preview.path).font(TypeRole.monoSmall).lineLimit(1).truncationMode(.middle)
@@ -593,15 +606,15 @@ struct WorkspaceArtifactFile: View {
                         Button("Add to Message", systemImage: "at") { core.update(.appendToDraft(text: "@\(preview.path) ")) }
                         Button("Copy Source", systemImage: "doc.on.doc") { Platform.copy(preview.text) }
                     } label: {
-                        Image(systemName: "ellipsis.circle")
+                        Image(systemName: "ellipsis.circle").iconGlyph()
                     }
-                    .menuStyle(.borderlessButton)
-                    .menuIndicator(.hidden)
+                    .iconMenu()
                     .fixedSize()
                     .accessibilityLabel("More")
                 }
             }
-            .padding(Space.s)
+            .padding(.horizontal, Space.xs)
+            .padding(.vertical, Space.xs)
             Divider()
             if preview.loading {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -771,9 +784,11 @@ private struct ArtifactWebView: View {
 private struct ServerArtifactWebView {
     let url: URL
     var onError: ((String) -> Void)? = nil
+    var diagramZoom: Double? = nil
 
     final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
         var loadedURL: URL?
+        var loadedZoom: Double?
         let allowedHost: String?
         let allowedPort: Int?
         let onError: ((String) -> Void)?
@@ -807,7 +822,7 @@ private struct ServerArtifactWebView {
     func makeView(_ coordinator: Coordinator) -> WKWebView {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
-        config.defaultWebpagePreferences.allowsContentJavaScript = true
+        config.defaultWebpagePreferences.allowsContentJavaScript = diagramZoom == nil
         config.preferences.javaScriptCanOpenWindowsAutomatically = false
         config.userContentController.add(coordinator, name: "domovoiArtifact")
         let view = WKWebView(frame: .zero, configuration: config)
@@ -816,9 +831,23 @@ private struct ServerArtifactWebView {
     }
 
     func updateView(_ view: WKWebView, coordinator: Coordinator) {
-        guard coordinator.loadedURL != url else { return }
+        guard coordinator.loadedURL != url || coordinator.loadedZoom != diagramZoom else { return }
         coordinator.loadedURL = url
-        view.load(URLRequest(url: url))
+        coordinator.loadedZoom = diagramZoom
+        if let diagramZoom {
+            let size = Int(diagramZoom * 100)
+            let image = url.absoluteString
+                .replacingOccurrences(of: "&", with: "&amp;")
+                .replacingOccurrences(of: "\"", with: "&quot;")
+            view.loadHTMLString("""
+            <!doctype html><meta name="viewport" content="width=device-width, initial-scale=1">
+            <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src \(image); style-src 'unsafe-inline'">
+            <style>body{margin:0;color-scheme:light dark}img{display:block;width:\(size)vw;height:\(size)vh;object-fit:contain;object-position:top center}</style>
+            <img src="\(image)" alt="Diagram preview unavailable">
+            """, baseURL: url)
+        } else {
+            view.load(URLRequest(url: url))
+        }
     }
 }
 

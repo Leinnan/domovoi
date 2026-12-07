@@ -57,6 +57,15 @@ export const USER_DOCS: DocEntryMeta[] = [
       'Enable iroh remote access, configure custom relays or LAN-only mode, pair devices with QR codes, set up BYO APNs or UnifiedPush, and run headless Linux services.',
   },
   {
+    slug: 'configuration',
+    sourceFile: 'configuration.md',
+    section: 'Security & Networking',
+    title: 'Configuring the Server',
+    navTitle: 'Server Configuration',
+    description:
+      'Every settings file, command-line flag, and environment variable of Domovoi Server, which one wins, and how to turn a provider off or stop importing its terminal sessions.',
+  },
+  {
     slug: 'platforms',
     sourceFile: 'platforms.md',
     section: 'Platforms & Maintenance',

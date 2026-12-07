@@ -38,10 +38,11 @@ struct ToastCapsule: View {
                 }
                 #if os(macOS)
                 Button { core.update(.dismissToast) } label: {
-                    Image(systemName: "xmark").font(.caption.weight(.semibold))
+                    Image(systemName: "xmark")
                 }
-                .buttonStyle(.borderless)
-                .foregroundStyle(.secondary)
+                .buttonStyle(.iconCompact)
+                // Reaches into the toast's padding instead of making it taller.
+                .padding(.vertical, -Space.xs)
                 .help("Dismiss")
                 .accessibilityLabel("Dismiss")
                 #endif

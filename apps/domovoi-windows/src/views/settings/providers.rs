@@ -150,6 +150,45 @@ fn failover_card(core: &CoreLink, settings: &SettingsView) -> View {
     card(lines)
 }
 
+/// Whether the agent's terminal sessions are imported as threads, and the
+/// removal of those already imported: counted first, then asked about here.
+fn session_import(core: &CoreLink, p: &ProviderView, name: &str) -> Vec<View> {
+    let id = &p.instance_id;
+    let imported = &p.imported;
+    let mut lines: Vec<View> = vec![fact("Terminal sessions", if p.imports_sessions { "Imported as threads" } else { "Not imported" })];
+    lines.push(buttons(vec![
+        tell(core, if p.imports_sessions { "Stop Importing" } else { "Import Sessions" }, Event::SetProviderSessionImport { instance_id: id.clone(), enabled: !p.imports_sessions })
+            .is_enabled(p.enabled)
+            .automation_name(format!("{} the terminal sessions of {name}", if p.imports_sessions { "Stop importing" } else { "Import" }))
+            .into(),
+        tell(core, "Remove Imported Sessions…", Event::CountImportedSessions { instance_id: id.clone() })
+            .is_enabled(!imported.busy && !imported.counted)
+            .automation_name(format!("Remove the imported sessions of {name}"))
+            .into(),
+    ]));
+    if imported.counted {
+        let sessions = |n: u32| if n == 1 { "1 imported session".to_owned() } else { format!("{n} imported sessions") };
+        let question = match (imported.removable, imported.continued) {
+            (0, 0) => "There are no imported sessions to remove.".to_owned(),
+            (removable, 0) => format!("Remove {}? They can't be brought back.", sessions(removable)),
+            (removable, continued) => format!("Remove {}? {continued} more that you continued here can be kept. Removed sessions can't be brought back.", sessions(removable)),
+        };
+        lines.push(caption(&question).into());
+        let mut asks: Vec<View> = Vec::new();
+        if imported.removable > 0 {
+            asks.push(tell(core, "Remove", Event::RemoveImportedSessions { instance_id: id.clone(), include_continued: false }).automation_name(format!("Remove the imported sessions of {name} now")).into());
+        }
+        if imported.continued > 0 {
+            asks.push(tell(core, "Remove All, Continued Too", Event::RemoveImportedSessions { instance_id: id.clone(), include_continued: true }).into());
+        }
+        asks.push(tell(core, "Cancel", Event::DismissImportedSessions { instance_id: id.clone() }).into());
+        lines.push(buttons(asks));
+    } else if !imported.notice.is_empty() {
+        lines.push(caption(&imported.notice).into());
+    }
+    lines
+}
+
 /// One agent: what it is, whether it is ready, and what can be done about it.
 fn provider(core: &CoreLink, p: &ProviderView, shown: &Shown<'_>, hooks: &Hooks<'_>) -> View {
     let id = &p.instance_id;
@@ -207,8 +246,18 @@ fn provider(core: &CoreLink, p: &ProviderView, shown: &Shown<'_>, hooks: &Hooks<
             actions.push(ask(hooks, "Remove…", format!("provider-remove:{id}")).automation_name(format!("Remove {name}")).into());
         }
     }
-    if !actions.is_empty() {
-        lines.push(buttons(actions));
+    // Off, the server leaves the agent's CLI alone, runs nothing on it and
+    // imports none of its sessions. Not offered when the server was started
+    // without it (its message says so).
+    actions.push(
+        tell(core, if p.enabled { "Turn Off" } else { "Turn On" }, Event::SetProviderEnabled { instance_id: id.clone(), enabled: !p.enabled })
+            .is_enabled(p.can_switch)
+            .automation_name(format!("Turn {name} {}", if p.enabled { "off" } else { "on" }))
+            .into(),
+    );
+    lines.push(buttons(actions));
+    if p.has_session_import {
+        lines.extend(session_import(core, p, name));
     }
 
     // A sign-in under way: the page to sign in on, and where its redirect is pasted.

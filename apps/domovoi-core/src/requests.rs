@@ -318,9 +318,27 @@ pub fn server_upsert_provider_instance(id: &str, edit: &crate::app::ProviderInst
     built("server.updateSettings", json!({ "patch": {}, "providerInstanceMutation": { "operation": "upsert", "instanceId": id, "instance": instance } }))
 }
 
+/// `server.updateSettings` setting one switch (`enabled` or `importSessions`)
+/// of provider instance `id`. The rest of the instance stays as `existing`
+/// has it; an instance settings do not name yet is written with its driver.
+pub fn server_set_provider_switch(id: &str, driver: &str, switch: &str, on: bool, existing: Option<&domovoi_model::typed::ProviderInstanceConfig>) -> Request {
+    let mut instance = existing.map(|c| json!(c)).unwrap_or_else(|| json!({ "driver": driver }));
+    instance[switch] = json!(on);
+    // An older `config.enabled: false` would keep Grok, Kiro and fx off.
+    if switch == "enabled" && on && instance["config"]["enabled"] == json!(false) {
+        instance["config"]["enabled"] = json!(true);
+    }
+    built("server.updateSettings", json!({ "patch": {}, "providerInstanceMutation": { "operation": "upsert", "instanceId": id, "instance": instance } }))
+}
+
 /// `server.updateSettings` removing provider instance `id`.
 pub fn server_remove_provider_instance(id: &str) -> Request {
     built("server.updateSettings", json!({ "patch": {}, "providerInstanceMutation": { "operation": "remove", "instanceId": id } }))
+}
+
+/// The status of one provider instance again.
+pub fn server_refresh_provider(id: &str) -> Request {
+    built("server.refreshProviders", json!({ "instanceId": id }))
 }
 
 /// The providers' statuses again; `fresh` has the server probe them anew.
@@ -485,6 +503,13 @@ pub fn agent_sessions_import(project: &ProjectId, workspace_root: &str) -> Reque
     built("agentSessions.import", json!({ "projectId": project, "expectedWorkspaceRoot": workspace_root }))
 }
 
+/// The threads the import of provider instance `instance` made: removed, or
+/// with `dry_run` only counted. Threads work went on in here are kept unless
+/// `include_continued`.
+pub fn agent_sessions_remove_imported(instance: &str, include_continued: bool, dry_run: bool) -> Request {
+    built("agentSessions.removeImported", json!({ "instanceId": instance, "includeContinued": include_continued, "dryRun": dry_run }))
+}
+
 // ---- attachments ----
 
 /// A URL to show an attached image from.
@@ -640,12 +665,55 @@ pub fn project_integration(project_id: &str) -> Request {
     built("sourceControl.projectStatus", json!({ "projectId": project_id }))
 }
 
-pub fn pull_requests_list(project_id: Option<&str>, state: &str, query: &str, involvement: &str) -> Request {
-    built("pullRequests.list", json!({
+pub fn git_resolve_pull_request(cwd: &str, reference: &str) -> Request {
+    built("git.resolvePullRequest", json!({ "cwd": cwd, "reference": reference }))
+}
+
+pub fn pull_requests_list(
+    project_id: Option<&str>,
+    state: &str,
+    query: &str,
+    involvement: &str,
+    checks: &str,
+    review: &str,
+    draft: &str,
+) -> Request {
+    let mut payload = json!({
         "state": state, "limit": 50, "projectId": project_id,
         "query": (!query.is_empty()).then_some(query),
         "involvement": (!involvement.is_empty()).then_some(involvement),
-    }))
+    });
+    if !checks.is_empty() || !review.is_empty() || !draft.is_empty() {
+        let mut filters = serde_json::Map::new();
+        if !checks.is_empty() {
+            filters.insert("checks".into(), json!(checks));
+        }
+        if !review.is_empty() {
+            filters.insert("review".into(), json!(review));
+        }
+        if !draft.is_empty() {
+            filters.insert("draft".into(), json!(draft));
+        }
+        payload["filters"] = Value::Object(filters);
+    }
+    built("pullRequests.list", payload)
+}
+
+pub fn pull_requests_list_stats(entries: &[PullRequestListEntry]) -> Request {
+    let items: Vec<Value> = entries
+        .iter()
+        .map(|e| json!({
+            "projectId": e.project_id,
+            "host": e.host,
+            "repository": e.repository,
+            "number": e.number,
+        }))
+        .collect();
+    built("pullRequests.listStats", json!({ "pullRequests": items }))
+}
+
+pub fn pull_requests_subscribe_refreshes() -> Request {
+    built("pullRequests.subscribeRefreshes", json!({}))
 }
 
 /// What names a pull request to the server, with `more` about the call.
@@ -673,11 +741,39 @@ pub fn pull_request_changed_files(entry: &PullRequestListEntry) -> Request {
     built("pullRequests.changedFiles", about(entry, json!({})))
 }
 
-/// `merge_method` is how a merge lands, and is sent with a merge only.
-pub fn pull_requests_run_action(pull_request: &PullRequestListEntry, action: &PullRequestAction, merge_method: Option<&PullRequestMergeMethod>) -> Request {
+pub fn pull_request_files_viewed(entry: &PullRequestListEntry) -> Request {
+    built("pullRequests.filesViewed", about(entry, json!({})))
+}
+
+pub fn pull_request_set_file_viewed(entry: &PullRequestListEntry, path: &str, viewed: bool) -> Request {
+    built("pullRequests.setFilesViewed", about(entry, json!({ "files": [{ "path": path, "viewed": viewed }] })))
+}
+
+pub fn pull_request_change_breakdown(entry: &PullRequestListEntry) -> Request {
+    built("pullRequests.changeBreakdown", about(entry, json!({})))
+}
+
+pub fn pull_request_review_guide(entry: &PullRequestListEntry) -> Request {
+    built("pullRequests.reviewGuide", about(entry, json!({})))
+}
+
+pub fn pull_request_generate_review_guide(entry: &PullRequestListEntry) -> Request {
+    built("pullRequests.generateReviewGuide", about(entry, json!({})))
+}
+
+/// `merge_method` is sent for `merge` / `enable-auto-merge`; `update_method` for `update-branch`.
+pub fn pull_requests_run_action(
+    pull_request: &PullRequestListEntry,
+    action: &PullRequestAction,
+    merge_method: Option<&PullRequestMergeMethod>,
+    update_method: Option<&str>,
+) -> Request {
     let mut more = json!({ "action": action });
     if let Some(method) = merge_method {
         more["mergeMethod"] = json!(method);
+    }
+    if let Some(method) = update_method {
+        more["updateMethod"] = json!(method);
     }
     built("pullRequests.runAction", about(pull_request, more))
 }
@@ -689,6 +785,14 @@ pub fn pull_requests_submit_review(pull_request: &PullRequestListEntry, verdict:
 
 pub fn pull_requests_comment(pull_request: &PullRequestListEntry, body: &str) -> Request {
     built("pullRequests.comment", about(pull_request, json!({ "body": body })))
+}
+
+pub fn pull_requests_reply_to_thread(pull_request: &PullRequestListEntry, thread_id: &str, body: &str) -> Request {
+    built("pullRequests.replyToThread", about(pull_request, json!({ "threadId": thread_id, "body": body })))
+}
+
+pub fn pull_requests_set_thread_resolution(pull_request: &PullRequestListEntry, thread_id: &str, resolved: bool) -> Request {
+    built("pullRequests.setThreadResolution", about(pull_request, json!({ "threadId": thread_id, "resolved": resolved })))
 }
 
 pub fn pull_requests_reviews_get(pull_request: &PullRequestListEntry) -> Request {
@@ -886,6 +990,11 @@ pub fn push_webpush(endpoint: &str, p256dh: &str, auth: &str) -> Body {
 /// `POST /api/domovoi/push/activities`: where a thread's Live Activity is updated.
 pub fn push_activity(token: &str, thread: &ThreadId, environment: &str) -> Body {
     Body(json!({ "token": token, "threadId": thread, "environment": environment }))
+}
+
+/// `POST /api/domovoi/push/activities`: the token a Live Activity is started with.
+pub fn push_activity_start(token: &str, environment: &str) -> Body {
+    Body(json!({ "token": token, "environment": environment, "start": true }))
 }
 
 /// `POST /api/domovoi/remote/configure`: remote access on or off.

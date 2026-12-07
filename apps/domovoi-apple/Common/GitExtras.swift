@@ -44,12 +44,10 @@ struct WorktreesSection: View {
                             Button("Remove…", role: .destructive) { removing = Removal(worktree: worktree, force: false) }
                             Button("Force Remove…", role: .destructive) { removing = Removal(worktree: worktree, force: true) }
                         } label: {
-                            Image(systemName: "ellipsis.circle").foregroundStyle(.secondary)
-                                .tapTarget(width: true)
+                            Image(systemName: "ellipsis.circle").iconGlyph().foregroundStyle(.secondary)
                         }
-                        .menuIndicator(.hidden)
+                        .iconMenu()
                         .fixedSize()
-                        .buttonStyle(.borderless)
                         .accessibilityLabel("Worktree actions")
                     }
                 }

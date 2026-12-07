@@ -27,6 +27,42 @@ pub enum RemoteCmd {
     Revoke { id: String },
 }
 
+#[derive(clap::Subcommand)]
+pub enum ProvidersCmd {
+    /// Every provider: whether it is on, whether the sessions of its
+    /// terminal CLI are imported, its status, and what turned it off.
+    List {
+        /// Print the providers as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Turn a provider on (kept across restarts).
+    Enable { id: String },
+    /// Turn a provider off: its CLI is not run or looked at, no turn runs on
+    /// it and its sessions are not imported (kept across restarts).
+    Disable { id: String },
+    /// Import the sessions made in a provider's terminal CLI (Claude Code,
+    /// Codex, Pi), or stop importing them: `on` or `off`. The provider keeps
+    /// running turns either way.
+    Import {
+        id: String,
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+    },
+    /// Remove the sessions imported from a provider's terminal CLI. Says
+    /// how many there are; `--yes` removes them. They do not come back when
+    /// import runs again. Needs the server running.
+    RemoveImported {
+        id: String,
+        /// Also remove the imported sessions that were continued in Domovoi.
+        #[arg(long)]
+        include_continued: bool,
+        /// Remove them instead of only counting.
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
 /// A signed-in loopback connection to the running server.
 struct Local<'a> {
     http: reqwest::Client,
@@ -163,6 +199,100 @@ pub async fn stop(base: &Base, host: &str, port: u16) -> Fallible {
         None => println!("No server is running on port {port}"),
     }
     Ok(())
+}
+
+pub async fn providers(base: &Base, userdata: &std::path::Path, host: &str, port: u16, cmd: &ProvidersCmd) -> Fallible {
+    use crate::provider_switch::{self, Row};
+    let local = open(base, host, port).await?;
+    // With no server running, the settings file is read and written here.
+    let stored = || crate::settings::load(userdata);
+    let (id, enabled, import_sessions) = match cmd {
+        ProvidersCmd::List { json } => {
+            let rows: Vec<Row> = match &local {
+                Some(local) => local.get("/api/domovoi/providers").await?,
+                None => provider_switch::rows(&stored(), None),
+            };
+            if *json {
+                println!("{}", serde_json::to_string_pretty(&rows)?);
+            } else {
+                if local.is_none() {
+                    println!("No server is running on port {port}: these are the stored settings.");
+                }
+                print_providers(&rows);
+            }
+            return Ok(());
+        }
+        ProvidersCmd::RemoveImported { id, include_continued, yes } => {
+            let Some(local) = &local else {
+                return Err(format!("no server is running on port {port}; start it to remove imported sessions").into());
+            };
+            let ask = |dry_run| crate::http::RemoveImportedRequest { instance_id: id.clone(), include_continued: *include_continued, dry_run };
+            let sessions = |n: u64| if n == 1 { "1 imported session".to_owned() } else { format!("{n} imported sessions") };
+            let found: domovoi_model::typed::AgentSessionRemoveImportedResult = local.post("/api/domovoi/providers/remove-imported", &ask(!*yes)).await?;
+            let kept = match found.kept_continued_count {
+                0 => String::new(),
+                n if *yes => format!(" Kept {n} that you continued in Domovoi (--include-continued removes those too)."),
+                n => format!(" {n} more that you continued in Domovoi would be kept (--include-continued removes those too)."),
+            };
+            if *yes {
+                println!("Removed {} of {id}.{kept}", sessions(found.removed_count));
+            } else if found.removed_count == 0 {
+                println!("{id} has no imported sessions to remove.{kept}");
+            } else {
+                println!("{id} has {} to remove.{kept} Run again with --yes to remove them; they cannot be brought back.", sessions(found.removed_count));
+            }
+            return Ok(());
+        }
+        ProvidersCmd::Enable { id } => (id, Some(true), None),
+        ProvidersCmd::Disable { id } => (id, Some(false), None),
+        ProvidersCmd::Import { id, state } => (id, None, Some(state == "on")),
+    };
+    if import_sessions.is_some() && !provider_switch::has_session_import(id) {
+        return Err(format!("{id} has no terminal sessions to import; only claudeAgent, codex and pi do").into());
+    }
+    let row: Option<Row> = match &local {
+        Some(local) => local.post("/api/domovoi/providers/switch", &crate::http::ProviderSwitchRequest { instance_id: id.clone(), enabled, import_sessions }).await?,
+        None => {
+            let before = stored();
+            let known = provider_switch::known_ids(&before);
+            if !known.contains(id) {
+                return Err(provider_switch::unknown(id, &known).into());
+            }
+            let next = crate::settings::vetted(userdata, &before, before.with_provider_switch(id, enabled, import_sessions), &Default::default())?;
+            crate::settings::save(userdata, &next)?;
+            println!("No server is running on port {port}: saved for the next start.");
+            provider_switch::rows(&next, None).into_iter().find(|row| &row.id == id)
+        }
+    };
+    if let Some(row) = row {
+        print_providers(&[row.clone()]);
+        // What was asked is saved, yet something else still keeps the provider off.
+        if enabled == Some(true) && !row.enabled {
+            println!("{}", row.message.unwrap_or_else(|| format!("{id} is still off.")));
+        } else if import_sessions == Some(true) && row.import_sessions != Some(true) {
+            println!("{id} is off, so its sessions are not imported until it is turned on.");
+        }
+    }
+    Ok(())
+}
+
+fn print_providers(rows: &[crate::provider_switch::Row]) {
+    let yes_no = |on: bool| if on { "yes" } else { "no" };
+    let width = |of: fn(&crate::provider_switch::Row) -> &str, title: &str| rows.iter().map(|row| of(row).len()).chain([title.len()]).max().unwrap_or(0);
+    let (ids, drivers) = (width(|row| &row.id, "ID"), width(|row| &row.driver, "DRIVER"));
+    println!("{:<ids$}  {:<drivers$}  {:<7}  {:<6}  {:<8}  OFF BY", "ID", "DRIVER", "ENABLED", "IMPORT", "STATUS");
+    for row in rows {
+        let line = format!(
+            "{:<ids$}  {:<drivers$}  {:<7}  {:<6}  {:<8}  {}",
+            row.id,
+            row.driver,
+            yes_no(row.enabled),
+            row.import_sessions.map_or("-", yes_no),
+            row.status.as_deref().unwrap_or("-"),
+            row.off_by.as_deref().unwrap_or(""),
+        );
+        println!("{}", line.trim_end());
+    }
 }
 
 fn print_status(status: &RemoteAccessStatus) {

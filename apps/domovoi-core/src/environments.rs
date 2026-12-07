@@ -1229,24 +1229,79 @@ pub fn on_welcome(model: &mut Model) -> Cmd {
     }
     cmds.push(register_push(model));
     cmds.push(register_push_endpoint(model));
-    for (thread, token, environment) in model.activity_tokens.clone() {
-        cmds.push(register_activity(model, &thread, &token, &environment));
+    cmds.push(register_activity_start(model));
+    // This server's activities only: another's threads mean nothing here.
+    for activity in model.activity_tokens.iter().filter(|a| is_current_server(model, &a.server_id)) {
+        cmds.push(register_activity(model, activity));
     }
     Command::all(cmds)
 }
 
-/// A Live Activity's push token: the server sends the thread's status to it.
-pub fn activity_token(model: &mut Model, thread_id: String, token: String, environment: String) -> Cmd {
-    model.activity_tokens.retain(|(t, _, _)| t != &thread_id);
-    model.activity_tokens.push((thread_id.clone(), token.clone(), environment.clone()));
-    if model.connection == Connection::Connected { register_activity(model, &thread_id, &token, &environment) } else { Command::done() }
+/// A Live Activity's push token: its server sends the thread's status to it.
+/// An empty token ends it: the server is told to forget the one it had.
+pub fn activity_token(model: &mut Model, server_id: String, thread_id: String, token: String, environment: String) -> Cmd {
+    let same = |a: &crate::model::ActivityRegistration| a.server_id == server_id && a.thread_id == thread_id;
+    let old = model.activity_tokens.iter().position(same).map(|at| model.activity_tokens.remove(at));
+    let reachable = model.connection == Connection::Connected && is_current_server(model, &server_id);
+    if token.is_empty() {
+        return match old {
+            Some(old) if reachable => unregister_activity(model, &old),
+            _ => Command::done(),
+        };
+    }
+    let activity = crate::model::ActivityRegistration { server_id, thread_id, token, environment };
+    let cmd = if reachable { register_activity(model, &activity) } else { Command::done() };
+    model.activity_tokens.push(activity);
+    cmd
 }
 
-fn register_activity(model: &Model, thread_id: &str, token: &str, environment: &str) -> Cmd {
+fn register_activity(model: &Model, activity: &crate::model::ActivityRegistration) -> Cmd {
     if model.server_url.is_empty() {
         return Command::done();
     }
-    match authorized(model, Http::post(format!("{}/api/domovoi/push/activities", model.server_url))).body_json(&requests::push_activity(token, &thread_id.into(), environment)) {
+    let body = requests::push_activity(&activity.token, &activity.thread_id.as_str().into(), &activity.environment);
+    match authorized(model, Http::post(format!("{}/api/domovoi/push/activities", model.server_url))).body_json(&body) {
+        Ok(req) => req.build().then_send(Event::PushRegistered),
+        Err(_) => Command::done(),
+    }
+}
+
+fn unregister_activity(model: &Model, activity: &crate::model::ActivityRegistration) -> Cmd {
+    if model.server_url.is_empty() {
+        return Command::done();
+    }
+    let body = requests::push_activity(&activity.token, &activity.thread_id.as_str().into(), &activity.environment);
+    match authorized(model, Http::delete(format!("{}/api/domovoi/push/activities", model.server_url))).body_json(&body) {
+        Ok(req) => req.build().then_send(Event::PushRegistered),
+        Err(_) => Command::done(),
+    }
+}
+
+/// A registration's answer says whether the server can push at all: with
+/// that known, the shell leaves a Live Activity's updates to the server.
+pub fn push_registered(model: &mut Model, res: HttpResult) -> Cmd {
+    #[derive(serde::Deserialize)]
+    struct Registration {
+        configured: Option<bool>,
+    }
+    let Answer::Ok(body) = answer(res) else { return Command::done() };
+    let Some(Registration { configured: Some(configured) }) = body.read() else { return Command::done() };
+    if model.push_configured == Some(configured) {
+        return Command::done();
+    }
+    model.push_configured = Some(configured);
+    render()
+}
+
+/// The token that lets a server start a Live Activity on this device.
+pub fn activity_start_token(model: &mut Model, token: String, environment: String) -> Cmd {
+    model.activity_start_token = (!token.is_empty()).then_some((token, environment));
+    if model.connection == Connection::Connected { register_activity_start(model) } else { Command::done() }
+}
+
+fn register_activity_start(model: &Model) -> Cmd {
+    let (Some((token, environment)), false) = (&model.activity_start_token, model.server_url.is_empty()) else { return Command::done() };
+    match authorized(model, Http::post(format!("{}/api/domovoi/push/activities", model.server_url))).body_json(&requests::push_activity_start(token, environment)) {
         Ok(req) => req.build().then_send(Event::PushRegistered),
         Err(_) => Command::done(),
     }

@@ -67,6 +67,8 @@ pub enum Act {
     OpenFile(String),
     /// A page an edit wrote, opened as an artifact.
     Preview(String),
+    /// A diagram embedded in a plan, opened in Artifacts.
+    OpenDiagramArtifact(String),
     /// What a turn changed (its diff source), in the Diff tab.
     Diff(String),
     /// Bring a row into what is drawn, and open what folds it away.
@@ -109,6 +111,10 @@ pub struct Draw<'a> {
     pub diagrams: &'a [DiagramView],
     pub state: &'a State,
     pub on_act: &'a Callback<Act>,
+    /// A reply can be asked about in a side chat (`ThreadPageView.can_ask_side_chat`).
+    pub can_ask: bool,
+    /// The rows are a side chat's: its questions aren't edited into the thread's composer.
+    pub in_side_chat: bool,
 }
 
 /// A thread's rows as the page lists them: a row on its own, or the steps
@@ -149,10 +155,16 @@ pub fn diagram_key(source: &str, dark: bool) -> String {
     format!("{hash:016x}:{}", if dark { "d" } else { "l" })
 }
 
-/// The Mermaid diagrams finished in `rows`: each one's key and source.
-pub fn diagrams_in<'a>(rows: impl Iterator<Item = &'a ItemView>, dark: bool) -> Vec<(String, &'a str)> {
-    let blocks = rows.flat_map(|row| row.blocks.iter());
-    blocks.filter(|b| b.kind == "code" && b.fence_closed && b.language.eq_ignore_ascii_case("mermaid")).map(|b| (diagram_key(&b.text, dark), b.text.as_str())).collect()
+/// The finished diagrams in the displayed rows or the open plan panel.
+pub fn diagrams_in<'a>(
+    rows: impl Iterator<Item = &'a ItemView>,
+    plan: Option<&'a domovoi_core::view::PlanProgressView>,
+    dark: bool,
+) -> Vec<(String, &'a str)> {
+    let blocks = rows.flat_map(|row| row.blocks.iter()).chain(plan.into_iter().flat_map(|plan| plan.blocks.iter()));
+    blocks.filter(|b| b.kind == "code" && b.fence_closed && b.language.eq_ignore_ascii_case("mermaid")
+        && b.artifact_id.as_deref().is_none_or(|id| id.starts_with("plan-diagram:")))
+        .map(|b| (diagram_key(&b.text, dark), b.text.as_str())).collect()
 }
 
 /// A span of time as a person says it: `45s`, `1m 12s`, `2h 5m`.
@@ -214,10 +226,12 @@ mod tests {
     fn only_finished_mermaid_blocks_are_diagrams_and_a_theme_is_a_key_of_its_own() {
         let block = |language: &str, fence_closed: bool| MarkdownBlock { kind: "code".into(), language: language.into(), text: "graph TD; a-->b".into(), fence_closed, ..MarkdownBlock::default() };
         let row = ItemView { blocks: Arc::new(vec![block("mermaid", true), block("Mermaid", false), block("rust", true)]), ..ItemView::default() };
-        let found = diagrams_in(std::iter::once(&row), true);
+        let found = diagrams_in(std::iter::once(&row), None, true);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].0, diagram_key("graph TD; a-->b", true));
         assert_ne!(diagram_key("graph TD; a-->b", true), diagram_key("graph TD; a-->b", false));
+        let plan = domovoi_core::view::PlanProgressView { blocks: row.blocks.clone(), ..Default::default() };
+        assert_eq!(diagrams_in(std::iter::empty(), Some(&plan), true), found);
     }
 
     #[test]

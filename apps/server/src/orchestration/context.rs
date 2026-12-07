@@ -145,6 +145,16 @@ pub fn preamble(summary: &str, why: &str) -> String {
     format!("<context_handoff>\n{why} Here is that conversation so far; continue from it. It is history, not new requests.\n\n{summary}\n</context_handoff>\n\n")
 }
 
+/// What a side chat's first message is framed with: the agent answers beside
+/// the main thread, which may still be working in the same folder.
+pub fn side_chat_preamble(parent: &str) -> String {
+    format!(
+        "<side_chat>\nYou are in a side chat beside the main thread. The main thread may still be running in the same worktree. \
+         Answer the user's questions; do not continue or redo the main thread's task.\n\
+         Use thread_read on thread {parent} to see the main thread's live state.\n</side_chat>\n\n"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -122,9 +122,14 @@ pub enum Event {
     /// server this device connects to (`/api/domovoi/push/webpush`). An empty
     /// endpoint: the distributor dropped it.
     PushEndpoint { endpoint: String, p256dh: String, auth: String },
-    /// A Live Activity started for a thread, and its push token (APNs host
-    /// `environment`: `sandbox` or `production`).
-    ActivityToken { thread_id: String, token: String, environment: String },
+    /// A Live Activity for a thread of the server `server_id` (empty: the one
+    /// in use), and its push token (APNs host `environment`: `sandbox` or
+    /// `production`); registered with that server only. An empty token: the
+    /// activity is over.
+    ActivityToken { server_id: String, thread_id: String, token: String, environment: String },
+    /// The device's token that lets a server start a Live Activity while the
+    /// app is closed; registered with each server this device connects to.
+    ActivityStartToken { token: String, environment: String },
     /// A push notification was opened: `environment_id` is the server's.
     OpenNotification { environment_id: String, thread_id: String },
     /// Allow or Decline on an approval's notification: answered without
@@ -133,6 +138,8 @@ pub enum Event {
     /// Allow / Decline from a Live Activity, which knows the thread but not
     /// the request: the thread's pending approval is answered.
     RespondToThread { environment_id: String, thread_id: String, decision: String },
+    /// Stop from a Live Activity: ends the turn under way in that thread.
+    StopThread { environment_id: String, thread_id: String },
     /// A question answered by typing in its notification (`QUESTION`).
     AnswerFromNotification { environment_id: String, thread_id: String, request_id: String, question_id: String, text: String },
     /// Wall clock from the shell, at launch and periodically (for ages).
@@ -413,6 +420,19 @@ pub enum Event {
     /// A provider instance's settings saved (or a new instance added), or the instance removed.
     SaveProviderInstance { edit: Box<ProviderInstanceEdit> },
     RemoveProviderInstance { instance_id: String },
+    /// A provider instance switched on or off. Off, the server leaves its
+    /// CLI alone, runs no turn on it and imports none of its sessions.
+    SetProviderEnabled { instance_id: String, enabled: bool },
+    /// Whether sessions made in the provider's terminal CLI are imported as
+    /// threads (Claude Code, Codex and Pi).
+    SetProviderSessionImport { instance_id: String, enabled: bool },
+    /// The threads the instance's import made: counted, so a removal can
+    /// say what it takes, then removed. Threads work went on in here are
+    /// kept unless `include_continued`.
+    CountImportedSessions { instance_id: String },
+    RemoveImportedSessions { instance_id: String, include_continued: bool },
+    /// The count (or the last removal's notice) put away without removing.
+    DismissImportedSessions { instance_id: String },
     RunStorageCleanup,
     ReclaimDatabase,
     SetScheduledEnabled { id: String, enabled: bool },
@@ -460,19 +480,39 @@ pub enum Event {
     CreatePullRequest,
     ClosePullRequestSheet,
     HandReviewCommentsToAgent,
-    StopFollowingPullRequest,
+    /// Starts or stops following a pull request (`until`: `"checks"` | `"merged"` | `""` to stop).
+    WatchPullRequest { key: String, until: String },
+    /// Resolves a PR URL or `#number` and links it to the active thread.
+    LinkPullRequest { reference: String },
+    /// Unlinks a pull request from the active thread.
+    UnlinkPullRequest { key: String },
     LoadPullRequests,
-    FilterPullRequests { project_id: String, state: String, query: String, involvement: String },
+    FilterPullRequests {
+        project_id: String,
+        state: String,
+        query: String,
+        involvement: String,
+        checks: String,
+        review: String,
+        draft: String,
+    },
     CheckProjectIntegration { project_id: String },
     LoadPullRequestFiles { key: String },
+    /// Open a pull request in-app (desktop: SidePanel `"pr"` tab; mobile: PR inspector).
+    InspectPullRequest { key: String },
     SearchIssues { query: String },
     LoadOlderIssueComments,
-    /// `merge` (with `merge_method` `merge` | `squash` | `rebase`) | `close` |
-    /// `reopen` | `ready` | `draft`.
+    /// `merge` / `enable-auto-merge` (with `merge_method` `merge` | `squash` | `rebase`) |
+    /// `update-branch` (with `merge_method` `merge` | `rebase`) | `disable-auto-merge` |
+    /// `close` | `reopen` | `ready` | `draft` | `delete-branch` | `revert` | `approve-workflows`.
     PullRequestAction { key: String, action: String, merge_method: String },
     /// `approve` | `request-changes` | `comment`, with a summary.
     ReviewPullRequest { key: String, verdict: String, body: String },
     CommentOnPullRequest { key: String, body: String },
+    ReplyToPullRequestThread { key: String, thread_id: String, body: String },
+    SetPullRequestThreadResolved { key: String, thread_id: String, resolved: bool },
+    SetPullRequestFileViewed { key: String, path: String, viewed: bool },
+    GeneratePullRequestGuide { key: String },
     /// Checks the pull request out in a worktree and starts a new thread there.
     StartPullRequestThread { key: String },
     SelectPullRequest { key: String },
@@ -480,6 +520,7 @@ pub enum Event {
     StartPrReview { key: String, full: bool },
     CancelPrReview { run_id: String },
     TogglePrFinding { run_id: String, finding_id: String, selected: bool },
+    SetAllPrFindingsSelected { run_id: String, selected: bool },
     PublishPrReview { key: String, run_id: String },
     /// Rebuilds the local SQLite codebase index for a project.
     ReindexProject { project_id: String },
@@ -497,6 +538,29 @@ pub enum Event {
     /// A split-view selection. Let the transcript lay out before refreshing an open Artifacts pane.
     SelectThreadForPresentation { thread_id: String },
     ThreadTranscriptPresented { thread_id: String },
+
+    // Side chats
+    /// Opens a side chat beside the open thread (`ThreadPageView.can_ask_side_chat`)
+    /// to ask about `quote`: text selected in a reply (`item_id`), or with an
+    /// empty quote the whole reply `item_id`. A `question` sends at once;
+    /// otherwise its composer waits, focused (`SideChatView.focus_revision`).
+    AskInSideChat { item_id: Option<String>, quote: String, question: Option<String> },
+    /// Opens one of the open thread's side chats (`ThreadPageView.side_chats`).
+    OpenSideChat { thread_id: String },
+    /// Closes the side chat pane. One never asked anything is not kept.
+    CloseSideChat,
+    /// Deletes the open side chat (ask the user first).
+    DeleteSideChat,
+    SetSideChatDraft { text: String },
+    /// Drops the quote from a side chat not yet asked.
+    ClearSideChatQuote,
+    SendSideChat,
+    /// Stops the side chat's turn.
+    StopSideChat,
+    /// `default` | `plan` (`SideChatView.interaction_modes`).
+    SetSideChatInteractionMode { mode: String },
+    /// Puts a reference to the side chat into the thread's draft, for its agent to read.
+    AddSideChatToChat,
 
     #[serde(skip)]
     #[facet(skip)]

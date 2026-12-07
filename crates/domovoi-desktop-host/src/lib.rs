@@ -24,6 +24,8 @@ pub mod windows;
 
 pub use engine::{HostConfig, HostEvent, HostHandle, TerminalProbe, start};
 pub use store::{SecureStore, default_data_dir, parse_secret_key};
+#[cfg(target_os = "macos")]
+pub use store::StoreOpenError;
 
 /// What tells one desktop client's data, keychain entries, single-instance
 /// channel and Windows app id apart from another's.

@@ -27,8 +27,17 @@ struct AgentActivityAttributes: ActivityAttributes {
         var startedAtMs: Double
         /// When it ended (Unix ms), once it has.
         var endedAtMs: Double?
-        /// While waiting on the user: `approval` (answerable here) or `question` (in the app).
+        /// While waiting on the user: `approval` (answerable here), `question`
+        /// (here when it offers a few answers, else in the app), or `app`
+        /// (set on the phone: this one is answered in the app).
         var request: String?
+        /// The request waited on, which an answer given here names.
+        var requestId: String?
+        /// A question with a few answers to pick one from: its id, what each
+        /// button says, and the value it answers with.
+        var questionId: String?
+        var options: [String]?
+        var optionValues: [String]?
         /// The latest step: `command` | `file_change` | `search` | `tool` | `subagent`.
         var actionKind: String?
         /// What it works on: the command, the file, the tool and its target.
@@ -47,7 +56,13 @@ struct AgentActivityAttributes: ActivityAttributes {
         var isLive: Bool { status == "working" || status == "approval" }
         var isQuestion: Bool { status == "approval" && request == "question" }
         /// The approval can be answered with Allow and Decline.
-        var canAnswerHere: Bool { status == "approval" && request != "question" }
+        var canAnswerHere: Bool { status == "approval" && (request == nil || request == "approval") }
+        /// A question's answers, when it can be answered here by picking one.
+        var offeredAnswers: [(label: String, value: String)] {
+            guard isQuestion, requestId != nil, questionId != nil, let options, let optionValues,
+                  options.count == optionValues.count, (2...3).contains(options.count) else { return [] }
+            return Array(zip(options, optionValues)).map { (label: $0.0, value: $0.1) }
+        }
         /// Tasks as a fraction, when the turn keeps a to-do list.
         var taskFraction: Double? {
             guard let done = tasksDone, let total = tasksTotal, total > 0 else { return nil }

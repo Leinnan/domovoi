@@ -867,6 +867,10 @@ def turn(message):
     state["streaming"] = True
     emit({"type": "agent_start"})
     if message.startswith("ALL"):
+        # What Domovoi's extension passes on of the account's limits (a status, no answer expected).
+        emit({"type": "extension_ui_request", "id": uuid.uuid4().hex, "method": "setStatus", "statusKey": "domovoi-limits", "statusText": json.dumps({"provider": "openai-codex", "event": {"plan_type": "plus", "rate_limits": {
+            "primary": {"used_percent": 12, "window_minutes": 300, "reset_at": 4102444800}, "secondary": {"used_percent": 30, "window_minutes": 10080, "reset_at": 4102444800}}}})})
+        emit({"type": "extension_ui_request", "id": uuid.uuid4().hex, "method": "setStatus", "statusKey": "someone-elses", "statusText": "Turn 3 running..."})
         emit({"type": "message_start", "message": {"role": "assistant"}})
         emit({"type": "message_update", "assistantMessageEvent": {"type": "thinking_delta", "contentIndex": 0, "delta": "Let me look."}})
         emit({"type": "message_update", "assistantMessageEvent": {"type": "thinking_end", "contentIndex": 0, "content": "Let me look."}})
@@ -3193,6 +3197,58 @@ async fn a_scripted_codex_turn_records_every_kind_of_item() {
 }
 
 /// An OpenCode turn end to end against a scripted `opencode serve`.
+/// How often the scripted Codex and Pi were started for more than their version.
+fn starts(server: &Server, log: &str) -> usize {
+    std::fs::read_to_string(server.dir.join("out").join(log)).map_or(0, |l| l.lines().count())
+}
+
+/// A provider that is switched off (`provider_switch`): listed as disabled,
+/// nothing of its CLI run, no turn started on it; switched on again, it is
+/// looked at and runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_provider_that_is_switched_off_runs_nothing() {
+    let server = start_with_env("switched-off", true, &[("DOMOVOI_DISABLED_PROVIDERS", "pi")]);
+    let token = signed_in(&server).await;
+    let mut ws = socket(&server, &token).await;
+    let provider = |all: &Value, id: &str| all["exit"]["value"]["providers"].as_array().and_then(|p| p.iter().find(|p| p["instanceId"] == id).cloned()).unwrap_or_else(|| panic!("no {id} in {all}"));
+    let listed = call(&mut ws, "r1", "server.refreshProviders", json!({})).await;
+    // Turned off for this run: no setting turns it on, and pi was not started.
+    let pi = provider(&listed, "pi");
+    assert_eq!((pi["enabled"].as_bool(), pi["status"].as_str(), pi["availability"].as_str()), (Some(false), Some("disabled"), Some("unavailable")), "{pi}");
+    assert_eq!(pi["message"], "Pi was turned off when the Domovoi server was started (--disable-provider or DOMOVOI_DISABLED_PROVIDERS).");
+    assert_eq!(pi["unavailableReason"], pi["message"]);
+    assert_eq!(starts(&server, "pi-args.log"), 0, "pi was run");
+    let codex = provider(&listed, "codex");
+    assert_eq!((codex["enabled"].as_bool(), codex["status"].as_str()), (Some(true), Some("ready")), "{codex}");
+    let looked_at = starts(&server, "codex-requests.log");
+    assert!(looked_at > 0, "the scripted Codex answers a provider check");
+
+    // Switched off in settings: the save itself sends the apps its new status.
+    let off = json!({ "patch": {}, "providerInstanceMutation": { "operation": "upsert", "instanceId": "codex", "instance": { "driver": "codex", "enabled": false } } });
+    let saved = call(&mut ws, "s1", "server.updateSettings", off).await;
+    assert_eq!(saved["exit"]["value"]["providerInstances"]["codex"]["enabled"], false, "{saved}");
+    let listed = call(&mut ws, "r2", "server.refreshProviders", json!({})).await;
+    let codex = provider(&listed, "codex");
+    assert_eq!((codex["enabled"].as_bool(), codex["installed"].as_bool(), codex["status"].as_str(), codex["availability"].as_str()), (Some(false), Some(false), Some("disabled"), None), "{codex}");
+    assert_eq!(codex["message"], "Codex is disabled in Domovoi's settings.");
+    assert_eq!(starts(&server, "codex-requests.log"), looked_at, "Codex was run while switched off");
+
+    // A turn on it is refused before anything is started.
+    let workspace = workspace_repository(&server);
+    launched(&mut ws, &workspace, "codex", "gpt-6-luna", "hello").await;
+    let all = until(&mut ws, "t1", "the refused run", |all| run_status(all, 1).is_some_and(|s| s != "running" && s != "queued")).await;
+    assert!(all.iter().any(|e| e.to_string().contains("Codex is disabled in Domovoi's settings.")), "{}", runs_seen(&all));
+    assert_eq!(starts(&server, "codex-requests.log"), looked_at, "Codex was started for a refused turn");
+
+    // Switched on again: looked at, and ready.
+    let on = json!({ "patch": {}, "providerInstanceMutation": { "operation": "upsert", "instanceId": "codex", "instance": { "driver": "codex", "enabled": true } } });
+    call(&mut ws, "s2", "server.updateSettings", on).await;
+    let listed = call(&mut ws, "r3", "server.refreshProviders", json!({})).await;
+    let codex = provider(&listed, "codex");
+    assert_eq!((codex["enabled"].as_bool(), codex["status"].as_str()), (Some(true), Some("ready")), "{codex}");
+    assert!(starts(&server, "codex-requests.log") > looked_at);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_scripted_opencode_turn_records_every_kind_of_item() {
     let server = start_scripted("opencode-scripted");
@@ -3492,6 +3548,13 @@ async fn a_scripted_pi_turn_records_every_kind_of_item() {
     assert_eq!(live["mode"], "approval-required");
     let argv: Vec<&str> = live["argv"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
     assert!(argv.starts_with(&["--mode", "rpc"]) && argv.contains(&"--extension"), "{argv:?}");
+    // The limits of the account pi's request ran on, shown under pi and named for the account.
+    let config = call(&mut ws, &fresh_id("c"), "server.getConfig", json!({})).await;
+    let listed = config["exit"]["value"]["providers"].as_array().cloned().unwrap_or_default();
+    let pi = listed.iter().find(|p| p["instanceId"] == "pi").unwrap_or_else(|| panic!("no pi provider: {config}"));
+    let windows: Vec<(&str, &str, f64, &str)> = pi["usageLimits"]["windows"].as_array().expect("pi's limits").iter()
+        .map(|w| (w["id"].as_str().unwrap(), w["label"].as_str().unwrap(), w["usedPercent"].as_f64().unwrap(), w["providerIds"][0].as_str().unwrap())).collect();
+    assert_eq!(windows, [("openai-codex:primary", "ChatGPT \u{b7} Session", 12.0, "openai-codex"), ("openai-codex:secondary", "ChatGPT \u{b7} Weekly", 30.0, "openai-codex")], "{pi}");
 
     fail_steer_stop_and_roll_back(&mut ws, true).await;
     let sent = std::fs::read_to_string(server.dir.join("out").join("pi-requests.log")).unwrap();

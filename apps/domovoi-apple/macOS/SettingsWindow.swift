@@ -609,10 +609,9 @@ struct ServersSettings: View {
                             Divider()
                             Button("Forget…", role: .destructive) { forgetting = env }
                         } label: {
-                            Image(systemName: "ellipsis.circle")
+                            Image(systemName: "ellipsis.circle").iconGlyph()
                         }
-                        .menuStyle(.borderlessButton)
-                        .fixedSize()
+                        .iconMenu()
                         .help("More actions for \(env.label)")
                     }
                     .padding(.vertical, 2)
@@ -783,7 +782,9 @@ struct KeybindingsSettings: View {
             TableColumn("When", value: \.condition)
             TableColumn("") { binding in
                 Button { removing = binding } label: { Image(systemName: "trash") }
-                    .buttonStyle(.borderless)
+                    .buttonStyle(.icon)
+                    // Reaches out of the table's row instead of making it taller.
+                    .padding(.vertical, -Space.xs)
                     .help("Remove this shortcut")
                     .accessibilityLabel("Remove \(binding.shortcut) for \(binding.command)")
             }
@@ -946,10 +947,9 @@ struct ScheduledSettings: View {
                                 Divider()
                                 Button("Delete…", systemImage: "trash", role: .destructive) { deleting = task }
                             } label: {
-                                Image(systemName: "ellipsis.circle")
+                                Image(systemName: "ellipsis.circle").iconGlyph()
                             }
-                            .menuStyle(.borderlessButton)
-                            .fixedSize()
+                            .iconMenu()
                             .help("More actions for \(task.name)")
                         }
                         Text(task.prompt)
@@ -1040,7 +1040,7 @@ struct ArchivedSettings: View {
                         Text(thread.age).foregroundStyle(.secondary)
                         Button("Unarchive") { core.update(.archiveThread(threadId: thread.id, archived: false)) }
                         Button(role: .destructive) { deleting = thread } label: { Image(systemName: "trash") }
-                            .buttonStyle(.borderless)
+                            .buttonStyle(.icon)
                             .help("Delete this thread")
                             .accessibilityLabel("Delete \(thread.title)")
                     }
@@ -1079,7 +1079,7 @@ struct ProjectsSettings: View {
                             Text("\(p.threadCount) threads").foregroundStyle(.secondary).fixedSize()
                             if core.view.connection.isOnThisMac {
                                 Button { NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: p.workspaceRoot) } label: { Image(systemName: "folder") }
-                                    .buttonStyle(.borderless)
+                                    .buttonStyle(.icon)
                                     .help("Reveal in Finder")
                                     .accessibilityLabel("Reveal \(p.title) in Finder")
                             }

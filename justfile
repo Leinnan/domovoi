@@ -23,6 +23,9 @@ droid := "apps/domovoi-android"
 android_sdk := env("ANDROID_HOME", env("HOME", "") / "Library/Android/sdk")
 android_ndk := android_sdk / "ndk/29.0.13846066"
 android_jdk := env("JAVA_HOME", "/Applications/Android Studio.app/Contents/jbr/Contents/Home")
+# A boltffi overlay for `android-ffi`, relative to apps/domovoi-core
+# (`boltffi.x86_64.toml` builds the emulator's ABI only, as CI does).
+android_overlay := env("DOMOVOI_ANDROID_OVERLAY", "")
 adb := android_sdk / "platform-tools/adb"
 avd := "Pixel_5"
 # The Linux machine `just linux-*` deploys to and manages (ssh destination).
@@ -55,8 +58,9 @@ rpc-groups groups="":
     {{ if groups == "" { "" } else { "DOMOVOI_GROUPS=" + groups } }} cargo test -p domovoi-server --test rpc_calls every_rpc_group_answers_as_recorded -- --ignored --nocapture
 
 # Turns of the real agent CLIs (spends tokens): `just live claude`, `just live codex`,
-# `just live claude native_fork`, `just live antigravity`. Models: DOMOVOI_LIVE_CLAUDE_MODEL (default
-# claude-haiku-5-5), DOMOVOI_LIVE_CODEX_MODEL (default gpt-6-luna). What the tests'
+# `just live claude native_fork`, `just live antigravity`, `just live pi`. Models: DOMOVOI_LIVE_CLAUDE_MODEL (default
+# claude-haiku-5-5), DOMOVOI_LIVE_CODEX_MODEL (default gpt-6-luna), DOMOVOI_LIVE_PI_ACCOUNT_MODEL (default
+# openai-codex/gpt-5.6-luna: one turn on pi's ChatGPT login, every other provider off). What the tests'
 # calls sent and got is written to target/live-<provider>.ndjson (or DOMOVOI_WIRE_OUT).
 # Claude runs through the claude-agent-acp that DOMOVOI_CLAUDE_ACP_BINARY names (else the one
 # your own Domovoi installed). Signed in with a claude.ai subscription, its turns run only with
@@ -73,7 +77,8 @@ live provider filter="":
       both) export DOMOVOI_LIVE_CLAUDE_MODEL="${DOMOVOI_LIVE_CLAUDE_MODEL:-claude-haiku-5-5}" DOMOVOI_LIVE_CODEX_MODEL="${DOMOVOI_LIVE_CODEX_MODEL:-gpt-6-luna}" ;;
       # Signs a fresh profile in (finishes by itself only when Google asks for no browser).
       antigravity) export DOMOVOI_LIVE_ANTIGRAVITY_MODEL="${DOMOVOI_LIVE_ANTIGRAVITY_MODEL:-gemini-3.8-flash}" ;;
-      *) echo "live: claude, codex, both or antigravity" >&2; exit 2 ;;
+      pi) export DOMOVOI_LIVE_PI_ACCOUNT_MODEL="${DOMOVOI_LIVE_PI_ACCOUNT_MODEL:-openai-codex/gpt-5.6-luna}" ;;
+      *) echo "live: claude, codex, both, antigravity or pi" >&2; exit 2 ;;
     esac
     out="${DOMOVOI_WIRE_OUT:-target/live-{{provider}}.ndjson}"
     rm -f "$out"
@@ -291,7 +296,7 @@ _mac-client-identity:
     identity=$(awk -v team="($DEVELOPMENT_TEAM)" \
       '/"Developer ID Application:/ && index($0, team "\"") && !found++ { print $2 }' <<<"$identities")
     if [[ -z "$identity" ]]; then
-      echo "mac-release requires a Developer ID Application signing identity for team $DEVELOPMENT_TEAM" >&2
+      echo "macOS client releases require a Developer ID Application signing identity for team $DEVELOPMENT_TEAM" >&2
       exit 1
     fi
     echo "$identity"
@@ -350,7 +355,7 @@ mac-icon-reset:
     # Blocks of `lsregister -dump` are separated by dashed lines; keep the
     # paths of those whose identifier is one of the apps.
     {{lsregister}} -dump | awk '
-      /^-+$/ { if (id ~ /^dev\.domovoi\.(Domovoi|Domovoi\.debug|server)$/ && path != "") print path; id = ""; path = ""; next }
+      /^-+$/ { if ((id ~ /^dev\.domovoi\.(Domovoi|Domovoi\.debug|server)$/ || id == "com.crayen.domovoi.desktop") && path != "") print path; id = ""; path = ""; next }
       /^identifier:/ { id = $2 }
       /^path:/ { sub(/^path: +/, ""); sub(/ \(0x[0-9a-f]+\)$/, ""); path = $0 }
     ' | sort -u | while IFS= read -r app; do
@@ -359,7 +364,8 @@ mac-icon-reset:
         {{lsregister}} -u "$app" 2>/dev/null || true
       fi
     done
-    for app in "{{derived}}/Build/Products/Debug/Domovoi.app" "{{derived}}/Build/Products/Release/Domovoi.app" "{{dist}}/Domovoi.app"; do
+    for app in "{{derived}}/Build/Products/Debug/Domovoi.app" "{{derived}}/Build/Products/Release/Domovoi.app" "{{dist}}/Domovoi.app" \
+      "target/release/Domovoi Desktop.app" "{{dist}}/Domovoi Desktop.app"; do
       if [[ -d "$app" ]]; then touch "$app"; {{lsregister}} -f "$app"; echo "registered $app"; fi
     done
     killall Dock 2>/dev/null || true
@@ -376,7 +382,7 @@ android-typegen:
 
 # The core as JNI libraries (arm64 and x86_64) with its Kotlin bindings
 android-ffi release="false":
-    cd apps/domovoi-core && ANDROID_NDK_HOME={{android_ndk}} boltffi pack android {{ if release == "true" { "--release" } else { "" } }}
+    cd apps/domovoi-core && ANDROID_NDK_HOME={{android_ndk}} boltffi pack android {{ if release == "true" { "--release" } else { "" } }} {{ if android_overlay != "" { "--overlay " + android_overlay } else { "" } }}
 
 # Types and native libraries (run after changing the core)
 android-generate release="false": android-typegen (android-ffi release)
@@ -386,9 +392,29 @@ android-build abi="all": android-generate
     cd {{droid}} && JAVA_HOME="{{android_jdk}}" ./gradlew -q :app:assembleDebug -PdomovoiAbi="{{abi}}"
     @echo "{{droid}}/app/build/outputs/apk/debug/app-debug.apk"
 
-# Kotlin unit tests for the shell (effects, store, the core's thread and render coalescing)
-android-test: android-generate
-    cd {{droid}} && JAVA_HOME="{{android_jdk}}" ./gradlew -q :app:testDebugUnitTest
+# The core is built for release and R8 shrinks the app (app/proguard-rules.pro). Signed with the
+# keystore DOMOVOI_KEYSTORE names (with DOMOVOI_KEYSTORE_PASSWORD, DOMOVOI_KEY_ALIAS and
+# DOMOVOI_KEY_PASSWORD), or with the debug key when it is not set: fine to try on a device, not to
+# publish. Leaves release libraries in place: `just android-generate` brings the debug ones back.
+# Android release APK and store bundle. Pass arm64-v8a or x86_64 for one ABI.
+android-release abi="all": (android-generate "true")
+    cd {{droid}} && JAVA_HOME="{{android_jdk}}" ./gradlew -q :app:assembleRelease :app:bundleRelease -PdomovoiAbi="{{abi}}"
+    @echo "{{droid}}/app/build/outputs/apk/release/app-release.apk"
+    @echo "{{droid}}/app/build/outputs/bundle/release/app-release.aab"
+
+# The core's view at each step of its test walks (bincode, one file per step): what the screenshot tests draw
+android-fixtures:
+    rm -rf {{droid}}/app/src/test/fixtures
+    DOMOVOI_FIXTURE_DIR="{{justfile_directory()}}/{{droid}}/app/src/test/fixtures" cargo test -q -p domovoi_core --test view_digests views_for_the_shells
+
+# Kotlin unit tests for the shell (effects, store, the core's thread and render coalescing), and its
+# screens drawn from the fixtures and compared with the recorded ones (app/src/test/screenshots)
+android-test: android-generate android-fixtures
+    cd {{droid}} && JAVA_HOME="{{android_jdk}}" ./gradlew -q :app:verifyRoborazziDebug
+
+# Record the screens as they are drawn now (after a change that is meant to show)
+android-screenshots: android-generate android-fixtures
+    cd {{droid}} && JAVA_HOME="{{android_jdk}}" ./gradlew -q :app:recordRoborazziDebug
 
 # Android lint (assembleDebug runs none: calls above minSdk, `NewApi`, only show up here)
 android-lint: android-generate
@@ -512,7 +538,13 @@ clean:
 
 # Run the Iced desktop app (release build)
 desktop:
-    cargo run -p domovoi-iced --release
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [[ "{{os()}}" == macos && "${DOMOVOI_STORE:-}" != file && "${DOMOVOI_STORE:-}" != memory ]]; then
+      "{{just_executable()}}" --justfile "{{justfile()}}" _desktop-mac-bundle target/release
+      exec "target/release/Domovoi Desktop.app/Contents/MacOS/domovoi-desktop"
+    fi
+    exec cargo run -p domovoi-iced --release
 
 # Run the Iced desktop app (debug build, quicker compile while iterating). The
 # server it finds on this machine is `just server`'s (state in `home`), not the
@@ -524,33 +556,57 @@ desktop-dev home=home:
 desktop-test:
     cargo test -p domovoi-iced
 
+# Build the signed Iced bundle used for both release launches and distribution.
+[private]
+_desktop-mac-bundle out:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    identity=$("{{just_executable()}}" --justfile "{{justfile()}}" _mac-client-identity)
+    cargo build --release -p domovoi-iced
+    app="{{out}}/Domovoi Desktop.app"
+    rm -rf "$app"
+    mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+    cp target/release/domovoi-desktop "$app/Contents/MacOS/domovoi-desktop"
+    sed -e "s/@VERSION@/{{version}}/" -e "s/@BUILD@/$(git rev-list --count HEAD)/" \
+      apps/domovoi-iced/packaging/macos/Info.plist > "$app/Contents/Info.plist"
+    # Assets.car (Liquid Glass, `CFBundleIconName`) and AppIcon.icns (`CFBundleIconFile`).
+    # A bundle runs without the PNG Dock icon an unbundled build sets, so no icon is an error.
+    if ! xcrun --find actool >/dev/null 2>&1; then
+      echo "Domovoi Desktop.app needs Xcode's actool for its icon (xcode-select -s /Applications/Xcode.app)" >&2
+      exit 1
+    fi
+    xcrun actool apps/domovoi-apple/Common/AppIcon.icon --compile "$app/Contents/Resources" --platform macosx \
+      --minimum-deployment-target 13.0 --app-icon AppIcon --output-partial-info-plist /dev/null \
+      --errors --output-format human-readable-text >/dev/null
+    codesign --force --sign "$identity" "$app"
+    codesign --verify --deep --strict "$app"
+    "{{just_executable()}}" --justfile "{{justfile()}}" _mac-register "$app" || true
+
+# The Iced desktop app as dist/Domovoi Desktop.app (icon, Developer ID signature) and a .zip of it
+[macos]
+package-mac-iced: lfs-check
+    #!/usr/bin/env bash
+    set -euo pipefail
+    "{{just_executable()}}" --justfile "{{justfile()}}" _desktop-mac-bundle {{dist}}
+    app="{{dist}}/Domovoi Desktop.app"
+    zip="{{dist}}/Domovoi-Desktop-{{version}}-macos.zip"
+    rm -f "$zip"
+    ditto -c -k --keepParent "$app" "$zip"
+    echo "$app ($(lipo -archs "$app/Contents/MacOS/domovoi-desktop"))"
+    echo "$zip"
+
 # Package the Iced desktop app for this OS into dist/: .app/.zip (macOS), .tar.gz with .desktop (Linux), or .exe (Windows, which registers domovoi:// itself on first run)
 desktop-package: lfs-check
     #!/usr/bin/env bash
     set -euo pipefail
+    if [[ "{{os()}}" == macos ]]; then
+      exec "{{just_executable()}}" --justfile "{{justfile()}}" package-mac-iced
+    fi
     cargo build --release -p domovoi-iced
     bin=target/release/domovoi-desktop
     iced=apps/domovoi-iced
     mkdir -p {{dist}}
     case "{{os()}}" in
-      macos)
-        app="{{dist}}/Domovoi Desktop.app"
-        rm -rf "$app" && mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-        cp "$bin" "$app/Contents/MacOS/domovoi-desktop"
-        sed -e "s/@VERSION@/{{version}}/" -e "s/@BUILD@/$(git rev-list --count HEAD)/" \
-          "$iced/packaging/macos/Info.plist" > "$app/Contents/Info.plist"
-        if xcrun --find actool >/dev/null 2>&1; then
-          xcrun actool apps/domovoi-apple/Common/AppIcon.icon --compile "$app/Contents/Resources" --platform macosx \
-            --minimum-deployment-target 13.0 --app-icon AppIcon --output-partial-info-plist /dev/null \
-            --errors --output-format human-readable-text >/dev/null
-        fi
-        codesign --force --sign - "$app"
-        @"{{just_executable()}}" --justfile "{{justfile()}}" _mac-register "$app" || true
-        rm -f "{{dist}}/Domovoi-Desktop-{{version}}-macos.zip"
-        ditto -c -k --keepParent "$app" "{{dist}}/Domovoi-Desktop-{{version}}-macos.zip"
-        echo "$app"
-        echo "{{dist}}/Domovoi-Desktop-{{version}}-macos.zip"
-        ;;
       linux)
         name="domovoi-desktop-{{version}}-linux-$(uname -m)"
         stage="{{dist}}/$name"

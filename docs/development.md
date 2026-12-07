@@ -85,8 +85,10 @@ Networking and integration highlights:
   packages the Rust core for Swift and Kotlin, plus:
   - **macOS / iOS**: Xcode 26 and [XcodeGen](https://github.com/yonaskolb/XcodeGen).
     The Mac app needs macOS 15 or later; the iPhone and iPad app needs iOS 26.
-  - **Android**: the Android SDK and NDK. The app needs Android 10 (API 29) or
-    later.
+  - **Android**: Android Studio (its JDK 17 and SDK; `ANDROID_HOME` and
+    `JAVA_HOME` override where the recipes look), SDK platform 37, NDK
+    `29.0.13846066` and the Rust targets `aarch64-linux-android` and
+    `x86_64-linux-android`. The app needs Android 10 (API 29) or later.
 - **Windows app and installers**: see [Windows prerequisites](#windows-prerequisites)
   below; `just windows-doctor` checks them.
 
@@ -153,10 +155,41 @@ just ios-run          # build and run the iPhone app in the simulator
 just ios-pair         # pair the simulator with a running server
 just android-run      # build and run the Android app in the emulator
 just android-pair     # pair the emulator with a running server
+just android-device <serial>   # build and run it on a USB device
 just windows-run      # build and launch the native WinUI 3 app (Windows, debug)
 ```
 
 Run `just --list` to see every recipe.
+
+### The Android app
+
+`just android-generate` writes what the app is built from and git ignores:
+the Kotlin types for the core's events and view model (`shared-types/`) and
+the core as JNI libraries with their bindings (`shared/src/main`). The build,
+test and lint recipes run it first, so after a change to the core they pick
+it up on their own. `just android-build arm64-v8a` (or `x86_64`) builds one
+ABI, which is quicker to build and install.
+
+The screens are tested as pictures. `just android-fixtures` runs the core's
+own test walks and saves its view at each step
+(`apps/domovoi-android/app/src/test/fixtures`, also ignored); the screenshot
+tests (`ScreenshotTest`, Robolectric and Roborazzi, no emulator) draw the
+real screens from those views at phone and tablet width, in dark, and at 1.5
+and 2 times the text size, and `just android-test` compares them with the
+recorded ones in `app/src/test/screenshots`. After a change that is meant to
+show, `just android-screenshots` records them again: look at what changed
+before committing it. A fixture comes from the core as it is now, so a field
+the core renames or drops shows up here.
+
+`just android-lint` runs Android lint, which the debug build does not: calls
+above the minimum SDK, missing permission checks and a `StateFlow` read
+directly in a composable only show up there.
+
+CI's `android` job (Linux) builds the core for x86_64 and the debug APK, then
+runs the unit tests, the screenshot comparison and lint. Run by hand
+(Actions > CI > Run workflow) it records the screens instead and uploads
+them, for the case where a Linux runner draws a screen differently from the
+Mac it was recorded on; a failed comparison uploads what differs.
 
 ### The iPhone app on a physical device
 
@@ -191,11 +224,49 @@ picks another one; the bundle id is then `com.crayen.domovoi` on that team):
 - `just testflight` uploads the iPhone app to TestFlight; see
   [docs/testflight.md](testflight.md).
 
+### Android
+
+`just android-release` builds the core for release, then the APK and the
+bundle a store takes (`app/build/outputs/apk/release/app-release.apk`,
+`app/build/outputs/bundle/release/app-release.aab`). R8 shrinks and renames
+the app; what it must leave alone is in `app/proguard-rules.pro` (the core's
+JNI bindings, the types exchanged with the core, and constructors two
+libraries reach by reflection). A rule that is missing shows only when the
+release build runs, so run it before publishing: install the APK and walk
+pairing, a thread, the terminal, the QR scanner and a notification action.
+
+The build is signed with the keystore these name, and with the debug key when
+`DOMOVOI_KEYSTORE` is not set (good for trying on a device, not for
+publishing):
+
+| Variable | What |
+|---|---|
+| `DOMOVOI_KEYSTORE` | path of the keystore |
+| `DOMOVOI_KEYSTORE_PASSWORD` | its password |
+| `DOMOVOI_KEY_ALIAS` | the key's alias in it |
+| `DOMOVOI_KEY_PASSWORD` | the key's password (the keystore's when not set) |
+
+`versionName` is the workspace's version (`[workspace.package]` in the root
+`Cargo.toml`) and `versionCode` follows from it (0.1.0 is 100, 1.2.3 is
+10203); `DOMOVOI_VERSION_CODE` or `-PdomovoiVersionCode=` gives a build its
+own number. The recipe leaves release libraries in `shared/src/main`:
+`just android-generate` brings the debug ones back.
+
+The app allows cleartext traffic, because a server on the same network is
+reached at `http://<its address>:<port>` and a network security config can
+only name domains, not addresses on the local network. A remote server is
+reached through the iroh tunnel, which is end-to-end encrypted.
+
 ### Cross-platform desktop (Iced)
 
 - `just desktop-package` packages `domovoi-desktop` into `dist/` for the current
   OS: `.app`/`.zip` on macOS, `.tar.gz` with `.desktop` and `install.sh` on
   Linux, or `.exe` on Windows.
+- On macOS, `just desktop` and `just desktop-package` use the bundle signed by
+  the Developer ID Application identity for `DEVELOPMENT_TEAM`. Use the same
+  team for successive releases to retain Keychain approval. For builds without
+  a signing certificate, use `just desktop-dev` or run
+  `DOMOVOI_STORE=file just desktop` with the development store.
 
 ### Linux server cross-build and SSH deployment
 
@@ -270,7 +341,9 @@ just test          # all Rust tests
 just check         # Git LFS files present, parity, build everything and fail on any warning or lint finding
 just parity        # verify every client uses every core event and view field (bar tools/parity-allowlist.toml)
 just desktop-test  # Iced desktop unit tests and headless UI snapshot flows
-just android-test  # Kotlin unit tests for the Android shell
+just android-test  # Kotlin unit tests for the Android shell, and its screens against the recorded ones
+just android-screenshots   # record the Android screens again after a change that is meant to show
+just android-lint  # Android lint (the debug build runs none)
 just rpc-groups    # every RPC method against every answer it can give (6 to 10 minutes)
 just perf-pairs before after   # two kept builds measured in alternation (docs/performance.md)
 ```

@@ -17,7 +17,7 @@ struct ImportSessionsSheet: View {
             Text("Each folder becomes a project with its sessions from the last 30 days. Continuing one resumes the same session.")
                 .foregroundStyle(.secondary)
             if let error = sessions.error {
-                Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(Tint.danger)
+                Label(error, systemImage: "exclamationmark.triangle.fill").foregroundStyle(Tint.danger)
             }
             List {
                 if sessions.scanning && !sessions.scanned {
@@ -96,7 +96,7 @@ struct FolderBrowserSheet: View {
                 if browser.loading { ProgressView().controlSize(.small) }
             }
             if let error = browser.error {
-                Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(Tint.danger)
+                Label(error, systemImage: "exclamationmark.triangle.fill").foregroundStyle(Tint.danger)
             }
             List(browser.entries, id: \.fullPath) { entry in
                 Button { core.update(.browseFolders(path: entry.fullPath)) } label: {

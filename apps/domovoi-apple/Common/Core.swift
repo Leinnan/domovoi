@@ -382,14 +382,26 @@ final class Core: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
             update(.networkChanged)
             return
         }
-        // iOS takes a suspended app's listening port: check the tunnel's
-        // before the core reuses it.
+        Task { [weak self] in await self?.resumeSuspended() }
+    }
+
+    /// iOS takes a suspended app's listening port: the tunnel's is checked
+    /// before the core reuses it.
+    private func resumeSuspended() async {
+        if let request = tunnelRequest, let status = await tunnel.status() {
+            emitTunnel(.status(connected: status.connected, path: status.path ?? "", rttMs: UInt32(min(max(status.rttMs ?? 0, 0), 60_000)), error: status.error ?? "", listening: status.listening ?? true), request)
+        }
+        update(.resume)
+    }
+
+    /// A moment in the background (a push woke the app): the connection comes
+    /// back for it, so the widgets and Live Activities catch up, then rests.
+    func wakeInBackground() {
+        guard launched, UIApplication.shared.applicationState != .active, backgroundTask == .invalid else { return }
         Task { [weak self] in
             guard let self else { return }
-            if let request = self.tunnelRequest, let status = await self.tunnel.status() {
-                self.emitTunnel(.status(connected: status.connected, path: status.path ?? "", rttMs: UInt32(min(max(status.rttMs ?? 0, 0), 60_000)), error: status.error ?? "", listening: status.listening ?? true), request)
-            }
-            self.update(.resume)
+            await self.resumeSuspended()
+            if UIApplication.shared.applicationState != .active { self.enterBackground() }
         }
     }
 
@@ -576,6 +588,12 @@ final class Core: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
     /// Allow / Decline from a Live Activity: the thread's pending approval.
     func respondToThread(thread: String, server: String?, decision: String) {
         update(.respondToThread(environmentId: server ?? "", threadId: thread, decision: decision))
+        if UIApplication.shared.applicationState != .active { enterBackground() }
+    }
+
+    /// Stop from a Live Activity: the turn under way in that thread.
+    func stopThread(thread: String, server: String?) {
+        update(.stopThread(environmentId: server ?? "", threadId: thread))
         if UIApplication.shared.applicationState != .active { enterBackground() }
     }
 
@@ -1077,6 +1095,12 @@ final class LiveView {
     private(set) var lines: [PreparedTranscriptLine]
     private(set) var composer: ComposerView
     private(set) var panel: PanelView
+    /// The side chat beside the open thread, apart from it: its streaming
+    /// never redraws the thread.
+    private(set) var sideChat: SideChatView?
+    /// Replies can be asked about in a side chat, apart from the thread:
+    /// rows read it without redrawing on every status change.
+    private(set) var canAskSideChat = false
     private(set) var palette: PaletteView?
     private(set) var settings: SettingsView
     private(set) var issues: IssuesView
@@ -1122,6 +1146,7 @@ final class LiveView {
         self.composer = composer
         retryBlocked = !composer.blockedReason.isEmpty
         self.panel = panel
+        sideChat = first.sideChat ?? nil
         self.palette = palette
         self.settings = settings
         self.issues = issues
@@ -1141,6 +1166,8 @@ final class LiveView {
         if self.header != header { self.header = header }
         let chrome = thread.map(ThreadChrome.init)
         if self.threadChrome != chrome { self.threadChrome = chrome }
+        let ask = thread?.canAskSideChat ?? false
+        if canAskSideChat != ask { canAskSideChat = ask }
         let requests = thread?.pendingRequests ?? []
         if pendingRequests != requests { pendingRequests = requests }
         let secrets = thread?.secretRequests ?? []
@@ -1185,6 +1212,7 @@ final class LiveView {
             panel = v
             if panelOpen != v.open { panelOpen = v.open }
         }
+        if let v = update.sideChat { sideChat = v }
         if let v = update.palette { palette = v }
         if let v = update.settings { settings = v }
         if let v = update.issues { issues = v }
@@ -1224,6 +1252,10 @@ struct ThreadHeader: Equatable {
     let artifactCount: UInt32
     /// Scheduled tasks connected to this thread (bound or origin).
     let scheduledTasks: [ThreadScheduledTaskView]
+    /// Replies can be asked about in a side chat.
+    let canAskSideChat: Bool
+    /// Its side chats, newest first, to reopen.
+    let sideChats: [ThreadLinkView]
 
     init(_ thread: ThreadPageView) {
         id = thread.id
@@ -1248,6 +1280,8 @@ struct ThreadHeader: Equatable {
         waitingChildren = thread.waitingChildren
         artifactCount = thread.artifactCount
         scheduledTasks = thread.scheduledTasks
+        canAskSideChat = thread.canAskSideChat
+        sideChats = thread.sideChats
     }
 
     /// "Project · branch · model".
@@ -1275,6 +1309,8 @@ struct ThreadChrome: Equatable {
     let find: FindView?
     let parent: ThreadLinkView?
     let canMergeBack: Bool
+    /// Replies offer "Ask in Side Chat".
+    let canAskSideChat: Bool
     let pendingSends: [PendingSendView]
     let workingSinceMs: Int64
     let workingActivity: WorkingActivityView?
@@ -1305,6 +1341,7 @@ struct ThreadChrome: Equatable {
         find = thread.find
         parent = thread.parent
         canMergeBack = thread.canMergeBack
+        canAskSideChat = thread.canAskSideChat
         pendingSends = thread.pendingSends
         workingSinceMs = thread.workingSinceMs
         workingActivity = thread.workingActivity
@@ -1364,6 +1401,7 @@ struct ViewUpdate {
     var thread: ThreadPageView??
     var composer: ComposerView?
     var panel: PanelView?
+    var sideChat: SideChatView??
     var palette: PaletteView??
     var settings: SettingsView?
     var issues: IssuesView?
@@ -1394,6 +1432,7 @@ struct ViewUpdate {
         if let trace = later.threadSwitch { out.threadSwitch = trace }
         if let v = later.composer { out.composer = v }
         if let v = later.panel { out.panel = v }
+        if let v = later.sideChat { out.sideChat = v }
         if let v = later.palette { out.palette = v }
         if let v = later.settings { out.settings = v }
         if let v = later.issues { out.issues = v }
@@ -1423,6 +1462,7 @@ struct ViewUpdate {
         self.lines = lines
         composer = delta.composer
         panel = delta.panel
+        sideChat = delta.sideChat.map(\.sideChat)
         palette = delta.palette.map(\.palette)
         settings = delta.settings
         issues = delta.issues

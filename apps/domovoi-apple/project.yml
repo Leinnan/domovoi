@@ -135,6 +135,10 @@ targets:
         NSPhotoLibraryAddUsageDescription: Domovoi saves the images you choose from a thread to your photo library.
         NSLocalNetworkUsageDescription: Domovoi looks for a direct path to your Mac on the local network.
         NSSupportsLiveActivities: true
+        # Progress is pushed every few seconds during a long turn.
+        NSSupportsLiveActivitiesFrequentUpdates: true
+        # An alert push gives the app a moment to bring its widgets up to date.
+        UIBackgroundModes: [remote-notification]
         NSMicrophoneUsageDescription: Domovoi listens while you dictate a message.
         NSSpeechRecognitionUsageDescription: Domovoi turns what you dictate into the text of your message, on this iPhone when it can.
         CFBundleURLTypes:

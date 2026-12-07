@@ -257,6 +257,32 @@ impl Settings {
         Settings::from_document(fields)
     }
 
+    /// The settings with switches of provider instance `id` set
+    /// (`crate::provider_switch`); the rest of the instance stays. An
+    /// instance the settings do not hold yet is written with its id as its
+    /// driver, which is what a built-in instance runs.
+    pub fn with_provider_switch(&self, id: &str, enabled: Option<bool>, import_sessions: Option<bool>) -> Settings {
+        let mut fields = self.fields();
+        let instances = fields.entry("providerInstances").or_insert(Value::Null);
+        if !instances.is_object() {
+            *instances = Value::Object(Map::new());
+        }
+        let instance = instances.as_object_mut().expect("made an object above").entry(id).or_insert(Value::Null);
+        if !instance.is_object() {
+            *instance = Value::Object(Map::from_iter([("driver".to_owned(), Value::String(id.to_owned()))]));
+        }
+        if let Some(on) = enabled {
+            instance["enabled"] = Value::Bool(on);
+            // An older `config.enabled: false` would keep Grok, Kiro and fx off.
+            if on && instance["config"]["enabled"] == Value::Bool(false) {
+                instance["config"]["enabled"] = Value::Bool(true);
+            }
+        }
+        if let Some(on) = import_sessions {
+            instance["importSessions"] = Value::Bool(on);
+        }
+        Settings::from_document(fields)
+    }
 }
 
 /// What `server.updateSettings` is asked to change (`ClientServerSettingsPatch`).
@@ -368,9 +394,23 @@ pub fn load(userdata: &Path) -> Settings {
     let fields = crate::policy::current().loaded(&default_document(), saved(userdata).as_ref());
     let settings = Settings::from_document(fields);
     crate::providers::remember_instances(&settings);
+    crate::provider_switch::remember_settings(&settings);
     crate::claude_acp::remember_settings(&settings);
     crate::codex_account::remember_settings(&settings);
     settings
+}
+
+/// `next` as the managed policy lets it be stored in place of `before`
+/// (`vetWrite`), with the policy's locks laid in: refused when the change,
+/// asked by `patch` or made another way, moves a locked value or turns on a
+/// provider the policy leaves out.
+pub fn vetted(userdata: &Path, before: &Settings, next: Settings, patch: &Map<String, Value>) -> Result<Settings, Failure> {
+    let policy = crate::policy::current();
+    if !policy.is_managed() {
+        return Ok(next);
+    }
+    policy.vet_write(&before.document_fields(), &next.document_fields(), patch).map_err(|refusal| Failure::managed(&path(userdata), refusal))?;
+    Ok(next.with_locks())
 }
 
 /// Writes settings atomically and announces them. The managed policy's
@@ -393,6 +433,7 @@ pub fn save(userdata: &Path, settings: &Settings) -> Result<(), Failure> {
     std::fs::write(&tmp, serde_json::to_string_pretty(&fields).expect("a JSON object serializes")).map_err(failed)?;
     std::fs::rename(&tmp, &p).map_err(failed)?;
     crate::providers::remember_instances(settings);
+    crate::provider_switch::remember_settings(settings);
     crate::claude_acp::remember_settings(settings);
     crate::codex_account::remember_settings(settings);
     let _ = updates().send(settings.clone());

@@ -1,5 +1,8 @@
 package com.crayen.domovoi.ui.thread
 
+import androidx.compose.ui.unit.dp
+import androidx.compose.material.icons.outlined.Update
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.combinedClickable
@@ -32,6 +35,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.outlined.Checklist
@@ -58,6 +63,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import com.crayen.domovoi.app.Event
 import com.crayen.domovoi.core.Core
@@ -92,13 +104,27 @@ fun ComposerOptionsSheet(core: Core, focus: ComposerOption, onDismiss: () -> Uni
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheet) {
         LazyColumn(state = list, modifier = Modifier.fillMaxWidth()) {
             item("plan") {
+                // While a turn runs, what is chosen here is for the next message.
+                if (composer.canStop) {
+                    Row(
+                        Modifier.padding(horizontal = Space.l, vertical = Space.xs),
+                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.s),
+                    ) {
+                        Icon(Icons.Outlined.Update, null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(16.dp))
+                        Text("Changes apply from your next message.", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
                 if (composer.showsInteractionMode || composer.interactionMode == "plan") {
                     ListItem(
                         headlineContent = { Text("Plan first") },
                         supportingContent = { Text("The agent proposes a plan and waits before changing anything.") },
                         leadingContent = { Icon(Icons.Outlined.Checklist, null, tint = tints.plan) },
                         trailingContent = {
-                            Switch(checked = composer.interactionMode == "plan", onCheckedChange = { core.update(Event.SetInteractionMode(if (it) "plan" else "default")) })
+                            // Named: the switch is its own stop for a screen reader, apart from the words beside it.
+                            Switch(
+                                checked = composer.interactionMode == "plan", onCheckedChange = { core.update(Event.SetInteractionMode(if (it) "plan" else "default")) },
+                                modifier = Modifier.semantics { contentDescription = "Plan first" },
+                            )
                         },
                         colors = ListItemDefaults.colors(containerColor = Color.Transparent),
                     )
@@ -130,7 +156,7 @@ fun ComposerOptionsSheet(core: Core, focus: ComposerOption, onDismiss: () -> Uni
                 }
             }
             item("permissions") {
-                Column(Modifier.padding(vertical = Space.s)) {
+                Column(Modifier.padding(vertical = Space.s).selectableGroup()) {
                     Header("Permissions", Modifier.padding(horizontal = Space.l))
                     composer.runtimeModes.forEach { mode ->
                         val selected = mode.value == composer.runtimeMode
@@ -140,7 +166,8 @@ fun ComposerOptionsSheet(core: Core, focus: ComposerOption, onDismiss: () -> Uni
                             leadingContent = { Icon(ModeInfo.permissionIcon(mode.value), null) },
                             trailingContent = { RadioButton(selected = selected, onClick = null) },
                             colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-                            modifier = Modifier.clickable {
+                            // One of several: said as a radio button with whether it is the chosen one (the drawn radio has no say of its own).
+                            modifier = Modifier.selectable(selected = selected, role = Role.RadioButton) {
                                 if (mode.value == "full-access" && !selected) confirmFull = true else core.update(Event.SetRuntimeMode(mode.value))
                             },
                         )
@@ -149,7 +176,15 @@ fun ComposerOptionsSheet(core: Core, focus: ComposerOption, onDismiss: () -> Uni
             }
             item("model-h") { Header("Model", Modifier.padding(horizontal = Space.l, vertical = Space.s)) }
             if (composer.modelCount > 8u || composer.modelQuery.isNotEmpty()) {
-                item("model-search") { ModelSearchField(composer.modelQuery) { core.update(Event.SetModelQuery(it)) } }
+                item("model-search") {
+                    ModelSearchField(composer.modelQuery, onChange = { core.update(Event.SetModelQuery(it)) }) {
+                        // Enter takes the first model shown.
+                        (composer.favoriteModels.firstOrNull() ?: composer.modelGroups.firstNotNullOfOrNull { it.models.firstOrNull() })?.let { row ->
+                            core.update(Event.SelectModel(row.option.instanceId, row.option.model))
+                            onDismiss()
+                        }
+                    }
+                }
             }
             modelItems(composer, core::update) { instance, model ->
                 core.update(Event.SelectModel(instance, model))
@@ -178,7 +213,7 @@ private fun TraitRow(t: TraitView, set: (String) -> Unit) {
         "switch" -> ListItem(
             headlineContent = { Text(t.label) },
             supportingContent = description,
-            trailingContent = { Switch(checked = t.on, onCheckedChange = { set(if (it) "true" else "false") }) },
+            trailingContent = { Switch(checked = t.on, onCheckedChange = { set(if (it) "true" else "false") }, modifier = Modifier.semantics { contentDescription = t.label }) },
             colors = ListItemDefaults.colors(containerColor = Color.Transparent),
             modifier = Modifier.clickable { set(if (t.on) "false" else "true") },
         )
@@ -193,7 +228,7 @@ private fun TraitRow(t: TraitView, set: (String) -> Unit) {
                     }
                 },
                 colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-                modifier = Modifier.clickable(enabled = t.choices.isNotEmpty()) { picking = true },
+                modifier = Modifier.clickable(enabled = t.choices.isNotEmpty(), role = Role.DropdownList, onClickLabel = "Choose") { picking = true },
             )
             DropdownMenu(expanded = picking, onDismissRequest = { picking = false }, modifier = Modifier.align(Alignment.CenterEnd)) {
                 t.choices.forEach { choice ->
@@ -253,7 +288,7 @@ private fun LazyListScope.modelItems(
 @Composable
 private fun GroupHeader(title: String, status: String) {
     Row(Modifier.fillMaxWidth().padding(horizontal = Space.l, vertical = Space.xs), verticalAlignment = Alignment.CenterVertically) {
-        Text(title, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
+        Text(title, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f).semantics { heading() })
         if (status.isNotEmpty() && status != "ready") Text(status, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
     }
 }
@@ -279,12 +314,14 @@ private fun ModelRow(
             supportingContent = if (row.detail.isNotEmpty()) ({ Text(row.detail) }) else null,
             trailingContent = {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (on) Icon(Icons.Filled.Check, "Selected", tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp()))
+                    // The row itself says it is the selected one (below); the tick is for the eye.
+                    if (on) Icon(Icons.Filled.Check, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp()))
                     IconButton(onClick = { favorite(!row.favorite) }) {
+                        // Named with the model: the star is its own stop, away from the row's name.
                         if (row.favorite) {
-                            Icon(Icons.Filled.Star, "Remove from favorites", tint = LocalTints.current.caution)
+                            Icon(Icons.Filled.Star, "Remove ${row.name} from favorites", tint = LocalTints.current.caution)
                         } else {
-                            Icon(Icons.Outlined.StarOutline, "Add to favorites", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Icon(Icons.Outlined.StarOutline, "Add ${row.name} to favorites", tint = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
                 }
@@ -292,6 +329,14 @@ private fun ModelRow(
             colors = ListItemDefaults.colors(containerColor = Color.Transparent),
             modifier = Modifier
                 .alpha(if (row.hidden) 0.5f else 1f)
+                // Selected is said only on the chosen row; what the long press offers is also the row's actions.
+                .semantics {
+                    if (on) this.selected = true
+                    customActions = listOf(
+                        CustomAccessibilityAction(if (row.favorite) "Remove from favorites" else "Add to favorites") { favorite(!row.favorite); true },
+                        CustomAccessibilityAction(if (row.hidden) "Show model" else "Hide model") { hide(!row.hidden); true },
+                    )
+                }
                 .combinedClickable(
                     onClick = { pick(row.option.instanceId, row.option.model) },
                     onLongClick = { haptics.performHapticFeedback(HapticFeedbackType.LongPress); menu = true },
@@ -315,7 +360,7 @@ private fun ModelRow(
 
 /** The model search; kept here so typing doesn't wait for the core. */
 @Composable
-private fun ModelSearchField(query: String, onChange: (String) -> Unit) {
+private fun ModelSearchField(query: String, onChange: (String) -> Unit, onSubmit: () -> Unit) {
     var text by remember { mutableStateOf(query) }
     LaunchedEffect(query) { if (query.isEmpty()) text = "" }
     val set = { value: String -> text = value; onChange(value) }
@@ -326,7 +371,8 @@ private fun ModelSearchField(query: String, onChange: (String) -> Unit) {
         leadingIcon = { Icon(Icons.Outlined.Search, null) },
         trailingIcon = { if (text.isNotEmpty()) IconButton(onClick = { set("") }) { Icon(Icons.Outlined.Close, "Clear") } },
         singleLine = true,
-        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
+        keyboardActions = KeyboardActions(onGo = { onSubmit() }),
         modifier = Modifier.fillMaxWidth().padding(horizontal = Space.l, vertical = Space.xs),
     )
 }
@@ -335,5 +381,5 @@ private fun Int.dp() = androidx.compose.ui.unit.Dp(this.toFloat())
 
 @Composable
 private fun Header(text: String, modifier: Modifier = Modifier) {
-    Text(text, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary, modifier = modifier)
+    Text(text, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary, modifier = modifier.semantics { heading() })
 }

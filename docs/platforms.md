@@ -33,8 +33,8 @@ Every Domovoi client shares **`domovoi_core`** (`apps/domovoi-core`), a determin
 The Apple mobile app is built in Swift 6 and SwiftUI for iOS and iPadOS 26+:
 
 - **Adaptive layouts & Liquid Glass:** Designed for one-handed iPhone control (floating glass composer, swipe actions, touch-sized approval cards) and spacious iPad split views with external keyboard support.
-- **Live Activities & Dynamic Island:** Tracks the active turn's current step, tool call, to-do progress, and pending approvals right on the Lock Screen and Dynamic Island, with interactive **App Intents** to approve or decline without unlocking into the full app.
-- **Home Screen Widgets & Share Extension:** Monitor active threads from WidgetKit widgets, and share text snippets, web URLs, or up to 4 images from Safari or any app directly into a Domovoi thread.
+- **Live Activities & Dynamic Island:** Tracks the active turn's current step, tool call, to-do progress, and pending approvals right on the Lock Screen and Dynamic Island, with interactive **App Intents** to decline, allow (once or for the session), pick one of a question's answers, or stop the turn without opening the app. Everything but Decline asks for the phone to be unlocked. With an APNs key the server can start the activity itself while the app is closed (see [Push notifications (iPhone)](remote-access.md#push-notifications-iphone)).
+- **Home Screen Widgets & Share Extension:** Monitor active threads from WidgetKit widgets (small, medium, large, and three Lock Screen sizes), brought up to date in the background when a push arrives, and share text snippets, web URLs, or up to 4 images from Safari or any app directly into a Domovoi thread.
 - **Camera QR pairing & privacy:** Pair in seconds by scanning the server's QR code, dictate prompts on-device, store keys in the iOS Keychain, and receive background alerts through your own APNs key (see [Push notifications (iPhone)](remote-access.md#push-notifications-iphone)). Its `PrivacyInfo.xcprivacy` declares zero tracking and zero collected data types.
 
 ## Windows
@@ -51,9 +51,15 @@ Read the complete [Windows guide](windows.md) for MSI options, server launcher d
 
 The Android client is built in native Kotlin using **Jetpack Compose** and **Material 3**:
 
-- **Material 3 Adaptive layouts:** Uses Jetpack Compose Adaptive and Navigation 3 to adapt cleanly across phones, foldables, and tablets.
-- **Jetpack Glance widgets & CameraX pairing:** Includes Material 3 Home Screen widgets built with Glance, built-in CameraX QR pairing, and Android Keystore credential storage.
-- **Zero-Google-Services push (UnifiedPush):** Receive background "Needs your approval", "Finished", and "Failed" notifications — and approve or decline tool calls right from the notification shade — using any UnifiedPush distributor (such as ntfy or NextPush) over RFC 8291 end-to-end encrypted Web Push. See [Push notifications (Android)](remote-access.md#push-notifications-android).
+- **Material 3 Adaptive layouts:** Uses Jetpack Compose Adaptive and Navigation 3 to adapt cleanly across phones, foldables, and tablets, with three panes on wide screens. Where you were is kept across rotation, a theme change and the system ending the app.
+- **The iPhone app's features, action for action:** project groups that fold and rows that reveal Archive, Snooze, Settle, Pin and Unread; a full-screen image viewer with zoom; long-press menus on every transcript row; a composer with attachments, dictation and hardware-keyboard shortcuts; files, git, terminal, pull requests, issues, usage, artifacts and scheduled tasks. The terminal adds pinch-to-zoom and a scrollback thumb.
+- **A notification per running turn:** up to two turns each keep an ongoing notification with the step under way, the to-do progress and what an approval or a question asks; it stays for 15 minutes after the turn ends with how it came out. Approvals are answered from the notification (after unlocking), and so is a question with one typed answer. These update while the app's process lives; there is no server-pushed live update as on the iPhone.
+- **Share sheet, widget and shortcuts:** share text, links and images into a new thread with instructions and a project; a Glance home-screen widget in three sizes lists the threads that need you first.
+- **CameraX pairing and Keystore storage:** built-in QR pairing, and credentials sealed with an Android Keystore key. The app is excluded from backup, so a restored phone never clones the device's identity.
+- **Zero-Google-Services push (UnifiedPush):** Receive background "Needs your approval", "Finished", and "Failed" notifications — and approve or decline tool calls right from the notification shade — using any UnifiedPush distributor (such as ntfy or NextPush) over RFC 8291 end-to-end encrypted Web Push. Settings says whether push is set up and what to do when it is not. See [Push notifications (Android)](remote-access.md#push-notifications-android).
+- **TalkBack and large text:** rows, headers and controls carry spoken labels and actions as VoiceOver has them on the iPhone, layouts reflow past 1.3 times the usual text size, and pulsing indicators stand still when animations are off.
+
+Not on Android: lock-screen widgets, localisation (the iPhone app has none either), and a distributor that demands the server's VAPID key before it takes pushes. See [what was checked and how](verification.md#android-client-parity-with-the-iphone-app).
 
 ## Linux and cross-platform desktop (`Domovoi Desktop`)
 

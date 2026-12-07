@@ -58,5 +58,7 @@
   { "tag": "agentSessions.import", "payload": { "projectId": "$PROJECT", "expectedWorkspaceRoot": "$WORKSPACE" }, "expect": "success" },
   { "tag": "agentSessions.import", "payload": { "projectId": "$PROJECT", "expectedWorkspaceRoot": "/elsewhere" }, "expect": "failure", "error": "AgentSessionImportProjectChangedError" },
   { "tag": "agentSessions.import", "payload": { "projectId": "nope" }, "expect": "failure", "error": "AgentSessionImportProjectNotFoundError" },
+  { "tag": "agentSessions.removeImported", "payload": { "instanceId": "codex", "dryRun": true }, "expect": "success" },
+  { "tag": "agentSessions.removeImported", "payload": { "instanceId": "codex", "includeContinued": true }, "expect": "success" },
   { "tag": "scheduledTasks.subscribe", "payload": {}, "expect": "chunk" }
 ]

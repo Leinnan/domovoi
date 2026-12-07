@@ -1,40 +1,100 @@
 import App
 import SwiftUI
 
-/// A thread row's marks: a plan waiting to be carried out, its own
-/// worktree, and its pull request (`#12`) in the colour of its state.
+/// A thread row's marks: scheduled tasks, worktree, actionable plan (when not
+/// already stated in the row's status text), focused issue, and pull request (`#12`).
 struct ThreadRowBadges: View {
     let thread: ThreadRowView
+    var selected: Bool = false
 
     var body: some View {
         if thread.scheduledTaskCount > 0 {
             Image(systemName: "calendar.badge.clock")
-                .foregroundStyle(thread.scheduledActive ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
+                .foregroundStyle(selected
+                    ? AnyShapeStyle(Color.white.opacity(0.9))
+                    : (thread.scheduledActive ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary)))
                 .help(thread.scheduledTaskCount == 1
                     ? (thread.scheduledActive ? "Scheduled task active on this thread" : "Scheduled task paused on this thread")
                     : "\(thread.scheduledTaskCount) scheduled tasks on this thread")
         }
         if thread.inWorktree {
             Image(systemName: "square.stack.3d.up")
+                .foregroundStyle(selected ? AnyShapeStyle(Color.white.opacity(0.85)) : AnyShapeStyle(.secondary))
                 .help("In its own worktree")
         }
-        if thread.planReady {
+        if thread.planReady, thread.statusLabel != "Plan ready" {
             Image(systemName: "list.bullet.clipboard")
-                .foregroundStyle(Tint.plan)
+                .foregroundStyle(selected ? .white : Tint.plan)
                 .help("Plan ready")
         }
         if let issue = thread.issueBadge {
-            Text(issue).badgeCapsule(tint: .secondary)
+            Text(issue)
+                .foregroundStyle(selected ? .white : .secondary)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1.5)
+                .background(selected ? Color.white.opacity(0.20) : Color.secondary.opacity(0.15), in: Capsule())
+                .font(TypeRole.badge)
+                .fixedSize()
         }
         if !thread.pullRequest.isEmpty {
+            let tint = PullRequestState.tint(thread.pullRequestState)
             HStack(spacing: Space.xxs) {
                 Image(systemName: PullRequestState.icon(thread.pullRequestState))
                 Text(thread.pullRequest).monospacedDigit()
             }
-            .foregroundStyle(PullRequestState.tint(thread.pullRequestState))
-            .badgeCapsule(tint: PullRequestState.tint(thread.pullRequestState))
+            .font(TypeRole.badge)
+            .foregroundStyle(selected ? .white : tint)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1.5)
+            .background(selected ? Color.white.opacity(0.22) : tint.opacity(0.15), in: Capsule())
             .fixedSize()
             .help("Pull request \(thread.pullRequest)\(thread.pullRequestState.isEmpty ? "" : ", \(thread.pullRequestState)")")
+        }
+    }
+}
+
+/// Compact provider/source mark for thread rows (`CC`, `CX`, `Pi`, `AG`),
+/// keeping the row's subtitle spacious while preserving provider identity.
+struct ThreadSourceMark: View {
+    let source: String
+    var selected: Bool = false
+
+    private var entries: [(name: String, code: String)] {
+        source
+            .components(separatedBy: " · ")
+            .filter { !$0.isEmpty }
+            .map { ($0, Self.code(for: $0)) }
+    }
+
+    var body: some View {
+        HStack(spacing: Space.xxs) {
+            ForEach(entries, id: \.name) { entry in
+                let tint = Tint.agent(entry.name)
+                Text(entry.code)
+                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(selected ? .white : tint)
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 1)
+                    .background(selected ? Color.white.opacity(0.20) : tint.opacity(0.14), in: Capsule())
+                    .fixedSize()
+                    .help("Imported from \(entry.name)")
+            }
+        }
+        .accessibilityHidden(true)
+    }
+
+    private static func code(for name: String) -> String {
+        switch name {
+        case "Claude Code": return "CC"
+        case "Codex": return "CX"
+        case "Pi": return "Pi"
+        case "Antigravity": return "AG"
+        default:
+            let parts = name.split(separator: " ")
+            if parts.count >= 2 {
+                return String(parts.prefix(2).compactMap(\.first)).uppercased()
+            }
+            return String(name.prefix(2)).uppercased()
         }
     }
 }
@@ -64,7 +124,12 @@ extension ThreadRowView {
     var isPlanning: Bool { self.planMode && status == "working" }
 
     /// The colour of the row's status or age: plan, caution, danger, or quiet.
-    var statusTint: Color {
+    var statusTint: Color { statusTint(selected: false) }
+
+    func statusTint(selected: Bool) -> Color {
+        if selected {
+            return statusLabel.isEmpty ? Color.white.opacity(0.75) : .white
+        }
         if statusLabel.isEmpty { return Color.secondary.opacity(0.7) }
         if isPlanning { return Tint.plan }
         return status == "failed" ? Tint.danger : status == "approval" ? Tint.caution : .secondary
@@ -75,6 +140,7 @@ extension ThreadRowView {
         [scheduledTaskCount > 0 ? (scheduledTaskCount == 1 ? (scheduledActive ? "scheduled" : "scheduled, paused") : "\(scheduledTaskCount) scheduled tasks") : "",
          planReady && statusLabel != "Plan ready" ? "Plan ready" : "",
          inWorktree ? "in its own worktree" : "",
+         !source.isEmpty ? "from \(source)" : "",
          pullRequest.isEmpty ? "" : "pull request \(pullRequest)\(pullRequestState.isEmpty ? "" : " \(pullRequestState)")"]
             .filter { !$0.isEmpty }.joined(separator: ", ")
     }
@@ -83,7 +149,14 @@ extension ThreadRowView {
 extension View {
     /// A run in plan mode: its status ("Planning 6m") as a plan-coloured pill.
     @ViewBuilder
-    func planningPill(_ thread: ThreadRowView) -> some View {
-        if thread.isPlanning { badgeCapsule(tint: Tint.plan) } else { self }
+    func planningPill(_ thread: ThreadRowView, selected: Bool = false) -> some View {
+        if thread.isPlanning {
+            font(TypeRole.badge)
+                .padding(.horizontal, Space.tight)
+                .padding(.vertical, 1.5)
+                .background(selected ? AnyShapeStyle(Color.white.opacity(0.22)) : AnyShapeStyle(Tint.plan.opacity(0.15)), in: Capsule())
+        } else {
+            self
+        }
     }
 }

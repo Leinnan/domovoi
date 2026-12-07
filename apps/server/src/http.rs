@@ -77,6 +77,9 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/domovoi/remote/pairing", post(remote_pairing))
         .route("/api/domovoi/remote/configure", post(remote_configure))
         .route("/api/domovoi/server/stop", post(server_stop))
+        .route("/api/domovoi/providers", get(providers_list))
+        .route("/api/domovoi/providers/switch", post(provider_switch))
+        .route("/api/domovoi/providers/remove-imported", post(provider_remove_imported))
         .route("/api/domovoi/session/end", post(end_session))
         .route("/api/domovoi/local/session", post(local_session))
         .route("/api/domovoi/push/devices", post(push_register).delete(push_unregister))
@@ -941,28 +944,48 @@ struct ActivityRegistration {
     thread_id: String,
     #[serde(default)]
     environment: Option<String>,
+    /// The token is the device's push-to-start token (no thread): the
+    /// server may start Live Activities with it while the app is closed.
+    #[serde(default)]
+    start: bool,
 }
 
-/// Domovoi only: a Live Activity the app started for a thread; status changes
-/// are pushed to it until the thread's turn ends.
+/// Domovoi only: a Live Activity the app started for a thread (its changes
+/// are pushed to it until the thread's turn ends), or the token that starts
+/// one on this device. Either belongs to the session that registers it.
 async fn activity_register(State(state): State<SharedState>, headers: HeaderMap, peer: Peer, Json(body): Json<ActivityRegistration>) -> Response {
-    if let Err(r) = require_permission(&state, &headers, &peer, "orchestration:read") {
-        return r;
-    }
+    let session = match require_permission(&state, &headers, &peer, "orchestration:read") {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
     let environment = body.environment.as_deref().unwrap_or("production");
-    if !crate::push::valid_token(&body.token) || body.thread_id.is_empty() || !matches!(environment, "sandbox" | "production") {
+    if !crate::push::valid_token(&body.token) || body.thread_id.is_empty() != body.start || !matches!(environment, "sandbox" | "production") {
         return invalid_request("invalid_command");
     }
-    crate::push::register_activity(&body.thread_id, &body.token.to_ascii_lowercase(), environment == "sandbox");
-    Json(PushRegistration { registered: true, configured: Some(state.push_configured) }).into_response()
+    // Without an APNs key nothing would ever be sent to it: nothing is kept.
+    if !state.push_configured {
+        return Json(PushRegistration { registered: false, configured: Some(false) }).into_response();
+    }
+    // Only a thread this server has: nothing is kept for one it never will.
+    if !body.start && !matches!(crate::orchestration::projection::thread_shell(&state.store, &body.thread_id), Ok(Some(_))) {
+        return invalid_request("unknown_thread");
+    }
+    match crate::push::register_activity(&state.store.db(), &body.thread_id, &body.token.to_ascii_lowercase(), environment == "sandbox", &session.token_hash) {
+        Ok(()) => Json(PushRegistration { registered: true, configured: Some(state.push_configured) }).into_response(),
+        Err(e) => internal(e),
+    }
 }
 
 async fn activity_unregister(State(state): State<SharedState>, headers: HeaderMap, peer: Peer, Json(body): Json<ActivityRegistration>) -> Response {
-    if let Err(r) = require_session(&state, &headers, &peer) {
-        return r;
+    let session = match require_session(&state, &headers, &peer) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    // A session removes its own registration, nobody else's.
+    match crate::push::unregister_activity(&state.store.db(), &body.token.to_ascii_lowercase(), &session.token_hash) {
+        Ok(()) => Json(PushRegistration { registered: false, configured: None }).into_response(),
+        Err(e) => internal(e),
     }
-    crate::push::unregister_activity(&body.token.to_ascii_lowercase());
-    Json(PushRegistration { registered: false, configured: None }).into_response()
 }
 
 #[derive(Deserialize, Default)]
@@ -1091,6 +1114,95 @@ async fn server_stop(State(state): State<SharedState>, headers: HeaderMap, peer:
     tracing::info!("Stop requested");
     state.shutdown.cancel();
     Json(Stopping { stopping: true }).into_response()
+}
+
+/// A provider command the server refuses: HTTP 400 with why, in words.
+fn provider_refusal(message: String) -> Response {
+    (StatusCode::BAD_REQUEST, Json(json!({ "_tag": "ProviderSwitchError", "message": message }))).into_response()
+}
+
+/// Domovoi only, for `domovoi-server providers list`: every provider
+/// instance, whether it is on and imported, and its status.
+async fn providers_list(State(state): State<SharedState>, headers: HeaderMap, peer: Peer) -> Response {
+    if let Err(r) = require_permission(&state, &headers, &peer, "access:read") {
+        return r;
+    }
+    let settings = state.settings.read().await.clone();
+    Json(crate::provider_switch::rows(&settings, Some(&state.providers.snapshot().await))).into_response()
+}
+
+/// What `POST /api/domovoi/providers/switch` is asked: the switches of one
+/// provider instance to set (`crate::provider_switch`).
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderSwitchRequest {
+    pub instance_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub import_sessions: Option<bool>,
+}
+
+/// Domovoi only, for `domovoi-server providers enable|disable|import`: saves
+/// the switch as `server.updateSettings` would, and answers with the
+/// instance's row.
+async fn provider_switch(State(state): State<SharedState>, headers: HeaderMap, peer: Peer, Json(body): Json<ProviderSwitchRequest>) -> Response {
+    if let Err(r) = require_permission(&state, &headers, &peer, "access:write") {
+        return r;
+    }
+    if peer.is_some() {
+        return forbidden("providers_are_switched_locally");
+    }
+    let id = body.instance_id.as_str();
+    let statuses = state.providers.snapshot().await;
+    let known = crate::provider_switch::known_ids(&*state.settings.read().await);
+    if !known.contains(id) && !statuses.iter().any(|p| p.instance_id.as_str() == id) {
+        return provider_refusal(crate::provider_switch::unknown(id, &known));
+    }
+    let saved = rpc::server_admin::change_settings(&state, &serde_json::Map::new(), |settings| settings.with_provider_switch(id, body.enabled, body.import_sessions)).await;
+    match saved {
+        Ok(settings) => {
+            // Switched on: its CLI is looked at now, and the apps are sent what it says.
+            if body.enabled == Some(true) {
+                let (state, id) = (state.clone(), id.to_owned());
+                tokio::spawn(async move {
+                    let all = state.providers.refresh(Some(&id)).await;
+                    let _ = state.provider_updates.send(all);
+                });
+            }
+            // The statuses as they were: the instance's new one is being read.
+            let rows = crate::provider_switch::rows(&settings, Some(&statuses));
+            let row = rows.into_iter().find(|row| row.id == id).or_else(|| crate::provider_switch::rows(&settings, None).into_iter().find(|row| row.id == id));
+            Json(row).into_response()
+        }
+        Err(failure) => provider_refusal(failure.to_string()),
+    }
+}
+
+/// What `POST /api/domovoi/providers/remove-imported` is asked
+/// (`agentSessions.removeImported`).
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoveImportedRequest {
+    pub instance_id: String,
+    #[serde(default)]
+    pub include_continued: bool,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Domovoi only, for `domovoi-server providers remove-imported`.
+async fn provider_remove_imported(State(state): State<SharedState>, headers: HeaderMap, peer: Peer, Json(body): Json<RemoveImportedRequest>) -> Response {
+    if let Err(r) = require_permission(&state, &headers, &peer, "access:write") {
+        return r;
+    }
+    if peer.is_some() {
+        return forbidden("imported_sessions_are_removed_locally");
+    }
+    match rpc::agent_sessions::remove_imported_of(&state, &body.instance_id, body.include_continued, body.dry_run).await {
+        Ok(result) => Json(result).into_response(),
+        Err(failure) => provider_refusal(failure.to_string()),
+    }
 }
 
 #[derive(Deserialize)]

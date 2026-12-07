@@ -16,6 +16,14 @@
     <uses-permission android:name="android.permission.POST_PROMOTED_NOTIFICATIONS" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
 
+    <!--
+      usesCleartextTraffic stays on: a server on the same network is reached at
+      http://<its address>:<port>, whatever address that is, and a network security
+      config can only name domains, not "addresses on this network". Nothing else
+      leaves in the clear: a remote server is reached through the iroh tunnel
+      (end-to-end encrypted, an http socket to 127.0.0.1 inside the phone), and push
+      endpoints over plain http are refused by servers.
+    -->
     <application
         android:name=".DomovoiApp"
         android:label="@string/app_name"

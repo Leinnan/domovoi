@@ -503,6 +503,7 @@ fn record_dumps_import() {
         base_dir: root.join("domovoi-home"),
         worktrees_dir: root.join("domovoi-home/worktrees"),
         temp_dir: root.join("tmp"),
+        no_import: Default::default(),
         home,
     };
     store.create_project(project("p1", &work), None).expect("project");

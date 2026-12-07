@@ -129,13 +129,6 @@ fun companionMood(connection: ConnectionView): CompanionMood {
     }
 }
 
-/** Animations are off in the system settings. */
-@Composable
-private fun reducedMotion(): Boolean {
-    val resolver = LocalContext.current.contentResolver
-    return remember(resolver) { Settings.Global.getFloat(resolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f }
-}
-
 private val Ink = Color(0.06f, 0.08f, 0.15f)
 private val Gray = Color(0.52f, 0.53f, 0.55f)
 
@@ -159,7 +152,7 @@ fun CompanionAvatar(
     val dark = isSystemInDarkTheme()
     val body = projectColor(look.body)
     val pupil = if (look.pupil == "ink") Ink else projectColor(look.pupil)
-    val resting = still || reducedMotion()
+    val resting = still || rememberReduceMotion()
     val time = remember { mutableFloatStateOf(0f) }
     val moodSince = remember(mood) { mutableFloatStateOf(time.floatValue) }
     var poked by remember { mutableStateOf(false) }

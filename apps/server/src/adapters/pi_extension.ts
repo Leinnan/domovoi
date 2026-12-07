@@ -10,6 +10,9 @@
 // - Domovoi's agent MCP tools over Streamable HTTP (DOMOVOI_MCP_URL and
 //   DOMOVOI_MCP_TOKEN), registered as `mcp__<server>__<tool>`.
 // - `$skill` chips, a service-tier command, and a notice for an untrusted folder.
+// - Account limits: what a provider says of the plan's limits with a request
+//   pi made anyway, passed to Domovoi as a status. Only the fields named in
+//   LIMIT_HEADERS and LIMIT_FIELDS: no other header, no token, no request id.
 //
 // `__DOMOVOI_MCP_SERVER__` is replaced with the MCP server's name when the
 // file is written. Imports resolve from the user's pi install (pi aliases them).
@@ -32,6 +35,24 @@ const READ_ONLY_TOOLS = new Set(["read", "grep", "find", "ls"]);
 const FILE_CHANGE_TOOLS = new Set(["edit", "write"]);
 // Offered to the model up front; the other Domovoi tools are found with tool_search.
 const DIRECT_TOOLS = new Set(["delegate_task", "task_status"]);
+
+const LIMITS_STATUS = "domovoi-limits";
+// A Claude subscription (Anthropic) and a ChatGPT plan over HTTP, by exact name.
+const LIMIT_HEADERS = [
+  "anthropic-ratelimit-unified-5h-utilization",
+  "anthropic-ratelimit-unified-5h-reset",
+  "anthropic-ratelimit-unified-7d-utilization",
+  "anthropic-ratelimit-unified-7d-reset",
+  "x-codex-plan-type",
+  "x-codex-primary-used-percent",
+  "x-codex-primary-window-minutes",
+  "x-codex-primary-reset-at",
+  "x-codex-secondary-used-percent",
+  "x-codex-secondary-window-minutes",
+  "x-codex-secondary-reset-at",
+];
+// A ChatGPT plan over a WebSocket: the `codex.rate_limits` stream event's windows.
+const LIMIT_FIELDS = ["used_percent", "window_minutes", "reset_at"];
 
 type RuntimeMode = "approval-required" | "auto-accept-edits" | "auto" | "full-access";
 
@@ -271,6 +292,49 @@ export default async function domovoiExtension(pi: ExtensionAPI) {
       changed = true;
     }
     if (changed) return replacement;
+  });
+
+  // The limits of the account behind a provider, as its answers to pi's own
+  // requests state them. Domovoi asks the provider nothing and reads no
+  // credential; a report that repeats the last one is not sent again.
+  const lastLimits = new Map<string, string>();
+  const reportLimits = (ctx: ExtensionContext, provider: string | undefined, report: Record<string, unknown>) => {
+    if (provider === undefined || provider.length === 0) return;
+    const text = JSON.stringify({ provider, ...report });
+    if (lastLimits.get(provider) === text) return;
+    lastLimits.set(provider, text);
+    ctx.ui.setStatus(LIMITS_STATUS, text);
+  };
+  pi.on("after_provider_response", (event, ctx) => {
+    const received = event.headers as Record<string, unknown> | undefined;
+    if (received === undefined || received === null) return;
+    const headers: Record<string, string> = {};
+    for (const name of LIMIT_HEADERS) {
+      const value = received[name];
+      // A limit is a number or a short word: anything longer is not one.
+      if (typeof value === "string" && value.length <= 32) headers[name] = value;
+    }
+    if (Object.keys(headers).some((name) => name !== "x-codex-plan-type")) reportLimits(ctx, ctx.model?.provider, { headers });
+  });
+  pi.on("provider_stream_event", (event, ctx) => {
+    const data = event.data as { type?: unknown; plan_type?: unknown; rate_limits?: unknown } | null | undefined;
+    if (typeof data !== "object" || data === null || data.type !== "codex.rate_limits") return;
+    const limits = data.rate_limits as Record<string, unknown> | null | undefined;
+    if (typeof limits !== "object" || limits === null) return;
+    const windows: Record<string, Record<string, number>> = {};
+    for (const position of ["primary", "secondary"]) {
+      const window = limits[position] as Record<string, unknown> | null | undefined;
+      if (typeof window !== "object" || window === null) continue;
+      const kept: Record<string, number> = {};
+      for (const field of LIMIT_FIELDS) {
+        const value = window[field];
+        if (typeof value === "number" && Number.isFinite(value)) kept[field] = value;
+      }
+      if (kept.used_percent !== undefined) windows[position] = kept;
+    }
+    if (Object.keys(windows).length === 0) return;
+    const plan = typeof data.plan_type === "string" && data.plan_type.length <= 32 ? { plan_type: data.plan_type } : {};
+    reportLimits(ctx, event.provider, { event: { ...plan, rate_limits: windows } });
   });
 
   // Only pi's own search is known to be read-only. An extension that replaces

@@ -1,6 +1,7 @@
 package com.crayen.domovoi.ui.pairing
 
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.ExperimentalGetImage
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
@@ -24,6 +25,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -44,14 +46,19 @@ import com.google.mlkit.vision.barcode.BarcodeScanning
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.common.InputImage
 import java.util.concurrent.Executors
+import kotlinx.coroutines.delay
 
 /** The camera, looking for a `domovoi://connect` QR code (ML Kit, on device). */
+@androidx.annotation.OptIn(ExperimentalGetImage::class)
 @Composable
 fun QrScannerScreen(onFound: (String) -> Unit, onClose: () -> Unit) {
     val context = LocalContext.current
     val lifecycle = LocalLifecycleOwner.current
     var wrongCode by remember { mutableStateOf(false) }
     var done by remember { mutableStateOf(false) }
+    var failed by remember { mutableStateOf(false) }
+    // "Not a Domovoi code" goes once the camera has moved on.
+    LaunchedEffect(wrongCode) { if (wrongCode) { delay(3_000); wrongCode = false } }
     BackHandler(onBack = onClose)
 
     val previewView = remember { PreviewView(context).apply { scaleType = PreviewView.ScaleType.FILL_CENTER } }
@@ -60,7 +67,7 @@ fun QrScannerScreen(onFound: (String) -> Unit, onClose: () -> Unit) {
         val scanner = BarcodeScanning.getClient(BarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).build())
         val providerFuture = ProcessCameraProvider.getInstance(context)
         providerFuture.addListener({
-            val provider = providerFuture.get()
+            val provider = runCatching { providerFuture.get() }.getOrElse { failed = true; return@addListener }
             val preview = Preview.Builder().build().also { it.surfaceProvider = previewView.surfaceProvider }
             val analysis = ImageAnalysis.Builder().setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build()
             analysis.setAnalyzer(executor) { proxy ->
@@ -77,8 +84,12 @@ fun QrScannerScreen(onFound: (String) -> Unit, onClose: () -> Unit) {
                     }
                     .addOnCompleteListener { proxy.close() }
             }
-            provider.unbindAll()
-            provider.bindToLifecycle(lifecycle, CameraSelector.DEFAULT_BACK_CAMERA, preview, analysis)
+            // No back camera, or one another app holds: said, not thrown on the main thread.
+            runCatching {
+                provider.unbindAll()
+                val camera = if (provider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA)) CameraSelector.DEFAULT_BACK_CAMERA else CameraSelector.DEFAULT_FRONT_CAMERA
+                provider.bindToLifecycle(lifecycle, camera, preview, analysis)
+            }.onFailure { failed = true }
         }, ContextCompat.getMainExecutor(context))
         onDispose {
             runCatching { providerFuture.get().unbindAll() }
@@ -101,7 +112,11 @@ fun QrScannerScreen(onFound: (String) -> Unit, onClose: () -> Unit) {
                 .background(Color.Black.copy(alpha = 0.55f), RoundedCornerShape(20.dp)).padding(Space.l),
         ) {
             Text(
-                if (wrongCode) "That code isn't a Domovoi pairing code." else "Point the camera at the pairing code Domovoi Server shows.",
+                when {
+                    failed -> "The camera could not start. Close this and paste the pairing link instead."
+                    wrongCode -> "That code isn't a Domovoi pairing code."
+                    else -> "Point the camera at the pairing code Domovoi Server shows."
+                },
                 color = Color.White,
                 style = MaterialTheme.typography.bodyLarge,
                 textAlign = TextAlign.Center,

@@ -364,7 +364,7 @@ pub(crate) fn search_in_project(state: &AppState, query: &str, project_id: &str,
 
 fn search_threads(state: &AppState, input: &SearchThreadsInput) -> Result<ThreadsFound, Failure> {
     let err = |message: String| Failure::SearchThreads { message };
-    let in_scope = |t: &AppThread| t.deleted_at.is_none() && input.project_ids.as_ref().is_none_or(|ps| ps.iter().any(|p| t.project_id.as_str() == p));
+    let in_scope = |t: &AppThread| t.deleted_at.is_none() && t.lineage.side_chat != Some(true) && input.project_ids.as_ref().is_none_or(|ps| ps.iter().any(|p| t.project_id.as_str() == p));
     let mut matches = vec![];
     if !input.titles_only && !input.query.trim().is_empty() {
         for record in state.store.app_threads().map_err(|e| err(e.to_string()))? {

@@ -1,5 +1,14 @@
 package com.crayen.domovoi.ui.thread
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material.icons.filled.Close
 import android.content.Intent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.RepeatMode
@@ -28,7 +37,6 @@ import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -44,6 +52,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -78,6 +87,7 @@ import androidx.compose.material.icons.outlined.Link
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.Psychology
+import androidx.compose.material.icons.outlined.QuestionAnswer
 import androidx.compose.material.icons.outlined.RadioButtonUnchecked
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Save
@@ -85,7 +95,6 @@ import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Share
-import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.SmartToy
 import androidx.compose.material.icons.outlined.StopCircle
 import androidx.compose.material.icons.outlined.Terminal
@@ -101,7 +110,6 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -116,13 +124,11 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -132,41 +138,46 @@ import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.sp
-import coil3.compose.AsyncImage
 import com.crayen.domovoi.app.BackgroundTaskView
 import com.crayen.domovoi.app.DiffFileView
 import com.crayen.domovoi.app.Event
 import com.crayen.domovoi.app.FieldView
-import com.crayen.domovoi.app.ImageView
 import com.crayen.domovoi.app.ItemView
 import com.crayen.domovoi.app.LinkView
 import com.crayen.domovoi.app.TodoView
 import com.crayen.domovoi.app.PendingSendView
 import com.crayen.domovoi.app.QueuedMessageView
+import com.crayen.domovoi.app.SideChatView
 import com.crayen.domovoi.app.ThreadLinkView
 import com.crayen.domovoi.app.ThreadPageView
 import com.crayen.domovoi.app.WorkingActivityView
 import com.crayen.domovoi.ui.common.ArtifactCard
+import com.crayen.domovoi.ui.common.ImageTiles
 import com.crayen.domovoi.ui.common.isHtmlPath
-import com.crayen.domovoi.ui.common.LocalCore
 import com.crayen.domovoi.ui.common.MarkdownBlocks
 import com.crayen.domovoi.ui.common.copyText
 import com.crayen.domovoi.ui.common.duration
+import com.crayen.domovoi.ui.common.rememberReduceMotion
+import com.crayen.domovoi.ui.common.wallClock
 import com.crayen.domovoi.ui.theme.LocalTints
 import com.crayen.domovoi.ui.theme.Mono
 import com.crayen.domovoi.ui.theme.Space
@@ -174,6 +185,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.text.DateFormat
 import java.util.Date
+import com.crayen.domovoi.ui.common.isLargeText
 
 /** What transcript rows can ask: the core's update, opening a thread, the diff, or an artifact. */
 @Immutable
@@ -185,6 +197,10 @@ class TranscriptActions(
     val openWorkspaceArtifact: (path: String) -> Unit = {},
     /** An HTML page an edit wrote, read from the workspace (`OpenArtifactFile`). */
     val previewFile: (path: String) -> Unit = {},
+    /** Asks about a reply (or text selected in it) in a side chat; null when the thread can't. */
+    val askInSideChat: ((itemId: String, quote: String) -> Unit)? = null,
+    /** A user message can go back into the composer ("Edit and send again"). */
+    val canEdit: Boolean = true,
 )
 
 /** One line of the transcript: an item, or a turn's steps folded together. */
@@ -216,18 +232,46 @@ private fun lines(items: List<ItemView>): List<Line> {
  */
 @Composable
 fun Transcript(thread: ThreadPageView, retryBlocked: Boolean, actions: TranscriptActions, modifier: Modifier = Modifier, contentPadding: PaddingValues = PaddingValues(), artifactJump: String? = null) {
-    val state = rememberLazyListState()
+    val state = remember(thread.id) { LazyListState() }
     val scope = rememberCoroutineScope()
+    // Animations off in the system: the list jumps where it would have glided (as on iOS).
+    val reduceMotion = rememberReduceMotion()
     val lines = remember(thread.items) { lines(thread.items) }
-    val atEnd by remember { derivedStateOf { state.firstVisibleItemIndex == 0 && state.firstVisibleItemScrollOffset < 80 } }
+    val atEnd by remember(state) { derivedStateOf { state.firstVisibleItemIndex == 0 && state.firstVisibleItemScrollOffset < 80 } }
     var unseen by remember(thread.id) { mutableStateOf(false) }
+    // Back where the reader left this thread: the end, unless they had scrolled up.
+    var placed by remember(thread.id) { mutableStateOf(false) }
+    LaunchedEffect(thread.id, lines.isNotEmpty()) {
+        if (placed || lines.isEmpty()) return@LaunchedEffect
+        placed = true
+        val (key, offset) = ScrollMemory.anchors[thread.id] ?: return@LaunchedEffect
+        val target = lines.indexOfFirst { it.key == key }
+        if (target >= 0) state.scrollToItem(tailCount(thread) + (lines.size - 1 - target), offset)
+    }
+    LaunchedEffect(state) {
+        snapshotFlow { state.firstVisibleItemIndex to state.firstVisibleItemScrollOffset }.collect { (index, offset) ->
+            if (!placed) return@collect
+            val key = state.layoutInfo.visibleItemsInfo.firstOrNull { it.index == index }?.key as? String
+            if (key == null || (index == 0 && offset < 80)) ScrollMemory.anchors.remove(thread.id) else ScrollMemory.anchors[thread.id] = key to offset
+        }
+    }
     val last = thread.items.lastOrNull()
     val signature = Triple(thread.items.size, thread.pendingSends.size, thread.working) to
         Triple(last?.text, last?.output, last?.status)
     LaunchedEffect(signature) {
-        if (atEnd) state.scrollToItem(0) else unseen = true
+        // Only output marks the jump button: a finished thread read from further up has nothing new.
+        if (atEnd) state.scrollToItem(0) else if (thread.working) unseen = true
     }
     LaunchedEffect(atEnd) { if (atEnd) unseen = false }
+    // Sending: back to the end, where the message is.
+    val sent = remember(thread.id) { arrayOf<Any?>(thread.pendingSends.size, thread.items.lastOrNull { it.kind == "user" }?.id) }
+    val lastUser = thread.items.lastOrNull { it.kind == "user" }?.id
+    LaunchedEffect(thread.pendingSends.size, lastUser) {
+        val more = thread.pendingSends.size > sent[0] as Int || (sent[1] != null && lastUser != null && lastUser != sent[1])
+        sent[0] = thread.pendingSends.size
+        sent[1] = lastUser ?: sent[1]
+        if (more) { state.scrollToItem(0); unseen = false }
+    }
     // The step the working row points at, once tapped (again: a new count).
     var step by remember(thread.id) { mutableStateOf<Pair<String, Int>?>(null) }
     LaunchedEffect(atEnd) { if (atEnd) step = null }
@@ -237,7 +281,10 @@ fun Transcript(thread: ThreadPageView, retryBlocked: Boolean, actions: Transcrip
         if (id == null) return
         val index = state.layoutInfo.totalItemsCount
         val target = lines.indexOfFirst { l -> l is Line.Item && l.item.id == id || l is Line.Group && l.items.any { it.id == id } }
-        if (target >= 0 && index > 0) state.animateScrollToItem(tailCount(thread) + (lines.size - 1 - target))
+        if (target >= 0 && index > 0) {
+            val row = tailCount(thread) + (lines.size - 1 - target)
+            if (reduceMotion) state.scrollToItem(row) else state.animateScrollToItem(row)
+        }
     }
     LaunchedEffect(active, step) { scrollTo(active) }
 
@@ -307,7 +354,9 @@ fun Transcript(thread: ThreadPageView, retryBlocked: Boolean, actions: Transcrip
         }
         AnimatedVisibility(!atEnd, enter = fadeIn(), exit = fadeOut(), modifier = Modifier.align(Alignment.BottomEnd).padding(end = Space.l, bottom = contentPadding.calculateBottomPadding() + Space.l)) {
             Box {
-                SmallFloatingActionButton(onClick = { scope.launch { state.animateScrollToItem(0) } }) { Icon(Icons.Outlined.KeyboardArrowDown, "Jump to the end") }
+                SmallFloatingActionButton(onClick = { scope.launch { if (reduceMotion) state.scrollToItem(0) else state.animateScrollToItem(0) } }) {
+                    Icon(Icons.Outlined.KeyboardArrowDown, if (unseen) "New output, jump to the end" else "Jump to the end")
+                }
                 if (unseen) Badge(Modifier.align(Alignment.TopEnd))
             }
         }
@@ -320,9 +369,93 @@ private fun tailCount(t: ThreadPageView): Int =
         (if (t.working || (t.status == "interrupted" && t.pendingSends.isEmpty() && t.items.isNotEmpty())) 1 else 0) +
         (if (t.queued.isNotEmpty()) 1 else 0) + t.pendingSends.size
 
+/** Where each thread was left, scrolled up (the row at the bottom of the screen and how far into it), while the app runs. */
+private object ScrollMemory { val anchors = HashMap<String, Pair<String, Int>>() }
+
 private fun liveSummary(lines: List<Line>): String? = (lines.lastOrNull() as? Line.Group)?.summary?.ifEmpty { null }
 
+/** A side chat's rows, as the transcript draws them: newest at the bottom, kept in view as they grow. */
+@Composable
+fun SideChatTranscript(chat: SideChatView, actions: TranscriptActions, modifier: Modifier = Modifier, contentPadding: PaddingValues = PaddingValues()) {
+    val state = rememberLazyListState()
+    val lines = remember(chat.items) { lines(chat.items) }
+    val last = chat.items.lastOrNull()
+    LaunchedEffect(chat.items.size, chat.pendingSends.size, chat.working, last?.text) {
+        if (state.firstVisibleItemIndex <= 1) state.scrollToItem(0)
+    }
+    LazyColumn(
+        state = state,
+        reverseLayout = true,
+        contentPadding = PaddingValues(
+            start = Space.l, end = Space.l,
+            top = contentPadding.calculateTopPadding() + Space.l,
+            bottom = contentPadding.calculateBottomPadding() + Space.l,
+        ),
+        verticalArrangement = Arrangement.spacedBy(Space.l, Alignment.Bottom),
+        modifier = modifier,
+    ) {
+        item("bottom") { Spacer(Modifier.height(1.dp)) }
+        if (chat.working) item("working") { WorkingRow(chat.status, chat.workingSinceMs, chat.workingActivity, liveSummary(lines)) {} }
+        for (pending in chat.pendingSends.asReversed()) item("pending-${pending.id}") { PendingSendRow(pending) { actions.send(Event.CancelSend(pending.id)) } }
+        for (index in lines.indices.reversed()) {
+            val line = lines[index]
+            item(line.key, contentType = (line as? Line.Item)?.item?.kind ?: "group") {
+                when (line) {
+                    is Line.Item -> ItemRow(line.item, retryBlocked = true, actions)
+                    is Line.Group -> StepGroup(line.summary, line.items, live = chat.working && index == lines.lastIndex, null, actions)
+                }
+            }
+        }
+        if (chat.loading && chat.items.isEmpty()) {
+            item("loading") { Box(Modifier.fillMaxWidth().padding(Space.xxl), contentAlignment = Alignment.Center) { CircularProgressIndicator() } }
+        }
+    }
+}
+
 // ---- rows ----
+
+/** One thing a row's long-press menu offers; a screen reader gets the same as the row's actions, with no long press. */
+private class RowAction(val label: String, val icon: ImageVector, val run: () -> Unit)
+
+/** What the menu of a row of this kind offers, in the menu's order. */
+private fun rowActions(
+    item: ItemView,
+    actions: TranscriptActions,
+    copy: (String) -> Unit,
+    select: () -> Unit,
+    ask: ((itemId: String, quote: String) -> Unit)?,
+): List<RowAction> = buildList {
+    when (item.kind) {
+        "user", "assistant", "plan" -> {
+            add(RowAction(if (item.kind == "user") "Copy" else "Copy Markdown", Icons.Outlined.ContentCopy) { copy(item.text) })
+            add(RowAction("Select text", Icons.Outlined.Description, select))
+            if (ask != null) add(RowAction(if (item.kind == "plan") "Ask about this plan" else "Ask about this message", Icons.Outlined.QuestionAnswer) { ask(item.id, "") })
+            if (item.kind == "user" && actions.canEdit) add(RowAction("Edit and send again", Icons.Outlined.Edit) { actions.send(Event.EditMessage(item.text)) })
+            // The last reply of a finished turn: a new thread that goes on from here (it opens once created).
+            if (item.canForkHere) add(RowAction("Fork from here", Icons.AutoMirrored.Outlined.CallSplit) { actions.send(Event.ForkFromItem(item.id)) })
+        }
+        "error" -> add(RowAction("Copy error", Icons.Outlined.ContentCopy) { copy(item.title) })
+        "command", "tool" -> {
+            // The command as run when the line shows something shorter; a tool call whole (what it did, its input, arguments, code, output).
+            val command = item.kind == "command"
+            val any = if (command) item.text.isNotEmpty() || item.title.isNotEmpty() else hasToolText(item)
+            if (any) {
+                add(RowAction(if (command) "Copy command" else "Copy", Icons.Outlined.ContentCopy) { copy(if (command) item.text.ifEmpty { item.title } else toolText(item)) })
+            }
+            item.output?.takeIf { it.isNotEmpty() }?.let { out -> add(RowAction("Copy output", Icons.Outlined.ContentCopy) { copy(out) }) }
+        }
+        "reasoning" -> {
+            add(RowAction("Copy thinking", Icons.Outlined.ContentCopy) { copy(item.text) })
+            add(RowAction("Select text", Icons.Outlined.Description, select))
+        }
+        "file_change" -> {
+            add(RowAction("Copy path", Icons.Outlined.ContentCopy) { copy(item.diff?.path ?: item.title) })
+            item.diff?.takeIf { it.hunks.isNotEmpty() }?.let { diff ->
+                add(RowAction("Copy changed lines", Icons.Outlined.ContentCopy) { copy(diff.hunks.flatMap { it.lines }.joinToString("\n") { it.text }) })
+            }
+        }
+    }
+}
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -331,43 +464,44 @@ private fun ItemRow(item: ItemView, retryBlocked: Boolean, actions: TranscriptAc
     var selecting by remember { mutableStateOf(false) }
     val haptics = LocalHapticFeedback.current
     val context = LocalContext.current
-    val hasMenu = item.kind in setOf("user", "assistant", "plan", "error", "command", "tool")
+    val hasMenu = item.kind in setOf("user", "assistant", "plan", "error", "command", "tool", "reasoning", "file_change")
+    // A finished reply or plan can be asked about in a side chat.
+    val ask = actions.askInSideChat?.takeIf { (item.kind == "assistant" || item.kind == "plan") && !item.streaming }
+    val openMenu = { haptics.performHapticFeedback(HapticFeedbackType.LongPress); menu = true }
+    val copy = { text: String -> copyText(context, text) }
+    val select = { selecting = true }
+    // The menu's entries as a screen reader's actions. Built when it asks, not as the row draws.
+    val spokenActions = { rowActions(item, actions, copy, select, ask).map { action -> CustomAccessibilityAction(action.label) { action.run(); true } } }
     Box {
         Column(
             Modifier.then(
-                if (hasMenu) Modifier.combinedClickable(
+                if (hasMenu) Modifier.semantics { customActions = spokenActions() }.combinedClickable(
                     interactionSource = null, indication = null,
-                    onClick = {}, onLongClick = { haptics.performHapticFeedback(HapticFeedbackType.LongPress); menu = true },
+                    onClick = {}, onLongClickLabel = "Actions", onLongClick = openMenu,
                 ) else Modifier,
             ),
             verticalArrangement = Arrangement.spacedBy(Space.xs),
         ) {
-            ItemContent(item, retryBlocked, actions)
+            // A row whose header takes taps (a step, Thinking) passes the long press on, and the actions with it.
+            ItemContent(item, retryBlocked, actions, onMenu = openMenu.takeIf { hasMenu }, spokenActions = spokenActions.takeIf { hasMenu })
             if (item.runDurationMs > 0 && item.group.isEmpty()) TurnFooter(item.runStartedMs, item.runDurationMs)
         }
         if (item.findMatches > 0u) {
+            val matches = item.findMatches
             Surface(
                 color = if (item.findActive) Color(0xFFFFD54F) else Color(0x80FFD54F),
                 shape = CircleShape,
                 modifier = Modifier.align(Alignment.TopEnd),
-            ) { Text("${item.findMatches}", style = MaterialTheme.typography.labelSmall, color = Color.Black, modifier = Modifier.padding(horizontal = 6.dp)) }
+            ) {
+                Text(
+                    "$matches", style = MaterialTheme.typography.labelSmall, color = Color.Black,
+                    modifier = Modifier.padding(horizontal = 6.dp).semantics { contentDescription = if (matches == 1u) "1 match" else "$matches matches" },
+                )
+            }
         }
         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-            when (item.kind) {
-                "user", "assistant", "plan" -> {
-                    DropdownMenuItem(text = { Text(if (item.kind == "user") "Copy" else "Copy Markdown") }, leadingIcon = { Icon(Icons.Outlined.ContentCopy, null) }, onClick = { menu = false; copyText(context, item.text) })
-                    DropdownMenuItem(text = { Text("Select text") }, leadingIcon = { Icon(Icons.Outlined.Description, null) }, onClick = { menu = false; selecting = true })
-                    if (item.kind == "user") DropdownMenuItem(text = { Text("Edit and send again") }, leadingIcon = { Icon(Icons.Outlined.Edit, null) }, onClick = { menu = false; actions.send(Event.EditMessage(item.text)) })
-                    // The last reply of a finished turn: a new thread that goes on from here (it opens once created).
-                    if (item.canForkHere) DropdownMenuItem(text = { Text("Fork from here") }, leadingIcon = { Icon(Icons.AutoMirrored.Outlined.CallSplit, null) }, onClick = { menu = false; actions.send(Event.ForkFromItem(item.id)) })
-                }
-                "error" -> DropdownMenuItem(text = { Text("Copy error") }, leadingIcon = { Icon(Icons.Outlined.ContentCopy, null) }, onClick = { menu = false; copyText(context, item.title) })
-                "command", "tool" -> {
-                    // The command as run (or the tool's input) when the line shows something shorter.
-                    val copied = item.text.ifEmpty { item.title }
-                    if (copied.isNotEmpty()) DropdownMenuItem(text = { Text(if (item.kind == "command") "Copy command" else "Copy") }, leadingIcon = { Icon(Icons.Outlined.ContentCopy, null) }, onClick = { menu = false; copyText(context, copied) })
-                    item.output?.takeIf { it.isNotEmpty() }?.let { out -> DropdownMenuItem(text = { Text("Copy output") }, leadingIcon = { Icon(Icons.Outlined.ContentCopy, null) }, onClick = { menu = false; copyText(context, out) }) }
-                }
+            rowActions(item, actions, copy, select, ask).forEach { action ->
+                DropdownMenuItem(text = { Text(action.label) }, leadingIcon = { Icon(action.icon, null) }, onClick = { menu = false; action.run() })
             }
         }
     }
@@ -380,8 +514,22 @@ private fun ItemRow(item: ItemView, retryBlocked: Boolean, actions: TranscriptAc
                 block.runs.isNotEmpty() -> block.runs.joinToString("") { it.text }
                 else -> block.text
             }
-        }) { selecting = false }
+        }, onAsk = ask?.let { { quote -> selecting = false; it(item.id, quote) } }) { selecting = false }
 }
+
+/** A tool call as text: what it did, its input, arguments, code and output. */
+private fun toolText(item: ItemView): String = listOf(
+    listOf(item.verb, item.title).filter { it.isNotEmpty() }.joinToString(" "),
+    item.text,
+    item.fields.joinToString("\n") { "${it.label}: ${it.value}" },
+    item.blocks.joinToString("\n") { it.text },
+    item.output.orEmpty(),
+).filter { it.isNotEmpty() }.joinToString("\n\n")
+
+/** Whether `toolText` has anything to copy, without building it. */
+private fun hasToolText(item: ItemView): Boolean =
+    item.verb.isNotEmpty() || item.title.isNotEmpty() || item.text.isNotEmpty() || item.fields.isNotEmpty() ||
+        item.blocks.size > 1 || item.blocks.any { it.text.isNotEmpty() } || !item.output.isNullOrEmpty()
 
 @Composable
 internal fun TodoSteps(todos: List<TodoView>) {
@@ -415,7 +563,14 @@ internal fun TodoSteps(todos: List<TodoView>) {
 }
 
 @Composable
-private fun ItemContent(item: ItemView, retryBlocked: Boolean, actions: TranscriptActions) {
+private fun ItemContent(
+    item: ItemView,
+    retryBlocked: Boolean,
+    actions: TranscriptActions,
+    onMenu: (() -> Unit)? = null,
+    /** The row's menu as a screen reader's actions, for a header that takes the focus itself. */
+    spokenActions: (() -> List<CustomAccessibilityAction>)? = null,
+) {
     val tints = LocalTints.current
     when (item.kind) {
         "todo" -> Collapsible(
@@ -432,8 +587,15 @@ private fun ItemContent(item: ItemView, retryBlocked: Boolean, actions: Transcri
                         val uri = androidx.compose.ui.platform.LocalUriHandler.current
                         androidx.compose.material3.TextButton(onClick = { uri.openUri(issue.issueUrl) }) { Text(issue.issueLabel) }
                     }
-                    if (item.images.isNotEmpty()) MessageImages(item.images)
-                    if (item.text.isNotEmpty()) Text(item.text, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onPrimaryContainer)
+                    if (item.images.isNotEmpty()) ImageTiles(item.images)
+                    if (item.text.isNotEmpty()) {
+                        // Said with who wrote it: only the bubble's side and colour tell a reader that.
+                        val said = item.text
+                        Text(
+                            said, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.semantics { contentDescription = "You: $said" },
+                        )
+                    }
                     item.attachments.filter { name -> item.images.none { it.name == name } }.forEach { name ->
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.xs)) {
                             Icon(Icons.Outlined.AttachFile, null, modifier = Modifier.size(14.dp))
@@ -449,6 +611,7 @@ private fun ItemContent(item: ItemView, retryBlocked: Boolean, actions: Transcri
                 streaming = item.streaming,
                 onOpenArtifact = actions.openArtifact,
                 onOpenWorkspaceArtifact = actions.openWorkspaceArtifact,
+                speaker = "Agent",
             )
             if (item.streaming && item.blocks.lastOrNull()?.kind.let { it == null || it in setOf("code", "table_row", "rule") }) StreamingCaret()
         }
@@ -469,10 +632,10 @@ private fun ItemContent(item: ItemView, retryBlocked: Boolean, actions: Transcri
                 } else null,
             )
         }
-        "reasoning" -> Collapsible("Thinking", Icons.Outlined.Psychology, startCollapsed = item.collapsed) {
+        "reasoning" -> Collapsible("Thinking", Icons.Outlined.Psychology, startCollapsed = item.collapsed, onLongClick = onMenu, spokenActions = spokenActions) {
             Text(item.text, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        "command", "file_change", "tool" -> ToolRow(item, actions)
+        "command", "file_change", "tool" -> ToolRow(item, actions, onMenu, spokenActions)
         "question" -> {
             val waiting = item.status == "waiting"
             StateCard(
@@ -494,7 +657,14 @@ private fun ItemContent(item: ItemView, retryBlocked: Boolean, actions: Transcri
             Column(Modifier.padding(Space.m), verticalArrangement = Arrangement.spacedBy(Space.s)) {
                 Row(horizontalArrangement = Arrangement.spacedBy(Space.s)) {
                     Icon(Icons.Filled.Warning, null, tint = MaterialTheme.colorScheme.onErrorContainer, modifier = Modifier.size(18.dp))
-                    SelectionContainer { Text(item.title, color = MaterialTheme.colorScheme.onErrorContainer, style = MaterialTheme.typography.bodyMedium) }
+                    val error = item.title
+                    SelectionContainer {
+                        Text(
+                            error, color = MaterialTheme.colorScheme.onErrorContainer, style = MaterialTheme.typography.bodyMedium,
+                            // The warning sign and the red say it to the eye.
+                            modifier = Modifier.semantics { contentDescription = "Error: $error" },
+                        )
+                    }
                 }
                 if (item.canRetry) {
                     OutlinedButton(onClick = { actions.send(Event.Retry) }, enabled = !retryBlocked) {
@@ -551,6 +721,9 @@ private fun PlanCard(item: ItemView, actions: TranscriptActions) {
                     IconButton(onClick = { menu = true }) { Icon(Icons.Outlined.MoreVert, "Plan actions", tint = tints.plan) }
                     DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                         DropdownMenuItem(text = { Text("Copy") }, leadingIcon = { Icon(Icons.Outlined.ContentCopy, null) }, onClick = { menu = false; copyText(context, item.text) })
+                        actions.askInSideChat?.takeIf { !item.streaming }?.let { ask ->
+                            DropdownMenuItem(text = { Text("Ask about this plan") }, leadingIcon = { Icon(Icons.Outlined.QuestionAnswer, null) }, onClick = { menu = false; ask(item.id, "") })
+                        }
                         DropdownMenuItem(text = { Text("Save to workspace…") }, leadingIcon = { Icon(Icons.Outlined.Save, null) }, onClick = { menu = false; saving = true })
                         DropdownMenuItem(text = { Text("Share markdown") }, leadingIcon = { Icon(Icons.Outlined.Share, null) }, onClick = {
                             menu = false
@@ -567,9 +740,11 @@ private fun PlanCard(item: ItemView, actions: TranscriptActions) {
             Column(
                 Modifier.padding(end = Space.m - Space.xs).then(if (long && !expanded) Modifier.heightIn(max = 200.dp).clipToBounds() else Modifier),
                 verticalArrangement = Arrangement.spacedBy(Space.s),
-            ) { MarkdownBlocks(item.blocks) }
+            ) { MarkdownBlocks(item.blocks, onOpenArtifact = actions.openArtifact) }
             if (long) {
-                TextButton(onClick = { expanded = !expanded }) { Text(if (expanded) "Collapse" else "Show full plan", color = tints.plan) }
+                TextButton(onClick = { expanded = !expanded }, modifier = Modifier.semantics { stateDescription = if (expanded) "Expanded" else "Collapsed" }) {
+                    Text(if (expanded) "Collapse" else "Show full plan", color = tints.plan)
+                }
             }
             if (item.canImplement) {
                 Button(
@@ -621,7 +796,8 @@ private fun StateCard(icon: ImageVector, tint: Color?, title: String, subtitle: 
     Surface(
         color = tint?.copy(alpha = 0.12f) ?: MaterialTheme.colorScheme.surfaceContainerLow,
         shape = MaterialTheme.shapes.medium,
-        modifier = Modifier.fillMaxWidth(),
+        // Read as one: what was asked, then how it stands.
+        modifier = Modifier.fillMaxWidth().semantics(mergeDescendants = true) {},
     ) {
         Row(Modifier.padding(Space.m), horizontalArrangement = Arrangement.spacedBy(Space.m)) {
             Icon(icon, null, tint = tint ?: MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(20.dp))
@@ -641,10 +817,26 @@ private fun TurnFooter(started: Long, durationMs: Long) {
     val date = Date(started)
     val today = DateFormat.getDateInstance().format(date) == DateFormat.getDateInstance().format(Date())
     val time = if (today) DateFormat.getTimeInstance(DateFormat.SHORT).format(date) else DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(date)
-    Text("$time · ${duration(durationMs)}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.outline)
+    Text(
+        "$time · ${duration(durationMs)}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.outline,
+        modifier = Modifier.semantics { contentDescription = "$time, ${spokenDuration(durationMs)}" },
+    )
 }
 
+/** A length of time as it is said: "42 seconds", "2 minutes 5 seconds", "1 hour 4 minutes" (`duration` writes it for the eye). */
+private fun spokenDuration(ms: Long): String {
+    val s = ms / 1000
+    fun count(n: Long, unit: String) = if (n == 1L) "1 $unit" else "$n ${unit}s"
+    return when {
+        s < 60 -> count(s, "second")
+        s < 3600 -> if (s % 60 == 0L) count(s / 60, "minute") else "${count(s / 60, "minute")} ${count(s % 60, "second")}"
+        else -> if (s % 3600 / 60 == 0L) count(s / 3600, "hour") else "${count(s / 3600, "hour")} ${count(s % 3600 / 60, "minute")}"
+    }
+}
+
+
 /** A row with a disclosure header (commands, file changes, tools, reasoning). */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun Collapsible(
     title: String,
@@ -653,10 +845,13 @@ private fun Collapsible(
     status: String = "",
     startCollapsed: Boolean,
     trailing: String? = null,
+    onLongClick: (() -> Unit)? = null,
+    spokenActions: (() -> List<CustomAccessibilityAction>)? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     var expanded by rememberSaveable(title) { mutableStateOf<Boolean?>(null) }
     val open = expanded ?: !startCollapsed
+    val large = isLargeText()
     val tints = LocalTints.current
     val iconColor = when (status) {
         "failed" -> MaterialTheme.colorScheme.error
@@ -667,7 +862,17 @@ private fun Collapsible(
     Surface(color = MaterialTheme.colorScheme.surfaceContainerLow, shape = MaterialTheme.shapes.medium, modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(horizontal = Space.m, vertical = Space.s + Space.xxs), verticalArrangement = Arrangement.spacedBy(Space.s)) {
             Row(
-                Modifier.fillMaxWidth().clip(MaterialTheme.shapes.small).clickable { expanded = !open },
+                Modifier.fillMaxWidth().clip(MaterialTheme.shapes.small)
+                    // A button that says which way it is; the menu's entries are its actions.
+                    .semantics {
+                        stateDescription = if (open) "Expanded" else "Collapsed"
+                        if (spokenActions != null) customActions = spokenActions()
+                    }
+                    .combinedClickable(
+                        role = Role.Button,
+                        onClickLabel = if (open) "Close" else "Open",
+                        onLongClickLabel = "Actions".takeIf { onLongClick != null }, onLongClick = onLongClick,
+                    ) { expanded = !open },
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(Space.s),
             ) {
@@ -678,7 +883,8 @@ private fun Collapsible(
                     fontFamily = if (monospaced) Mono else null,
                     style = if (monospaced) MaterialTheme.typography.bodySmall else MaterialTheme.typography.bodyMedium,
                     color = if (status == "interrupted") MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
-                    maxLines = if (open) 4 else 1,
+                    // Large text: a second line before the title is cut.
+                    maxLines = if (open) 4 else if (large) 2 else 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
@@ -724,10 +930,12 @@ private val StepIndent = 18.dp + Space.s
  * opens it (the command as run, arguments, links, a file, output, a diff).
  * Images the step viewed show under the line even while it is closed.
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun ToolRow(item: ItemView, actions: TranscriptActions) {
+private fun ToolRow(item: ItemView, actions: TranscriptActions, onMenu: (() -> Unit)? = null, spokenActions: (() -> List<CustomAccessibilityAction>)? = null) {
     var expanded by rememberSaveable(item.id) { mutableStateOf<Boolean?>(null) }
     val open = item.expandable && (expanded ?: !item.collapsed)
+    val large = isLargeText()
     val tints = LocalTints.current
     val failed = item.status == "failed" || item.badgeTone == "failed"
     val iconColor = when {
@@ -749,30 +957,58 @@ private fun ToolRow(item: ItemView, actions: TranscriptActions) {
             withStyle(SpanStyle(fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)) { append(item.subtitle) }
         }
     }
+    // Said with a pause before the detail ("Read app.rs, lines 1–60"); the line only sets it two spaces off.
+    // The badge, the check and the dot follow it as their own words ("Ran cargo test, exit 101").
+    val spokenLine = remember(item.verb, item.title, item.subtitle) {
+        if (item.subtitle.isEmpty()) null
+        else listOf(item.verb, item.title).filter { it.isNotEmpty() }.joinToString(" ").let { if (it.isEmpty()) item.subtitle else "$it, ${item.subtitle}" }
+    }
+    val spoken = if (spokenLine != null) Modifier.semantics { contentDescription = spokenLine } else Modifier
+    val lineColor = if (dim) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface
     Surface(color = MaterialTheme.colorScheme.surfaceContainerLow, shape = MaterialTheme.shapes.medium, modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(horizontal = Space.m, vertical = Space.s + Space.xxs), verticalArrangement = Arrangement.spacedBy(Space.s)) {
             Row(
                 Modifier.fillMaxWidth().clip(MaterialTheme.shapes.small).then(
-                    if (item.expandable) Modifier.clickable(onClickLabel = if (open) "Close" else "Open") { expanded = !open } else Modifier,
+                    if (item.expandable) Modifier
+                        // A button that says which way it is; the menu's entries are its actions.
+                        .semantics {
+                            stateDescription = if (open) "Expanded" else "Collapsed"
+                            if (spokenActions != null) customActions = spokenActions()
+                        }
+                        .combinedClickable(
+                            role = Role.Button,
+                            onClickLabel = if (open) "Close" else "Open",
+                            onLongClickLabel = "Actions".takeIf { onMenu != null }, onLongClick = onMenu,
+                        ) { expanded = !open } else Modifier,
                 ),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(Space.s),
             ) {
                 Icon(stepIcon(item.icon, item.kind), null, tint = iconColor, modifier = Modifier.size(18.dp))
-                Text(
-                    line,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = if (dim) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
-                    maxLines = if (open) 4 else 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
+                if (large) {
+                    // Large text: the line may run to three rows before it is cut, and the badge sits under it instead of taking its width.
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(Space.xxs)) {
+                        Text(line, style = MaterialTheme.typography.bodyMedium, color = lineColor, maxLines = if (open) 6 else 3, overflow = TextOverflow.Ellipsis, modifier = spoken)
+                        if (item.badge.isNotEmpty()) StepBadge(item.badge, item.badgeTone)
+                    }
+                } else {
+                    Text(
+                        line,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = lineColor,
+                        maxLines = if (open) 4 else 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f).then(spoken),
+                    )
+                }
+                // At the usual size the buttons are 28 high whatever they say; large text needs the room it takes.
+                val previewHeight = if (large) Modifier.heightIn(min = 28.dp) else Modifier.height(28.dp)
                 val fileArtifactId = item.artifactId
                 if (item.kind == "file_change" && fileArtifactId != null && !item.streaming) {
                     TextButton(
                         onClick = { actions.openArtifact(fileArtifactId, item.artifactVersion.takeIf { it > 0u }, false) },
                         contentPadding = PaddingValues(horizontal = Space.s, vertical = 0.dp),
-                        modifier = Modifier.height(28.dp),
+                        modifier = previewHeight,
                     ) {
                         Text("Preview", style = MaterialTheme.typography.labelSmall)
                     }
@@ -785,7 +1021,7 @@ private fun ToolRow(item: ItemView, actions: TranscriptActions) {
                             TextButton(
                                 onClick = { if (pages.size == 1) actions.previewFile(pages.first()) else choosing = true },
                                 contentPadding = PaddingValues(horizontal = Space.s, vertical = 0.dp),
-                                modifier = Modifier.height(28.dp),
+                                modifier = previewHeight,
                             ) {
                                 Text("Open preview", style = MaterialTheme.typography.labelSmall)
                             }
@@ -798,19 +1034,16 @@ private fun ToolRow(item: ItemView, actions: TranscriptActions) {
                     }
                 }
                 if (item.badge.isNotEmpty()) {
-                    Text(
-                        item.badge, style = MaterialTheme.typography.labelSmall, maxLines = 1,
-                        color = if (item.badgeTone == "failed") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                    if (!large) StepBadge(item.badge, item.badgeTone)
                 } else if (item.status == "interrupted") StatusDot(item.status)
                 // A failed exit is in the badge ("exit 101"); a clean one gets a quiet check.
                 if (item.kind == "command" && item.status != "running" && item.exitCode == 0L) {
-                    Icon(Icons.Outlined.Check, "Exited with code 0", tint = tints.success, modifier = Modifier.size(14.dp))
+                    Icon(Icons.Outlined.Check, "Exited successfully", tint = tints.success, modifier = Modifier.size(14.dp))
                 }
                 if (item.status == "running" || item.status == "waiting") StatusDot(item.status)
                 if (item.expandable) Icon(Icons.Outlined.ChevronRight, null, tint = MaterialTheme.colorScheme.outline, modifier = Modifier.size(16.dp).rotate(if (open) 90f else 0f))
             }
-            if (item.images.isNotEmpty()) Box(Modifier.padding(start = StepIndent)) { MessageImages(item.images, size = 72.dp) }
+            if (item.images.isNotEmpty()) Box(Modifier.padding(start = StepIndent)) { ImageTiles(item.images, size = 72.dp, single = 120.dp) }
             AnimatedVisibility(open, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
                 Column(Modifier.padding(start = StepIndent), verticalArrangement = Arrangement.spacedBy(Space.s)) {
                     ToolBody(item, failed, actions)
@@ -818,6 +1051,15 @@ private fun ToolRow(item: ItemView, actions: TranscriptActions) {
             }
         }
     }
+}
+
+/** The short mark at the end of a step's line: "exit 101", "No matches", "1m 12s". */
+@Composable
+private fun StepBadge(badge: String, tone: String) {
+    Text(
+        badge, style = MaterialTheme.typography.labelSmall, maxLines = 1,
+        color = if (tone == "failed") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+    )
 }
 
 /** An opened step: the command as run (or an edit's error), arguments, links, a file, output, a diff. */
@@ -836,14 +1078,7 @@ private fun ToolBody(item: ItemView, failed: Boolean, actions: TranscriptActions
     if (item.blocks.isNotEmpty()) MarkdownBlocks(item.blocks)
     val output = item.output?.takeIf { it.isNotEmpty() }
     when {
-        output != null && item.kind == "command" -> {
-            val v = rememberScrollState(Int.MAX_VALUE)
-            Box(
-                Modifier.fillMaxWidth().heightIn(max = 280.dp)
-                    .background(MaterialTheme.colorScheme.surfaceContainerHighest, MaterialTheme.shapes.small)
-                    .verticalScroll(v).horizontalScroll(rememberScrollState()).padding(Space.s),
-            ) { Text(output, fontFamily = Mono, fontSize = 12.sp, lineHeight = 16.sp, softWrap = false) }
-        }
+        output != null && item.kind == "command" -> CommandOutputTail(item.text.ifEmpty { item.title }, output)
         output != null -> Text(
             output, fontFamily = Mono, fontSize = 12.sp, lineHeight = 16.sp,
             maxLines = if (item.truncated) 40 else Int.MAX_VALUE, overflow = TextOverflow.Ellipsis,
@@ -858,12 +1093,69 @@ private fun ToolBody(item: ItemView, failed: Boolean, actions: TranscriptActions
     if (item.truncated) ShowAll { actions.send(Event.ExpandItem(item.id)) }
 }
 
+/** How many of a command's last lines its row shows. */
+private const val TAIL_LINES = 12
+
+/**
+ * A command's last lines, and a button for all of it. The lines scroll
+ * sideways only, so a finger on them still scrolls the transcript (a box
+ * that scrolled both ways held it).
+ */
+@Composable
+private fun CommandOutputTail(title: String, output: String) {
+    var showing by remember { mutableStateOf(false) }
+    val lines = remember(output) { output.trimEnd('\n').split('\n') }
+    val tail = remember(lines) { lines.takeLast(TAIL_LINES).joinToString("\n") }
+    Column(verticalArrangement = Arrangement.spacedBy(Space.xxs)) {
+        Box(
+            Modifier.fillMaxWidth()
+                .background(MaterialTheme.colorScheme.surfaceContainerHighest, MaterialTheme.shapes.small)
+                .horizontalScroll(rememberScrollState()).padding(Space.s),
+        ) { Text(tail, fontFamily = Mono, fontSize = 12.sp, lineHeight = 16.sp, softWrap = false) }
+        if (lines.size > TAIL_LINES) TextButton(onClick = { showing = true }) { Text("Open output (${lines.size} lines)") }
+    }
+    if (showing) CommandOutputScreen(title, output) { showing = false }
+}
+
+/** All of a command's output, full screen: selectable, opened at its end, with Copy. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun CommandOutputScreen(title: String, output: String, onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
+        Scaffold(
+            topBar = {
+                TopAppBar(
+                    navigationIcon = { IconButton(onClick = onDismiss) { Icon(Icons.Filled.Close, "Close") } },
+                    title = { Text(title.lineSequence().firstOrNull().orEmpty().ifEmpty { "Output" }, fontFamily = Mono, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    actions = { IconButton(onClick = { copyText(context, output) }) { Icon(Icons.Outlined.ContentCopy, "Copy output") } },
+                )
+            },
+        ) { padding ->
+            SelectionContainer(Modifier.padding(padding).fillMaxSize()) {
+                Text(
+                    output, fontFamily = Mono, fontSize = 12.sp, lineHeight = 16.sp, softWrap = false,
+                    modifier = Modifier.verticalScroll(rememberScrollState(Int.MAX_VALUE)).horizontalScroll(rememberScrollState()).padding(Space.l),
+                )
+            }
+        }
+    }
+}
+
 /** A tool's arguments: names in one column, values in the other. */
 @Composable
 private fun ToolFields(fields: List<FieldView>) {
+    val large = isLargeText()
     Column(verticalArrangement = Arrangement.spacedBy(Space.xs)) {
         fields.forEach { field ->
-            Row(horizontalArrangement = Arrangement.spacedBy(Space.m)) {
+            // Large text: the name over its value; the name's fixed column would break long names mid-word.
+            if (large) Column {
+                Text(field.label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                SelectionContainer {
+                    if (field.mono) Text(field.value, fontFamily = Mono, fontSize = 12.sp, lineHeight = 16.sp)
+                    else Text(field.value, style = MaterialTheme.typography.bodySmall)
+                }
+            } else Row(horizontalArrangement = Arrangement.spacedBy(Space.m)) {
                 Text(
                     field.label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.width(96.dp).padding(top = 1.dp),
@@ -885,7 +1177,7 @@ private fun ToolLinks(links: List<LinkView>) {
         links.forEach { link ->
             Column(
                 Modifier.fillMaxWidth().clip(MaterialTheme.shapes.small)
-                    .clickable(enabled = link.url.isNotEmpty(), onClickLabel = "Open") { runCatching { uri.openUri(link.url) } }
+                    .clickable(enabled = link.url.isNotEmpty(), onClickLabel = "Open link") { runCatching { uri.openUri(link.url) } }
                     .padding(vertical = Space.xs),
                 verticalArrangement = Arrangement.spacedBy(Space.xxs),
             ) {
@@ -908,8 +1200,11 @@ private fun StatusDot(status: String) {
     when (status) {
         "running", "waiting" -> {
             val color = if (status == "running") MaterialTheme.colorScheme.primary else LocalTints.current.caution
-            val pulse = rememberInfiniteTransition(label = "dot").animateFloat(0.35f, 1f, infiniteRepeatable(tween(700), RepeatMode.Reverse), label = "a")
-            Box(Modifier.size(7.dp).alpha(pulse.value).background(color, CircleShape))
+            // The dot says nothing by itself: read as what it means.
+            val spoken = if (status == "running") "Running" else "Waiting"
+            Pulse(0.35f, 700, "dot") { alpha ->
+                Box(Modifier.size(7.dp).then(alpha).background(color, CircleShape).semantics { contentDescription = spoken })
+            }
         }
         "interrupted" -> Text("Stopped", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
@@ -917,8 +1212,27 @@ private fun StatusDot(status: String) {
 
 @Composable
 private fun StreamingCaret() {
-    val pulse = rememberInfiniteTransition(label = "caret").animateFloat(0.3f, 1f, infiniteRepeatable(tween(600), RepeatMode.Reverse), label = "a")
-    Box(Modifier.size(8.dp, 16.dp).alpha(pulse.value).background(MaterialTheme.colorScheme.primary, CircleShape))
+    val color = MaterialTheme.colorScheme.primary
+    Pulse(0.3f, 600, "caret") { alpha ->
+        Box(Modifier.size(8.dp, 16.dp).then(alpha).background(color, CircleShape).semantics { contentDescription = "Writing" })
+    }
+}
+
+/**
+ * What `content` draws with `alpha` breathes between `low` and full opacity
+ * for as long as it shows (`pulsing()` on iOS). With animations off in the
+ * system it stands still, fully opaque, and no endless animation is started:
+ * the two cases are two composables, so neither holds the other's state.
+ */
+@Composable
+private fun Pulse(low: Float, millis: Int, label: String, content: @Composable (alpha: Modifier) -> Unit) {
+    if (rememberReduceMotion()) content(Modifier) else Pulsing(low, millis, label, content)
+}
+
+@Composable
+private fun Pulsing(low: Float, millis: Int, label: String, content: @Composable (alpha: Modifier) -> Unit) {
+    val pulse = rememberInfiniteTransition(label = label).animateFloat(low, 1f, infiniteRepeatable(tween(millis), RepeatMode.Reverse), label = "a")
+    content(Modifier.alpha(pulse.value))
 }
 
 /** Steps of a turn folded under one summary; open while the agent is on them. */
@@ -938,20 +1252,24 @@ private fun StepGroup(summary: String, items: List<ItemView>, live: Boolean, act
         else -> Icons.Outlined.Build
     }
     val images = items.first().groupImages
+    val large = isLargeText()
     Column(verticalArrangement = Arrangement.spacedBy(Space.s)) {
         Row(
-            Modifier.fillMaxWidth().clip(MaterialTheme.shapes.small).clickable { expanded = !open }.padding(vertical = Space.xs),
+            Modifier.fillMaxWidth().clip(MaterialTheme.shapes.small)
+                .semantics { stateDescription = if (open) "Expanded" else "Collapsed" }
+                .clickable(role = Role.Button, onClickLabel = if (open) "Hide the steps" else "Show the steps") { expanded = !open }
+                .padding(vertical = Space.xs),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(Space.s),
         ) {
             Icon(Icons.Outlined.ChevronRight, null, tint = MaterialTheme.colorScheme.outline, modifier = Modifier.size(16.dp).rotate(if (open) 90f else 0f))
             Icon(icon, null, tint = if (failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp))
-            Text(summary, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+            Text(summary, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = if (large) 4 else 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
             StatusDot(if (running) "running" else if (stopped) "interrupted" else "")
         }
         // The images the steps viewed, while the steps (which show them too) are folded.
         AnimatedVisibility(!open && images.isNotEmpty(), enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
-            Box(Modifier.padding(start = 16.dp + Space.s)) { MessageImages(images, size = 56.dp) }
+            Box(Modifier.padding(start = 16.dp + Space.s)) { ImageTiles(images, size = 56.dp, single = 56.dp) }
         }
         AnimatedVisibility(open, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
             Row(Modifier.height(IntrinsicSize.Min)) {
@@ -981,6 +1299,7 @@ private fun CheckpointRow(item: ItemView, actions: TranscriptActions) {
     val cp = item.checkpoint
     val files = cp?.files.orEmpty()
     val tints = LocalTints.current
+    val large = isLargeText()
     fun viewDiff() {
         val c = cp ?: return
         actions.send(Event.SelectDiffSource(c.diffSource.ifEmpty { "turn:${c.turnCount}" }))
@@ -992,16 +1311,27 @@ private fun CheckpointRow(item: ItemView, actions: TranscriptActions) {
             FlowRow(Modifier.padding(horizontal = Space.m, vertical = Space.xs), verticalArrangement = Arrangement.Center, horizontalArrangement = Arrangement.spacedBy(Space.s)) {
                 Row(
                     Modifier.align(Alignment.CenterVertically).clip(MaterialTheme.shapes.small)
-                        .then(if (files.isNotEmpty()) Modifier.clickable(onClickLabel = if (expanded) "Hide the changed files" else "Show the changed files") { expanded = !expanded } else Modifier)
+                        .then(
+                            if (files.isNotEmpty()) Modifier
+                                .semantics { stateDescription = if (expanded) "Expanded" else "Collapsed" }
+                                .clickable(role = Role.Button, onClickLabel = if (expanded) "Hide the changed files" else "Show the changed files") { expanded = !expanded }
+                            else Modifier,
+                        )
                         .padding(vertical = Space.xs),
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.s),
                 ) {
                     if (files.isNotEmpty()) Icon(Icons.Outlined.ChevronRight, null, tint = MaterialTheme.colorScheme.outline, modifier = Modifier.size(16.dp).rotate(if (expanded) 90f else 0f))
                     else Icon(Icons.Outlined.Flag, null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(16.dp))
-                    Text(item.title, style = MaterialTheme.typography.bodyMedium, maxLines = 1)
+                    // Large text: the title wraps inside the row rather than pushing the counts out of it.
+                    Text(item.title, style = MaterialTheme.typography.bodyMedium, maxLines = if (large) 3 else 1, modifier = if (large) Modifier.weight(1f, fill = false) else Modifier)
                     // A turn that changed nothing has no counts or diff to show.
                     cp?.takeIf { it.filesChanged > 0u }?.let {
-                        Text("${it.filesChanged} file${if (it.filesChanged == 1u) "" else "s"} · +${it.additions} −${it.deletions}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        val count = "${it.filesChanged} file${if (it.filesChanged == 1u) "" else "s"}"
+                        Text(
+                            "$count · +${it.additions} −${it.deletions}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            // The signs as words ("12 added, 3 removed", as the iPhone app says them).
+                            modifier = Modifier.semantics { contentDescription = "$count, ${it.additions} added, ${it.deletions} removed" },
+                        )
                     }
                 }
                 if (cp != null) {
@@ -1013,12 +1343,12 @@ private fun CheckpointRow(item: ItemView, actions: TranscriptActions) {
                 Column(Modifier.padding(start = Space.m, end = Space.m, bottom = Space.s)) {
                     files.forEach { file ->
                         Row(
-                            Modifier.fillMaxWidth().clip(MaterialTheme.shapes.small).clickable(onClickLabel = "View diff") { viewDiff() }.padding(horizontal = Space.xs, vertical = Space.xs),
+                            Modifier.fillMaxWidth().clip(MaterialTheme.shapes.small).clickable(role = Role.Button, onClickLabel = "View diff") { viewDiff() }.padding(horizontal = Space.xs, vertical = Space.xs),
                             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.s),
                         ) {
                             Text(file.path, fontFamily = Mono, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.StartEllipsis, modifier = Modifier.weight(1f))
-                            Text("+${file.insertions}", color = tints.success, style = MaterialTheme.typography.labelSmall)
-                            Text("−${file.deletions}", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelSmall)
+                            Text("+${file.insertions}", color = tints.success, style = MaterialTheme.typography.labelSmall, modifier = Modifier.semantics { contentDescription = "${file.insertions} added" })
+                            Text("−${file.deletions}", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelSmall, modifier = Modifier.semantics { contentDescription = "${file.deletions} removed" })
                         }
                     }
                 }
@@ -1050,6 +1380,7 @@ private fun BackgroundActivity(tasks: List<BackgroundTaskView>, actions: Transcr
             style = MaterialTheme.typography.labelMedium,
             fontWeight = FontWeight.SemiBold,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.semantics { heading() },
         )
         for (task in visible) {
             val icon = when (task.kind) {
@@ -1070,7 +1401,11 @@ private fun BackgroundActivity(tasks: List<BackgroundTaskView>, actions: Transcr
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(MaterialTheme.shapes.small)
-                    .then(if (child != null) Modifier.clickable { actions.openThread(child) } else Modifier)
+                    // One element either way: a button to its thread, or the task and what it is doing.
+                    .then(
+                        if (child != null) Modifier.clickable(role = Role.Button, onClickLabel = "Open background thread") { actions.openThread(child) }
+                        else Modifier.semantics(mergeDescendants = true) {},
+                    )
                     .padding(vertical = Space.xxs),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(Space.s),
@@ -1081,7 +1416,7 @@ private fun BackgroundActivity(tasks: List<BackgroundTaskView>, actions: Transcr
                     Text(detail, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
                 if (child != null) {
-                    Icon(Icons.AutoMirrored.Outlined.OpenInNew, "Open background thread", tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(16.dp))
+                    Icon(Icons.AutoMirrored.Outlined.OpenInNew, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(16.dp))
                 }
             }
         }
@@ -1134,7 +1469,7 @@ private fun ParentBanner(parent: ThreadLinkView, canMergeBack: Boolean, actions:
             Text(if (subagent) "Subagent of" else "Forked from", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Text(
                 parent.title, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f).clickable { actions.openThread(parent.threadId) },
+                modifier = Modifier.weight(1f).clickable(role = Role.Button, onClickLabel = "Open thread") { actions.openThread(parent.threadId) },
             )
             if (canMergeBack) TextButton(onClick = { confirm = true }) {
                 Icon(Icons.AutoMirrored.Outlined.Undo, null, modifier = Modifier.size(16.dp)); Spacer(Modifier.width(Space.xs)); Text("Merge back")
@@ -1251,16 +1586,19 @@ private fun QueuedSection(queued: List<QueuedMessageView>, held: Boolean, action
  *  "Show step" brings the step under way into view. */
 @Composable
 private fun WorkingRow(status: String, since: Long, activity: WorkingActivityView?, doing: String?, showStep: (String) -> Unit) {
+    val large = isLargeText()
     Row(Modifier.fillMaxWidth().padding(vertical = Space.xs), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.s)) {
         if (status == "approval") {
             Icon(Icons.Filled.PanTool, null, tint = LocalTints.current.caution, modifier = Modifier.size(18.dp))
             Text("Waiting for you", color = MaterialTheme.colorScheme.onSurfaceVariant)
         } else {
-            val pulse = rememberInfiniteTransition(label = "work").animateFloat(0.4f, 1f, infiniteRepeatable(tween(900), RepeatMode.Reverse), label = "a")
-            Icon(Icons.Outlined.AutoAwesome, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp).alpha(pulse.value))
+            val tint = MaterialTheme.colorScheme.primary
+            Pulse(0.4f, 900, "work") { alpha ->
+                Icon(Icons.Outlined.AutoAwesome, null, tint = tint, modifier = Modifier.size(18.dp).then(alpha))
+            }
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(Space.xxs)) {
-                var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
-                LaunchedEffect(since) { while (true) { now = System.currentTimeMillis(); delay(1000) } }
+                var now by remember { mutableLongStateOf(wallClock()) }
+                LaunchedEffect(since) { while (true) { now = wallClock(); delay(1000) } }
                 val title = when (activity?.kind) {
                     "starting" -> "Starting"
                     "assistant" -> "Writing a reply"
@@ -1273,10 +1611,18 @@ private fun WorkingRow(status: String, since: Long, activity: WorkingActivityVie
                 Text(
                     if (since > 0) "$title · ${duration(maxOf(0, now - since))}" else "$title…",
                     style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    // Said as a length of time ("Working, 2 minutes 5 seconds"), worked out when a screen reader
+                    // asks: nothing here changes with the clock, and it is no live region, so the seconds are
+                    // not read out as they pass.
+                    modifier = if (since > 0) Modifier.semantics { contentDescription = "$title, ${spokenDuration(maxOf(0, wallClock() - since))}" } else Modifier,
                 )
-                doing?.let { Text(it, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.outline, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                doing?.let { Text(it, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.outline, maxLines = if (large) 3 else 1, overflow = TextOverflow.Ellipsis) }
+                // Large text: the button goes under the lines instead of taking half their width.
+                if (large) activity?.stepItemId?.let { id ->
+                    TextButton(onClick = { showStep(id) }) { Text("Show step") }
+                }
             }
-            activity?.stepItemId?.let { id ->
+            if (!large) activity?.stepItemId?.let { id ->
                 TextButton(onClick = { showStep(id) }) { Text("Show step") }
             }
         }
@@ -1296,7 +1642,8 @@ private fun StoppedRow(retryBlocked: Boolean, onRetry: () -> Unit) {
 
 @Composable
 private fun EmptyThreadHint(thread: ThreadPageView) {
-    Column(Modifier.fillMaxWidth().padding(vertical = 64.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(Space.m)) {
+    // Read as one: where the thread runs and how.
+    Column(Modifier.fillMaxWidth().padding(vertical = 64.dp).semantics(mergeDescendants = true) {}, horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(Space.m)) {
         Icon(Icons.Outlined.ChatBubbleOutline, null, tint = MaterialTheme.colorScheme.outline, modifier = Modifier.size(40.dp))
         Text(thread.projectTitle.ifEmpty { "New thread" }, style = MaterialTheme.typography.titleMedium)
         Row(horizontalArrangement = Arrangement.spacedBy(Space.m)) {
@@ -1307,59 +1654,32 @@ private fun EmptyThreadHint(thread: ThreadPageView) {
     }
 }
 
-/** A message's images as thumbnails; a tap shows one full size. */
+/** The text of a message, selectable a word at a time; "Ask" takes the
+ *  selection to a side chat when the reply can be asked about. */
 @Composable
-private fun MessageImages(images: List<ImageView>, size: Dp = 96.dp) {
-    var shown by remember { mutableStateOf<ImageView?>(null) }
-    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(Space.s)) {
-        val context = LocalContext.current
-        images.forEach { image ->
-            AsyncImage(
-                model = remember(image) { Images.tileRequest(context, image) }, contentDescription = image.name, contentScale = ContentScale.Crop,
-                modifier = Modifier.size(size).clip(MaterialTheme.shapes.small).clickable { shown = image },
-            )
-        }
-    }
-    shown?.let { image ->
-        val context = LocalContext.current
-        val core = LocalCore.current
-        val scope = rememberCoroutineScope()
-        // What saving or sharing came to, in the app's toast.
-        fun tell(kind: String, message: String) { core?.update(Event.ShowNotice(kind, message)) }
-        ModalBottomSheet(onDismissRequest = { shown = null }) {
-            AsyncImage(
-                model = remember(image) { Images.fullRequest(context, image) }, contentDescription = image.name, contentScale = ContentScale.Fit,
-                // Framed at the image's shape before its bytes come, when the server said what that is.
-                modifier = Modifier.fillMaxWidth().padding(Space.l).let { m -> Images.aspectRatio(image)?.let { m.aspectRatio(it) } ?: m },
-            )
-            Row(Modifier.fillMaxWidth().padding(horizontal = Space.l), horizontalArrangement = Arrangement.spacedBy(Space.s, Alignment.End)) {
-                OutlinedButton(onClick = {
-                    scope.launch {
-                        Images.share(context, image).onFailure { tell("error", "Couldn't share the image: ${it.message ?: "it didn't download."}") }
-                    }
-                }) { Icon(Icons.Outlined.Share, null, modifier = Modifier.size(18.dp)); Spacer(Modifier.width(Space.xs)); Text("Share") }
-                FilledTonalButton(onClick = {
-                    scope.launch {
-                        Images.save(context, image).fold(
-                            // Closed, so the toast that says where it went shows.
-                            onSuccess = { shown = null; tell("success", it) },
-                            onFailure = { tell("error", "Couldn't save the image: ${it.message ?: "it didn't download."}") },
-                        )
-                    }
-                }) { Icon(Icons.Outlined.Download, null, modifier = Modifier.size(18.dp)); Spacer(Modifier.width(Space.xs)); Text("Save") }
-            }
-            Spacer(Modifier.height(Space.l))
-        }
-    }
-}
-
-/** The text of a message, selectable a word at a time. */
-@Composable
-private fun SelectTextSheet(text: String, onDismiss: () -> Unit) {
+private fun SelectTextSheet(text: String, onAsk: ((String) -> Unit)?, onDismiss: () -> Unit) {
+    // A read-only field rather than a SelectionContainer: its selection can be read.
+    var field by remember(text) { mutableStateOf(TextFieldValue(text)) }
+    val selected = field.text.substring(field.selection.min, field.selection.max)
     ModalBottomSheet(onDismissRequest = onDismiss) {
-        SelectionContainer(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = Space.xl, vertical = Space.s)) {
-            Text(text, style = MaterialTheme.typography.bodyLarge)
+        if (onAsk != null) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = Space.xl), verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    if (selected.isBlank()) "Select text to ask about it" else "${selected.length} characters selected",
+                    style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f),
+                )
+                FilledTonalButton(onClick = { onAsk(selected) }, enabled = selected.isNotBlank()) {
+                    Icon(Icons.Outlined.QuestionAnswer, null, modifier = Modifier.size(18.dp)); Spacer(Modifier.width(Space.xs)); Text("Ask")
+                }
+            }
         }
+        BasicTextField(
+            value = field,
+            onValueChange = { field = it.copy(text = text) },
+            readOnly = true,
+            textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
+            modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = Space.xl, vertical = Space.s),
+        )
         Spacer(Modifier.height(Space.xl))
     }
 }
@@ -1387,8 +1707,9 @@ fun DiffFileHeader(file: DiffFileView, modifier: Modifier = Modifier) {
                 Text(label, color = color, style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp))
             }
         }
-        Text("+${file.additions}", color = tints.success, style = MaterialTheme.typography.labelMedium)
-        Text("−${file.deletions}", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelMedium)
+        // The signs as words, as the iPhone app says them.
+        Text("+${file.additions}", color = tints.success, style = MaterialTheme.typography.labelMedium, modifier = Modifier.semantics { contentDescription = "${file.additions} added" })
+        Text("−${file.deletions}", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelMedium, modifier = Modifier.semantics { contentDescription = "${file.deletions} removed" })
     }
 }
 
@@ -1411,19 +1732,34 @@ fun DiffFileBody(file: DiffFileView, onLine: ((String) -> Unit)? = null) {
                 }
                 val mark = when (line.kind) { "add" -> "+"; "del" -> "−"; else -> " " }
                 val number = (line.newLine ?: line.oldLine)?.toString()?.padStart(4) ?: "    "
+                val asks = onLine != null && line.kind != "note"
+                // Quoted into the thread's message.
+                val ask = {
+                    val place = (line.newLine ?: line.oldLine)?.let { "${file.path}:$it" } ?: file.path
+                    val marker = when (line.kind) { "add" -> "+"; "del" -> "-"; else -> " " }
+                    onLine?.invoke("`$place`\n```\n$marker${line.text}\n```\n")
+                    Unit
+                }
                 Text(
                     "$number $mark ${line.text}",
                     fontFamily = Mono, fontSize = 12.sp, softWrap = false,
-                    modifier = Modifier.background(bg).padding(horizontal = Space.s).then(
-                        if (onLine != null && line.kind != "note") Modifier.combinedClickable(onClick = {}, onLongClick = {
-                            // Quoted into the thread's message.
-                            val place = (line.newLine ?: line.oldLine)?.let { "${file.path}:$it" } ?: file.path
-                            val marker = when (line.kind) { "add" -> "+"; "del" -> "-"; else -> " " }
-                            onLine("`$place`\n```\n$marker${line.text}\n```\n")
-                        }) else Modifier,
-                    ),
+                    modifier = Modifier.background(bg).padding(horizontal = Space.s)
+                        // The colour and the sign as a word ("Added, line 12: …"); asking about the line is also an action, with no long press.
+                        .then(
+                            if (asks || line.kind == "add" || line.kind == "del") Modifier.semantics {
+                                spokenDiffLine(line.kind, line.newLine ?: line.oldLine, line.text)?.let { contentDescription = it }
+                                if (asks) customActions = listOf(CustomAccessibilityAction("Ask about this line") { ask(); true })
+                            } else Modifier,
+                        )
+                        .then(if (asks) Modifier.combinedClickable(onClick = {}, onLongClickLabel = "Ask about this line", onLongClick = ask) else Modifier),
                 )
             }
         }
     }
+}
+
+/** A changed line as it is said: "Added, line 12: let x = 1"; null for a line that only gives context (its number and text are read as drawn). */
+private fun spokenDiffLine(kind: String, number: UInt?, text: String): String? {
+    val change = when (kind) { "add" -> "Added"; "del" -> "Removed"; else -> return null }
+    return if (number != null) "$change, line $number: $text" else "$change: $text"
 }

@@ -12,7 +12,7 @@
 
 use crate::view::{
     AgentSessionsView, ComposerView, ConnectionView, DiagramView, FolderBrowserView, IssuesView, ItemView, PaletteView, PanelView, PullRequestsView,
-    SettingsView, SidebarView, ThreadPageView, ToastView, UsageView, ViewModel,
+    SettingsView, SideChatView, SidebarView, ThreadPageView, ToastView, UsageView, ViewModel,
 };
 use crate::{Effect, Event, Model, DomovoiApp};
 use crux_core::{App, Command};
@@ -31,6 +31,7 @@ pub struct ViewDelta {
     pub thread: Option<ThreadChange>,
     pub composer: Option<ComposerView>,
     pub panel: Option<PanelView>,
+    pub side_chat: Option<SideChatChange>,
     pub palette: Option<PaletteChange>,
     pub settings: Option<SettingsView>,
     pub pull_requests: Option<PullRequestsView>,
@@ -45,6 +46,12 @@ pub struct ViewDelta {
 #[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct ToastChange {
     pub toast: Option<ToastView>,
+}
+
+/// The side chat open now (`None`: none).
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct SideChatChange {
+    pub side_chat: Option<SideChatView>,
 }
 
 /// The palette open now (`None`: closed).
@@ -88,6 +95,7 @@ impl ViewDelta {
             thread: thread_change(old.map(|v| &v.thread), &new.thread),
             composer: changed(old.map(|v| &v.composer), &new.composer),
             panel: changed(old.map(|v| &v.panel), &new.panel),
+            side_chat: changed(old.map(|v| &v.side_chat), &new.side_chat).map(|side_chat| SideChatChange { side_chat }),
             palette: changed(old.map(|v| &v.palette), &new.palette).map(|palette| PaletteChange { palette }),
             settings: changed(old.map(|v| &v.settings), &new.settings),
             pull_requests: changed(old.map(|v| &v.pull_requests), &new.pull_requests),
@@ -110,6 +118,9 @@ impl ViewDelta {
         }
         if let Some(c) = self.palette {
             view.palette = c.palette;
+        }
+        if let Some(c) = self.side_chat {
+            view.side_chat = c.side_chat;
         }
         match self.thread {
             None => {}
@@ -202,7 +213,7 @@ macro_rules! page_header {
             runtime_mode, interaction_mode, status, working, loading, has_earlier, loading_earlier, pinned, settled, archived, pending_requests,
             pending_sends, working_since_ms, working_activity, checkpoints, find, parent, can_merge_back, can_fork, context, usage, queued,
             queue_held, background, background_tasks, limit_resets, limit_plan, plan, tasks, waiting_children, artifact_count, secret_requests, links,
-            scheduled_tasks, can_create_pull_request, pull_request_sheet, pull_request_status
+            scheduled_tasks, can_create_pull_request, pull_request_sheet, pull_request_status, can_ask_side_chat, side_chats
         )
     };
 }
@@ -245,6 +256,8 @@ struct Sent {
     mark: (u64, u64),
     /// `Changes::composer_mark` when the composer was last built.
     composer: u64,
+    /// `Changes::side_chat_mark` when the side chat was last built.
+    side_chat: u64,
 }
 
 impl FfiApp {
@@ -286,13 +299,20 @@ impl Sent {
         }
         // Typed in the composer: only the composer is built again.
         let composer = (model.changes.composer_mark() != self.composer).then(|| crate::present::composer(model)).filter(|c| *c != self.view.composer);
+        // The side chat streamed or was typed in: only it is built again.
+        let side_chat = (model.changes.side_chat_mark() != self.side_chat).then(|| crate::present::side_chat(model)).filter(|c| *c != self.view.side_chat);
         // Nothing failed: the view takes the rows and the composer, and the shell gets them.
         self.mark = model.changes.mark();
         self.composer = model.changes.composer_mark();
+        self.side_chat = model.changes.side_chat_mark();
         let mut delta = ViewDelta::default();
         if let Some(composer) = composer {
             self.view.composer = composer.clone();
             delta.composer = Some(composer);
+        }
+        if let Some(side_chat) = side_chat {
+            self.view.side_chat = side_chat.clone();
+            delta.side_chat = Some(SideChatChange { side_chat });
         }
         if let Some(page) = self.view.thread.as_mut().filter(|_| !rows.is_empty()) {
             for (at, row) in &rows {
@@ -348,7 +368,7 @@ impl App for FfiApp {
         }
         let new = DomovoiApp.view(model);
         let delta = ViewDelta::between(sent.as_ref().map(|s| &s.view), &new);
-        *sent = Some(Sent { view: new, mark: model.changes.mark(), composer: model.changes.composer_mark() });
+        *sent = Some(Sent { view: new, mark: model.changes.mark(), composer: model.changes.composer_mark(), side_chat: model.changes.side_chat_mark() });
         delta
     }
 }

@@ -172,6 +172,44 @@ class CoreLoopTest {
         }
     }
 
+    /** Asks for a render after every event and every answer, and for a store read after a thread is opened. */
+    private class Renders : CoreBridge {
+        override fun update(event: ByteArray): ByteArray {
+            val opens = Event.bincodeDeserialize(event) is Event.SelectThread
+            return Requests(listOfNotNull(
+                Request(1u, Effect.Render(RenderOperation)),
+                Request(2u, Effect.Store(StoreOperation.Load("page"))).takeIf { opens },
+            )).bincodeSerialize()
+        }
+        override fun resolve(id: UInt, output: ByteArray) = Requests(listOf(Request(1u, Effect.Render(RenderOperation)))).bincodeSerialize()
+        override fun view() = ViewDelta().bincodeSerialize()
+    }
+
+    @Test fun aThreadBeingOpenedIsShownWithoutWaitingForTheFrame() {
+        val shown = AtomicInteger()
+        val first = CountDownLatch(1)
+        val second = CountDownLatch(2)
+        lateinit var slow: CoreLoop
+        // A frame so long that only a read that does not wait for it can show anything in this test.
+        slow = CoreLoop(
+            Renders(),
+            // The page's snapshot arrives a moment after the thread was opened.
+            handle = { request -> slow.scope.launch { kotlinx.coroutines.delay(50); slow.resolve(request.id, ByteArray(0)) } },
+            show = { shown.incrementAndGet(); first.countDown(); second.countDown() },
+            frameMs = 60_000,
+        )
+        try {
+            slow.send(Event.Tick(1))
+            Thread.sleep(300)
+            assertEquals("an ordinary render waits for the frame", 0, shown.get())
+            slow.send(Event.SelectThread("t"))
+            assertTrue("the opened thread's page is read at once", first.await(5, TimeUnit.SECONDS))
+            assertTrue("and so is the snapshot that fills it", second.await(5, TimeUnit.SECONDS))
+        } finally {
+            slow.close()
+        }
+    }
+
     private fun assertOneCoreThread(threads: Set<Thread>) {
         assertEquals("one thread calls into the core", 1, threads.size)
         // The test runtime appends the coroutine's name.

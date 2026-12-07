@@ -108,7 +108,7 @@ struct FilesScreen: View {
                 .contextMenu {
                     Button("Copy Path", systemImage: "doc.on.doc") { Platform.copy(entry.path) }
                     if core.view.thread != nil {
-                        Button("Add to Message", systemImage: "text.bubble") {
+                        Button("Add to Message", systemImage: "at") {
                             core.update(.appendToDraft(text: "@\(entry.path) "))
                         }
                     }
@@ -270,13 +270,13 @@ struct FilePreviewScreen: View {
                         }
                         if !preview.loading, preview.imageUrl == nil {
                             Toggle("Wrap Lines", systemImage: "text.word.spacing", isOn: $wraps)
-                            Button("Copy Text", systemImage: "doc.on.clipboard") { Platform.copy(preview.text) }
+                            Button("Copy Text", systemImage: "doc.on.doc") { Platform.copy(preview.text) }
                             ShareLink(item: preview.text, subject: Text((preview.path as NSString).lastPathComponent)) {
                                 Label("Share", systemImage: "square.and.arrow.up")
                             }
                         }
                         if let addToMessage {
-                            Button("Ask About This File", systemImage: "text.bubble") { addToMessage(preview.path) }
+                            Button("Ask About This File", systemImage: "at") { addToMessage(preview.path) }
                         }
                     } label: { Image(systemName: "ellipsis.circle") }
                     .accessibilityLabel("File actions")
@@ -295,6 +295,7 @@ struct FilePreviewScreen: View {
 
 struct GitScreen: View {
     @ObservedObject var core: Core
+    var openPullRequest: ((String) -> Void)? = nil
     @State private var message = ""
     @State private var newBranch = ""
     @State private var showNewBranch = false
@@ -338,12 +339,29 @@ struct GitScreen: View {
                         LabeledContent("Upstream", value: "↑\(git.ahead) ↓\(git.behind)")
                     }
                     if let pr = git.pullRequest {
-                        if let url = URL(string: pr.url) {
+                        if !pr.key.isEmpty, let openPullRequest {
+                            Button {
+                                core.update(.inspectPullRequest(key: pr.key))
+                                openPullRequest(pr.key)
+                            } label: {
+                                LabeledContent("Pull request") {
+                                    HStack(spacing: Space.xs) {
+                                        PrStateBadge(state: pr.state, draft: pr.draft, number: pr.number)
+                                        Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
+                                    }
+                                }
+                            }
+                            .buttonStyle(.plain)
+                        } else if let url = URL(string: pr.url) {
                             Link(destination: url) {
-                                LabeledContent("Pull request", value: "#\(pr.number) \(pr.state)")
+                                LabeledContent("Pull request") {
+                                    PrStateBadge(state: pr.state, draft: pr.draft, number: pr.number)
+                                }
                             }
                         } else {
-                            LabeledContent("Pull request", value: "#\(pr.number) \(pr.state)")
+                            LabeledContent("Pull request") {
+                                PrStateBadge(state: pr.state, draft: pr.draft, number: pr.number)
+                            }
                         }
                     }
                 }

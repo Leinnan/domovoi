@@ -72,6 +72,10 @@ An API key, a Console sign-in, an Enterprise plan, Bedrock, Vertex and gateways 
 - A plan is taken when Claude asks to leave plan mode. A draft of it written to the plan file before that is not shown.
 - No update is offered for Claude Code: it comes with the adapter, whose release changes with Domovoi.
 
+## Turning it off
+
+**Settings > Providers > Claude > Enabled**, `domovoi-server providers disable claudeAgent`, or `--disable-provider claudeAgent` for one run. Off, the server does not run `claude` or the adapter at all, not even to ask whether you are signed in, and does not read `~/.claude/projects`. To keep Claude for turns and only stop the import of your terminal sessions, turn off **Import Terminal Sessions** (`domovoi-server providers import claudeAgent off`). See [Configuring the server](configuration.md#providers-turning-one-off-and-what-is-imported).
+
 ## Checking it
 
 ```sh

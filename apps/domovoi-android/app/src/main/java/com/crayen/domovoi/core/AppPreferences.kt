@@ -21,12 +21,20 @@ object AppPreferences {
     private const val PREFS = "domovoi.prefs"
     private const val KEY_APPEARANCE = "appearance"
     private const val KEY_DYNAMIC_COLOR = "dynamic_color"
+    private const val KEY_NOTIFICATIONS_ASKED = "notifications_asked"
+    private const val KEY_TERMINAL_TEXT_SCALE = "terminal_text_scale"
+
+    /** How far the terminal's Larger / Smaller text and a pinch go, as a multiple of its default size. */
+    private val TERMINAL_TEXT_SCALES = 0.6f..2f
 
     private val _appearance = MutableStateFlow(AppAppearance.System)
     val appearance: StateFlow<AppAppearance> = _appearance.asStateFlow()
 
     private val _dynamicColor = MutableStateFlow(true)
     val dynamicColor: StateFlow<Boolean> = _dynamicColor.asStateFlow()
+
+    private val _terminalTextScale = MutableStateFlow(1f)
+    val terminalTextScale: StateFlow<Float> = _terminalTextScale.asStateFlow()
 
     private var loaded = false
 
@@ -36,6 +44,8 @@ object AppPreferences {
         val prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         _appearance.value = AppAppearance.fromKey(prefs.getString(KEY_APPEARANCE, null))
         _dynamicColor.value = prefs.getBoolean(KEY_DYNAMIC_COLOR, true)
+        // A size outside the range (or not a number) would draw nothing readable.
+        _terminalTextScale.value = prefs.getFloat(KEY_TERMINAL_TEXT_SCALE, 1f).takeIf { it in TERMINAL_TEXT_SCALES } ?: 1f
     }
 
     fun setAppearance(context: Context, value: AppAppearance) {
@@ -44,9 +54,28 @@ object AppPreferences {
             .edit().putString(KEY_APPEARANCE, value.key).apply()
     }
 
+    /** Android's notification prompt was shown once (it shows at most twice, so the app asks unprompted only once). */
+    fun notificationsAsked(context: Context): Boolean =
+        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_NOTIFICATIONS_ASKED, false)
+
+    fun setNotificationsAsked(context: Context) {
+        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_NOTIFICATIONS_ASKED, true).apply()
+    }
+
     fun setDynamicColor(context: Context, enabled: Boolean) {
         _dynamicColor.value = enabled
         context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit().putBoolean(KEY_DYNAMIC_COLOR, enabled).apply()
+    }
+
+    /** The terminal's own text size (pinch, Larger / Smaller text), kept across launches. */
+    fun setTerminalTextScale(context: Context, value: Float) {
+        val scale = value.coerceIn(TERMINAL_TEXT_SCALES)
+        // A pinch reports many times a second; only a change is written.
+        if (scale == _terminalTextScale.value) return
+        _terminalTextScale.value = scale
+        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putFloat(KEY_TERMINAL_TEXT_SCALE, scale).apply()
     }
 }

@@ -1,5 +1,6 @@
 //! The panel beside the thread: what changed, the thread's artifacts, its
-//! terminals, the workspace's files and its repository, one at a time.
+//! terminals, the workspace's files and its repository, and a side chat
+//! while one is open, one at a time.
 //!
 //! The core holds what the panel shows (`PanelView`). What is typed and not
 //! sent yet, and what is folded shut, is kept here (`State`).
@@ -8,29 +9,34 @@ pub mod artifacts;
 pub mod diff;
 pub mod files;
 pub mod git;
+pub mod side_chat;
 pub mod terminal;
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use domovoi_core::Event;
-use domovoi_core::view::{ImageView, PanelView, TerminalScreenView};
+use domovoi_core::view::{ImageView, PanelView, PullRequestsView, SideChatView, TerminalScreenView};
 use windows_reactor::{
-    Border, Button, ButtonStyle, Callback, CharacterEventInfo, ElementRef, FontWeight, Grid, GridLength, HorizontalAlignment, KeyEventInfo, Orientation, RoutedCallback,
-    StackPanel, TextBlock, TextWrapping, Thickness, TooltipExt as _, VerticalAlignment, View,
+    Border, Button, ButtonStyle, Callback, CharacterEventInfo, ElementRef, FontWeight, Grid, GridLength, HorizontalAlignment, Key, KeyEventInfo, Orientation, RoutedCallback,
+    ScrollViewer, StackPanel, TextBlock, TextBox, TextWrapping, Thickness, TooltipExt as _, VerticalAlignment, View,
 };
 
 use crate::core_link::CoreLink;
 use crate::media::Media;
+use crate::views::pending;
 use crate::{theme, widgets};
 
-/// The tabs in order: what the core calls each, its name, its drawing and its shortcut.
-pub const TABS: [(&str, &str, &str, &str); 5] = [
+/// The tabs in order: what the core calls each, its name, its drawing and its
+/// shortcut (none for the side chat, shown only while one is open).
+pub const TABS: [(&str, &str, &str, &str); 7] = [
     ("diff", "Diff", "diff", "Ctrl+Shift+D"),
+    ("pr", "PR", "git-pull-request", "Ctrl+Alt+P"),
     ("artifacts", "Artifacts", "sparkles", "Ctrl+Shift+A"),
     ("terminal", "Terminal", "terminal", "Ctrl+Shift+T"),
     ("files", "Files", "folder", "Ctrl+Shift+E"),
     ("git", "Git", "git-branch", "Ctrl+Alt+G"),
+    ("side-chat", "Side chat", "message-square-dashed", ""),
 ];
 
 /// The tab shown for what the core names (an unknown one is the diff).
@@ -54,12 +60,21 @@ pub struct State {
     pub worktree: Option<(String, String)>,
     /// What is asked about the open artifact, as typed.
     pub ask: String,
+    /// Scale of the current Mermaid preview above its fit size.
+    pub diagram_zoom: Option<f64>,
+    diagram_artifact: Option<(String, u32)>,
     /// The terminal has the keyboard.
     pub terminal_focused: bool,
     /// The terminal being renamed, and its name as typed.
     pub renaming: Option<(String, String)>,
     /// The size last asked for each terminal shown.
     asked_size: HashMap<String, (u32, u32)>,
+    /// The side chat's message as typed.
+    pub side_draft: String,
+    /// The side chat and the core's draft revision the message was last set from.
+    side_from: Option<(Option<String>, u32)>,
+    /// The side chat's last focus revision seen.
+    side_focus: u32,
 }
 
 /// What is done in the panel that is not one event for the core.
@@ -84,6 +99,7 @@ pub enum Act {
     CreateWorktree,
     Ask(Rc<str>),
     SendAsk,
+    DiagramZoom(i8),
     Copy(String),
     Open(String),
     /// A picture opened over the window.
@@ -105,6 +121,9 @@ pub enum Act {
     CancelName,
     /// The first of two panes made larger (or smaller), in percent of the room.
     SplitBy(i32),
+    /// The side chat's message as typed, and Enter in it.
+    SideDraft(Rc<str>),
+    SendSide,
 }
 
 /// What the window does after an act.
@@ -182,6 +201,14 @@ impl State {
                     core.send(Event::AskAboutArtifact { artifact_id: artifact.id.clone(), prompt });
                 }
             }
+            Act::DiagramZoom(step) => {
+                let zoom = self.diagram_zoom.unwrap_or(1.0);
+                self.diagram_zoom = match step {
+                    1 => Some((zoom * 1.4).min(4.0)),
+                    -1 if zoom > 1.4 => Some(zoom / 1.4),
+                    _ => None,
+                };
+            }
             Act::Copy(text) => return After::Copy(text),
             Act::Open(url) => return After::Open(url),
             Act::View(picture) => return After::View(picture),
@@ -214,6 +241,17 @@ impl State {
                 }
             }
             Act::CancelName => self.renaming = None,
+            Act::SideDraft(text) => {
+                if *text != *self.side_draft {
+                    self.side_draft = text.to_string();
+                    core.send(Event::SetSideChatDraft { text: self.side_draft.clone() });
+                }
+            }
+            Act::SendSide => {
+                if !self.side_draft.trim().is_empty() {
+                    core.send(Event::SendSideChat);
+                }
+            }
             Act::SplitBy(delta) => {
                 if let Some(split) = &panel.terminal.split {
                     let percent = (split.percent as i32 + delta).clamp(15, 85) as u32;
@@ -229,6 +267,13 @@ impl State {
     /// After the panel changed: a file no longer previewed is no longer being
     /// changed, and a terminal no longer shown no longer being renamed.
     pub fn sync(&mut self, panel: &PanelView) {
+        let diagram = panel.artifacts.active.as_ref().filter(|art| art.kind == "mermaid");
+        if self.diagram_artifact.as_ref().map(|(id, version)| (id.as_str(), *version))
+            != diagram.map(|art| (art.id.as_str(), art.version))
+        {
+            self.diagram_artifact = diagram.map(|art| (art.id.clone(), art.version));
+            self.diagram_zoom = None;
+        }
         let previewed = panel.files.preview.as_ref().map(|p| p.path.as_str());
         if self.editing.as_ref().is_some_and(|(path, _)| Some(path.as_str()) != previewed) {
             self.editing = None;
@@ -237,6 +282,23 @@ impl State {
         if self.renaming.as_ref().is_some_and(|(id, _)| Some(id.as_str()) != shown || !panel.terminal.can_rename) {
             self.renaming = None;
         }
+    }
+
+    /// After the side chat changed: its message is the core's when the core
+    /// set it or another side chat opened. True when its box should take the keyboard.
+    pub fn sync_side_chat(&mut self, side: Option<&SideChatView>) -> bool {
+        let Some(side) = side else {
+            self.side_from = None;
+            return false;
+        };
+        let from = (side.thread_id.clone(), side.draft_revision);
+        if self.side_from.as_ref() != Some(&from) {
+            self.side_draft.clone_from(&side.draft);
+            self.side_from = Some(from);
+        }
+        let focus = side.focus_revision != self.side_focus;
+        self.side_focus = side.focus_revision;
+        focus
     }
 
     /// Asks for each terminal shown to be as many rows and columns as fit
@@ -274,19 +336,35 @@ impl State {
 #[derive(Clone, Copy)]
 pub struct Shown<'a> {
     pub panel: &'a PanelView,
+    pub size: (f64, f64),
     /// The open thread.
     pub thread_id: Option<&'a str>,
+    pub can_create_pr: bool,
+    pub pull_requests: &'a PullRequestsView,
+    pub pulls_state: &'a crate::views::pull_requests::State,
+    pub on_pulls: &'a Callback<crate::views::pull_requests::Act>,
+    pub draw: &'a crate::views::transcript::Draw<'a>,
     pub state: &'a State,
     pub media: &'a Media,
     pub dark: bool,
     pub on_act: &'a Callback<Act>,
+    /// The side chat open beside the thread, and what its requests need.
+    pub side_chat: Option<&'a SideChatView>,
+    pub pending: &'a pending::State,
+    pub pending_hooks: &'a pending::Hooks,
+    /// A menu choice (`side-chat:<id>`, …), which the window acts on.
+    pub on_menu: &'a Callback<Key>,
 }
 
-/// What the terminal needs of the window.
+/// What the terminal and the side chat need of the window.
 pub struct Hooks<'a> {
     pub terminal: &'a ElementRef<Border>,
     pub on_keys: RoutedCallback<KeyEventInfo>,
     pub on_chars: RoutedCallback<CharacterEventInfo>,
+    /// The side chat's message box, its keys (Enter sends), and its rows.
+    pub side_field: &'a ElementRef<TextBox>,
+    pub on_side_keys: RoutedCallback<KeyEventInfo>,
+    pub side_scroll: &'a ElementRef<ScrollViewer>,
 }
 
 fn caption(text: &str) -> TextBlock {
@@ -365,9 +443,15 @@ fn file_name(path: &str) -> &str {
 
 /// The panel: its tabs, then the one shown.
 pub fn panel(core: &CoreLink, shown: &Shown<'_>, hooks: Hooks<'_>) -> View {
-    let current = tab(&shown.panel.tab);
+    let current = match tab(&shown.panel.tab) {
+        "side-chat" if shown.side_chat.is_none() => "diff",
+        current => current,
+    };
     let mut bar: Vec<View> = Vec::new();
     for (id, label, drawing, keys) in TABS {
+        if id == "side-chat" && shown.side_chat.is_none() {
+            continue;
+        }
         let selected = id == current;
         // Only the tab shown has its name beside its glyph: five names do not fit a narrow panel.
         let mut cells: Vec<View> = vec![widgets::line_icon(drawing, 15.0, shown.dark).opacity(if selected { 1.0 } else { 0.7 }).vertical_alignment(VerticalAlignment::Center).into()];
@@ -380,14 +464,16 @@ pub fn panel(core: &CoreLink, shown: &Shown<'_>, hooks: Hooks<'_>) -> View {
             .automation_name(format!("{label} panel"))
             .content(StackPanel::new().orientation(Orientation::Horizontal).spacing(6.0).children(cells))
             .on_click(move || core.send(Event::ShowPanel { tab: id.into() }))
-            .tooltip(format!("{label} ({keys})"));
+            .tooltip(if keys.is_empty() { label.to_owned() } else { format!("{label} ({keys})") });
         bar.push(Border::new().corner_radius(4.0).background(if selected { theme::selected() } else { theme::clear() }).content(button).into());
     }
     let content = match current {
+        "pr" => crate::views::pull_requests::inspector(core, shown.pull_requests, shown.can_create_pr, shown.pulls_state, shown.draw, shown.on_pulls),
         "artifacts" => artifacts::view(core, shown),
         "terminal" => terminal::view(core, shown, hooks),
         "files" => files::view(core, shown),
         "git" => git::view(core, shown),
+        "side-chat" => side_chat::view(core, shown, hooks),
         _ => diff::view(core, shown),
     };
     Grid::new()
@@ -409,6 +495,7 @@ mod tests {
     #[test]
     fn an_unknown_tab_is_the_diff_and_a_path_ends_in_its_name() {
         assert_eq!(tab("git"), "git");
+        assert_eq!(tab("side-chat"), "side-chat");
         assert_eq!(tab(""), "diff");
         assert_eq!(tab("no-such-tab"), "diff");
         assert_eq!(file_name("src/views/panel.rs"), "panel.rs");

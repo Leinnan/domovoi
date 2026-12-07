@@ -8,6 +8,8 @@ sealed interface Screen {
     data object Diff : Screen
     data object Artifacts : Screen
     data object Terminal : Screen
+    /** The open side chat (`ViewModel.side_chat`), beside its thread. */
+    data object SideChat : Screen
     data object Files : Screen
     data object Git : Screen
     data object ImportSessions : Screen
@@ -36,3 +38,90 @@ interface Navigator {
     /** Replaces what the detail pane shows (a thread opened from the list). */
     fun show(screen: Screen)
 }
+
+/**
+ * A screen as text (`thread:<id>`), so the back stacks survive rotation, a
+ * theme change and the process being killed in the background. Exhaustive:
+ * a new screen has to be named here to compile.
+ */
+fun Screen.encode(): String = when (this) {
+    Screen.Threads -> "threads"
+    is Screen.Thread -> "thread:$id"
+    Screen.NewThread -> "new-thread"
+    Screen.Diff -> "diff"
+    Screen.Artifacts -> "artifacts"
+    Screen.Terminal -> "terminal"
+    Screen.SideChat -> "side-chat"
+    Screen.Files -> "files"
+    Screen.Git -> "git"
+    Screen.ImportSessions -> "import-sessions"
+    Screen.BrowseFolders -> "browse-folders"
+    Screen.AddServer -> "add-server"
+    Screen.Integrations -> "integrations"
+    Screen.Issues -> "issues"
+    Screen.PullRequests -> "pull-requests"
+    is Screen.RelatedPullRequest -> "related-pull-request:$key"
+    Screen.Usage -> "usage"
+    Screen.Settings -> "settings"
+    is Screen.ServerHub -> "server-hub:$environmentId"
+    Screen.ServerSettings -> "server-settings"
+    Screen.ServerProjects -> "server-projects"
+    Screen.ArchivedThreads -> "archived-threads"
+    Screen.Providers -> "providers"
+    Screen.ScheduledTasks -> "scheduled-tasks"
+    Screen.Maintenance -> "maintenance"
+    Screen.Access -> "access"
+}
+
+/** The screens that carry nothing, by their saved name. */
+private val plainScreens: Map<String, Screen> = listOf(
+    Screen.Threads, Screen.NewThread, Screen.Diff, Screen.Artifacts, Screen.Terminal, Screen.SideChat, Screen.Files,
+    Screen.Git, Screen.ImportSessions, Screen.BrowseFolders, Screen.AddServer, Screen.Integrations, Screen.Issues,
+    Screen.PullRequests, Screen.Usage, Screen.Settings, Screen.ServerSettings, Screen.ServerProjects,
+    Screen.ArchivedThreads, Screen.Providers, Screen.ScheduledTasks, Screen.Maintenance, Screen.Access,
+).associateBy { it.encode() }
+
+/** The screen `text` names, or null for one this build doesn't know. */
+fun decodeScreen(text: String): Screen? {
+    plainScreens[text]?.let { return it }
+    val value = text.substringAfter(':', "")
+    if (value.isEmpty()) return null
+    return when (text.substringBefore(':')) {
+        "thread" -> Screen.Thread(value)
+        "related-pull-request" -> Screen.RelatedPullRequest(value)
+        "server-hub" -> Screen.ServerHub(value)
+        else -> null
+    }
+}
+
+/**
+ * Screens that show what only a running core holds (the selected thread's
+ * diff, a terminal, a draft being composed): kept across a rotation, not
+ * brought back by a new process, whose core starts without that state.
+ */
+private fun Screen.needsLiveCore(): Boolean = when (this) {
+    Screen.NewThread, Screen.Diff, Screen.Artifacts, Screen.Terminal, Screen.SideChat, Screen.Files, Screen.Git,
+    Screen.BrowseFolders, Screen.ImportSessions, is Screen.RelatedPullRequest -> true
+    else -> false
+}
+
+/** One back stack as saved text. */
+fun encodeStack(stack: List<Screen>): String = stack.joinToString(STACK_SEPARATOR) { it.encode() }
+
+/**
+ * A saved back stack: `root` first, then what was open, up to the first
+ * screen that can't come back (unknown to this build, or one that needs the
+ * core of a process that is gone).
+ */
+fun decodeStack(saved: String?, root: Screen, sameProcess: Boolean): List<Screen> {
+    val screens = saved.orEmpty().split(STACK_SEPARATOR).filter { it.isNotEmpty() }.map(::decodeScreen)
+    if (screens.firstOrNull() != root) return listOf(root)
+    val kept = ArrayList<Screen>()
+    for (screen in screens) {
+        if (screen == null || (!sameProcess && screen.needsLiveCore())) break
+        kept.add(screen)
+    }
+    return kept
+}
+
+private const val STACK_SEPARATOR = "\u001F"

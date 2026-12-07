@@ -3,11 +3,11 @@ package com.crayen.domovoi.ui.settings
 import android.content.Intent
 import android.graphics.Bitmap
 import android.os.Build
-import android.provider.Settings
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -28,6 +29,8 @@ import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Archive
 import androidx.compose.material.icons.outlined.Build
 import androidx.compose.material.icons.outlined.CalendarMonth
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.CloudOff
 import androidx.compose.material.icons.outlined.Computer
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.CreateNewFolder
@@ -40,9 +43,11 @@ import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.Memory
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.Notifications
+import androidx.compose.material.icons.outlined.NotificationsOff
 import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.PhoneAndroid
 import androidx.compose.material.icons.outlined.PlayArrow
+import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.TabletAndroid
 import androidx.compose.material.icons.outlined.Tune
@@ -56,6 +61,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExposedDropdownMenuAnchorType
@@ -80,6 +86,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TextField
+import androidx.compose.material3.TextFieldDefaults
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -94,9 +103,19 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.disabled
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.toggleableState
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.crayen.domovoi.app.ConnectionView
 import com.crayen.domovoi.app.Event
@@ -109,8 +128,12 @@ import com.crayen.domovoi.ui.common.CompanionAvatar
 import com.crayen.domovoi.ui.common.CompanionEditor
 import com.crayen.domovoi.ui.common.CompanionMood
 import com.crayen.domovoi.ui.common.EmptyState
+import com.crayen.domovoi.ui.common.NotificationStatus
+import com.crayen.domovoi.ui.common.openNotificationSettings
+import com.crayen.domovoi.ui.common.rememberNotificationAccess
 import com.crayen.domovoi.ui.common.ProjectIconTile
 import com.crayen.domovoi.ui.common.SectionHeader
+import com.crayen.domovoi.ui.common.ServerTime
 import com.crayen.domovoi.ui.common.companionMood
 import com.crayen.domovoi.ui.common.copyText
 import com.crayen.domovoi.ui.common.watch
@@ -121,10 +144,26 @@ import com.crayen.domovoi.ui.theme.Mono
 import com.crayen.domovoi.ui.theme.Space
 import com.crayen.domovoi.ui.threads.NameDialog
 import com.crayen.domovoi.ui.tools.ToolScaffold
+import com.crayen.domovoi.ui.tools.sectionHeading
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.qrcode.QRCodeWriter
+import kotlinx.coroutines.delay
 
 private val clear = Color.Transparent
+
+/**
+ * A row with a switch as one element for TalkBack: the row's title and
+ * supporting text, on or off, and a double tap that flips it. The switch
+ * inside is silenced (`clearAndSetSemantics`) and keeps the touch.
+ */
+internal fun Modifier.switchRow(on: Boolean, enabled: Boolean = true, set: (Boolean) -> Unit): Modifier = semantics(mergeDescendants = true) {
+    role = Role.Switch
+    toggleableState = ToggleableState(on)
+    if (enabled) onClick { set(!on); true } else disabled()
+}
+
+/** A row that only shows things (a name, its details, a status pill), read as one element. */
+private val OneElement = Modifier.semantics(mergeDescendants = true) {}
 
 @Composable
 private fun Nav(
@@ -150,7 +189,7 @@ private fun Nav(
         colors = ListItemDefaults.colors(containerColor = clear),
         modifier = Modifier
             .alpha(if (enabled) 1f else 0.45f)
-            .clickable(enabled = enabled, onClick = onClick),
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick),
     )
 }
 
@@ -180,6 +219,28 @@ private fun StatusPill(label: String, tint: Color) {
     }
 }
 
+/**
+ * Pull to refresh over a settings list, below the top bar. These lists report
+ * no loading state, so the spinner shows for a moment and goes, as the
+ * iPhone app's does.
+ */
+@Composable
+private fun Refreshable(top: Dp, onRefresh: () -> Unit, content: @Composable BoxScope.() -> Unit) {
+    var refreshing by remember { mutableStateOf(false) }
+    LaunchedEffect(refreshing) {
+        if (refreshing) {
+            delay(350)
+            refreshing = false
+        }
+    }
+    PullToRefreshBox(
+        isRefreshing = refreshing,
+        onRefresh = { refreshing = true; onRefresh() },
+        modifier = Modifier.fillMaxSize().padding(top = top),
+        content = content,
+    )
+}
+
 /** Subtle header card at the top of every server-specific settings screen. */
 @Composable
 private fun ServerContextBanner(connection: ConnectionView) {
@@ -192,7 +253,8 @@ private fun ServerContextBanner(connection: ConnectionView) {
         modifier = Modifier.fillMaxWidth().padding(horizontal = Space.l, vertical = Space.s),
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = Space.m, vertical = Space.s),
+            // The server, what the screen holds and the status pill, read together.
+            modifier = OneElement.padding(horizontal = Space.m, vertical = Space.s),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(Space.m),
         ) {
@@ -224,12 +286,13 @@ fun SettingsScreen(core: Core, nav: Navigator) {
 
     var renamingEnv by remember { mutableStateOf<com.crayen.domovoi.app.EnvironmentView?>(null) }
     var forgetting by remember { mutableStateOf<com.crayen.domovoi.app.EnvironmentView?>(null) }
+    val notifications = rememberNotificationAccess()
 
     ToolScaffold("Settings", onBack = null) { padding ->
         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(top = padding.calculateTopPadding(), bottom = Space.xxl)) {
             item("integrations") { TextButton(onClick = { nav.open(Screen.Integrations) }) { Text("Integrations") } }
             item("servers-h") {
-                SectionHeader("Servers")
+                SectionHeader("Servers", Modifier.sectionHeading())
                 ScopeCaption("Select a server to configure its settings, providers, projects, scheduled tasks, and access.")
             }
             items(connection.environments, key = { "env/${it.id}" }) { env ->
@@ -286,7 +349,7 @@ fun SettingsScreen(core: Core, nav: Navigator) {
                         }
                     },
                     colors = ListItemDefaults.colors(containerColor = clear),
-                    modifier = Modifier.clickable {
+                    modifier = Modifier.clickable(role = Role.Button) {
                         if (!env.active) core.update(Event.SelectEnvironment(env.id))
                         nav.open(Screen.ServerHub(env.id))
                     },
@@ -297,7 +360,7 @@ fun SettingsScreen(core: Core, nav: Navigator) {
             item("device-divider") { HorizontalDivider(Modifier.padding(vertical = Space.s)) }
 
             item("device-h") {
-                SectionHeader("This device")
+                SectionHeader("This device", Modifier.sectionHeading())
                 ScopeCaption("Saved on this device only. Applies across all servers.")
             }
             item("appearance") {
@@ -324,24 +387,37 @@ fun SettingsScreen(core: Core, nav: Navigator) {
                         headlineContent = { Text("Dynamic color") },
                         supportingContent = { Text("Match colors to your wallpaper on this device.") },
                         trailingContent = {
-                            Switch(checked = dynamicColor, onCheckedChange = { AppPreferences.setDynamicColor(context, it) })
+                            Switch(checked = dynamicColor, onCheckedChange = { AppPreferences.setDynamicColor(context, it) }, modifier = Modifier.clearAndSetSemantics {})
                         },
                         colors = ListItemDefaults.colors(containerColor = clear),
+                        modifier = Modifier.switchRow(dynamicColor) { AppPreferences.setDynamicColor(context, it) },
                     )
                 }
             }
             item("notifications") {
                 ListItem(
                     headlineContent = { Text("Notifications") },
-                    supportingContent = { Text("Approvals and finished turns on this device.") },
-                    leadingContent = { Icon(Icons.Outlined.Notifications, null) },
-                    trailingContent = { Icon(Icons.AutoMirrored.Outlined.ArrowForward, null, modifier = Modifier.size(18.dp)) },
-                    colors = ListItemDefaults.colors(containerColor = clear),
-                    modifier = Modifier.clickable {
-                        context.startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName))
+                    supportingContent = {
+                        Text(
+                            when (notifications.status) {
+                                NotificationStatus.On -> "Approvals and finished turns on this device."
+                                NotificationStatus.Off -> "Off: approvals and finished turns won't reach you outside the app."
+                                NotificationStatus.NotAsked -> "Hear about approvals and finished turns outside the app."
+                            },
+                        )
                     },
+                    leadingContent = { Icon(if (notifications.status == NotificationStatus.On) Icons.Outlined.Notifications else Icons.Outlined.NotificationsOff, null) },
+                    trailingContent = {
+                        if (notifications.status == NotificationStatus.On) Text(notifications.status.label, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        else FilledTonalButton(onClick = notifications.turnOn) { Text("Turn on") }
+                    },
+                    colors = ListItemDefaults.colors(containerColor = clear),
+                    // Channels and sounds are Android's to set.
+                    modifier = Modifier.clickable(role = Role.Button, onClickLabel = "Open notification settings") { openNotificationSettings(context) },
                 )
             }
+            // What reaches the phone while the app is closed, and why it may not.
+            item("push") { PushStatusRow() }
         }
     }
 
@@ -412,7 +488,8 @@ fun ServerHubScreen(core: Core, environmentId: String, nav: Navigator) {
                         modifier = Modifier.fillMaxWidth().padding(horizontal = Space.l, vertical = Space.s),
                     ) {
                         Column(Modifier.padding(Space.l), verticalArrangement = Arrangement.spacedBy(Space.m)) {
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.m)) {
+                            // The server's name, where it is and its status pill, read together.
+                            Row(OneElement, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.m)) {
                                 CompanionAvatar(
                                     server.companion.look,
                                     if (isActive) companionMood(connection) else CompanionMood.Offline,
@@ -470,7 +547,7 @@ fun ServerHubScreen(core: Core, environmentId: String, nav: Navigator) {
                 }
 
                 item("server-config-h") {
-                    SectionHeader("Server configuration")
+                    SectionHeader("Server configuration", Modifier.sectionHeading())
                     ScopeCaption(
                         if (isConnected) "Stored on ${server.label} and shared across all your devices."
                         else "Connect to ${server.label} to view or change its server configuration.",
@@ -514,7 +591,7 @@ fun ServerHubScreen(core: Core, environmentId: String, nav: Navigator) {
                 item("local-divider") { HorizontalDivider(Modifier.padding(vertical = Space.s)) }
 
                 item("local-h") {
-                    SectionHeader("On this device")
+                    SectionHeader("On this device", Modifier.sectionHeading())
                     ScopeCaption("Saved locally on this device for ${server.label}.")
                 }
                 item("local-items") {
@@ -525,19 +602,19 @@ fun ServerHubScreen(core: Core, environmentId: String, nav: Navigator) {
                             leadingContent = { CompanionAvatar(server.companion.look, CompanionMood.Idle, 28.dp, still = true) },
                             trailingContent = { Icon(Icons.AutoMirrored.Outlined.ArrowForward, null, modifier = Modifier.size(18.dp)) },
                             colors = ListItemDefaults.colors(containerColor = clear),
-                            modifier = Modifier.clickable { editingCompanion = true },
+                            modifier = Modifier.clickable(role = Role.Button) { editingCompanion = true },
                         )
                         ListItem(
                             headlineContent = { Text("Rename on this device…") },
                             leadingContent = { Icon(Icons.Outlined.Edit, null) },
                             colors = ListItemDefaults.colors(containerColor = clear),
-                            modifier = Modifier.clickable { renaming = true },
+                            modifier = Modifier.clickable(role = Role.Button) { renaming = true },
                         )
                         ListItem(
                             headlineContent = { Text("Forget server…", color = MaterialTheme.colorScheme.error) },
                             leadingContent = { Icon(Icons.Outlined.Delete, null, tint = MaterialTheme.colorScheme.error) },
                             colors = ListItemDefaults.colors(containerColor = clear),
-                            modifier = Modifier.clickable { forgetting = true },
+                            modifier = Modifier.clickable(role = Role.Button) { forgetting = true },
                         )
                     }
                 }
@@ -591,7 +668,7 @@ fun ServerProjectsScreen(core: Core, nav: Navigator, onBack: () -> Unit) {
                 item("linear") {
                     var token by remember(connection.activeEnvironmentId) { mutableStateOf("") }
                     Column(Modifier.padding(Space.l), verticalArrangement = Arrangement.spacedBy(Space.s)) {
-                        Text("Linear issue tracker", style = MaterialTheme.typography.titleSmall)
+                        Text("Linear issue tracker", style = MaterialTheme.typography.titleSmall, modifier = Modifier.sectionHeading())
                         linear.linearAccount?.let { Text("Connected as $it") }
                         linear.linearNotice?.let { Text(it) }
                         androidx.compose.material3.OutlinedTextField(token, { token = it }, label = { Text("Personal API key") },
@@ -682,7 +759,7 @@ fun ServerProjectsScreen(core: Core, nav: Navigator, onBack: () -> Unit) {
             }
             item("projects-add") {
                 Column {
-                    SectionHeader("Add to server")
+                    SectionHeader("Add to server", Modifier.sectionHeading())
                     Nav("Import from Claude Code", Icons.Outlined.Download) { nav.open(Screen.ImportSessions) }
                     Nav("Add folder on server", Icons.Outlined.CreateNewFolder) { nav.open(Screen.BrowseFolders) }
                     ScopeCaption("Removing a project keeps its folder on the server. A removed project is not imported again on its own.")
@@ -762,8 +839,9 @@ private fun SettingField(core: Core, field: SettingFieldView) {
         "bool" -> ListItem(
             headlineContent = { Text(field.label) },
             supportingContent = field.help.takeIf { it.isNotEmpty() }?.let { { Text(it) } },
-            trailingContent = { Switch(checked = field.boolValue, onCheckedChange = { core.update(Event.SetSettingBool(field.key, it)) }) },
+            trailingContent = { Switch(checked = field.boolValue, onCheckedChange = { core.update(Event.SetSettingBool(field.key, it)) }, modifier = Modifier.clearAndSetSemantics {}) },
             colors = ListItemDefaults.colors(containerColor = clear),
+            modifier = Modifier.switchRow(field.boolValue) { core.update(Event.SetSettingBool(field.key, it)) },
         )
         "choice" -> {
             var open by remember { mutableStateOf(false) }
@@ -806,8 +884,18 @@ fun ServerSettingsScreen(core: Core, onBack: () -> Unit) {
     ToolScaffold("General settings", onBack, subtitle = connection.environmentLabel) { padding ->
         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(top = padding.calculateTopPadding(), bottom = Space.xxl)) {
             item("ctx") { ServerContextBanner(connection) }
+            // Not a spinner forever: the settings come from a server.
+            if (settings.groups.isEmpty()) item("pending") {
+                if (connection.state == "connected" || connection.state == "reconnecting") {
+                    Box(Modifier.fillMaxWidth().padding(Space.xxl), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
+                } else {
+                    EmptyState(Icons.Outlined.CloudOff, "Not connected", "Server settings load once Domovoi is connected to the server.") {
+                        FilledTonalButton(onClick = { core.update(Event.LoadSettings("general")) }) { Text("Try again") }
+                    }
+                }
+            }
             settings.groups.forEach { group ->
-                item("g/${group.title}") { SectionHeader(group.title) }
+                item("g/${group.title}") { SectionHeader(group.title, Modifier.sectionHeading()) }
                 items(group.fields, key = { "f/${it.key}" }) { SettingField(core, it) }
             }
         }
@@ -830,82 +918,90 @@ fun ProvidersScreen(core: Core, onBack: () -> Unit) {
         subtitle = connection.environmentLabel,
         actions = { TextButton(onClick = { core.update(Event.RefreshProviders) }) { Text("Check again") } },
     ) { padding ->
-        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(top = padding.calculateTopPadding(), bottom = Space.xxl)) {
-            item("ctx") { ServerContextBanner(connection) }
-            if (settings.providers.isEmpty()) item("none") { EmptyState(Icons.Outlined.Memory, "No providers yet") }
-            items(settings.providers, key = { it.instanceId }) { p ->
-                val ok = p.status == "ready"
-                ListItem(
-                    headlineContent = { Text(p.name) },
-                    overlineContent = { Text(p.driver) },
-                    supportingContent = {
-                        Text(listOf(p.version.ifEmpty { null }, p.auth.ifEmpty { null }, if (p.modelCount > 0u) "${p.modelCount} models" else null, p.limits.ifEmpty { null }, p.message.ifEmpty { null }).filterNotNull().joinToString(" · "))
-                    },
-                    trailingContent = { Text(p.status, color = if (ok) tints.success else tints.caution, style = MaterialTheme.typography.labelLarge) },
-                    colors = ListItemDefaults.colors(containerColor = clear),
-                )
-                ProviderSetup(p, { core.update(it) }) { editing = it }
-            }
-            if (settings.canAddAntigravity) item("add") {
-                TextButton(onClick = { editing = newAntigravity() }, modifier = Modifier.padding(horizontal = Space.l)) { Text("Add Antigravity account") }
-            }
-            item("failover-h") { SectionHeader("Failover pools & availability") }
-            if (settings.failoverInstances.isEmpty()) {
-                item("failover-empty") { ScopeCaption("No live availability data yet.") }
-            } else {
-                items(settings.failoverInstances, key = { "fo-inst/${it.instanceId}" }) { inst ->
-                    val detail = buildList {
-                        add(inst.driver)
-                        add(if (inst.available) "available" else "rate-limited")
-                        if (inst.activeJobs > 0u) add("${inst.activeJobs} active")
-                        inst.limitedUntil?.takeIf { it.isNotEmpty() }?.let { add("until $it") }
-                        inst.lastError?.takeIf { it.isNotEmpty() }?.let { add(it) }
-                    }.joinToString(" · ")
+        Refreshable(padding.calculateTopPadding(), { core.update(Event.RefreshProviders) }) {
+            LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = Space.xxl)) {
+                item("ctx") { ServerContextBanner(connection) }
+                if (settings.providers.isEmpty()) item("none") { EmptyState(Icons.Outlined.Memory, "No providers yet") }
+                items(settings.providers, key = { it.instanceId }) { p ->
+                    val ok = p.status == "ready"
                     ListItem(
-                        headlineContent = { Text(inst.displayName.ifEmpty { inst.instanceId }) },
-                        supportingContent = { Text(detail) },
-                        trailingContent = { StatusPill(if (inst.available) "Available" else "Limited", if (inst.available) tints.success else tints.caution) },
-                        colors = ListItemDefaults.colors(containerColor = clear),
-                    )
-                }
-            }
-            if (settings.failoverPools.isEmpty() && settings.providers.isNotEmpty()) {
-                item("failover-create") {
-                    TextButton(
-                        onClick = {
-                            core.update(
-                                Event.SaveFailoverPool(
-                                    poolId = "default",
-                                    name = "Default Pool",
-                                    instanceIds = settings.providers.map { it.instanceId },
-                                    sameDriverFirst = true,
-                                    allowCrossProvider = true,
-                                ),
-                            )
+                        headlineContent = { Text(p.name) },
+                        overlineContent = { Text(p.driver) },
+                        supportingContent = {
+                            Text(listOf(p.version.ifEmpty { null }, p.auth.ifEmpty { null }, if (p.modelCount > 0u) "${p.modelCount} models" else null, p.limits.ifEmpty { null }, p.message.ifEmpty { null }).filterNotNull().joinToString(" · "))
                         },
-                        modifier = Modifier.padding(horizontal = Space.l),
-                    ) { Text("Create default failover pool") }
+                        trailingContent = { Text(p.status, color = if (ok) tints.success else tints.caution, style = MaterialTheme.typography.labelLarge) },
+                        colors = ListItemDefaults.colors(containerColor = clear),
+                        // The provider with its status, read together.
+                        modifier = OneElement,
+                    )
+                    ProviderSetup(p, { core.update(it) }) { editing = it }
                 }
-            }
-            items(settings.failoverPools, key = { "fo-pool/${it.id}" }) { pool ->
-                Column(Modifier.fillMaxWidth().padding(horizontal = Space.l, vertical = Space.xs), verticalArrangement = Arrangement.spacedBy(Space.xs)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("${pool.name} (${pool.id})", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
-                        if (pool.instanceIds.size > 1) {
-                            TextButton(onClick = {
-                                val rotated = pool.instanceIds.drop(1) + pool.instanceIds.first()
-                                core.update(Event.SaveFailoverPool(pool.id, pool.name, rotated, pool.sameDriverFirst, pool.allowCrossProvider))
-                            }) { Text("Rotate") }
-                        }
+                if (settings.canAddAntigravity) item("add") {
+                    TextButton(onClick = { editing = newAntigravity() }, modifier = Modifier.padding(horizontal = Space.l)) { Text("Add Antigravity account") }
+                }
+                item("where") {
+                    ScopeCaption("Other agents sign in and install on the server itself, in their command-line tools. Antigravity signs in here: Google returns to the server's machine, so from this device paste the address the browser ended on.")
+                }
+                item("failover-h") { SectionHeader("Failover pools & availability", Modifier.sectionHeading()) }
+                if (settings.failoverInstances.isEmpty()) {
+                    item("failover-empty") { ScopeCaption("No live availability data yet.") }
+                } else {
+                    items(settings.failoverInstances, key = { "fo-inst/${it.instanceId}" }) { inst ->
+                        val detail = buildList {
+                            add(inst.driver)
+                            add(if (inst.available) "available" else "rate-limited")
+                            if (inst.activeJobs > 0u) add("${inst.activeJobs} active")
+                            inst.limitedUntil?.takeIf { it.isNotEmpty() }?.let { add("until $it") }
+                            inst.lastError?.takeIf { it.isNotEmpty() }?.let { add(it) }
+                        }.joinToString(" · ")
+                        ListItem(
+                            headlineContent = { Text(inst.displayName.ifEmpty { inst.instanceId }) },
+                            supportingContent = { Text(detail) },
+                            trailingContent = { StatusPill(if (inst.available) "Available" else "Limited", if (inst.available) tints.success else tints.caution) },
+                            colors = ListItemDefaults.colors(containerColor = clear),
+                            modifier = OneElement,
+                        )
                     }
-                    Text(pool.instanceIds.joinToString(" → "), fontFamily = Mono, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Row(horizontalArrangement = Arrangement.spacedBy(Space.s)) {
-                        OutlinedButton(onClick = {
-                            core.update(Event.SaveFailoverPool(pool.id, pool.name, pool.instanceIds, !pool.sameDriverFirst, pool.allowCrossProvider))
-                        }) { Text(if (pool.sameDriverFirst) "Same driver: On" else "Same driver: Off") }
-                        OutlinedButton(onClick = {
-                            core.update(Event.SaveFailoverPool(pool.id, pool.name, pool.instanceIds, pool.sameDriverFirst, !pool.allowCrossProvider))
-                        }) { Text(if (pool.allowCrossProvider) "Cross-provider: On" else "Cross-provider: Off") }
+                }
+                if (settings.failoverPools.isEmpty() && settings.providers.isNotEmpty()) {
+                    item("failover-create") {
+                        TextButton(
+                            onClick = {
+                                core.update(
+                                    Event.SaveFailoverPool(
+                                        poolId = "default",
+                                        name = "Default Pool",
+                                        instanceIds = settings.providers.map { it.instanceId },
+                                        sameDriverFirst = true,
+                                        allowCrossProvider = true,
+                                    ),
+                                )
+                            },
+                            modifier = Modifier.padding(horizontal = Space.l),
+                        ) { Text("Create default failover pool") }
+                    }
+                }
+                items(settings.failoverPools, key = { "fo-pool/${it.id}" }) { pool ->
+                    Column(Modifier.fillMaxWidth().padding(horizontal = Space.l, vertical = Space.xs), verticalArrangement = Arrangement.spacedBy(Space.xs)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("${pool.name} (${pool.id})", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f).sectionHeading())
+                            if (pool.instanceIds.size > 1) {
+                                TextButton(onClick = {
+                                    val rotated = pool.instanceIds.drop(1) + pool.instanceIds.first()
+                                    core.update(Event.SaveFailoverPool(pool.id, pool.name, rotated, pool.sameDriverFirst, pool.allowCrossProvider))
+                                }) { Text("Rotate") }
+                            }
+                        }
+                        Text(pool.instanceIds.joinToString(" → "), fontFamily = Mono, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Row(horizontalArrangement = Arrangement.spacedBy(Space.s)) {
+                            OutlinedButton(onClick = {
+                                core.update(Event.SaveFailoverPool(pool.id, pool.name, pool.instanceIds, !pool.sameDriverFirst, pool.allowCrossProvider))
+                            }) { Text(if (pool.sameDriverFirst) "Same driver: On" else "Same driver: Off") }
+                            OutlinedButton(onClick = {
+                                core.update(Event.SaveFailoverPool(pool.id, pool.name, pool.instanceIds, pool.sameDriverFirst, !pool.allowCrossProvider))
+                            }) { Text(if (pool.allowCrossProvider) "Cross-provider: On" else "Cross-provider: Off") }
+                        }
                     }
                 }
             }
@@ -925,21 +1021,33 @@ fun ScheduledTasksScreen(core: Core, onBack: () -> Unit, openThread: (String) ->
     var deleting by remember { mutableStateOf<com.crayen.domovoi.app.ScheduledTaskView?>(null) }
     var rotating by remember { mutableStateOf<com.crayen.domovoi.app.ScheduledTaskView?>(null) }
     var filter by remember { mutableStateOf("all") }
+    var query by remember { mutableStateOf("") }
     LaunchedEffect(connection.activeEnvironmentId, connection.state) {
         if (connection.state == "connected") core.update(Event.LoadSettings("scheduled"))
     }
     val projects = settings.projects
     val firstProject = (projects.firstOrNull { !it.isScratch } ?: projects.firstOrNull())?.id.orEmpty()
     val allTasks = settings.scheduledTasks
+    val search = query.trim()
     val shownTasks = allTasks.filter { task ->
-        when (filter) {
+        val inFilter = when (filter) {
             "active" -> task.enabled
             "paused" -> !task.enabled
             "webhook" -> task.scheduleKind == "webhook"
-            "attention" -> task.blockedByPolicy.isNotEmpty() || task.runState.isNotEmpty() || task.lastError.isNotEmpty()
+            "attention" -> task.needsAttention
             else -> true
         }
+        inFilter && (search.isEmpty() || listOf(task.name, task.prompt, task.projectTitle, task.threadTitle).any { it.contains(search, ignoreCase = true) })
     }
+    // What needs you comes first, but only in the plain list: a filter or a search already says what to show.
+    val (attention, rest) = if (filter == "all" && search.isEmpty()) shownTasks.partition { it.needsAttention } else emptyList<ScheduledTaskView>() to shownTasks
+    val (active, paused) = rest.partition { it.enabled }
+    val sections = listOf(
+        "Needs attention" to attention,
+        // On their own, the active tasks need no title.
+        (if (attention.isEmpty() && paused.isEmpty()) null else "Active") to active,
+        "Paused" to paused,
+    ).filter { (_, tasks) -> tasks.isNotEmpty() }
     ToolScaffold(
         "Scheduled tasks", onBack,
         subtitle = connection.environmentLabel,
@@ -947,125 +1055,140 @@ fun ScheduledTasksScreen(core: Core, onBack: () -> Unit, openThread: (String) ->
             ExtendedFloatingActionButton(onClick = { editing = newScheduledTask(firstProject) }, icon = { Icon(Icons.Outlined.Add, null) }, text = { Text("New task") })
         },
     ) { padding ->
-        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(top = padding.calculateTopPadding(), bottom = 96.dp)) {
-            item("ctx") { ServerContextBanner(connection) }
-            if (allTasks.size > 3) {
-                item("filters") {
-                    FlowRow(
-                        Modifier.fillMaxWidth().padding(horizontal = Space.l, vertical = Space.xs),
-                        horizontalArrangement = Arrangement.spacedBy(Space.xs),
-                    ) {
-                        FilterChip(selected = filter == "all", onClick = { filter = "all" }, label = { Text("All (${allTasks.size})") })
-                        FilterChip(selected = filter == "active", onClick = { filter = "active" }, label = { Text("Active (${allTasks.count { it.enabled }})") })
-                        FilterChip(selected = filter == "paused", onClick = { filter = "paused" }, label = { Text("Paused (${allTasks.count { !it.enabled }})") })
-                        if (allTasks.any { it.scheduleKind == "webhook" }) {
-                            FilterChip(selected = filter == "webhook", onClick = { filter = "webhook" }, label = { Text("Webhooks") })
-                        }
-                        if (allTasks.any { it.blockedByPolicy.isNotEmpty() || it.runState.isNotEmpty() || it.lastError.isNotEmpty() }) {
-                            FilterChip(selected = filter == "attention", onClick = { filter = "attention" }, label = { Text("Attention") })
+        Refreshable(padding.calculateTopPadding(), { core.update(Event.LoadSettings("scheduled")) }) {
+            LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 96.dp)) {
+                item("ctx") { ServerContextBanner(connection) }
+                if (allTasks.isNotEmpty()) item("search") { TaskSearchField(query) { query = it } }
+                if (allTasks.size > 3) {
+                    item("filters") {
+                        FlowRow(
+                            Modifier.fillMaxWidth().padding(horizontal = Space.l, vertical = Space.xs),
+                            horizontalArrangement = Arrangement.spacedBy(Space.xs),
+                        ) {
+                            FilterChip(selected = filter == "all", onClick = { filter = "all" }, label = { Text("All (${allTasks.size})") })
+                            FilterChip(selected = filter == "active", onClick = { filter = "active" }, label = { Text("Active (${allTasks.count { it.enabled }})") })
+                            FilterChip(selected = filter == "paused", onClick = { filter = "paused" }, label = { Text("Paused (${allTasks.count { !it.enabled }})") })
+                            if (allTasks.any { it.scheduleKind == "webhook" }) {
+                                FilterChip(selected = filter == "webhook", onClick = { filter = "webhook" }, label = { Text("Webhooks") })
+                            }
+                            if (allTasks.any { it.needsAttention }) {
+                                FilterChip(selected = filter == "attention", onClick = { filter = "attention" }, label = { Text("Attention") })
+                            }
                         }
                     }
                 }
-            }
-            if (settings.scheduledTimeZone.isNotEmpty()) {
-                item("tz") {
-                    Text(
-                        "Times in ${settings.scheduledTimeZone} (server time zone)",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(horizontal = Space.l, vertical = Space.xs),
-                    )
+                if (settings.scheduledTimeZone.isNotEmpty()) {
+                    item("tz") {
+                        Text(
+                            "Times in ${settings.scheduledTimeZone} (server time zone)",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = Space.l, vertical = Space.xs),
+                        )
+                    }
                 }
-            }
-            if (allTasks.isEmpty()) {
-                item("none") {
-                    EmptyState(Icons.Outlined.CalendarMonth, "No scheduled tasks", "A task sends its prompt on its own: at a time, every so often, or when its URL gets a request.")
-                }
-            } else if (shownTasks.isEmpty()) {
-                item("filtered-none") {
-                    EmptyState(Icons.Outlined.CalendarMonth, "No matching tasks", "Try another filter.")
-                }
-            }
-            items(shownTasks, key = { it.id }) { task ->
-                var menu by remember { mutableStateOf(false) }
-                val webhook = task.scheduleKind == "webhook"
-                val statusTint = when {
-                    task.blockedByPolicy.isNotEmpty() || task.lastRunStatus == "failed" -> MaterialTheme.colorScheme.error
-                    task.runState == "Needs you" -> tints.caution
-                    task.runState.isNotEmpty() -> MaterialTheme.colorScheme.primary
-                    !task.enabled -> MaterialTheme.colorScheme.onSurfaceVariant
-                    else -> tints.success
-                }
-                val statusLabel = when {
-                    task.blockedByPolicy.isNotEmpty() -> "Blocked"
-                    task.runState.isNotEmpty() -> task.runState
-                    !task.enabled -> "Paused"
-                    task.lastRunStatus == "failed" -> "Failed"
-                    else -> "Active"
-                }
-                Surface(
-                    color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    shape = MaterialTheme.shapes.medium,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = Space.l, vertical = Space.xs)
-                        .clickable {
-                            core.update(Event.LoadScheduledRuns(task.id))
-                            inspectingId = task.id
-                        },
-                ) {
-                    Column(Modifier.padding(Space.m), verticalArrangement = Arrangement.spacedBy(Space.xs)) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.s)) {
-                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.xs)) {
-                                    Text(
-                                        task.name,
-                                        style = MaterialTheme.typography.titleSmall,
-                                        color = if (task.enabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f, fill = false),
-                                    )
-                                    StatusPill(statusLabel, statusTint)
+                if (allTasks.isEmpty()) {
+                    item("none") {
+                        EmptyState(Icons.Outlined.CalendarMonth, "No scheduled tasks", "A task sends its prompt on its own: at a time, every so often, or when its URL gets a request.") {
+                            // A task runs in a project: without one there is nowhere to start it.
+                            if (projects.isNotEmpty()) {
+                                Button(onClick = { editing = newScheduledTask(firstProject) }) {
+                                    Icon(Icons.Outlined.Add, null)
+                                    Text(" New scheduled task")
                                 }
                             }
-                            Switch(checked = task.enabled, onCheckedChange = { core.update(Event.SetScheduledEnabled(task.id, it)) })
-                            Box {
-                                IconButton(onClick = { menu = true }) { Icon(Icons.Outlined.MoreVert, "Actions for ${task.name}") }
-                                DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                                    DropdownMenuItem(text = { Text("Details") }, leadingIcon = { Icon(Icons.Outlined.CalendarMonth, null) }, onClick = {
-                                        menu = false
-                                        core.update(Event.LoadScheduledRuns(task.id))
-                                        inspectingId = task.id
-                                    })
-                                    DropdownMenuItem(text = { Text("Edit") }, leadingIcon = { Icon(Icons.Outlined.Edit, null) }, onClick = { menu = false; editing = editedScheduledTask(task) })
-                                    DropdownMenuItem(text = { Text("Duplicate") }, leadingIcon = { Icon(Icons.Outlined.ContentCopy, null) }, onClick = { menu = false; editing = duplicateScheduledTask(task) })
-                                    val thread = task.threadId.ifEmpty { task.lastThreadId }
-                                    if (thread.isNotEmpty()) DropdownMenuItem(text = { Text("Open thread") }, onClick = { menu = false; openThread(thread) })
-                                    if (!webhook) DropdownMenuItem(text = { Text("Run now") }, leadingIcon = { Icon(Icons.Outlined.PlayArrow, null) }, onClick = { menu = false; core.update(Event.RunScheduledNow(task.id)) })
-                                    if (webhook && task.webhookUrl.isNotEmpty()) {
-                                        DropdownMenuItem(text = { Text("Copy URL") }, leadingIcon = { Icon(Icons.Outlined.ContentCopy, null) }, onClick = { menu = false; copyText(context, task.webhookUrl) })
-                                        DropdownMenuItem(text = { Text("New URL…") }, leadingIcon = { Icon(Icons.Outlined.Key, null) }, onClick = { menu = false; rotating = task })
+                        }
+                    }
+                } else if (shownTasks.isEmpty()) {
+                    item("filtered-none") {
+                        EmptyState(Icons.Outlined.CalendarMonth, "No matching tasks", if (search.isEmpty()) "Try another filter." else "Nothing matches “$search”.")
+                    }
+                }
+                sections.forEach { (title, tasks) ->
+                    if (title != null) item("h/$title") { SectionHeader(title, Modifier.sectionHeading()) }
+                    items(tasks, key = { it.id }) { task ->
+                        var menu by remember { mutableStateOf(false) }
+                        val webhook = task.scheduleKind == "webhook"
+                        val statusTint = when {
+                            task.blockedByPolicy.isNotEmpty() || task.lastRunStatus == "failed" -> MaterialTheme.colorScheme.error
+                            task.runState == "Needs you" -> tints.caution
+                            task.runState.isNotEmpty() -> MaterialTheme.colorScheme.primary
+                            !task.enabled -> MaterialTheme.colorScheme.onSurfaceVariant
+                            else -> tints.success
+                        }
+                        val statusLabel = when {
+                            task.blockedByPolicy.isNotEmpty() -> "Blocked"
+                            task.runState.isNotEmpty() -> task.runState
+                            !task.enabled -> "Paused"
+                            task.lastRunStatus == "failed" -> "Failed"
+                            else -> "Active"
+                        }
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceContainerLow,
+                            shape = MaterialTheme.shapes.medium,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = Space.l, vertical = Space.xs)
+                                .clickable(role = Role.Button, onClickLabel = "Show details") {
+                                    core.update(Event.LoadScheduledRuns(task.id))
+                                    inspectingId = task.id
+                                },
+                        ) {
+                            Column(Modifier.padding(Space.m), verticalArrangement = Arrangement.spacedBy(Space.xs)) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.s)) {
+                                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.xs)) {
+                                            Text(
+                                                task.name,
+                                                style = MaterialTheme.typography.titleSmall,
+                                                color = if (task.enabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f, fill = false),
+                                            )
+                                            StatusPill(statusLabel, statusTint)
+                                        }
                                     }
-                                    DropdownMenuItem(text = { Text("Delete", color = MaterialTheme.colorScheme.error) }, leadingIcon = { Icon(Icons.Outlined.Delete, null) }, onClick = { menu = false; deleting = task })
+                                    // Named for its task, as the iPhone app's is: the row around it opens the details.
+                                    Switch(checked = task.enabled, onCheckedChange = { core.update(Event.SetScheduledEnabled(task.id, it)) }, modifier = Modifier.semantics { contentDescription = "Enable ${task.name}" })
+                                    Box {
+                                        IconButton(onClick = { menu = true }) { Icon(Icons.Outlined.MoreVert, "Actions for ${task.name}") }
+                                        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                                            DropdownMenuItem(text = { Text("Details") }, leadingIcon = { Icon(Icons.Outlined.CalendarMonth, null) }, onClick = {
+                                                menu = false
+                                                core.update(Event.LoadScheduledRuns(task.id))
+                                                inspectingId = task.id
+                                            })
+                                            DropdownMenuItem(text = { Text("Edit") }, leadingIcon = { Icon(Icons.Outlined.Edit, null) }, onClick = { menu = false; editing = editedScheduledTask(task) })
+                                            DropdownMenuItem(text = { Text("Duplicate") }, leadingIcon = { Icon(Icons.Outlined.ContentCopy, null) }, onClick = { menu = false; editing = duplicateScheduledTask(task) })
+                                            val thread = task.threadId.ifEmpty { task.lastThreadId }
+                                            if (thread.isNotEmpty()) DropdownMenuItem(text = { Text("Open thread") }, onClick = { menu = false; openThread(thread) })
+                                            if (!webhook) DropdownMenuItem(text = { Text("Run now") }, leadingIcon = { Icon(Icons.Outlined.PlayArrow, null) }, onClick = { menu = false; core.update(Event.RunScheduledNow(task.id)) })
+                                            if (webhook && task.webhookUrl.isNotEmpty()) {
+                                                DropdownMenuItem(text = { Text("Copy URL") }, leadingIcon = { Icon(Icons.Outlined.ContentCopy, null) }, onClick = { menu = false; copyText(context, task.webhookUrl) })
+                                                DropdownMenuItem(text = { Text("New URL…") }, leadingIcon = { Icon(Icons.Outlined.Key, null) }, onClick = { menu = false; rotating = task })
+                                            }
+                                            DropdownMenuItem(text = { Text("Delete", color = MaterialTheme.colorScheme.error) }, leadingIcon = { Icon(Icons.Outlined.Delete, null) }, onClick = { menu = false; deleting = task })
+                                        }
+                                    }
+                                }
+                                if (task.prompt.isNotEmpty()) {
+                                    Text(task.prompt, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                }
+                                val meta = buildList {
+                                    if (task.schedule.isNotEmpty()) add(task.schedule)
+                                    if (task.projectTitle.isNotEmpty()) add(task.projectTitle)
+                                    add(scheduledDestination(task))
+                                    com.crayen.domovoi.ui.common.nextRunLabel(task.nextRun, task.nextRunAt, task.enabled, task.scheduleKind)?.let { add("Next $it") }
+                                    if (task.lastRun.isNotEmpty()) add(task.lastRun)
+                                }.joinToString(" · ")
+                                Text(meta, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                if (task.blockedByPolicy.isNotEmpty()) {
+                                    Text(task.blockedByPolicy, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                                } else if (task.lastError.isNotEmpty()) {
+                                    Text(task.lastError, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
                                 }
                             }
-                        }
-                        if (task.prompt.isNotEmpty()) {
-                            Text(task.prompt, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        }
-                        val meta = buildList {
-                            if (task.schedule.isNotEmpty()) add(task.schedule)
-                            if (task.projectTitle.isNotEmpty()) add(task.projectTitle)
-                            add(scheduledDestination(task))
-                            com.crayen.domovoi.ui.common.nextRunLabel(task.nextRun, task.nextRunAt, task.enabled, task.scheduleKind)?.let { add("Next $it") }
-                            if (task.lastRun.isNotEmpty()) add(task.lastRun)
-                        }.joinToString(" · ")
-                        Text(meta, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        if (task.blockedByPolicy.isNotEmpty()) {
-                            Text(task.blockedByPolicy, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
-                        } else if (task.lastError.isNotEmpty()) {
-                            Text(task.lastError, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
                         }
                     }
                 }
@@ -1151,10 +1274,14 @@ fun ScheduledTaskDetailSheet(
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.s)) {
                     Column(Modifier.weight(1f)) {
-                        Text(task.name, style = MaterialTheme.typography.titleLarge)
+                        Text(task.name, style = MaterialTheme.typography.titleLarge, modifier = Modifier.sectionHeading())
                         Text(task.schedule, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        // A time of day is the server's clock, not this phone's.
+                        if (task.scheduleKind == "fixed_time" && settings.scheduledTimeZone.isNotEmpty()) {
+                            Text("Times use ${settings.scheduledTimeZone}, the server's time zone.", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
                     }
-                    Switch(checked = task.enabled, onCheckedChange = { core.update(Event.SetScheduledEnabled(task.id, it)) })
+                    Switch(checked = task.enabled, onCheckedChange = { core.update(Event.SetScheduledEnabled(task.id, it)) }, modifier = Modifier.semantics { contentDescription = "Enable ${task.name}" })
                 }
                 if (task.blockedByPolicy.isNotEmpty()) {
                     Text(task.blockedByPolicy, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
@@ -1179,7 +1306,7 @@ fun ScheduledTaskDetailSheet(
                 }
 
                 HorizontalDivider()
-                Text("Prompt", style = MaterialTheme.typography.titleSmall)
+                Text("Prompt", style = MaterialTheme.typography.titleSmall, modifier = Modifier.sectionHeading())
                 Text(task.prompt, style = MaterialTheme.typography.bodyMedium)
                 TextButton(onClick = { copyText(context, task.prompt) }) {
                     Icon(Icons.Outlined.ContentCopy, null, modifier = Modifier.size(16.dp))
@@ -1187,18 +1314,29 @@ fun ScheduledTaskDetailSheet(
                 }
 
                 HorizontalDivider()
-                Text("Schedule & Agent", style = MaterialTheme.typography.titleSmall)
+                Text("Schedule & Agent", style = MaterialTheme.typography.titleSmall, modifier = Modifier.sectionHeading())
                 val facts = buildList {
                     if (task.projectTitle.isNotEmpty()) add("Project" to task.projectTitle)
                     add("Destination" to scheduledDestination(task))
                     com.crayen.domovoi.ui.common.nextRunLabel(task.nextRun, task.nextRunAt, task.enabled, task.scheduleKind)?.let { add("Next run" to it) }
                     com.crayen.domovoi.ui.common.lastRunAgo(task.lastRunAge)?.let { add("Last run" to it) }
                     if (task.modelLabel.isNotEmpty()) add("Model" to task.modelLabel)
+                    // None stored means the server's default, which is full access.
                     add("Permissions" to when (task.runtimeMode) {
-                        "full-access" -> "Full access"
+                        "full-access", "" -> "Full access"
                         "auto-accept-edits" -> "Accept edits"
-                        else -> "Ask first"
+                        "approval-required" -> "Ask first"
+                        else -> task.runtimeMode
                     })
+                    // Only a task that starts its own thread picks where it works.
+                    if (task.threadMode == "new_thread" || task.threadId.isEmpty()) {
+                        add("Folder" to when {
+                            task.workspace != "worktree" -> "Project folder"
+                            task.baseBranch.isEmpty() -> "New worktree"
+                            else -> "New worktree (${task.baseBranch})"
+                        })
+                    }
+                    if (task.interactionMode == "plan") add("Mode" to "Plan first")
                     if (task.runCount > 0u) add("Total runs" to task.runCount.toString())
                 }
                 facts.forEach { (k, v) ->
@@ -1210,25 +1348,32 @@ fun ScheduledTaskDetailSheet(
 
                 if (webhook && task.webhookUrl.isNotEmpty()) {
                     HorizontalDivider()
-                    Text("Webhook", style = MaterialTheme.typography.titleSmall)
+                    Text("Webhook", style = MaterialTheme.typography.titleSmall, modifier = Modifier.sectionHeading())
                     Text(task.webhookUrl, fontFamily = Mono, style = MaterialTheme.typography.bodySmall)
                     Row(horizontalArrangement = Arrangement.spacedBy(Space.s)) {
                         OutlinedButton(onClick = { copyText(context, task.webhookUrl) }) { Text("Copy URL") }
                         OutlinedButton(onClick = { confirmRotate = true }) { Text("New URL…") }
-                        TextButton(onClick = { core.update(Event.LoadWebhookDeliveries(task.id)) }) { Text("Deliveries") }
+                        TextButton(onClick = { core.update(Event.LoadWebhookDeliveries(task.id)) }) { Text(if (settings.webhookDeliveriesTask == task.id) "Refresh" else "Deliveries") }
                     }
                     if (settings.webhookDeliveriesTask == task.id) {
                         if (settings.webhookDeliveries.isEmpty()) {
                             Text("No requests yet.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                         settings.webhookDeliveries.forEach { d ->
-                            Text(listOf(d.outcome, d.method, d.detail, d.received).filter { it.isNotEmpty() }.joinToString(" · "), style = MaterialTheme.typography.bodySmall)
+                            // Green for a request that started a run, amber for one turned away.
+                            val taken = d.outcome.contains("accept", ignoreCase = true) || d.outcome.contains("run", ignoreCase = true)
+                            Row(Modifier.fillMaxWidth().then(OneElement), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.s)) {
+                                if (d.outcome.isNotEmpty()) StatusPill(d.outcome, if (taken) tints.success else tints.caution)
+                                Text(d.method, fontFamily = Mono, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text(d.detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                                Text(d.received, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
                         }
                     }
                 }
 
                 HorizontalDivider()
-                Text("Run history", style = MaterialTheme.typography.titleSmall)
+                Text("Run history", style = MaterialTheme.typography.titleSmall, modifier = Modifier.sectionHeading())
                 if (runs.isEmpty()) {
                     Text(task.lastRun, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
@@ -1236,7 +1381,7 @@ fun ScheduledTaskDetailSheet(
                     Column(
                         Modifier
                             .fillMaxWidth()
-                            .clickable(enabled = r.threadId.isNotEmpty()) { onOpenThread(r.threadId) }
+                            .clickable(enabled = r.threadId.isNotEmpty(), role = Role.Button, onClickLabel = "Open the thread") { onOpenThread(r.threadId) }
                             .padding(vertical = 4.dp),
                     ) {
                         Text(
@@ -1306,31 +1451,48 @@ fun MaintenanceScreen(core: Core, onBack: () -> Unit) {
         }
     }
     val storage = settings.storage
+    var reclaiming by remember { mutableStateOf(false) }
+    if (reclaiming) {
+        AlertDialog(
+            onDismissRequest = { reclaiming = false },
+            title = { Text("Reclaim database space?") },
+            text = { Text("The server compacts its database file. It may pause for a moment while it does.") },
+            confirmButton = { TextButton(onClick = { reclaiming = false; core.update(Event.ReclaimDatabase) }) { Text("Reclaim ${storage.reclaimable}".trim()) } },
+            dismissButton = { TextButton(onClick = { reclaiming = false }) { Text("Cancel") } },
+        )
+    }
     ToolScaffold("Maintenance", onBack, subtitle = connection.environmentLabel) { padding ->
-        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(top = padding.calculateTopPadding(), bottom = Space.xxl)) {
-            item("ctx") { ServerContextBanner(connection) }
-            item("storage") {
-                SectionHeader("Storage")
-                ListItem(headlineContent = { Text("Database") }, trailingContent = { Text(storage.databaseSize) }, colors = ListItemDefaults.colors(containerColor = clear))
-                ListItem(headlineContent = { Text("Reclaimable") }, trailingContent = { Text(storage.reclaimable) }, colors = ListItemDefaults.colors(containerColor = clear))
-                if (storage.lastCleanup.isNotEmpty()) ListItem(headlineContent = { Text("Last cleanup") }, trailingContent = { Text(storage.lastCleanup) }, colors = ListItemDefaults.colors(containerColor = clear))
-                if (storage.busy) LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = Space.l))
-                Row(Modifier.padding(horizontal = Space.l, vertical = Space.s), horizontalArrangement = Arrangement.spacedBy(Space.s)) {
-                    FilledTonalButton(onClick = { core.update(Event.RunStorageCleanup) }, enabled = !storage.busy) { Text("Clean up now") }
-                    OutlinedButton(onClick = { core.update(Event.ReclaimDatabase) }, enabled = !storage.busy) { Text("Reclaim space") }
+        Refreshable(padding.calculateTopPadding(), { core.update(Event.LoadSettings("storage")); core.update(Event.LoadSettings("diagnostics")) }) {
+            LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = Space.xxl)) {
+                item("ctx") { ServerContextBanner(connection) }
+                item("storage") {
+                    SectionHeader("Storage", Modifier.sectionHeading())
+                    ListItem(headlineContent = { Text("Database") }, trailingContent = { Text(storage.databaseSize) }, colors = ListItemDefaults.colors(containerColor = clear))
+                    ListItem(headlineContent = { Text("Reclaimable") }, trailingContent = { Text(storage.reclaimable) }, colors = ListItemDefaults.colors(containerColor = clear))
+                    if (storage.lastCleanup.isNotEmpty()) ListItem(headlineContent = { Text("Last cleanup") }, trailingContent = { Text(storage.lastCleanup) }, colors = ListItemDefaults.colors(containerColor = clear))
+                    if (storage.busy) LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = Space.l))
+                    Row(Modifier.padding(horizontal = Space.l, vertical = Space.s), horizontalArrangement = Arrangement.spacedBy(Space.s)) {
+                        FilledTonalButton(onClick = { core.update(Event.RunStorageCleanup) }, enabled = !storage.busy) { Text("Clean up now") }
+                        OutlinedButton(onClick = { reclaiming = true }, enabled = !storage.busy) { Text("Reclaim space…") }
+                    }
+                    Text(
+                        "Cleanup removes what deleted threads and old turns left behind. Reclaiming compacts the database file.",
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = Space.l),
+                    )
                 }
-            }
-            item("diag") {
-                SectionHeader("Server processes")
-                Text("CPU ${settings.diagnostics.cpu} · memory ${settings.diagnostics.memory}", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(horizontal = Space.l))
-            }
-            items(settings.diagnostics.processes, key = { "p/${it.pid}" }) { p ->
-                ListItem(
-                    headlineContent = { Text(p.command, fontFamily = Mono, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                    supportingContent = { Text("pid ${p.pid} · ${p.cpu} · ${p.memory}") },
-                    colors = ListItemDefaults.colors(containerColor = clear),
-                    modifier = Modifier.padding(start = (p.depth.toInt() * 12).dp),
-                )
+                item("diag") {
+                    SectionHeader("Server processes", Modifier.sectionHeading())
+                    Text("CPU ${settings.diagnostics.cpu} · memory ${settings.diagnostics.memory}", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(horizontal = Space.l))
+                }
+                items(settings.diagnostics.processes, key = { "p/${it.pid}" }) { p ->
+                    ListItem(
+                        headlineContent = { Text(p.command, fontFamily = Mono, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        supportingContent = { Text("pid ${p.pid} · ${p.cpu} · ${p.memory}") },
+                        colors = ListItemDefaults.colors(containerColor = clear),
+                        modifier = Modifier.padding(start = (p.depth.toInt() * 12).dp),
+                    )
+                }
             }
         }
     }
@@ -1345,6 +1507,7 @@ fun AccessScreen(core: Core, onBack: () -> Unit) {
     val context = LocalContext.current
     var revoking by remember { mutableStateOf<com.crayen.domovoi.app.AccessEntryView?>(null) }
     var pairing by remember { mutableStateOf(false) }
+    var turningOff by remember { mutableStateOf(false) }
     LaunchedEffect(connection.activeEnvironmentId, connection.state) {
         if (connection.state == "connected") {
             core.update(Event.LoadRemoteAccess)
@@ -1355,13 +1518,29 @@ fun AccessScreen(core: Core, onBack: () -> Unit) {
         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(top = padding.calculateTopPadding(), bottom = Space.xxl)) {
             item("ctx") { ServerContextBanner(connection) }
             item("remote") {
-                SectionHeader("Remote access")
+                SectionHeader("Remote access", Modifier.sectionHeading())
+                val remoteOn = remote.enabled || remote.running
+                // Over iroh this device would cut its own connection, and couldn't turn it back on.
+                val canSwitchRemote = remote.available && !remote.busy && !connection.remote
+                // Off cuts every remote device at once: asked first.
+                val setRemote: (Boolean) -> Unit = { on -> if (on) core.update(Event.SetRemoteAccess(true)) else turningOff = true }
                 ListItem(
                     headlineContent = { Text("Reach this server from anywhere") },
                     supportingContent = { Text(if (!remote.available) "Not available on this server." else remote.state.ifEmpty { if (remote.running) "Running" else "Off" }) },
-                    trailingContent = { Switch(checked = remote.enabled, enabled = remote.available && !remote.busy, onCheckedChange = { core.update(Event.SetRemoteAccess(it)) }) },
+                    trailingContent = {
+                        Switch(checked = remoteOn, enabled = canSwitchRemote, onCheckedChange = setRemote, modifier = Modifier.clearAndSetSemantics {})
+                    },
                     colors = ListItemDefaults.colors(containerColor = clear),
+                    modifier = Modifier.switchRow(remoteOn, canSwitchRemote, setRemote),
                 )
+                if (remote.available) {
+                    Text(
+                        if (connection.remote) "This device is connected remotely, so remote access can only be turned off on the server's own machine."
+                        else "Devices connect over iroh: end-to-end encrypted, direct when possible, through a relay otherwise. Each paired device signs in with its own key.",
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = Space.l).padding(bottom = Space.s),
+                    )
+                }
                 // How devices find the server: its iroh key and the relay it is reached through.
                 if (remote.endpointId.isNotEmpty()) {
                     ListItem(
@@ -1386,9 +1565,17 @@ fun AccessScreen(core: Core, onBack: () -> Unit) {
                     )
                 }
                 remote.error?.let { Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(horizontal = Space.l)) }
-                Button(onClick = { pairing = true; core.update(Event.CreatePairingLink) }, enabled = !remote.busy, modifier = Modifier.padding(horizontal = Space.l, vertical = Space.s)) { Text("Pair a device…") }
+                // A pairing link dials the server's iroh endpoint: there is none until remote access runs.
+                if (remote.running) {
+                    Button(onClick = { pairing = true; core.update(Event.CreatePairingLink) }, enabled = !remote.busy, modifier = Modifier.padding(horizontal = Space.l, vertical = Space.s)) { Text("Pair a device…") }
+                }
             }
-            item("devices-h") { SectionHeader("Signed-in devices") }
+            // This device's own side of push: the server sends to whichever address the phone registered.
+            item("push") {
+                SectionHeader("Push to this device", Modifier.sectionHeading())
+                PushStatusRow()
+            }
+            item("devices-h") { SectionHeader("Signed-in devices", Modifier.sectionHeading()) }
             items(settings.access, key = { it.id }) { entry ->
                 ListItem(
                     leadingContent = {
@@ -1413,12 +1600,12 @@ fun AccessScreen(core: Core, onBack: () -> Unit) {
     if (pairing) {
         ModalBottomSheet(onDismissRequest = { pairing = false }) {
             Column(Modifier.fillMaxWidth().padding(horizontal = Space.xl), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(Space.m)) {
-                Text("Pair a device", style = MaterialTheme.typography.titleLarge)
+                Text("Pair a device", style = MaterialTheme.typography.titleLarge, modifier = Modifier.sectionHeading())
                 if (remote.link.isEmpty()) LinearProgressIndicator(Modifier.fillMaxWidth())
                 else {
                     QrCode(remote.link, Modifier.size(240.dp))
                     if (remote.code.isNotEmpty()) Text(remote.code, style = MaterialTheme.typography.headlineSmall, fontFamily = Mono)
-                    if (remote.linkExpiresAt.isNotEmpty()) Text("Expires ${remote.linkExpiresAt}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    if (remote.linkExpiresAt.isNotEmpty()) Text("Works once, until ${ServerTime.local(remote.linkExpiresAt)}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Row(horizontalArrangement = Arrangement.spacedBy(Space.s)) {
                         FilledTonalButton(onClick = {
                             context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, remote.link), "Share pairing link"))
@@ -1430,6 +1617,15 @@ fun AccessScreen(core: Core, onBack: () -> Unit) {
                 Spacer(Modifier.height(Space.xl))
             }
         }
+    }
+    if (turningOff) {
+        AlertDialog(
+            onDismissRequest = { turningOff = false },
+            title = { Text("Turn off remote access?") },
+            text = { Text("Devices paired for remote access can't reach this server until it's back on.") },
+            confirmButton = { TextButton(onClick = { turningOff = false; core.update(Event.SetRemoteAccess(false)) }) { Text("Turn off", color = MaterialTheme.colorScheme.error) } },
+            dismissButton = { TextButton(onClick = { turningOff = false }) { Text("Cancel") } },
+        )
     }
     revoking?.let { entry ->
         AlertDialog(
@@ -1454,6 +1650,32 @@ fun QrCode(text: String, modifier: Modifier = Modifier) {
     Surface(color = Color.White, shape = MaterialTheme.shapes.medium, modifier = modifier) {
         Image(bitmap.asImageBitmap(), contentDescription = "Pairing QR code", modifier = Modifier.padding(Space.m))
     }
+}
+
+/** Blocked, failed, or in a run right now: what the "Needs attention" section and filter hold. */
+private val ScheduledTaskView.needsAttention: Boolean
+    get() = blockedByPolicy.isNotEmpty() || runState.isNotEmpty() || lastError.isNotEmpty()
+
+/** The search field above the scheduled tasks, in the thread list's shape. */
+@Composable
+private fun TaskSearchField(value: String, onChange: (String) -> Unit) {
+    TextField(
+        value = value,
+        onValueChange = onChange,
+        placeholder = { Text("Search tasks") },
+        leadingIcon = { Icon(Icons.Outlined.Search, null) },
+        trailingIcon = { if (value.isNotEmpty()) IconButton(onClick = { onChange("") }) { Icon(Icons.Outlined.Close, "Clear") } },
+        singleLine = true,
+        shape = CircleShape,
+        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+        colors = TextFieldDefaults.colors(
+            focusedIndicatorColor = clear,
+            unfocusedIndicatorColor = clear,
+            unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        ),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = Space.l, vertical = Space.s),
+    )
 }
 
 /** Where a scheduled task's runs go, for its row. */

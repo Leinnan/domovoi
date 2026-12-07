@@ -27,7 +27,7 @@ pub fn view<'a>(_app: &'a App, pal: &'a PaletteView) -> Element<'a, Message> {
     if searches_files {
         top = top.push(
             button(
-                row![w::themed_icon(Icon::ChevronRight, ICON_XS, |c| c.muted), text(mode_title).size(TEXT_SMALL).font(fonts::MEDIUM)]
+                row![w::themed_icon(Icon::ChevronRight, ICON_XS, |c| c.muted), text(mode_title).size(TEXT_SMALL).font(fonts::medium())]
                     .spacing(XS)
                     .align_y(Alignment::Center),
             )
@@ -82,7 +82,7 @@ pub fn view<'a>(_app: &'a App, pal: &'a PaletteView) -> Element<'a, Message> {
             let mut info = Column::new().spacing(XXS).width(Length::Fill).push(
                 text(&item.title)
                     .size(TEXT_UI)
-                    .font(if item.kind == "match" { fonts::MONO } else { fonts::MEDIUM }),
+                    .font(if item.kind == "match" { fonts::MONO } else { fonts::medium() }),
             );
             if !item.subtitle.is_empty() {
                 info = info.push(w::muted(&item.subtitle, TEXT_CAPTION));
@@ -131,8 +131,9 @@ pub fn view<'a>(_app: &'a App, pal: &'a PaletteView) -> Element<'a, Message> {
         ]
         .spacing(M),
     )
-    .width(620)
-    .max_height(500)
+    .width(Length::Fill)
+    .max_width(PALETTE_W)
+    .max_height(PALETTE_MAX_HEIGHT)
     .padding(L)
     .style(w::popover_style)
     .into()

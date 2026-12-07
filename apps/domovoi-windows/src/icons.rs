@@ -43,6 +43,8 @@ fn drawing(symbol: &str) -> &'static str {
         // Not project symbols: drawings the window itself uses (`widgets::line_icon`).
         "diff" => svg!("diff"),
         "git-pull-request" => svg!("git-pull-request"),
+        "git-merge" => svg!("git-merge"),
+        "circle-dot" => svg!("circle-dot"),
         "bar-chart" => svg!("bar-chart-2"),
         _ => svg!("folder"),
     }

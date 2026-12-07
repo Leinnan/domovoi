@@ -1,15 +1,17 @@
 package com.crayen.domovoi.ui.threads
 
-import androidx.compose.animation.animateColorAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -26,6 +28,12 @@ import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.automirrored.outlined.CallSplit
 import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.Cancel
+import androidx.compose.material.icons.outlined.CloudOff
+import androidx.compose.material.icons.outlined.ManageSearch
+import androidx.compose.material.icons.outlined.Merge
+import androidx.compose.material.icons.outlined.Palette
+import androidx.compose.material.icons.outlined.Tag
 import androidx.compose.material.icons.outlined.Archive
 import androidx.compose.material.icons.outlined.Bedtime
 import androidx.compose.material.icons.outlined.CalendarMonth
@@ -41,13 +49,19 @@ import androidx.compose.material.icons.outlined.CreateNewFolder
 import androidx.compose.material.icons.outlined.Inventory2
 import androidx.compose.material.icons.outlined.Layers
 import androidx.compose.material.icons.outlined.MarkChatUnread
-import androidx.compose.material.icons.outlined.PanTool
 import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.MergeType
 import androidx.compose.material3.Surface
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.draw.clip
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.outlined.WbSunny
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material3.AlertDialog
@@ -71,8 +85,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.SwipeToDismissBox
-import androidx.compose.material3.SwipeToDismissBoxValue
+import androidx.compose.material3.SelectableDates
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
@@ -81,15 +94,14 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.rememberDatePickerState
-import androidx.compose.material3.rememberSwipeToDismissBoxState
+import androidx.compose.material3.TimePicker
+import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.material3.rememberTopAppBarState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.rotate
@@ -98,14 +110,15 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.crayen.domovoi.app.Event
 import com.crayen.domovoi.app.SidebarProjectView
-import com.crayen.domovoi.app.SidebarSectionView
 import com.crayen.domovoi.app.ThreadRowView
 import com.crayen.domovoi.core.Core
 import com.crayen.domovoi.ui.common.ConnectionBanner
@@ -117,10 +130,12 @@ import com.crayen.domovoi.ui.common.SourceBadge
 import com.crayen.domovoi.ui.common.StatusIcon
 import com.crayen.domovoi.ui.common.copyText
 import com.crayen.domovoi.ui.common.watch
+import com.crayen.domovoi.ui.settings.ProjectIconPicker
 import com.crayen.domovoi.ui.nav.Navigator
 import com.crayen.domovoi.ui.nav.Screen
 import com.crayen.domovoi.ui.theme.LocalTints
 import com.crayen.domovoi.ui.theme.Space
+import com.crayen.domovoi.ui.common.isLargeText
 
 /** The thread list, grouped by status (Inbox, Running, Inactive,
  * Archived) or by project, with search (`ThreadListView`). */
@@ -133,6 +148,11 @@ fun ThreadListPane(core: Core, nav: Navigator, snackbars: SnackbarHostState, sel
     var acting by remember { mutableStateOf<ThreadRowView?>(null) }
     var snoozing by remember { mutableStateOf<ThreadRowView?>(null) }
     var pickingDate by remember { mutableStateOf<ThreadRowView?>(null) }
+    var pickingTime by remember { mutableStateOf<Pair<ThreadRowView, java.time.LocalDate>?>(null) }
+    var iconProject by remember { mutableStateOf<String?>(null) }
+    // Needs you and Snoozed fold like the status sections; the list keeps which (as on iOS).
+    var needsYouExpanded by rememberSaveable { mutableStateOf(true) }
+    var snoozedExpanded by rememberSaveable { mutableStateOf(true) }
     var deleting by remember { mutableStateOf<ThreadRowView?>(null) }
     var askingName by remember { mutableStateOf(false) }
     val earlierShown = remember { mutableStateOf(setOf<String>()) }
@@ -142,6 +162,20 @@ fun ThreadListPane(core: Core, nav: Navigator, snackbars: SnackbarHostState, sel
     val nothingListed = sidebar.sections.all { it.count == 0u } && sidebar.projects.all { it.threads.isEmpty() && it.earlier.isEmpty() }
 
     LaunchedEffect(connection.state) { if (connection.state == "connected") core.update(Event.ScanAgentSessions) }
+
+    // What a row does, from its long-press sheet or from behind it (a swipe).
+    val act: (ThreadRowView, RowAction) -> Unit = { thread, action ->
+        when (action) {
+            RowAction.Pin -> core.update(Event.PinThread(thread.id, !thread.pinned))
+            RowAction.Unread -> core.update(Event.MarkThreadUnread(thread.id))
+            RowAction.Snooze -> snoozing = thread
+            RowAction.Wake -> core.update(Event.SnoozeThread(thread.id, 0))
+            RowAction.Settle -> core.update(Event.SettleThread(thread.id, !thread.settled))
+            RowAction.Archive -> core.update(Event.ArchiveThread(thread.id, !thread.archived))
+            RowAction.Delete -> deleting = thread
+            RowAction.CopyId -> Unit
+        }
+    }
 
     val newThread: (String?) -> Unit = { project ->
         core.update(Event.NewThread(project))
@@ -164,7 +198,6 @@ fun ThreadListPane(core: Core, nav: Navigator, snackbars: SnackbarHostState, sel
                 title = { ServerMenu(core, nav) },
                 actions = {
                     IconButton(onClick = { core.update(Event.OpenPalette) }) { Icon(Icons.Outlined.Search, "Command palette") }
-                    TextButton(onClick = { nav.open(Screen.Issues) }) { Text("Issues") }
                     AddProjectMenu(addActions)
                 },
                 scrollBehavior = scroll,
@@ -184,13 +217,15 @@ fun ThreadListPane(core: Core, nav: Navigator, snackbars: SnackbarHostState, sel
             onRefresh = { core.update(Event.Resync) },
             modifier = Modifier.fillMaxSize().padding(padding),
         ) {
+            val reveal = remember { RevealGroup() }
             LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 96.dp)) {
                 item("banner") { ConnectionBanner(core) }
                 item("search") {
                     SearchField(search) { search = it; core.update(Event.SetSearch(it)) }
                 }
                 item("filters") {
-                    Row(Modifier.padding(horizontal = Space.l), horizontalArrangement = Arrangement.spacedBy(Space.s)) {
+                    // Material's chips say "selected" themselves.
+                    val chips: @Composable RowScope.() -> Unit = {
                         FilterChip(selected = !sidebar.unreadOnly, onClick = { core.update(Event.SetUnreadOnly(false)) }, label = { Text("All") })
                         FilterChip(selected = sidebar.unreadOnly, onClick = { core.update(Event.SetUnreadOnly(true)) }, label = { Text("Unread") })
                         Spacer(Modifier.weight(1f))
@@ -201,28 +236,47 @@ fun ThreadListPane(core: Core, nav: Navigator, snackbars: SnackbarHostState, sel
                             leadingIcon = { Icon(Icons.Outlined.Folder, null, modifier = Modifier.size(16.dp)) },
                         )
                     }
+                    // At large text the three no longer fit side by side: the last one moves to its own line.
+                    if (isLargeText()) FlowRow(Modifier.padding(horizontal = Space.l), horizontalArrangement = Arrangement.spacedBy(Space.s)) { chips() }
+                    else Row(Modifier.padding(horizontal = Space.l), horizontalArrangement = Arrangement.spacedBy(Space.s)) { chips() }
                 }
                 val row: LazyListScope.(ThreadRowView, String) -> Unit = { thread, section ->
                     item(key = "$section/${thread.id}") {
                         ThreadRow(
                             thread = thread,
                             core = core,
-                            showsProject = byStatus,
+                            // Under a status, Needs you or Snoozed, no header names the project.
+                            showsProject = byStatus || section == "needs" || section == "snoozed",
+                            byStatus = byStatus,
                             selected = thread.id == selectedId,
                             onOpen = { nav.show(Screen.Thread(thread.id)) },
                             onLongPress = { acting = thread },
-                            onArchive = { core.update(Event.ArchiveThread(thread.id, !thread.archived)) },
-                            onSnooze = { if (thread.snoozedUntilMs > 0) core.update(Event.SnoozeThread(thread.id, 0)) else snoozing = thread },
+                            onAction = { act(thread, it) },
+                            reveal = reveal,
                         )
                     }
                 }
                 if (search.isNotEmpty() && (sidebar.searching || sidebar.searchResults.isNotEmpty())) {
-                    item("results-h") { SectionHeader(if (sidebar.searching) "Searching…" else "Results") }
+                    item("results-h") { SectionHeader(if (sidebar.searching) "Searching…" else "Results", modifier = Modifier.semantics { heading() }) }
+                    // A hit shows its thread's icon and state when the list has the thread.
+                    val listed = (sidebar.sections.flatMap { it.rows } + sidebar.projects.flatMap { it.threads + it.earlier } + sidebar.snoozed).associateBy { it.id }
                     items(sidebar.searchResults, key = { "hit/${it.threadId}" }) { hit ->
+                        val thread = listed[hit.threadId]
+                        // Said as one: the hit, then its thread's state where the icons show it.
+                        val spoken = listOfNotNull(
+                            hit.title, hit.projectTitle, hit.snippet,
+                            thread?.statusLabel, "Stopped".takeIf { thread?.status == "interrupted" }, "Unread".takeIf { thread?.unread == true },
+                        ).filter { it.isNotEmpty() }.joinToString(", ")
                         ListItem(
-                            headlineContent = { Text(hit.title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            leadingContent = {
+                                if (thread != null) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.xs)) {
+                                    ProjectIconTile(thread.projectIcon, core, size = 24.dp)
+                                    StatusIcon(thread.status, thread.unread)
+                                } else Icon(Icons.Outlined.ManageSearch, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                            },
+                            headlineContent = { Text(hit.title, maxLines = 2, overflow = TextOverflow.Ellipsis) },
                             supportingContent = { Text("${hit.projectTitle} · ${hit.snippet}", maxLines = 2, overflow = TextOverflow.Ellipsis) },
-                            modifier = Modifier.combinedClickable(onClick = { nav.show(Screen.Thread(hit.threadId)) }),
+                            modifier = Modifier.combinedClickable(onClick = { nav.show(Screen.Thread(hit.threadId)) }).clearAndSetSemantics { contentDescription = spoken },
                         )
                     }
                 }
@@ -230,7 +284,7 @@ fun ThreadListPane(core: Core, nav: Navigator, snackbars: SnackbarHostState, sel
                     item("no-results") { EmptyState(Icons.Outlined.Search, "No results for “$search”") }
                 }
                 if (sidebar.terminalAttention.isNotEmpty()) {
-                    item("terminal-attention") { SectionHeader("Terminal activity") }
+                    item("terminal-attention") { SectionHeader("Terminal activity", modifier = Modifier.semantics { heading() }) }
                     items(sidebar.terminalAttention, key = { "terminal/${it.instanceId}" }) { terminal ->
                         val status = when (terminal.agent?.activity) {
                             "needsInput" -> "Needs input"
@@ -245,7 +299,8 @@ fun ThreadListPane(core: Core, nav: Navigator, snackbars: SnackbarHostState, sel
                         }
                         ListItem(
                             headlineContent = { Text(terminal.title ?: terminal.label) },
-                            supportingContent = { Text(listOfNotNull(status, updated, place.ifEmpty { null }).joinToString(" · "), maxLines = 1) },
+                            // One line, unless the text is large: then it wraps instead of losing its end.
+                            supportingContent = { Text(listOfNotNull(status, updated, place.ifEmpty { null }).joinToString(" · "), maxLines = if (isLargeText()) 3 else 1) },
                             trailingContent = terminal.agentThreadId?.let { conversation ->
                                 {
                                     IconButton(onClick = { nav.show(Screen.Thread(conversation)) }) {
@@ -264,7 +319,9 @@ fun ThreadListPane(core: Core, nav: Navigator, snackbars: SnackbarHostState, sel
                     }
                 }
                 for (section in if (byStatus) sidebar.sections else emptyList()) {
-                    item("s/${section.kind}") { StatusSectionHeader(section) { core.update(Event.ToggleSection(section.kind)) } }
+                    item("s/${section.kind}") {
+                        CollapsibleHeader(section.title, section.count, section.expanded, running = section.kind == "running") { core.update(Event.ToggleSection(section.kind)) }
+                    }
                     section.rows.forEach { row(it, section.kind) }
                     if (section.hiddenCount > 0u) {
                         item("more/${section.kind}") {
@@ -275,18 +332,23 @@ fun ThreadListPane(core: Core, nav: Navigator, snackbars: SnackbarHostState, sel
                 // Grouped by status, the Inbox lists what waits on you first.
                 val waiting = if (byStatus) emptyList() else sidebar.projects.flatMap { it.threads }.filter { it.status == "approval" }
                 if (search.isEmpty() && waiting.isNotEmpty()) {
-                    item("needs-h") { SectionHeader("Needs you", icon = Icons.Outlined.PanTool, tint = LocalTints.current.caution) }
-                    waiting.forEach { row(it, "needs") }
+                    item("needs-h") {
+                        CollapsibleHeader("Needs you", waiting.size.toUInt(), needsYouExpanded, tint = LocalTints.current.caution) { needsYouExpanded = !needsYouExpanded }
+                    }
+                    if (needsYouExpanded) waiting.forEach { row(it, "needs") }
                 }
                 for (project in if (byStatus) emptyList() else sidebar.projects) {
                     item("p/${project.id}") {
-                        SectionHeader(project.title, leading = { ProjectIconTile(project.icon, core, size = 20.dp) }, trailing = {
-                            Row {
-                                TextButton(onClick = { core.update(Event.OpenIssuePicker(project.id, false)) }) { Text("Start from issue") }
-                                IconButton(onClick = { newThread(project.id) }) { Icon(Icons.Outlined.Edit, "New thread in ${project.title}", modifier = Modifier.size(20.dp)) }
-                            }
-                        })
+                        ProjectHeader(
+                            project, core,
+                            onToggle = { core.update(Event.ToggleProject(project.id)) },
+                            onNewThread = { newThread(project.id) },
+                            onStartFromIssue = { core.update(Event.OpenIssuePicker(project.id, false)) },
+                            // The picker reads the project's settings, which the list alone doesn't load.
+                            onChangeIcon = { core.update(Event.LoadSettings("projects")); iconProject = project.id },
+                        )
                     }
+                    if (!project.expanded) continue
                     project.threads.forEach { row(it, project.id) }
                     if (project.hiddenCount > 0u) {
                         item("more/${project.id}") {
@@ -298,8 +360,10 @@ fun ThreadListPane(core: Core, nav: Navigator, snackbars: SnackbarHostState, sel
                     }, row, onShowAll = { core.update(Event.ShowAllThreads(project.id)) })
                 }
                 if (!byStatus && sidebar.snoozed.isNotEmpty() && search.isEmpty()) {
-                    item("snoozed-h") { SectionHeader("Snoozed", icon = Icons.Outlined.Bedtime, tint = MaterialTheme.colorScheme.onSurfaceVariant) }
-                    sidebar.snoozed.forEach { row(it, "snoozed") }
+                    item("snoozed-h") {
+                        CollapsibleHeader("Snoozed", sidebar.snoozed.size.toUInt(), snoozedExpanded, tint = MaterialTheme.colorScheme.onSurfaceVariant) { snoozedExpanded = !snoozedExpanded }
+                    }
+                    if (snoozedExpanded) sidebar.snoozed.forEach { row(it, "snoozed") }
                 }
                 if (sidebar.unreadOnly && search.isEmpty() && nothingListed) {
                     item("caught-up") {
@@ -325,6 +389,19 @@ fun ThreadListPane(core: Core, nav: Navigator, snackbars: SnackbarHostState, sel
                             }
                         }
                     }
+                } else if (sidebar.projects.isEmpty() && search.isEmpty()) {
+                    // Nothing kept from last time and no server yet: said, not an empty list.
+                    item("unreachable") {
+                        if (connection.state in setOf("connecting", "reconnecting", "pairing")) {
+                            EmptyState(Icons.Outlined.Folder, "Connecting…", connection.error)
+                        } else {
+                            EmptyState(Icons.Outlined.CloudOff, "Can't reach the server", connection.error) {
+                                Button(onClick = {
+                                    if (connection.activeEnvironmentId.isEmpty()) core.update(Event.NetworkChanged) else core.update(Event.SelectEnvironment(connection.activeEnvironmentId))
+                                }) { Text("Try again") }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -337,16 +414,7 @@ fun ThreadListPane(core: Core, nav: Navigator, snackbars: SnackbarHostState, sel
             onDismiss = { acting = null },
             onAction = { action ->
                 acting = null
-                when (action) {
-                    RowAction.Pin -> core.update(Event.PinThread(thread.id, !thread.pinned))
-                    RowAction.Unread -> core.update(Event.MarkThreadUnread(thread.id))
-                    RowAction.Snooze -> snoozing = thread
-                    RowAction.Wake -> core.update(Event.SnoozeThread(thread.id, 0))
-                    RowAction.Settle -> core.update(Event.SettleThread(thread.id, !thread.settled))
-                    RowAction.Archive -> core.update(Event.ArchiveThread(thread.id, !thread.archived))
-                    RowAction.Delete -> deleting = thread
-                    RowAction.CopyId -> Unit
-                }
+                act(thread, action)
             },
         )
     }
@@ -359,22 +427,51 @@ fun ThreadListPane(core: Core, nav: Navigator, snackbars: SnackbarHostState, sel
         )
     }
     pickingDate?.let { thread ->
-        val state = rememberDatePickerState(initialSelectedDateMillis = System.currentTimeMillis() + 86_400_000L)
+        // From today on: a thread can't be snoozed until a day that has passed.
+        val today = remember { java.time.LocalDate.now().atStartOfDay(java.time.ZoneOffset.UTC).toInstant().toEpochMilli() }
+        val state = rememberDatePickerState(
+            initialSelectedDateMillis = today + 86_400_000L,
+            selectableDates = object : SelectableDates {
+                override fun isSelectableDate(utcTimeMillis: Long) = utcTimeMillis >= today
+            },
+        )
         DatePickerDialog(
             onDismissRequest = { pickingDate = null },
             confirmButton = {
-                TextButton(onClick = {
-                    // The chosen day at 09:00 local time.
+                TextButton(enabled = state.selectedDateMillis != null, onClick = {
                     state.selectedDateMillis?.let { utc ->
-                        val day = java.time.Instant.ofEpochMilli(utc).atZone(java.time.ZoneOffset.UTC).toLocalDate()
-                        val ms = day.atTime(9, 0).atZone(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
-                        core.update(Event.SnoozeThread(thread.id, ms))
+                        pickingTime = thread to java.time.Instant.ofEpochMilli(utc).atZone(java.time.ZoneOffset.UTC).toLocalDate()
                     }
                     pickingDate = null
-                }) { Text("Snooze") }
+                }) { Text("Next") }
             },
             dismissButton = { TextButton(onClick = { pickingDate = null }) { Text("Cancel") } },
         ) { DatePicker(state) }
+    }
+    pickingTime?.let { (thread, day) ->
+        val time = rememberTimePickerState(initialHour = 9, initialMinute = 0, is24Hour = android.text.format.DateFormat.is24HourFormat(LocalContext.current))
+        val wake = day.atTime(time.hour, time.minute).atZone(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
+        val passed = wake < System.currentTimeMillis() + 60_000
+        AlertDialog(
+            onDismissRequest = { pickingTime = null },
+            title = { Text("Wake at") },
+            text = {
+                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(Space.s)) {
+                    TimePicker(time)
+                    if (passed) Text("That time has passed.", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                }
+            },
+            confirmButton = {
+                TextButton(enabled = !passed, onClick = { pickingTime = null; core.update(Event.SnoozeThread(thread.id, wake)) }) { Text("Snooze") }
+            },
+            dismissButton = { TextButton(onClick = { pickingTime = null }) { Text("Cancel") } },
+        )
+    }
+    iconProject?.let { id ->
+        val settings by core.view.settings.watch()
+        settings.projects.firstOrNull { it.id == id }?.let { project ->
+            ProjectIconPicker(project, settings.projectIconFiles, core, connection.state == "connected") { iconProject = null }
+        }
     }
     deleting?.let { thread ->
         AlertDialog(
@@ -419,7 +516,9 @@ private fun LazyListScope.earlier(
                     )
                 },
                 trailingContent = { Icon(Icons.Outlined.ExpandMore, null, modifier = Modifier.rotateIf(shown)) },
-                modifier = Modifier.combinedClickable(onClick = { toggle(!shown) }),
+                modifier = Modifier
+                    .combinedClickable(onClickLabel = if (shown) "Collapse" else "Expand", onClick = { toggle(!shown) })
+                    .semantics { stateDescription = if (shown) "Expanded" else "Collapsed" },
             )
         }
     }
@@ -445,7 +544,7 @@ private fun SearchField(value: String, onChange: (String) -> Unit) {
         onValueChange = onChange,
         placeholder = { Text("Search threads") },
         leadingIcon = { Icon(Icons.Outlined.Search, null) },
-        trailingIcon = { if (value.isNotEmpty()) IconButton(onClick = { onChange("") }) { Icon(Icons.Outlined.Close, "Clear") } },
+        trailingIcon = { if (value.isNotEmpty()) IconButton(onClick = { onChange("") }) { Icon(Icons.Outlined.Close, "Clear search") } },
         singleLine = true,
         shape = CircleShape,
         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
@@ -465,47 +564,56 @@ private fun ThreadRow(
     thread: ThreadRowView,
     core: Core,
     showsProject: Boolean,
+    byStatus: Boolean,
     selected: Boolean,
     onOpen: () -> Unit,
     onLongPress: () -> Unit,
-    onArchive: () -> Unit,
-    onSnooze: () -> Unit,
+    onAction: (RowAction) -> Unit,
+    reveal: RevealGroup,
 ) {
     val haptics = LocalHapticFeedback.current
-    val state = rememberSwipeToDismissBoxState()
-    LaunchedEffect(state.currentValue) {
-        when (state.currentValue) {
-            SwipeToDismissBoxValue.EndToStart -> { onArchive(); state.reset() }
-            SwipeToDismissBoxValue.StartToEnd -> { onSnooze(); state.reset() }
-            SwipeToDismissBoxValue.Settled -> Unit
-        }
-    }
-    SwipeToDismissBox(
-        state = state,
-        backgroundContent = {
-            val direction = state.dismissDirection
-            val tints = LocalTints.current
-            val color by animateColorAsState(
-                when (direction) {
-                    SwipeToDismissBoxValue.EndToStart -> MaterialTheme.colorScheme.secondaryContainer
-                    SwipeToDismissBoxValue.StartToEnd -> tints.planContainer
-                    else -> Color.Transparent
-                },
-                label = "swipe",
-            )
-            Box(Modifier.fillMaxSize().background(color).padding(horizontal = Space.xl), contentAlignment = if (direction == SwipeToDismissBoxValue.StartToEnd) Alignment.CenterStart else Alignment.CenterEnd) {
-                when (direction) {
-                    SwipeToDismissBoxValue.EndToStart -> Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.s)) {
-                        Text(if (thread.archived) "Unarchive" else "Archive"); Icon(Icons.Outlined.Archive, null)
+    val scheme = MaterialTheme.colorScheme
+    val tints = LocalTints.current
+    // Behind the row's end, outermost last: Settle, Snooze, Archive. Behind its start: Pin, Unread.
+    val trailing = listOf(
+        RowSwipeAction(settleLabel(thread, byStatus), Icons.Outlined.Inventory2, scheme.tertiaryContainer, scheme.onTertiaryContainer) { onAction(RowAction.Settle) },
+        if (thread.snoozedUntilMs > 0) RowSwipeAction("Wake", Icons.Outlined.WbSunny, tints.planContainer, tints.plan) { onAction(RowAction.Wake) }
+        else RowSwipeAction("Snooze", Icons.Outlined.Bedtime, tints.planContainer, tints.plan) { onAction(RowAction.Snooze) },
+        RowSwipeAction(if (thread.archived) "Unarchive" else "Archive", Icons.Outlined.Archive, scheme.surfaceVariant, scheme.onSurfaceVariant) { onAction(RowAction.Archive) },
+    )
+    val leading = listOfNotNull(
+        RowSwipeAction(if (thread.pinned) "Unpin" else "Pin", Icons.Outlined.PushPin, tints.caution, scheme.surface) { onAction(RowAction.Pin) },
+        RowSwipeAction("Unread", Icons.Outlined.MarkChatUnread, scheme.primaryContainer, scheme.onPrimaryContainer, spoken = "Mark as unread") { onAction(RowAction.Unread) }.takeIf { !thread.unread },
+    )
+    val large = isLargeText()
+    // "project · model" (the project when no header names it), and the branch.
+    val subtitle = listOfNotNull(thread.projectTitle.takeIf { showsProject }, thread.modelLabel).filter { it.isNotEmpty() }.joinToString(" · ")
+    val details: (@Composable () -> Unit)? = when {
+        large -> { { LargeTextDetails(thread, subtitle) } }
+        subtitle.isEmpty() && thread.branch == null -> null
+        else -> {
+            {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.xs)) {
+                    if (subtitle.isNotEmpty()) Text(subtitle, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f, fill = false))
+                    thread.branch?.let { branch ->
+                        Icon(Icons.AutoMirrored.Outlined.CallSplit, null, modifier = Modifier.size(12.dp))
+                        Text(branch, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
                     }
-                    SwipeToDismissBoxValue.StartToEnd -> Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.s)) {
-                        Icon(if (thread.snoozedUntilMs > 0) Icons.Outlined.WbSunny else Icons.Outlined.Bedtime, null); Text(if (thread.snoozedUntilMs > 0) "Wake" else "Snooze")
-                    }
-                    else -> Unit
                 }
             }
-        },
-    ) {
+        }
+    }
+    // Beside the title; at large text the same marks sit under it (`LargeTextDetails`).
+    val aside: (@Composable () -> Unit)? = if (large) null else {
+        {
+            Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(Space.xs)) {
+                RowTime(thread)
+                Row(horizontalArrangement = Arrangement.spacedBy(Space.xs), verticalAlignment = Alignment.CenterVertically) { RowMarks(thread) }
+            }
+        }
+    }
+    val spoken = spokenLabel(thread)
+    RevealRow(leading, trailing, group = reveal, id = thread.id) {
         ListItem(
             colors = ListItemDefaults.colors(containerColor = if (selected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surface),
             leadingContent = {
@@ -518,63 +626,132 @@ private fun ThreadRow(
             },
             headlineContent = {
                 Text(
-                    thread.title, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                    thread.title, maxLines = if (large) 4 else 2, overflow = TextOverflow.Ellipsis,
                     fontWeight = if (thread.unread) FontWeight.SemiBold else FontWeight.Normal,
                 )
             },
-            // "project · model" (the project when no header names it), and the branch.
-            supportingContent = listOfNotNull(thread.projectTitle.takeIf { showsProject }, thread.modelLabel).filter { it.isNotEmpty() }.joinToString(" · ").let { subtitle ->
-                if (subtitle.isEmpty() && thread.branch == null) null else {
-                    {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.xs)) {
-                            if (subtitle.isNotEmpty()) Text(subtitle, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f, fill = false))
-                            thread.branch?.let { branch ->
-                                Icon(Icons.AutoMirrored.Outlined.CallSplit, null, modifier = Modifier.size(12.dp))
-                                Text(branch, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
-                            }
-                        }
-                    }
-                }
-            },
-            trailingContent = {
-                Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(Space.xs)) {
-                    // A plan waits for you, or a run in plan mode ("Planning 6m"): its status as a plan-coloured badge.
-                    if (thread.planReady) Pill(thread.statusLabel.ifEmpty { "Plan ready" }, LocalTints.current.plan)
-                    else if (thread.planMode && thread.status == "working") Pill(thread.statusLabel.ifEmpty { "Planning" }, LocalTints.current.plan)
-                    else Text(
-                        when {
-                            thread.statusLabel.isNotEmpty() -> thread.statusLabel
-                            thread.snoozedUntilMs > 0 -> SnoozeTimes.label(thread.snoozedUntilMs)
-                            else -> thread.age
-                        },
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (thread.status == "failed") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-                        fontWeight = if (thread.statusLabel.isNotEmpty()) FontWeight.Medium else FontWeight.Normal,
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(Space.xs), verticalAlignment = Alignment.CenterVertically) {
-                        if (thread.scheduledTaskCount > 0u) {
-                            Icon(
-                                Icons.Outlined.CalendarMonth,
-                                if (thread.scheduledActive) "Scheduled" else "Scheduled, paused",
-                                modifier = Modifier.size(12.dp),
-                                tint = if (thread.scheduledActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        if (thread.relation == "fork") Icon(Icons.AutoMirrored.Outlined.CallSplit, "Fork", modifier = Modifier.size(12.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                        if (thread.inWorktree) Icon(Icons.Outlined.Layers, "In its own worktree", modifier = Modifier.size(12.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                        SourceBadge(thread.source)
-                        if (thread.pinned) Icon(Icons.Filled.PushPin, "Pinned", modifier = Modifier.size(12.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                        thread.issueBadge?.let { Text(it, style = MaterialTheme.typography.labelSmall) }
-                        if (thread.pullRequest.isNotEmpty()) PullRequestBadge(thread.pullRequest, thread.pullRequestState)
-                    }
-                }
-            },
+            supportingContent = details,
+            trailingContent = aside,
+            // One element for TalkBack, which says the row as VoiceOver does instead of
+            // reading each mark; the clearing comes last, so it keeps the click, the
+            // long press and the swipe actions set before it.
             modifier = Modifier.combinedClickable(
                 onClick = onOpen,
                 onLongClick = { haptics.performHapticFeedback(HapticFeedbackType.LongPress); onLongPress() },
                 onLongClickLabel = "More actions",
-            ),
+            ).swipeActions(leading + trailing).clearAndSetSemantics {
+                contentDescription = spoken
+                // Only where it is true (the wide layout's open thread): every other row would say "not selected".
+                if (selected) this.selected = true
+            },
         )
+    }
+}
+
+/**
+ * What TalkBack says for a row, as VoiceOver does (`spokenLabel` and
+ * `spokenBadges` in the iPhone app): the title, the project, the status or
+ * the age, unread and pinned, then each mark the row shows. The wake time,
+ * "Stopped", the fork mark, the issue and the branch are this app's
+ * additions, each where the row shows it.
+ */
+private fun spokenLabel(thread: ThreadRowView): String {
+    val snoozed = thread.snoozedUntilMs > 0
+    // A badge each on screen, and Domovoi's own threads have none (`SourceBadge`).
+    val sources = thread.source.split(" · ").filter { it.isNotEmpty() && it != "domovoi" }
+    return listOf(
+        thread.title.ifEmpty { "New thread" },
+        thread.projectTitle,
+        // The stop icon has no status label of its own.
+        if (thread.statusLabel.isEmpty() && thread.status == "interrupted") "Stopped" else "",
+        // A snoozed row shows when it wakes in place of its age.
+        thread.statusLabel.ifEmpty { if (snoozed) "" else thread.age },
+        if (snoozed) "Snoozed until ${SnoozeTimes.label(thread.snoozedUntilMs)}" else "",
+        if (thread.unread) "Unread" else "",
+        if (thread.pinned) "Pinned" else "",
+        when {
+            thread.scheduledTaskCount == 0u -> ""
+            thread.scheduledTaskCount > 1u -> "${thread.scheduledTaskCount} scheduled tasks"
+            else -> if (thread.scheduledActive) "scheduled" else "scheduled, paused"
+        },
+        if (thread.planReady && thread.statusLabel != "Plan ready") "Plan ready" else "",
+        if (thread.relation == "fork") "fork" else "",
+        if (thread.inWorktree) "in its own worktree" else "",
+        if (sources.isEmpty()) "" else "from ${sources.joinToString(" and ")}",
+        thread.issueBadge?.let { "issue $it" }.orEmpty(),
+        if (thread.pullRequest.isEmpty()) "" else listOf("pull request", thread.pullRequest, thread.pullRequestState).filter { it.isNotEmpty() }.joinToString(" "),
+        thread.branch?.let { "branch $it" }.orEmpty(),
+    ).filter { it.isNotEmpty() }.joinToString(", ")
+}
+
+/** The row's status ("Needs you", "Working 6m"), its wake time when snoozed, or its age. */
+@Composable
+private fun RowTime(thread: ThreadRowView) {
+    // A plan waits for you, or a run in plan mode ("Planning 6m"): its status as a plan-coloured badge.
+    if (thread.planReady) Pill(thread.statusLabel.ifEmpty { "Plan ready" }, LocalTints.current.plan)
+    else if (thread.planMode && thread.status == "working") Pill(thread.statusLabel.ifEmpty { "Planning" }, LocalTints.current.plan)
+    else Text(
+        when {
+            thread.statusLabel.isNotEmpty() -> thread.statusLabel
+            thread.snoozedUntilMs > 0 -> SnoozeTimes.label(thread.snoozedUntilMs)
+            else -> thread.age
+        },
+        style = MaterialTheme.typography.labelSmall,
+        color = if (thread.status == "failed") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+        fontWeight = if (thread.statusLabel.isNotEmpty()) FontWeight.Medium else FontWeight.Normal,
+    )
+}
+
+/**
+ * The row's marks, into the row or flow that holds them: scheduled tasks,
+ * fork, worktree, source, pin, issue and pull request. The row speaks for
+ * them (`spokenLabel`), so the icons carry no description of their own.
+ */
+@Composable
+private fun RowMarks(thread: ThreadRowView, size: Dp = 12.dp) {
+    val quiet = MaterialTheme.colorScheme.onSurfaceVariant
+    if (thread.scheduledTaskCount > 0u) {
+        Icon(Icons.Outlined.CalendarMonth, null, modifier = Modifier.size(size), tint = if (thread.scheduledActive) MaterialTheme.colorScheme.primary else quiet)
+    }
+    if (thread.relation == "fork") Icon(Icons.AutoMirrored.Outlined.CallSplit, null, modifier = Modifier.size(size), tint = quiet)
+    if (thread.inWorktree) Icon(Icons.Outlined.Layers, null, modifier = Modifier.size(size), tint = quiet)
+    SourceBadge(thread.source)
+    if (thread.pinned) Icon(Icons.Filled.PushPin, null, modifier = Modifier.size(size), tint = quiet)
+    thread.issueBadge?.let { Text(it, style = MaterialTheme.typography.labelSmall) }
+    if (thread.pullRequest.isNotEmpty()) PullRequestBadge(thread.pullRequest, thread.pullRequestState)
+}
+
+/**
+ * Under the title at large text, as the iPhone app lays a row out at its
+ * accessibility sizes: the subtitle and the branch, then the marks and the
+ * status or time, wrapping onto more lines instead of being squeezed beside
+ * the title.
+ */
+@Composable
+private fun LargeTextDetails(thread: ThreadRowView, subtitle: String) {
+    // Icons sized in dp stay small beside text this large: they grow with it.
+    val icon = 12.dp * LocalDensity.current.fontScale
+    Column(verticalArrangement = Arrangement.spacedBy(Space.xs)) {
+        if (subtitle.isNotEmpty() || thread.branch != null) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(Space.xs), itemVerticalAlignment = Alignment.CenterVertically) {
+                if (subtitle.isNotEmpty()) Text(subtitle, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
+                thread.branch?.let { branch ->
+                    // The icon stays with its name when the two wrap.
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.xs)) {
+                        Icon(Icons.AutoMirrored.Outlined.CallSplit, null, modifier = Modifier.size(icon))
+                        Text(branch, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            }
+        }
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(Space.s),
+            verticalArrangement = Arrangement.spacedBy(Space.xs),
+            itemVerticalAlignment = Alignment.CenterVertically,
+        ) {
+            RowMarks(thread, size = icon)
+            RowTime(thread)
+        }
     }
 }
 
@@ -596,29 +773,141 @@ private fun PullRequestBadge(number: String, state: String) {
         "closed" -> MaterialTheme.colorScheme.error
         else -> MaterialTheme.colorScheme.onSurfaceVariant
     }
-    val label = when (state) { "draft" -> "Draft pull request"; "" -> "Pull request"; else -> "${state.replaceFirstChar { it.uppercase() }} pull request" }
-    Surface(color = tint.copy(alpha = 0.14f), shape = CircleShape, modifier = Modifier.semantics { contentDescription = "$label $number" }) {
+    Surface(color = tint.copy(alpha = 0.14f), shape = CircleShape) {
         Row(Modifier.padding(horizontal = Space.xs + 1.dp, vertical = 1.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-            Icon(Icons.Outlined.MergeType, null, tint = tint, modifier = Modifier.size(11.dp))
+            val icon = when (state) { "merged" -> Icons.Outlined.Merge; "closed" -> Icons.Outlined.Cancel; else -> Icons.Outlined.MergeType }
+            Icon(icon, null, tint = tint, modifier = Modifier.size(11.dp))
             Text(number, style = MaterialTheme.typography.labelSmall, color = tint)
         }
     }
 }
 
-/** A status section's header: a chevron, its title and how many threads it holds. */
+/** "1 thread", "4 threads": a header's count, said. */
+private fun spokenCount(count: UInt) = if (count == 1u) "1 thread" else "$count threads"
+
+/**
+ * A header that folds its rows: a chevron, the title and how many threads it holds (a status section, Needs you, Snoozed).
+ * To TalkBack it is one heading, "Inbox, 4 threads", that says whether it is expanded (as the iPhone app's does).
+ */
 @Composable
-private fun StatusSectionHeader(section: SidebarSectionView, onToggle: () -> Unit) {
+private fun CollapsibleHeader(title: String, count: UInt, expanded: Boolean, tint: Color? = null, running: Boolean = false, onToggle: () -> Unit) {
     SectionHeader(
-        section.title,
-        modifier = Modifier.clickable(onClickLabel = if (section.expanded) "Collapse" else "Expand", onClick = onToggle),
-        icon = if (section.expanded) Icons.Outlined.ExpandMore else Icons.AutoMirrored.Outlined.KeyboardArrowRight,
+        title,
+        modifier = Modifier
+            .clickable(onClickLabel = if (expanded) "Collapse" else "Expand", onClick = onToggle)
+            // In place of the title, the bare number and the spinner inside.
+            .clearAndSetSemantics {
+                heading()
+                contentDescription = "$title, ${spokenCount(count)}"
+                stateDescription = if (expanded) "Expanded" else "Collapsed"
+            },
+        icon = if (expanded) Icons.Outlined.ExpandMore else Icons.AutoMirrored.Outlined.KeyboardArrowRight,
+        tint = tint,
         trailing = {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.s), modifier = Modifier.padding(end = Space.m)) {
-                if (section.kind == "running" && section.count > 0u) CircularProgressIndicator(modifier = Modifier.size(12.dp), strokeWidth = 1.5.dp)
-                if (section.count > 0u) Text("${section.count}", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (running && count > 0u) CircularProgressIndicator(modifier = Modifier.size(12.dp), strokeWidth = 1.5.dp)
+                if (count > 0u) Text("$count", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         },
     )
+}
+
+/**
+ * A project's header (`projectHeader` in `ThreadListView.swift`): it folds
+ * the project, its icon opens the icon picker, and a long press offers what
+ * can be started in it. Folded, it still says that a thread inside waits,
+ * works or has news.
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun ProjectHeader(
+    project: SidebarProjectView,
+    core: Core,
+    onToggle: () -> Unit,
+    onNewThread: () -> Unit,
+    onStartFromIssue: () -> Unit,
+    onChangeIcon: () -> Unit,
+) {
+    val haptics = LocalHapticFeedback.current
+    var menu by remember { mutableStateOf(false) }
+    // Active threads when there are any, else the earlier sessions.
+    val active = project.threads.size.toUInt() + project.hiddenCount
+    val count = if (active > 0u) active else project.earlierCount
+    val large = isLargeText()
+    // Folded, what its mark says: a thread inside waits, works or has news.
+    val inside = when {
+        project.expanded -> null
+        project.threads.any { it.status == "approval" } -> "Needs you"
+        project.threads.any { it.status == "working" } -> "Working"
+        project.threads.any { it.unread } -> "Unread"
+        else -> null
+    }
+    // "w, 2 threads" as on the iPhone, then the pin and the folded mark this header also shows.
+    val spoken = listOfNotNull("${project.title}, ${spokenCount(count)}", "Pinned".takeIf { project.pinned }, inside).joinToString(", ")
+    Box {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .combinedClickable(
+                    onClickLabel = if (project.expanded) "Collapse" else "Expand",
+                    onLongClickLabel = "Project actions",
+                    onLongClick = { haptics.performHapticFeedback(HapticFeedbackType.LongPress); menu = true },
+                    onClick = onToggle,
+                )
+                .semantics {
+                    heading()
+                    contentDescription = spoken
+                    stateDescription = if (project.expanded) "Expanded" else "Collapsed"
+                }
+                .padding(start = Space.m, end = Space.xs, top = Space.s),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(Space.s),
+        ) {
+            Icon(
+                if (project.expanded) Icons.Outlined.ExpandMore else Icons.AutoMirrored.Outlined.KeyboardArrowRight, null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp),
+            )
+            Box(
+                Modifier.clip(RoundedCornerShape(6.dp))
+                    .clickable(role = Role.Button, onClick = onChangeIcon)
+                    // What the button does, not the letters on the tile.
+                    .clearAndSetSemantics { contentDescription = "Change icon for ${project.title}" },
+            ) { ProjectIconTile(project.icon, core, size = 24.dp) }
+            // The header says the title, the pin, the folded mark and the count itself: `spoken`.
+            Row(Modifier.weight(1f).clearAndSetSemantics {}, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.xs)) {
+                Text(
+                    project.title, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold,
+                    // One line with its middle cut; at large text that leaves a few letters, so two lines.
+                    maxLines = if (large) 2 else 1, overflow = if (large) TextOverflow.Ellipsis else TextOverflow.MiddleEllipsis, modifier = Modifier.weight(1f, fill = false),
+                )
+                if (project.pinned) Icon(Icons.Filled.PushPin, null, modifier = Modifier.size(12.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            if (!project.expanded) when {
+                project.threads.any { it.status == "approval" } -> StatusIcon("approval", modifier = Modifier.clearAndSetSemantics {})
+                project.threads.any { it.status == "working" } -> StatusIcon("working", modifier = Modifier.clearAndSetSemantics {})
+                project.threads.any { it.unread } -> StatusIcon("", unread = true, modifier = Modifier.clearAndSetSemantics {})
+            }
+            if (count > 0u) {
+                Text(
+                    "$count", style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = if (active > 0u) 1f else 0.6f),
+                    modifier = Modifier.clearAndSetSemantics {},
+                )
+            }
+            IconButton(onClick = onNewThread) { Icon(Icons.Outlined.Edit, "New thread in ${project.title}", modifier = Modifier.size(20.dp)) }
+        }
+        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+            DropdownMenuItem(text = { Text("New thread") }, leadingIcon = { Icon(Icons.Outlined.Edit, null) }, onClick = { menu = false; onNewThread() })
+            DropdownMenuItem(text = { Text("Start from issue…") }, leadingIcon = { Icon(Icons.Outlined.Tag, null) }, onClick = { menu = false; onStartFromIssue() })
+            DropdownMenuItem(text = { Text("Change icon…") }, leadingIcon = { Icon(Icons.Outlined.Palette, null) }, onClick = { menu = false; onChangeIcon() })
+        }
+    }
+}
+
+/** Settling, as the list in use names it: grouped by status it moves a thread out of the Inbox. */
+private fun settleLabel(thread: ThreadRowView, byStatus: Boolean) = when {
+    byStatus -> if (thread.settled) "Move to Inbox" else "Set Aside"
+    else -> if (thread.settled) "Unsettle" else "Settle"
 }
 
 private enum class RowAction { Pin, Unread, Snooze, Wake, Settle, CopyId, Archive, Delete }
@@ -642,11 +931,7 @@ private fun ThreadActionsSheet(thread: ThreadRowView, byStatus: Boolean, onDismi
         action(if (thread.pinned) "Unpin" else "Pin", Icons.Outlined.PushPin, RowAction.Pin)
         if (!thread.unread) action("Mark as unread", Icons.Outlined.MarkChatUnread, RowAction.Unread)
         if (thread.snoozedUntilMs > 0) action("Wake now", Icons.Outlined.WbSunny, RowAction.Wake) else action("Snooze…", Icons.Outlined.Bedtime, RowAction.Snooze)
-        val settle = when {
-            byStatus -> if (thread.settled) "Move to Inbox" else "Set Aside"
-            else -> if (thread.settled) "Unsettle" else "Settle"
-        }
-        action(settle, Icons.Outlined.Inventory2, RowAction.Settle)
+        action(settleLabel(thread, byStatus), Icons.Outlined.Inventory2, RowAction.Settle)
         HorizontalDivider(Modifier.padding(vertical = Space.xs))
         ListItem(
             headlineContent = { Text("Copy thread ID") },

@@ -34,6 +34,11 @@ pub fn view(core: &CoreLink, shown: &Shown<'_>) -> View {
         cards.push(card(git.progress.iter().map(|step| caption(step).text_wrapping(TextWrapping::WrapWholeWords).into()).collect()));
     }
     if let Some(request) = &git.pull_request {
+        let open_btn: View = if !request.key.is_empty() {
+            super::tell(core, "Inspect", Event::InspectPullRequest { key: request.key.clone() }).grid_column(2).vertical_alignment(VerticalAlignment::Center).into()
+        } else {
+            does(shown.on_act, "Open", Act::Open(request.url.clone())).grid_column(2).vertical_alignment(VerticalAlignment::Center).into()
+        };
         cards.push(card(vec![
             Grid::new()
                 .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
@@ -44,12 +49,12 @@ pub fn view(core: &CoreLink, shown: &Shown<'_>) -> View {
                         TextBlock::new().text(format!("#{} {}", request.number, request.title)).font_size(theme::CAPTION + 1.0).font_weight(FontWeight::SEMI_BOLD).text_trimming(TextTrimming::CharacterEllipsis).into(),
                         caption(&[request.state.as_str(), request.checks.as_str()].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ")).into(),
                     ]),
-                    does(shown.on_act, "Open", Act::Open(request.url.clone())).grid_column(2).vertical_alignment(VerticalAlignment::Center),
+                    open_btn,
                 ))
                 .into(),
         ]));
     }
-    cards.push(changes(git, shown));
+    cards.push(changes(core, git, shown));
     cards.push(branches(core, git, shown));
     cards.push(worktrees(core, git, shown));
     if !git.scripts.is_empty() {
@@ -108,7 +113,7 @@ fn branch(core: &CoreLink, git: &GitPanelView, dark: bool) -> View {
 }
 
 /// What changed, and its committing and pushing.
-fn changes(git: &GitPanelView, shown: &Shown<'_>) -> View {
+fn changes(core: &CoreLink, git: &GitPanelView, shown: &Shown<'_>) -> View {
     let (added, removed) = (palette::project_rgb("green", shown.dark), palette::project_rgb("red", shown.dark));
     let counts = |insertions: u32, deletions: u32| -> View {
         StackPanel::new()
@@ -149,14 +154,17 @@ fn changes(git: &GitPanelView, shown: &Shown<'_>) -> View {
                 .into(),
         );
     }
-    if git.has_remote && git.ahead > 0 {
-        lines.push(
-            StackPanel::new()
-                .orientation(Orientation::Horizontal)
-                .spacing(4.0)
-                .children(vec![does(shown.on_act, "Push", Act::Git("push")).is_enabled(!git.busy).into(), does(shown.on_act, "Create PR", Act::Git("create_pr")).is_enabled(!git.busy).into()])
-                .into(),
-        );
+    if git.has_remote && (git.ahead > 0 || git.pull_request.is_none()) {
+        let mut remote_btns: Vec<View> = Vec::new();
+        if git.ahead > 0 {
+            remote_btns.push(does(shown.on_act, "Push", Act::Git("push")).is_enabled(!git.busy).into());
+        }
+        if git.pull_request.is_none() {
+            remote_btns.push(super::tell(core, "Create PR…", Event::PreparePullRequest).is_enabled(!git.busy && git.branch.is_some()).into());
+        }
+        if !remote_btns.is_empty() {
+            lines.push(StackPanel::new().orientation(Orientation::Horizontal).spacing(4.0).children(remote_btns).into());
+        }
     }
     card(lines)
 }

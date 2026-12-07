@@ -3,6 +3,9 @@ package com.crayen.domovoi.ui.pairing
 import android.Manifest
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
 import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -20,6 +23,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -34,6 +38,7 @@ import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material.icons.outlined.Wifi
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -50,19 +55,24 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.crayen.domovoi.app.ConnectionView
 import com.crayen.domovoi.app.EnvironmentView
@@ -87,10 +97,29 @@ fun PairingScreen(core: Core, onboarding: Boolean, onBack: (() -> Unit)? = null)
         scanning = granted
     }
     val connectRemote: (String) -> Unit = { link -> core.update(Event.ConnectRemote(link.trim())) }
+    val connected = connection.state == "connected"
+    // Back from Settings with the camera allowed: the notice goes.
+    LifecycleResumeEffect(Unit) {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) cameraDenied = false
+        onPauseOrDispose { }
+    }
+    // Felt as well as seen: paired, or the attempt failed (`AddServerView.sensoryFeedback`).
+    val haptics = LocalHapticFeedback.current
+    var lastState by remember { mutableStateOf(connection.state) }
+    LaunchedEffect(connection.state, connection.error) {
+        val old = lastState
+        val new = connection.state
+        lastState = new
+        when {
+            new == "connected" && old != "connected" -> haptics.performHapticFeedback(HapticFeedbackType.Confirm)
+            new == "failed" && old != "failed" -> haptics.performHapticFeedback(HapticFeedbackType.Reject)
+            old in setOf("pairing", "connecting") && new != old && connection.error != null -> haptics.performHapticFeedback(HapticFeedbackType.Reject)
+        }
+    }
 
     if (scanning) {
         QrScannerScreen(
-            onFound = { scanning = false; connectRemote(it) },
+            onFound = { scanning = false; haptics.performHapticFeedback(HapticFeedbackType.Confirm); connectRemote(it) },
             onClose = { scanning = false },
         )
         return
@@ -111,6 +140,7 @@ fun PairingScreen(core: Core, onboarding: Boolean, onBack: (() -> Unit)? = null)
 
                 RemoteCard(
                     busy = busy,
+                    connected = connected,
                     cameraDenied = cameraDenied,
                     onScan = {
                         if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) scanning = true
@@ -118,7 +148,7 @@ fun PairingScreen(core: Core, onboarding: Boolean, onBack: (() -> Unit)? = null)
                     },
                     onConnect = connectRemote,
                 )
-                LocalCard(busy = busy, onConnect = { url, code -> core.update(Event.Connect(url.trim(), code.trim())) })
+                LocalCard(busy = busy, connected = connected, onConnect = { url, code -> core.update(Event.Connect(url.trim(), code.trim())) })
                 Status(connection, busy)
                 if (connection.environments.isNotEmpty()) SavedServers(core, connection.environments)
                 onBack?.let { TextButton(onClick = it, modifier = Modifier.align(Alignment.CenterHorizontally)) { Text("Close") } }
@@ -166,9 +196,13 @@ private fun SectionCard(title: String, icon: androidx.compose.ui.graphics.vector
 }
 
 @Composable
-private fun RemoteCard(busy: Boolean, cameraDenied: Boolean, onScan: () -> Unit, onConnect: (String) -> Unit) {
+private fun RemoteCard(busy: Boolean, connected: Boolean, cameraDenied: Boolean, onScan: () -> Unit, onConnect: (String) -> Unit) {
     var link by rememberSaveable { mutableStateOf("") }
     val context = LocalContext.current
+    // The link last connected without a tap on Connect: one paste, one attempt.
+    var tried by rememberSaveable { mutableStateOf("") }
+    // What was typed stays until it has worked.
+    LaunchedEffect(connected) { if (connected) { link = ""; tried = "" } }
     SectionCard("Remote server", Icons.Outlined.Public) {
         Button(onClick = onScan, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
             Icon(Icons.Outlined.QrCodeScanner, contentDescription = null)
@@ -180,24 +214,45 @@ private fun RemoteCard(busy: Boolean, cameraDenied: Boolean, onScan: () -> Unit,
                 "Domovoi may not use the camera. Allow it in Settings, or paste the link.",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error,
             )
+            // Refused twice, Android no longer asks: only Settings can allow it.
+            TextButton(onClick = {
+                context.startActivity(
+                    Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", context.packageName, null))
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                )
+            }) { Text("Open Settings") }
         }
         OutlinedTextField(
             value = link,
-            onValueChange = { link = it },
+            onValueChange = { new ->
+                val arrived = new.trim()
+                // A pairing link that lands whole (pasted from the keyboard or the text menu, not
+                // typed a letter at a time) connects straight away, as the paste button's does.
+                // One that failed stays, for Connect to try again.
+                val whole = inserted(link, new) > 1 && isPairingLink(arrived)
+                link = new
+                if (whole && !busy && arrived != tried) { tried = arrived; onConnect(arrived) }
+            },
             label = { Text("Pairing link") },
             placeholder = { Text("domovoi://connect?…", fontFamily = Mono) },
             singleLine = true,
             textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = Mono),
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Go, autoCorrectEnabled = false),
+            keyboardActions = KeyboardActions(onGo = { if (link.isNotBlank() && !busy) onConnect(link) }),
             trailingIcon = {
-                IconButton(onClick = { link = clipboardText(context) ?: link }) {
+                IconButton(onClick = {
+                    val pasted = clipboardText(context)?.trim() ?: return@IconButton
+                    link = pasted
+                    // A pairing link connects straight away.
+                    if (pasted.startsWith("domovoi://") && !busy) { tried = pasted; onConnect(pasted) }
+                }) {
                     Icon(Icons.Outlined.ContentPaste, contentDescription = "Paste")
                 }
             },
             modifier = Modifier.fillMaxWidth(),
         )
         FilledTonalButton(
-            onClick = { onConnect(link); link = "" },
+            onClick = { onConnect(link) },
             enabled = link.isNotBlank() && !busy,
             modifier = Modifier.align(Alignment.End),
         ) { Text("Connect") }
@@ -210,10 +265,12 @@ private fun RemoteCard(busy: Boolean, cameraDenied: Boolean, onScan: () -> Unit,
 }
 
 @Composable
-private fun LocalCard(busy: Boolean, onConnect: (String, String) -> Unit) {
+private fun LocalCard(busy: Boolean, connected: Boolean, onConnect: (String, String) -> Unit) {
     var expanded by rememberSaveable { mutableStateOf(false) }
     var url by rememberSaveable { mutableStateOf("") }
     var code by rememberSaveable { mutableStateOf("") }
+    // A code that was refused is still there to correct.
+    LaunchedEffect(connected) { if (connected) code = "" }
     Card(
         shape = MaterialTheme.shapes.medium,
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
@@ -240,11 +297,12 @@ private fun LocalCard(busy: Boolean, onConnect: (String, String) -> Unit) {
                     value = code, onValueChange = { code = it },
                     label = { Text("Pairing code") },
                     singleLine = true,
-                    keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Characters, autoCorrectEnabled = false),
+                    keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Characters, imeAction = ImeAction.Go, autoCorrectEnabled = false),
+                    keyboardActions = KeyboardActions(onGo = { if (url.isNotBlank() && !busy) onConnect(url, code) }),
                     modifier = Modifier.fillMaxWidth(),
                 )
                 FilledTonalButton(
-                    onClick = { onConnect(url, code); code = "" },
+                    onClick = { onConnect(url, code) },
                     enabled = url.isNotBlank() && !busy,
                     modifier = Modifier.align(Alignment.End),
                 ) { Text("Connect") }
@@ -275,6 +333,16 @@ private fun Status(connection: ConnectionView, busy: Boolean) {
 
 @Composable
 private fun SavedServers(core: Core, environments: List<EnvironmentView>) {
+    var forgetting by remember { mutableStateOf<EnvironmentView?>(null) }
+    forgetting?.let { env ->
+        AlertDialog(
+            onDismissRequest = { forgetting = null },
+            title = { Text("Forget ${env.label}?") },
+            text = { Text("This device signs out of the server and removes it from the list. Pair again to come back.") },
+            confirmButton = { TextButton(onClick = { forgetting = null; core.update(Event.ForgetEnvironment(env.id)) }) { Text("Forget", color = MaterialTheme.colorScheme.error) } },
+            dismissButton = { TextButton(onClick = { forgetting = null }) { Text("Cancel") } },
+        )
+    }
     Column {
         Text("Saved servers", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(start = Space.l, bottom = Space.xs))
         Card(shape = MaterialTheme.shapes.medium, colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)) {
@@ -287,7 +355,7 @@ private fun SavedServers(core: Core, environments: List<EnvironmentView>) {
                     trailingContent = {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             if (env.active) Icon(Icons.Filled.Check, contentDescription = "In use", tint = MaterialTheme.colorScheme.primary)
-                            IconButton(onClick = { core.update(Event.ForgetEnvironment(env.id)) }) {
+                            IconButton(onClick = { forgetting = env }) {
                                 Icon(Icons.Outlined.Delete, contentDescription = "Forget ${env.label}")
                             }
                         }
@@ -298,6 +366,17 @@ private fun SavedServers(core: Core, environments: List<EnvironmentView>) {
             }
         }
     }
+}
+
+/** A whole pairing link, as the core reads one (`parse_link`): `domovoi://connect?` with a ticket. */
+private fun isPairingLink(text: String): Boolean =
+    text.startsWith("domovoi://connect?") && text.substringAfter('?').split('&').any { it.startsWith("ticket=") && it.length > "ticket=".length }
+
+/** How much of `new` an edit put there: a letter for a keystroke, the lot for a paste. */
+private fun inserted(old: String, new: String): Int {
+    val head = old.commonPrefixWith(new).length
+    val tail = old.drop(head).commonSuffixWith(new.drop(head)).length
+    return new.length - head - tail
 }
 
 private fun clipboardText(context: Context): String? =

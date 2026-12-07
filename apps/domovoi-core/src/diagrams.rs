@@ -30,7 +30,7 @@ struct Entry {
     key: String,
     /// The server it was asked of (`Model::active_env`).
     server: Option<String>,
-    /// The call waiting for its answer (empty once answered).
+    /// The call's identity, kept after it answers so renewals get a new load key.
     request: String,
     url: Option<String>,
     /// When `url` stops working; `None` while the call is out.
@@ -76,16 +76,21 @@ pub fn load(model: &mut Model, key: String, source: String, dark: bool) -> Cmd {
 /// The server's answer (`None`: it failed or could not be read).
 pub fn reply(model: &mut Model, key: &str, request: &str, result: Option<AssetCreateUrlResult>) {
     let now = model.now_ms;
-    let Some(entry) = model.diagrams.entries.iter_mut().find(|e| e.key == key && e.request == request) else {
+    let Some(entry) = model.diagrams.entries.iter_mut().find(|e| e.key == key && e.request == request && e.expires_at.is_none()) else {
         return;
     };
-    entry.request.clear();
+    let result = result.filter(|asset| {
+        let url = &asset.relative_url;
+        url.strip_prefix("/api/blob/")
+            .and_then(|path| path.strip_suffix("/display"))
+            .or_else(|| url.strip_prefix("/api/assets/diagram/"))
+            .is_some_and(|token| !token.is_empty() && token != "." && token != ".."
+                && token.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')))
+    });
     entry.expires_at = Some(
-        result.as_ref().and_then(|asset| asset.expires_at.as_i64()).unwrap_or(now + DEFAULT_TTL_MS),
+        result.as_ref().and_then(|asset| asset.expires_at.as_i64()).filter(|at| *at > now).unwrap_or(now + DEFAULT_TTL_MS),
     );
-    entry.url = result
-        .map(|asset| asset.relative_url)
-        .filter(|url| url.starts_with("/api/assets/diagram/"));
+    entry.url = result.map(|asset| asset.relative_url);
 }
 
 /// Calls that died with the socket count as asked for offline: they are
@@ -115,13 +120,13 @@ pub fn view(model: &Model) -> Vec<DiagramView> {
                 url: e
                     .url
                     .as_ref()
-                    .filter(|_| current)
+                    .filter(|_| current && !stale)
                     .map(|url| format!("{}{url}", model.server_url)),
-                pending: e.expires_at.is_none(),
+                pending: current && e.expires_at.is_none(),
                 failed: current && !e.offline && e.expires_at.is_some() && e.url.is_none(),
-                offline: e.offline && !connected,
+                offline: !connected && (stale || e.url.is_none()),
                 load_key: (connected && stale).then(|| {
-                    format!("{}\0{}", model.attempt, model.active_env.as_deref().unwrap_or_default())
+                    format!("{}\0{}\0{}\0{}", model.attempt, model.active_env.as_deref().unwrap_or_default(), e.request, e.expires_at.unwrap_or_default())
                 }),
             }
         })
@@ -147,24 +152,61 @@ mod tests {
 
     #[test]
     fn a_drawn_diagram_has_its_url_until_it_expires() {
-        let mut model = connected();
-        let _ = load(&mut model, "k".into(), "flowchart LR\nA-->B".into(), true);
-        let shown = view(&model);
-        assert!(shown[0].pending && shown[0].url.is_none() && shown[0].load_key.is_none());
-        let asked = request(&model, "k");
-        reply(&mut model, "k", &asked, Some(AssetCreateUrlResult {
-            relative_url: "/api/assets/diagram/token".into(),
-            expires_at: 61_000.into(),
+        for path in ["/api/blob/signed.token/display", "/api/assets/diagram/signed.token"] {
+            drawn_diagram_expiry(path);
+        }
+    }
+
+    fn asset(path: &str, expires: i64) -> AssetCreateUrlResult {
+        AssetCreateUrlResult {
+            relative_url: path.into(),
+            expires_at: expires.into(),
             source_path: None,
             image_dimensions: None,
             file_revision: None,
             thumbnail_url: None,
-        }));
+        }
+    }
+
+    fn drawn_diagram_expiry(path: &str) {
+        let source = "flowchart LR\nA-->B";
+        let mut model = connected();
+        let _ = load(&mut model, "k".into(), source.into(), true);
         let shown = view(&model);
-        assert_eq!(shown[0].url.as_deref(), Some("http://127.0.0.1:1/api/assets/diagram/token"));
+        assert!(shown[0].pending && shown[0].url.is_none() && shown[0].load_key.is_none());
+        let asked = request(&model, "k");
+        reply(&mut model, "k", &asked, Some(asset(path, 61_000)));
+        let shown = view(&model);
+        assert_eq!(shown[0].url, Some(format!("http://127.0.0.1:1{path}")));
         assert!(!shown[0].failed && shown[0].load_key.is_none());
+        model.now_ms = 61_000;
         model.shown_ms = 61_000;
-        assert!(view(&model)[0].load_key.is_some(), "expired: ask again");
+        let first = &view(&model)[0];
+        assert!(first.url.is_none() && first.load_key.is_some(), "expired: ask again");
+        let _ = load(&mut model, "k".into(), source.into(), true);
+        let renewed = request(&model, "k");
+        reply(&mut model, "k", &renewed, Some(asset(path, 121_000)));
+        model.shown_ms = 121_000;
+        assert_ne!(view(&model)[0].load_key, first.load_key);
+    }
+
+    #[test]
+    fn an_unexpected_url_has_a_short_failure_cooldown() {
+        for path in [
+            "https://example.com/api/blob/signed.token/display",
+            "//example.com/api/assets/diagram/signed.token",
+            "/api/blob/signed.token/thumb",
+            "/api/blob/../display",
+            "/api/assets/diagram/signed.token?query",
+            "/api/assets/diagram/%2e%2e",
+        ] {
+            let mut model = connected();
+            let _ = load(&mut model, "k".into(), "flowchart LR\nA-->B".into(), true);
+            let asked = request(&model, "k");
+            reply(&mut model, "k", &asked, Some(asset(path, 86_400_000)));
+            assert!(view(&model)[0].failed, "{path}");
+            assert_eq!(model.diagrams.get("k").unwrap().expires_at, Some(61_000));
+        }
     }
 
     #[test]
@@ -181,6 +223,25 @@ mod tests {
         assert!(shown[0].offline && !shown[0].failed && shown[0].load_key.is_none());
         model.connection = Connection::Connected;
         assert!(view(&model)[0].load_key.is_some(), "connected: ask again");
+    }
+
+    #[test]
+    fn reconnecting_ignores_the_interrupted_request_reply() {
+        let mut model = connected();
+        let source = "flowchart LR\nA-->B";
+        let _ = load(&mut model, "k".into(), source.into(), false);
+        let interrupted = request(&model, "k");
+        model.connection = Connection::Reconnecting;
+        disconnected(&mut model);
+        assert!(view(&model)[0].offline);
+
+        model.connection = Connection::Connected;
+        let _ = load(&mut model, "k".into(), source.into(), false);
+        reply(&mut model, "k", &interrupted, Some(asset("/api/blob/old.token/display", 61_000)));
+        assert!(view(&model)[0].pending && view(&model)[0].url.is_none());
+        let current = request(&model, "k");
+        reply(&mut model, "k", &current, Some(asset("/api/blob/new.token/display", 61_000)));
+        assert!(view(&model)[0].url.as_deref().is_some_and(|url| url.ends_with("/api/blob/new.token/display")));
     }
 
     #[test]

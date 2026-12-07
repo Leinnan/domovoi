@@ -25,8 +25,11 @@ struct TerminalPane: View {
                             HStack(spacing: Space.xs) {
                                 Circle().fill(tab.running ? Tint.success : Color.secondary).frame(width: 6, height: 6)
                                 Text(tab.label)
-                                Button { core.update(.closeTerminal(terminalId: tab.id)) } label: { Image(systemName: "xmark").font(.caption2) }
-                                    .buttonStyle(.plain)
+                                Button { core.update(.closeTerminal(terminalId: tab.id)) } label: { Image(systemName: "xmark") }
+                                    .buttonStyle(.iconCompact)
+                                    // Reaches into the tab's padding instead of making it taller.
+                                    .padding(.vertical, -Space.xs)
+                                    .padding(.trailing, -Space.xs)
                                     .help("Close terminal")
                                     .accessibilityLabel("Close \(tab.label)")
                             }
@@ -49,8 +52,8 @@ struct TerminalPane: View {
                         .buttonStyle(.borderless)
                 }
                 if terminal.canRename, let active = terminal.tabs.first(where: { $0.active }) {
-                    Button { renaming = active.label } label: { Image(systemName: "pencil") }
-                        .buttonStyle(.borderless)
+                    Button { renaming = active.label } label: { Image(systemName: "pencil").font(IconRole.pencil) }
+                        .buttonStyle(.icon)
                         .help("Rename terminal")
                         .accessibilityLabel("Rename \(active.label)")
                         .popover(isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
@@ -69,15 +72,14 @@ struct TerminalPane: View {
                     .pickerStyle(.inline)
                 } label: {
                     Image(systemName: layout == "stacked" ? "rectangle.split.1x2" : layout == "sideBySide" ? "rectangle.split.2x1" : "rectangle")
+                        .iconGlyph()
                 }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
+                .iconMenu()
                 .help("Split the terminal")
                 .accessibilityLabel("Terminal layout")
                 .disabled(core.view.thread == nil)
                 Button { core.update(.clearTerminal) } label: { Image(systemName: "eraser") }
-                    .buttonStyle(.borderless)
+                    .buttonStyle(.icon)
                     .help("Clear the terminal and its scrollback")
                     .accessibilityLabel("Clear terminal")
                     .disabled(terminal.active?.watching != false || terminal.active?.exited != false)
@@ -85,11 +87,13 @@ struct TerminalPane: View {
                     TerminalFocus.requested = true
                     core.update(.newTerminal)
                 } label: { Image(systemName: "plus") }
-                    .buttonStyle(.borderless)
+                    .buttonStyle(.icon)
                     .help("New terminal")
                     .accessibilityLabel("New terminal")
             }
-            .padding(Space.s)
+            .padding(.leading, Space.s)
+            .padding(.trailing, Space.xs)
+            .padding(.vertical, Space.xs)
             Divider()
             if let split = terminal.split {
                 TerminalSplitPanes(core: core, split: split, activeId: terminal.active?.id)

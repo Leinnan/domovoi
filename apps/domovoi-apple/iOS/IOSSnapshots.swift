@@ -1,3 +1,4 @@
+import ActivityKit
 import App
 import Combine
 import SwiftUI
@@ -16,6 +17,13 @@ enum IOSSnapshots {
         let env = ProcessInfo.processInfo.environment
         guard env["DOMOVOI_WALK"] == "1" else { return }
         let pause = Double(env["DOMOVOI_WALK_PAUSE"] ?? "") ?? 4
+        #if DEBUG
+        if let state = env["DOMOVOI_WALK_ACTIVITY"] {
+            await settle(1)
+            await ActivityGallery.show(state)
+            return
+        }
+        #endif
         if let server = env["DOMOVOI_SERVER"], let code = env["DOMOVOI_PAIRING"] {
             await settle(0.5)
             core.update(.connect(serverUrl: server, pairingCode: code))
@@ -119,3 +127,48 @@ enum IOSSnapshots {
         try? await Task.sleep(for: .seconds(seconds))
     }
 }
+
+#if DEBUG
+/// Debug aid for the simulator: with `DOMOVOI_WALK_ACTIVITY=<state>` beside
+/// `DOMOVOI_WALK=1` the app shows a Live Activity in that state (`working`,
+/// `tasks`, `approval`, `choice`, `question`, `finished`, `failed`) with no
+/// server, and prints `walk: activity-<state>`: lock the simulator, or go
+/// home, to capture how the Lock Screen and the Dynamic Island show it.
+@MainActor
+enum ActivityGallery {
+    static func show(_ name: String) async {
+        typealias State = AgentActivityAttributes.ContentState
+        let started = Date.now.addingTimeInterval(-252).timeIntervalSince1970 * 1000
+        let ended = Date.now.timeIntervalSince1970 * 1000
+        let state: State = switch name {
+        case "tasks":
+            State(status: "working", detail: "", startedAtMs: started, actionKind: "file_change", action: "crates/domovoi-model/src/typed/live.rs", tasksDone: 3, tasksTotal: 7, taskCurrent: "Teach the parser nested lists")
+        case "approval":
+            State(status: "approval", detail: "git push origin fix/parser --force-with-lease && gh pr create --fill --draft --base main --reviewer nobody", startedAtMs: started, request: "approval", requestId: "rq1")
+        case "choice":
+            State(
+                status: "approval", detail: "Should the old parser stay behind a flag until the next release, or go now?", startedAtMs: started, request: "question", requestId: "rq2",
+                questionId: "q1", options: ["Keep it", "Remove it", "Ask the team first"], optionValues: ["keep", "remove", "ask"]
+            )
+        case "question":
+            State(status: "approval", detail: "What should the release be called?", startedAtMs: started, request: "question", requestId: "rq3")
+        case "finished":
+            State(status: "completed", detail: "Finished", startedAtMs: started, endedAtMs: ended, tasksDone: 7, tasksTotal: 7, summary: "Fixed the three failing tests: nested lists were closed one level early.")
+        case "failed":
+            State(status: "failed", detail: "Failed", startedAtMs: started, endedAtMs: ended, error: "The provider stopped answering (rate limited).")
+        default:
+            State(status: "working", detail: "", startedAtMs: started, actionKind: "command", action: "cargo test -p domovoi-model")
+        }
+        for activity in Activity<AgentActivityAttributes>.activities {
+            await activity.end(nil, dismissalPolicy: .immediate)
+        }
+        let attributes = AgentActivityAttributes(threadId: "gallery", title: "Fix the failing parser tests", project: "domovoi", serverId: nil, model: "Opus 4.7", branch: "fix/parser")
+        do {
+            _ = try Activity.request(attributes: attributes, content: ActivityContent(state: state, staleDate: nil), pushType: nil)
+            print("walk: activity-\(name)")
+        } catch {
+            print("activity gallery: \(error.localizedDescription)")
+        }
+    }
+}
+#endif

@@ -26,6 +26,20 @@ test -n "$requirement" && codesign --verify --deep --strict -R "=$requirement" .
 4. In a fresh test account, pair with build A, save a draft, and repeat the same
    update to build B. Confirm zero Keychain prompts during the update.
 
+For Iced, build both releases with `just desktop-package` and check their
+designated requirements the same way. In the older ad-hoc Iced build, pair
+with two servers and save a draft on each. During the first signed launch,
+deny one legacy item, check for **Keychain Access Needed**, and use **Retry**
+to finish the import. Check that both servers and their drafts are restored
+and the iroh server sees the same paired device.
+
+On a later launch, use **Allow Once** if Iced asks for access to its store
+key. Switch servers, reconnect, and open the terminal list. Iced should only
+request access to the store key once for the launch. Grant **Always Allow**
+on a subsequent launch, install build B, and check that all servers reconnect
+without another approval. Confirm the native Mac app can still restore its
+saved servers.
+
 ## Automated checks
 
 - `just lfs-check`, the first step of `just check` and of the packaging recipes:
@@ -88,7 +102,10 @@ test -n "$requirement" && codesign --verify --deep --strict -R "=$requirement" .
     token is signed again and the push retried; a token unknown to production
     is delivered through the sandbox; a long non-ASCII thread id and title fit.
     A registered Live Activity gets `liveactivity` pushes on its own token and
-    ends with its turn (priority 10, with start and end times).
+    ends with its turn (priority 10, with start and end times), also when
+    Apple refused the first push, each push stamped later than the one
+    before. Only a thread the server has gets one, the token that starts
+    activities is taken with `start`, and a session removes only its own.
   - `crates/domovoi-remote/tests/loopback.rs` also: requests fail fast while the
     server is away and the bridge reconnects once it is back; a dropped bridge
     frees its port; a stream that sends nothing is closed.
@@ -1445,15 +1462,89 @@ request merging.
   first use, `<home>/webpush-vapid.p8`, owner-only), and forgets endpoints that
   answer 404 or 410. Approvals can be allowed or declined from the notification.
   No Google services; FCM is not used.
-- Not done: answering questions from the notification; badges; retries; passing
-  a VAPID key to the distributor; refusing plain-`http` endpoints; a run on a
-  device with a real distributor.
+- A question with one typed answer travels with its id (`question: { requestId,
+  id, text }`), and the notification answers it with a reply field; other
+  questions open the app. A delivery that fails on the network, or with 429 or
+  5xx, is tried again after 2, 15 and 60 seconds while the thread is still in
+  the state the message was about. Plain-`http` endpoints are refused at
+  registration and when sending (rows from before are dropped), except to the
+  server's own machine.
+- The app keeps the device's push state (`PushStatus`: no distributor,
+  registering, registered, refused, failed) and shows it in Settings > This
+  Device and in Access & devices, with Try Again and, with several distributors
+  installed, Choose Distributor. It asks the distributor again when the app
+  comes to the front and one was installed or the one in use removed.
+- Not done: badges; passing the server's VAPID key to the distributor (it needs
+  a field from the core, and a registration per server; a distributor that
+  demands one is reported as failed, with the reason); a run on a device with a
+  real distributor.
 - Verified: `apps/server/tests/webpush.rs` (mock push service: the failed turn's
   message decrypted with the phone's key, VAPID audience and signature, an open
-  app skipped, a 410 endpoint forgotten, registration checks); `push_web` unit
-  tests (RFC 8291 Appendix A ciphertext, VAPID key reuse and file mode);
-  `client_replay` `push_endpoints_register_with_the_server_in_use`; Android
-  `UnifiedPushServiceTest`.
+  app skipped, a 410 endpoint forgotten, a 503 tried again, a plain-`http`
+  endpoint refused, registration checks); `push_web` unit tests (RFC 8291
+  Appendix A ciphertext, VAPID key reuse and file mode, what a message says its
+  notification can answer); `client_replay`
+  `push_endpoints_register_with_the_server_in_use`; Android
+  `UnifiedPushServiceTest` and `PushStatusTest`.
+
+## Android client parity with the iPhone app
+
+- The Android app was brought up to the iPhone app screen by screen
+  (2026-12-03): behaviour that was wrong or unsafe first (remote access
+  switched off from a remote phone, Allow from the lock screen, a device key
+  replaced when the Keystore could not be read, navigation lost on rotation),
+  then the thread list, the thread and its transcript, the composer and the
+  tool screens, settings and pairing, notifications, the widget and the share
+  sheet, TalkBack and large text, push, and the release build. The one
+  Android entry in `tools/parity-allowlist.toml` (`ToggleProject`) is gone.
+  What Android does that the iPhone app does not was kept: three panes on wide
+  screens, the thread info dialog, the terminal's pinch-zoom and scrollback
+  thumb, dynamic colour.
+- Verified by tests: `just android-test` (the shell's unit tests, among them
+  the navigation saver, the device key's missing-or-unreadable rule,
+  `TurnCardTest`, `NetworkWatcherTest`, `PendingShareTest`,
+  `WidgetSnapshotTest`, `PushStatusTest`, `LiveViewTest`, `StoreEffectsTest`
+  and `CoreLoopTest`; and the screens drawn from the core's own views at phone
+  and tablet width, in dark, and at 1.5 and 2 times the text size, compared
+  with `app/src/test/screenshots`); `just android-lint`; `just parity`. CI's
+  `android` job runs the three on Linux.
+- Driven by hand on an emulator (Pixel 5, API 36) paired with a local server
+  that held imported sessions and had no provider to run a turn: the thread
+  list and Settings at 1 and 2 times the text size, with the spoken labels
+  read from the accessibility tree (`uiautomator dump`); opening threads; the
+  scheduled-task editor and the import picker; sharing text into the app,
+  through a killed process and a cancel; the status bar's icons under the
+  app's own Dark theme on a light system; a process started by a broadcast
+  with no screen, which closes its socket at once (the server logged no
+  timeout); the push row with no distributor installed; and the release
+  build (R8) through the thread list, a thread, Usage, Project Work, the
+  pairing screen, the QR scanner, the terminal and the notification receiver.
+  The first release build crashed on start: R8 had removed constructors that
+  ML Kit and WorkManager's database create by reflection
+  (`app/proguard-rules.pro` now keeps them).
+- Not verified, for want of a provider on that server: anything a running
+  turn shows. The per-turn notifications, their Allow, Allow for Session and
+  Answer actions, the turn-finished haptic, the approval and question bars
+  with a live request, and a streamed reply are covered by unit tests and
+  recorded screens only.
+- Not verified, for want of a device: UnifiedPush with a real distributor
+  (and so the release build's decryption of a push); the widget on a
+  launcher, its three sizes and its taps; sharing images; dictation; TalkBack
+  itself speaking and stepping through the actions; a foldable; haptics.
+- Not measured: the performance changes (the thread's chrome apart from its
+  rows, a thread opened without the frame's wait, cached copies written off
+  the core's thread). The emulator's host was too loaded for frame times to
+  mean anything. On a device, compare builds in alternation with
+  `adb shell dumpsys gfxinfo com.crayen.domovoi` while a long reply streams.
+- Not run end to end: `just android-release`. Its Gradle half was (the APK and
+  the bundle, with the debug libraries and the debug key); the core's release
+  build for both ABIs and a real signing key were not.
+- Left out, next to the iPhone app: haptics on pickers, dictation start and
+  stop, a code block's Copy and Save to Photos; a share that arrives before
+  any server is paired waits (up to a day) instead of offering to pair; a
+  question form taller than its card scrolls inside it at large text;
+  server-pushed updates of a running turn while the app is closed, and
+  lock-screen widgets, which were out of scope.
 
 ## Usage pricing, the trace file and diagnostics, attachment document text
 
@@ -1492,3 +1583,87 @@ request merging.
   zip-bomb and malformed input, a hung or oversized worker, and the prompt naming
   the sidecar; `tests/document_text.rs` runs the real worker; RPC groups
   `workspace-usage`, `admin-server` and `config-settings` pass t3code's schemas.
+
+## Provider switches, `domovoi-server providers`, pi usage by account
+
+- One rule for whether a provider instance runs (`provider_switch.rs`):
+  `providerInstances.<id>.enabled` (the older `config.enabled` too), the
+  driver's default (off for Grok, Kiro and fx), and the instances a run was
+  started without (`--disable-provider`, `DOMOVOI_DISABLED_PROVIDERS`). An off
+  instance is listed as disabled without its CLI being run (`codex --version`,
+  `codex login status`, the app-server, Claude's adapter, OpenCode's server,
+  pi's discovery, an ACP agent's probe), its turns and text generation are
+  refused with why, its idle processes stop within the 30-second sweep or at
+  once when a settings save turned it off, and `doctor` reports it disabled.
+  An instance switched on is looked at once, when the app or command that
+  switched it on asks for its status.
+  One turned off at start is `unavailable` to the apps, which lock its switch.
+- `importSessions: false` keeps an instance out of the automatic import, the
+  minute sync and `agentSessions.scan`/`import`, while its logs still count in
+  `server.getUsageSummary`. `agentSessions.removeImported` deletes an
+  instance's imported threads as `thread.delete` does, keeping those continued
+  here unless asked (`dryRun` counts); a removed session is not imported again,
+  and the sync no longer appends to a deleted thread.
+- `domovoi-server providers list|enable|disable|import|remove-imported` goes
+  through the running server (`/api/domovoi/providers...`, local sessions with
+  `access:write` only) and writes `settings.json` itself when none runs; the
+  managed policy vets both.
+- Pi's usage rows are named `<pi provider>/<model>` (`openai-codex/...`,
+  `anthropic/...`), from the `provider` pi writes with each message; rates,
+  aliases and overrides still go by the model, and a filter takes either name.
+- Account limits of the logins pi uses, passively. Pi has no RPC for them, so
+  Domovoi's pi extension passes on what the provider says with a request pi
+  made anyway, as a `domovoi-limits` status (`extension_ui_request`
+  `setStatus`): the `anthropic-ratelimit-unified-5h/7d-utilization` and
+  `-reset` response headers of a Claude subscription, the
+  `x-codex-primary/secondary-used-percent`, `-window-minutes`, `-reset-at` and
+  `x-codex-plan-type` headers of a ChatGPT plan over HTTP, and the
+  `codex.rate_limits` stream event of the same plan over pi's default
+  WebSocket (where no header hook fires). Those names exactly: no other
+  header (`x-codex-turn-state`, cookies and request ids among them) leaves pi,
+  a repeated report is not sent again, no credential file is read and no
+  request is made for limits. `usage_limits::pi_windows` turns a report into
+  windows of the pi instance named for the account (`openai-codex:primary`
+  "ChatGPT · Session", `anthropic:seven_day` "Claude · Weekly",
+  `providerIds: [<pi provider>]`). They are shown only (`merge_shown`): one
+  account at 100% does not take the pi instance out of failover. A thread's
+  header shows the windows of the account its model runs on
+  (`<account>/<model>`); the usage page shows all of them.
+  Measured with pi 1.7.0 on 2026-12-03, one one-word turn each: `anthropic`
+  (OAuth) sent the 7-day headers and no 5-hour ones; `openai-codex` sent the
+  event on the default transport and the headers with `transport: sse`.
+- Not done: a pi turn stopped by a plan limit is still a plain failure, not
+  `usage_limit` with its reset; pi has no subscription billing guard; the
+  limits show only after a pi turn ran on the account since the server first
+  saw them (they are kept across restarts). `--disable-provider` is not
+  carried into a login item, systemd unit or scheduled task.
+- Live, 2026-12-03, pi 1.7.0: `just live pi` (`live::pi::account_limits`, one
+  one-word turn on `openai-codex/gpt-5.6-luna`, the model
+  `DOMOVOI_LIVE_PI_ACCOUNT_MODEL` names) through a server with Codex, Claude,
+  OpenCode and Antigravity turned off at start and pi's session file kept in
+  the test's folder. After the turn `server.getConfig` listed under Pi
+  `openai-codex:primary` ("ChatGPT · Session", 0%, 300 minutes) and
+  `openai-codex:secondary` ("ChatGPT · Weekly", 10%, 10080 minutes), each
+  with its reset time and `providerIds: ["openai-codex"]`; Codex and Claude
+  stayed `disabled`; no process was left and nothing was written to pi's own
+  sessions folder. Not run live: the same on the `anthropic` login (its
+  headers were measured in the spike and are covered by the unit test), and
+  `transport: sse`.
+- Verified: unit tests in `provider_switch.rs`, `agent_sessions.rs`
+  (`a_provider_left_out_of_import_is_not_scanned_imported_or_synced`,
+  `imported_sessions_are_listed_for_removal_and_stay_removed`) and `usage.rs`
+  (`pi_usage_is_split_by_the_account_pi_used`);
+  `apps/server/tests/provider_turns.rs`
+  (`a_provider_that_is_switched_off_runs_nothing`: scripted CLIs that log every
+  call, off at start and off by a settings save, the refused turn, on again);
+  `apps/server/tests/ops.rs` (`providers_are_switched_in_the_settings_file_when_no_server_runs`,
+  `providers_are_switched_through_a_running_server`); `rpc_calls`
+  (`agentSessions.removeImported`); `apps/domovoi-core/tests/client_replay.rs`
+  (`a_provider_is_switched_off_and_its_imported_sessions_removed`); the
+  recorded Android screen `settings.providers`. Pi's account limits:
+  `usage_limits.rs` (`what_pi_passes_on_becomes_windows_named_for_their_account`
+  with the recorded headers and event,
+  `one_account_of_a_pi_instance_at_its_limit_leaves_the_instance_in_failover`),
+  `a_scripted_pi_turn_records_every_kind_of_item` (the scripted pi sets the
+  status; `server.getConfig` lists the windows under pi) and `client_replay`
+  (`a_pi_thread_shows_the_limits_of_the_account_its_model_runs_on`).

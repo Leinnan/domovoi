@@ -1,6 +1,18 @@
 package com.crayen.domovoi.ui.tools
 
 import androidx.activity.compose.BackHandler
+import com.crayen.domovoi.ui.common.copyText
+import com.crayen.domovoi.ui.common.ImageViewer
+import com.crayen.domovoi.app.ImageView
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.material.icons.outlined.Share
+import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.AlternateEmail
+import androidx.compose.material.icons.automirrored.outlined.WrapText
+import androidx.compose.foundation.combinedClickable
+import android.widget.Toast
+import android.content.Intent
+import android.content.Context
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -11,6 +23,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -21,6 +34,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -55,11 +69,17 @@ import kotlinx.coroutines.launch
 import androidx.compose.material.icons.automirrored.outlined.CallSplit
 import androidx.compose.material.icons.automirrored.outlined.InsertDriveFile
 import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.ArrowDropDown
+import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.Cancel
 import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.FolderOpen
+import androidx.compose.material.icons.outlined.MergeType
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.UnfoldMore
 import androidx.compose.material.icons.outlined.Warning
@@ -88,6 +108,7 @@ import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -103,6 +124,14 @@ import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -122,9 +151,16 @@ import com.crayen.domovoi.ui.nav.Navigator
 import com.crayen.domovoi.ui.nav.Screen
 import com.crayen.domovoi.ui.thread.DiffFileBody
 import com.crayen.domovoi.ui.thread.DiffFileHeader
+import com.crayen.domovoi.ui.thread.diffFileSpoken
 import com.crayen.domovoi.ui.theme.LocalTints
 import com.crayen.domovoi.ui.theme.Mono
 import com.crayen.domovoi.ui.theme.Space
+
+/** A section's title as TalkBack takes one: a heading, its own element (a button beside it stays apart). */
+internal fun Modifier.sectionHeading(): Modifier = semantics(mergeDescendants = true) { heading() }
+
+/** A tab among its siblings: TalkBack says "tab" and which one is selected. */
+private val TabRole = Modifier.semantics { role = Role.Tab }
 
 // ---- diff ----
 
@@ -153,11 +189,12 @@ fun DiffScreen(core: Core, nav: Navigator, onBack: (() -> Unit)?) {
                     Surface(color = MaterialTheme.colorScheme.surfaceContainerLow, shape = MaterialTheme.shapes.medium) {
                         Column {
                             Row(
-                                Modifier.fillMaxWidth().clickable { open = !open }.padding(horizontal = Space.m, vertical = Space.m),
+                                Modifier.fillMaxWidth().clickable(role = Role.Button, onClickLabel = if (open) "Hide the changes" else "Show the changes") { open = !open }.padding(horizontal = Space.m, vertical = Space.m),
                                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.s),
                             ) {
                                 Icon(Icons.Outlined.ChevronRight, null, modifier = Modifier.size(18.dp).rotate(if (open) 90f else 0f))
-                                DiffFileHeader(file, Modifier.weight(1f))
+                                // The counts in words ("3 added, 1 removed", not "+3 −1").
+                                DiffFileHeader(file, Modifier.weight(1f).clearAndSetSemantics { contentDescription = diffFileSpoken(file) })
                             }
                             AnimatedVisibility(open) {
                                 Box(Modifier.padding(start = Space.s, end = Space.s, bottom = Space.s)) {
@@ -186,6 +223,14 @@ fun FilesScreen(core: Core, onBack: (() -> Unit)?) {
     val files = panel.files
     var query by rememberSaveable { mutableStateOf(files.query) }
     var previewing by remember { mutableStateOf<String?>(null) }
+    // A thread is open: a file can be mentioned in its message.
+    val threadId by core.view.threadId.watch()
+    val connection by core.view.connection.watch()
+    val context = LocalContext.current
+    val mention: ((String) -> Unit)? = if (threadId == null) null else { path ->
+        core.update(Event.AppendToDraft("@$path "))
+        Toast.makeText(context, "Added to your message", Toast.LENGTH_SHORT).show()
+    }
     LaunchedEffect(Unit) { core.update(Event.ShowPanel("files")) }
     // A file opened elsewhere (the palette's Go to file or a search match): show it.
     LaunchedEffect(files.preview?.path, files.preview?.loading) {
@@ -198,12 +243,24 @@ fun FilesScreen(core: Core, onBack: (() -> Unit)?) {
                 placeholder = { Text("Find a file") }, leadingIcon = { Icon(Icons.Outlined.Search, null) }, singleLine = true,
                 modifier = Modifier.fillMaxWidth().padding(horizontal = Space.l, vertical = Space.s),
             )
-            if (files.loading && files.entries.isEmpty()) LinearProgressIndicator(Modifier.fillMaxWidth())
             val list = if (query.isNotEmpty()) files.results else files.entries
+            if (files.loading && list.isEmpty()) LinearProgressIndicator(Modifier.fillMaxWidth())
+            // Nothing to list: say whether the folder is empty, the search found nothing, or the server is away.
+            if (list.isEmpty() && !files.loading) {
+                if (query.isEmpty()) EmptyState(Icons.Outlined.Folder, "No files", if (connection.state == "connected") "This folder is empty." else "Not connected to the server.")
+                else EmptyState(Icons.Outlined.Search, "No results", "Nothing matches “$query”.")
+            }
             LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = padding.calculateBottomPadding() + Space.xl)) {
-                items(list, key = { it.path }) { entry -> FileRow(entry, flat = query.isNotEmpty()) {
+                items(list, key = { it.path }) { entry -> FileRow(entry, flat = query.isNotEmpty(), mention = mention) {
                     if (entry.directory) core.update(Event.ToggleDirectory(entry.path)) else { previewing = entry.path; core.update(Event.OpenFile(entry.path)) }
                 } }
+                // More coming into a tree already shown (a folder opening).
+                if (files.loading && list.isNotEmpty()) item("loading") {
+                    Row(Modifier.fillMaxWidth().padding(horizontal = Space.l, vertical = Space.s), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.s)) {
+                        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Text("Loading…", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
             }
         }
     }
@@ -212,6 +269,7 @@ fun FilesScreen(core: Core, onBack: (() -> Unit)?) {
             preview,
             save = { text -> core.update(Event.SaveFile(preview.path, text)) },
             fetchLfs = { core.update(Event.FetchLfsObject(preview.path)) },
+            ask = mention?.let { add -> { add(preview.path); previewing = null } },
         ) { previewing = null }
     }
 }
@@ -221,8 +279,14 @@ fun FilesScreen(core: Core, onBack: (() -> Unit)?) {
  * editor with Save and Cancel. Leaving with unsaved changes asks first.
  */
 @Composable
-private fun FilePreviewSheet(preview: FilePreviewView, save: (String) -> Unit, fetchLfs: () -> Unit, onDismiss: () -> Unit) {
+private fun FilePreviewSheet(preview: FilePreviewView, save: (String) -> Unit, fetchLfs: () -> Unit, ask: (() -> Unit)?, onDismiss: () -> Unit) {
     val imageUrl = preview.imageUrl
+    val context = LocalContext.current
+    var menu by remember { mutableStateOf(false) }
+    // Long lines wrap instead of scrolling sideways; kept for the next file and the next launch.
+    val prefs = remember(context) { context.getSharedPreferences("domovoi.prefs", Context.MODE_PRIVATE) }
+    var wraps by remember { mutableStateOf(prefs.getBoolean("file_preview_wraps", false)) }
+    var viewing by remember(preview.path) { mutableStateOf(false) }
     var editing by remember(preview.path) { mutableStateOf<TextFieldValue?>(null) }
     var askDiscard by remember { mutableStateOf(false) }
     // The sheet was being closed when it asked: discarding closes it too.
@@ -236,7 +300,7 @@ private fun FilePreviewSheet(preview: FilePreviewView, save: (String) -> Unit, f
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheet) {
         Column(Modifier.padding(horizontal = Space.l)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.s)) {
-                Text(preview.path, fontFamily = Mono, style = MaterialTheme.typography.titleSmall, maxLines = 2, modifier = Modifier.weight(1f))
+                Text(preview.path, fontFamily = Mono, style = MaterialTheme.typography.titleSmall, maxLines = 2, modifier = Modifier.weight(1f).sectionHeading())
                 preview.sizeLabel?.let { Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
                 val edit = editing
                 if (edit != null) {
@@ -248,6 +312,27 @@ private fun FilePreviewSheet(preview: FilePreviewView, save: (String) -> Unit, f
                         scope.launch { sheet.expand() }
                     }) {
                         Icon(Icons.Outlined.Edit, null, modifier = Modifier.size(18.dp)); Spacer(Modifier.width(Space.xs)); Text("Edit")
+                    }
+                }
+                // Not while editing: Cancel and Save take the room.
+                if (edit == null && preview.error == null) Box {
+                    IconButton(onClick = { menu = true }) { Icon(Icons.Outlined.MoreVert, "File actions") }
+                    DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                        DropdownMenuItem(text = { Text("Copy path") }, leadingIcon = { Icon(Icons.Outlined.ContentCopy, null) }, onClick = { menu = false; copyText(context, preview.path, "Path") })
+                        if (!preview.loading && imageUrl == null) {
+                            DropdownMenuItem(
+                                text = { Text("Wrap lines") }, leadingIcon = { Icon(Icons.AutoMirrored.Outlined.WrapText, null) },
+                                trailingIcon = { if (wraps) Icon(Icons.Filled.Check, "On") },
+                                onClick = { menu = false; wraps = !wraps; prefs.edit().putBoolean("file_preview_wraps", wraps).apply() },
+                            )
+                            DropdownMenuItem(text = { Text("Copy text") }, leadingIcon = { Icon(Icons.Outlined.ContentCopy, null) }, onClick = { menu = false; copyText(context, preview.text, preview.path.substringAfterLast('/')) })
+                            DropdownMenuItem(text = { Text("Share…") }, leadingIcon = { Icon(Icons.Outlined.Share, null) }, onClick = {
+                                menu = false
+                                val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_SUBJECT, preview.path.substringAfterLast('/')).putExtra(Intent.EXTRA_TEXT, preview.text)
+                                runCatching { context.startActivity(Intent.createChooser(send, null)) }
+                            })
+                        }
+                        if (ask != null) DropdownMenuItem(text = { Text("Ask about this file") }, leadingIcon = { Icon(Icons.Outlined.AlternateEmail, null) }, onClick = { menu = false; ask() })
                     }
                 }
             }
@@ -274,7 +359,8 @@ private fun FilePreviewSheet(preview: FilePreviewView, save: (String) -> Unit, f
                     model = imageUrl,
                     contentDescription = preview.path,
                     contentScale = ContentScale.Fit,
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 120.dp, max = 420.dp),
+                    // A tap opens it full screen (zoom, Copy, Share, Save).
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 120.dp, max = 420.dp).clickable(onClickLabel = "Show full size") { viewing = true },
                     loading = {
                         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                             CircularProgressIndicator()
@@ -288,14 +374,17 @@ private fun FilePreviewSheet(preview: FilePreviewView, save: (String) -> Unit, f
                 )
                 else -> SelectionContainer {
                     Text(
-                        highlighted(preview.spans, preview.text), fontFamily = Mono, fontSize = 12.sp, lineHeight = 16.sp, softWrap = false,
-                        modifier = Modifier.verticalScroll(rememberScrollState()).horizontalScroll(rememberScrollState()),
+                        highlighted(preview.spans, preview.text), fontFamily = Mono, fontSize = 12.sp, lineHeight = 16.sp, softWrap = wraps,
+                        modifier = Modifier.verticalScroll(rememberScrollState()).then(if (wraps) Modifier else Modifier.horizontalScroll(rememberScrollState())),
                     )
                 }
             }
             if (preview.truncated && editing == null) Text("Showing the start of the file.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Spacer(Modifier.height(Space.xl))
         }
+    }
+    if (viewing && imageUrl != null) {
+        ImageViewer(listOf(ImageView(preview.path.substringAfterLast('/'), imageUrl, "", "", 0u, 0u)), 0) { viewing = false }
     }
     if (askDiscard) {
         AlertDialog(
@@ -350,9 +439,24 @@ private fun LfsCard(lfs: LfsView, fetch: () -> Unit) {
 }
 
 @Composable
-private fun FileRow(entry: FileEntryView, flat: Boolean, onClick: () -> Unit) {
+private fun FileRow(entry: FileEntryView, flat: Boolean, mention: ((String) -> Unit)?, onClick: () -> Unit) {
+    val context = LocalContext.current
+    var menu by remember { mutableStateOf(false) }
+    Box {
+        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+            DropdownMenuItem(text = { Text("Copy path") }, leadingIcon = { Icon(Icons.Outlined.ContentCopy, null) }, onClick = { menu = false; copyText(context, entry.path, "Path") })
+            if (mention != null) DropdownMenuItem(text = { Text("Add to message") }, leadingIcon = { Icon(Icons.Outlined.AlternateEmail, null) }, onClick = { menu = false; mention(entry.path) })
+        }
+    val shown = if (flat) entry.path else entry.name
     Row(
-        Modifier.fillMaxWidth().clickable(onClick = onClick)
+        Modifier.fillMaxWidth()
+            .combinedClickable(
+                role = Role.Button,
+                onClickLabel = when { !entry.directory -> "Preview"; entry.expanded -> "Close the folder"; else -> "Open the folder" },
+                onLongClickLabel = "File actions", onLongClick = { menu = true }, onClick = onClick,
+            )
+            // An open folder says so (the icon alone shows it).
+            .semantics { if (entry.directory) stateDescription = if (entry.expanded) "Expanded" else "Collapsed" }
             .padding(start = Space.l + if (flat) 0.dp else (entry.depth.toInt() * 16).dp, end = Space.l, top = Space.s, bottom = Space.s),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.s),
     ) {
@@ -361,9 +465,14 @@ private fun FileRow(entry: FileEntryView, flat: Boolean, onClick: () -> Unit) {
             null, tint = if (entry.directory) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(20.dp),
         )
         Text(
-            if (flat) entry.path else entry.name, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.StartEllipsis,
+            shown, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.StartEllipsis,
             color = if (entry.ignored) MaterialTheme.colorScheme.outline else MaterialTheme.colorScheme.onSurface,
+            // The name with its kind, which the icon and the grey show: "src, folder", "notes.txt, file, ignored by git".
+            modifier = Modifier.clearAndSetSemantics {
+                contentDescription = listOfNotNull(shown, if (entry.directory) "folder" else "file", if (entry.ignored) "ignored by git" else null).joinToString(", ")
+            },
         )
+    }
     }
 }
 
@@ -371,7 +480,12 @@ private fun FileRow(entry: FileEntryView, flat: Boolean, onClick: () -> Unit) {
 
 /** Branch, changes, commit, push, pull and pull requests (`GitScreen`). */
 @Composable
-fun GitScreen(core: Core, onBack: (() -> Unit)?, openTerminal: () -> Unit = {}) {
+fun GitScreen(
+    core: Core,
+    onBack: (() -> Unit)?,
+    openTerminal: () -> Unit = {},
+    openPullRequest: (String) -> Unit = {},
+) {
     val panel by core.view.panel.watch()
     val git = panel.git
     val uri = LocalUriHandler.current
@@ -385,9 +499,27 @@ fun GitScreen(core: Core, onBack: (() -> Unit)?, openTerminal: () -> Unit = {}) 
     val hasMessage = message.isNotBlank()
     val canPush = git.hasRemote && (git.ahead > 0u || !git.hasUpstream)
     val tints = LocalTints.current
+    var switchingTo by remember { mutableStateOf<String?>(null) }
+    // The message stays until the commit has worked (`GitScreen.committing`).
+    var committing by remember { mutableStateOf(false) }
     fun run(action: String) {
         core.update(Event.GitAction(action, message))
-        if (action.startsWith("commit")) message = ""
+        if (action.startsWith("commit")) committing = true
+    }
+    LaunchedEffect(git.busy) {
+        if (git.busy || !committing) return@LaunchedEffect
+        committing = false
+        if (git.error == null) message = ""
+    }
+    switchingTo?.let { branch ->
+        val n = git.changedFiles.size
+        AlertDialog(
+            onDismissRequest = { switchingTo = null },
+            title = { Text("Switch to $branch?") },
+            text = { Text("There ${if (n == 1) "is 1 uncommitted change" else "are $n uncommitted changes"}. Git carries them over when it can and refuses when they'd conflict.") },
+            confirmButton = { TextButton(onClick = { switchingTo = null; core.update(Event.SwitchBranch(branch)) }) { Text("Switch branch") } },
+            dismissButton = { TextButton(onClick = { switchingTo = null }) { Text("Cancel") } },
+        )
     }
     LaunchedEffect(Unit) { core.update(Event.ShowPanel("git")); core.update(Event.RefreshGit) }
     ToolScaffold("Git", onBack) { padding ->
@@ -405,51 +537,83 @@ fun GitScreen(core: Core, onBack: (() -> Unit)?, openTerminal: () -> Unit = {}) 
                                 supportingContent = { Text(git.branch ?: "detached", fontFamily = Mono) },
                                 leadingContent = { Icon(Icons.AutoMirrored.Outlined.CallSplit, null) },
                                 trailingContent = { Icon(Icons.Outlined.UnfoldMore, null) },
-                                modifier = Modifier.clickable(enabled = !git.busy) { branchMenu = true },
+                                modifier = Modifier.clickable(enabled = !git.busy, role = Role.DropdownList, onClickLabel = "Switch branch") { branchMenu = true },
                             )
                             DropdownMenu(expanded = branchMenu, onDismissRequest = { branchMenu = false }) {
                                 git.branches.forEach { b ->
                                     DropdownMenuItem(
                                         text = { Text(b, fontFamily = Mono) },
                                         trailingIcon = { if (b == git.branch) Icon(Icons.Filled.Check, null) },
-                                        onClick = { branchMenu = false; core.update(Event.SwitchBranch(b)) },
+                                        modifier = Modifier.semantics { if (b == git.branch) selected = true },
+                                        onClick = {
+                                            branchMenu = false
+                                            when {
+                                                b == git.branch -> Unit
+                                                // Uncommitted work rides along or blocks the switch: asked first.
+                                                hasChanges -> switchingTo = b
+                                                else -> core.update(Event.SwitchBranch(b))
+                                            }
+                                        },
                                     )
                                 }
                                 HorizontalDivider()
                                 DropdownMenuItem(text = { Text("New branch…") }, leadingIcon = { Icon(Icons.Outlined.Add, null) }, onClick = { branchMenu = false; newBranch = true })
                             }
                         }
-                        if (git.hasUpstream) ListItem(headlineContent = { Text("Upstream") }, trailingContent = { Text("↑${git.ahead}  ↓${git.behind}", style = MaterialTheme.typography.labelLarge) })
+                        if (git.hasUpstream) ListItem(
+                            headlineContent = { Text("Upstream") }, trailingContent = { Text("↑${git.ahead}  ↓${git.behind}", style = MaterialTheme.typography.labelLarge) },
+                            // The arrows in words.
+                            modifier = Modifier.clearAndSetSemantics { contentDescription = "Upstream, ${git.ahead} ahead, ${git.behind} behind" },
+                        )
                         git.pullRequest?.let { pr ->
                             ListItem(
-                                headlineContent = { Text("Pull request") },
-                                supportingContent = { Text("#${pr.number} ${pr.title}", maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                                trailingContent = { Text(pr.state, style = MaterialTheme.typography.labelLarge) },
-                                modifier = Modifier.clickable(enabled = pr.url.isNotEmpty()) { uri.openUri(pr.url) },
+                                leadingContent = { Icon(Icons.Outlined.MergeType, null, tint = prStateColor(pr.state, pr.draft)) },
+                                headlineContent = { Text("#${pr.number} ${pr.title}", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                supportingContent = {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(Space.xs), verticalAlignment = Alignment.CenterVertically) {
+                                        PrStateBadge(pr.state, pr.draft)
+                                        if (pr.checks.isNotEmpty()) PrChecksPill(pr.checks)
+                                    }
+                                },
+                                trailingContent = { Icon(Icons.Outlined.ChevronRight, null) },
+                                modifier = Modifier.clickable(enabled = pr.key.isNotEmpty() || pr.url.isNotEmpty(), role = Role.Button) {
+                                    if (pr.key.isNotEmpty()) openPullRequest(pr.key)
+                                    else if (pr.url.isNotEmpty()) uri.openUri(pr.url)
+                                },
                             )
                         }
-                        SectionHeader(if (hasChanges) "${git.changedFiles.size} changed · +${git.insertions} −${git.deletions}" else "Changes")
+                        SectionHeader(
+                            if (hasChanges) "${git.changedFiles.size} changed · +${git.insertions} −${git.deletions}" else "Changes",
+                            Modifier.clearAndSetSemantics {
+                                contentDescription = if (hasChanges) "${git.changedFiles.size} changed, ${git.insertions} added, ${git.deletions} removed" else "Changes"
+                                heading()
+                            },
+                        )
                         if (!hasChanges) Text("Working tree clean", color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = Space.l, vertical = Space.s))
                         git.changedFiles.forEach { file ->
-                            Row(Modifier.fillMaxWidth().padding(horizontal = Space.l, vertical = Space.xs), horizontalArrangement = Arrangement.spacedBy(Space.s)) {
+                            Row(
+                                // One element a file, its counts in words.
+                                Modifier.fillMaxWidth().clearAndSetSemantics { contentDescription = "${file.path}, ${file.insertions} added, ${file.deletions} removed" }.padding(horizontal = Space.l, vertical = Space.xs),
+                                horizontalArrangement = Arrangement.spacedBy(Space.s),
+                            ) {
                                 Text(file.path, fontFamily = Mono, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.StartEllipsis, modifier = Modifier.weight(1f))
                                 Text("+${file.insertions}", color = tints.success, style = MaterialTheme.typography.labelMedium)
                                 Text("−${file.deletions}", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelMedium)
                             }
                         }
                         if (hasChanges) {
-                            SectionHeader("Commit")
+                            SectionHeader("Commit", Modifier.sectionHeading())
                             Column(Modifier.padding(horizontal = Space.l), verticalArrangement = Arrangement.spacedBy(Space.s)) {
                                 OutlinedTextField(message, { message = it }, label = { Text("Commit message") }, minLines = 1, maxLines = 5, modifier = Modifier.fillMaxWidth(), supportingText = { if (!hasMessage) Text("Commits need a message.") })
                                 Row(horizontalArrangement = Arrangement.spacedBy(Space.s)) {
                                     Button(onClick = { run("commit") }, enabled = !git.busy && hasMessage) { Text("Commit") }
                                     if (git.hasRemote) FilledTonalButton(onClick = { confirming = "commit_push" }, enabled = !git.busy && hasMessage) { Text("Commit & push") }
                                 }
-                                if (git.hasRemote && git.pullRequest == null) OutlinedButton(onClick = { core.update(Event.GitAction("commit_push_pr", message)) }, enabled = !git.busy && hasMessage) { Text("Commit, push & open PR") }
+                                if (git.hasRemote && git.pullRequest == null) OutlinedButton(onClick = { confirming = "commit_push_pr" }, enabled = !git.busy && hasMessage) { Text("Commit, push & open PR") }
                             }
                         }
                         if (git.hasRemote) {
-                            SectionHeader("Remote")
+                            SectionHeader("Remote", Modifier.sectionHeading())
                             Row(Modifier.padding(horizontal = Space.l), horizontalArrangement = Arrangement.spacedBy(Space.s)) {
                                 if (canPush) FilledTonalButton(onClick = { confirming = "push" }, enabled = !git.busy) {
                                     Text(if (git.hasUpstream) "Push ${git.ahead} commit${if (git.ahead == 1u) "" else "s"}" else "Publish branch")
@@ -459,22 +623,23 @@ fun GitScreen(core: Core, onBack: (() -> Unit)?, openTerminal: () -> Unit = {}) 
                             }
                         }
                         if (git.scripts.isNotEmpty()) {
-                            SectionHeader("Scripts")
+                            SectionHeader("Scripts", Modifier.sectionHeading())
                             git.scripts.forEach { script ->
                                 ListItem(
                                     headlineContent = { Text(script.name) },
                                     supportingContent = { Text(script.command, fontFamily = Mono, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                                     leadingContent = { Icon(scriptIcon(script.icon), null) },
                                     trailingContent = {
-                                        IconButton(onClick = { core.update(Event.RunScript(script.id)); openTerminal() }) {
+                                        // The row runs it too, and says so: the button is not a second stop for TalkBack.
+                                        IconButton(onClick = { core.update(Event.RunScript(script.id)); openTerminal() }, modifier = Modifier.clearAndSetSemantics {}) {
                                             Icon(Icons.Filled.PlayArrow, "Run ${script.name}", tint = MaterialTheme.colorScheme.primary)
                                         }
                                     },
-                                    modifier = Modifier.clickable(onClickLabel = "Run") { core.update(Event.RunScript(script.id)); openTerminal() },
+                                    modifier = Modifier.clickable(role = Role.Button, onClickLabel = "Run") { core.update(Event.RunScript(script.id)); openTerminal() },
                                 )
                             }
                         }
-                        SectionHeader("Worktrees", trailing = {
+                        SectionHeader("Worktrees", Modifier.sectionHeading(), trailing = {
                             TextButton(onClick = { newWorktree = true }, enabled = !git.busy && git.branches.isNotEmpty()) {
                                 Icon(Icons.Outlined.Add, null, modifier = Modifier.size(18.dp)); Text("New worktree…")
                             }
@@ -496,14 +661,27 @@ fun GitScreen(core: Core, onBack: (() -> Unit)?, openTerminal: () -> Unit = {}) 
     confirming?.let { action ->
         AlertDialog(
             onDismissRequest = { confirming = null },
-            title = { Text(if (action == "push") "Push ${git.branch ?: "the branch"}?" else "Commit and push to ${git.branch ?: "the branch"}?") },
+            title = {
+                Text(when (action) {
+                    "push" -> "Push ${git.branch ?: "the branch"}?"
+                    "commit_push_pr" -> "Commit, push & open PR for ${git.branch ?: "the branch"}?"
+                    else -> "Commit and push to ${git.branch ?: "the branch"}?"
+                })
+            },
             text = {
-                Text(if (action == "push") "Pushes ${if (git.hasUpstream) "${git.ahead} commit(s)" else "the branch"} to the remote."
-                else "Commits ${git.changedFiles.size} changed file(s) and pushes to the remote.")
+                Text(when (action) {
+                    "push" -> "Pushes ${if (git.hasUpstream) "${git.ahead} commit(s)" else "the branch"} to the remote."
+                    "commit_push_pr" -> "Commits ${git.changedFiles.size} changed file(s), pushes to the remote, and opens the pull request."
+                    else -> "Commits ${git.changedFiles.size} changed file(s) and pushes to the remote."
+                })
             },
             confirmButton = {
                 TextButton(onClick = { confirming = null; run(action) }) {
-                    Text(when (action) { "push" -> if (git.hasUpstream) "Push" else "Publish"; else -> "Commit & push" })
+                    Text(when (action) {
+                        "push" -> if (git.hasUpstream) "Push" else "Publish"
+                        "commit_push_pr" -> "Commit, push & open PR"
+                        else -> "Commit & push"
+                    })
                 }
             },
             dismissButton = { TextButton(onClick = { confirming = null }) { Text("Cancel") } },
@@ -575,9 +753,11 @@ private fun WorktreeRow(wt: WorktreeView, enabled: Boolean, remove: (force: Bool
             }
         },
         leadingContent = { Icon(Icons.Outlined.AccountTree, null) },
+        // One element: the branch, "This thread", the folder and its threads; the menu button after it.
+        modifier = Modifier.semantics(mergeDescendants = true) {},
         trailingContent = {
             Box {
-                IconButton(onClick = { menu = true }, enabled = enabled) { Icon(Icons.Outlined.MoreVert, "Worktree actions") }
+                IconButton(onClick = { menu = true }, enabled = enabled) { Icon(Icons.Outlined.MoreVert, "Actions for worktree ${wt.branch.ifEmpty { "detached" }}") }
                 DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                     DropdownMenuItem(text = { Text("Remove") }, leadingIcon = { Icon(Icons.Outlined.Delete, null) }, enabled = !wt.current, onClick = { menu = false; remove(false) })
                     DropdownMenuItem(
@@ -592,7 +772,7 @@ private fun WorktreeRow(wt: WorktreeView, enabled: Boolean, remove: (force: Bool
     )
 }
 
-/** A new worktree: the branch it starts from and the branch it creates. */
+/** A new worktree: the branch it starts from and the branch it creates (none: the base, checked out there). */
 @Composable
 private fun NewWorktreeDialog(branches: List<String>, current: String?, onDismiss: () -> Unit, create: (String, String) -> Unit) {
     var base by rememberSaveable { mutableStateOf(current?.takeIf { it in branches } ?: branches.firstOrNull().orEmpty()) }
@@ -614,6 +794,7 @@ private fun NewWorktreeDialog(branches: List<String>, current: String?, onDismis
                             DropdownMenuItem(
                                 text = { Text(b, fontFamily = Mono) },
                                 trailingIcon = { if (b == base) Icon(Icons.Filled.Check, null) },
+                                modifier = Modifier.semantics { if (b == base) selected = true },
                                 onClick = { picking = false; base = b },
                             )
                         }
@@ -622,18 +803,45 @@ private fun NewWorktreeDialog(branches: List<String>, current: String?, onDismis
                 OutlinedTextField(
                     value = name, onValueChange = { name = it },
                     label = { Text("New branch") },
+                    // The core checks the base out there when no branch is named.
+                    supportingText = { Text("Empty: check out $base itself.") },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.None, autoCorrectEnabled = false),
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
         },
-        confirmButton = { TextButton(onClick = { create(base, name.trim()) }, enabled = base.isNotEmpty() && name.isNotBlank()) { Text("Create") } },
+        confirmButton = { TextButton(onClick = { create(base, name.trim()) }, enabled = base.isNotEmpty()) { Text("Create") } },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
     )
 }
 
 // ---- pull requests ----
+
+/** A changed file's path; a renamed one says where it came from. */
+private fun pathOf(file: com.crayen.domovoi.app.DiffFileView): String =
+    file.oldPath?.takeIf { it.isNotEmpty() && it != file.path }?.let { "$it → ${file.path}" } ?: file.path
+
+/** What updating a branch from its base does, by method. */
+private fun updateTitle(method: String, base: String) = if (method == "rebase") "Rebase on $base" else "Merge $base into branch"
+
+/** Checks in the order they need looking at: failed, running, cancelled, passed. */
+private fun checkRank(status: String) = when (status) {
+    "failure", "action-required" -> 0
+    "pending" -> 1
+    "cancelled" -> 2
+    "success" -> 3
+    else -> 4
+}
+
+private fun checkLabel(status: String) = when (status) {
+    "passing", "success" -> "Passing"
+    "failing", "failure" -> "Failing"
+    "pending" -> "Pending"
+    "action-required" -> "Action needed"
+    "cancelled" -> "Cancelled"
+    else -> status.replaceFirstChar(Char::uppercase)
+}
 
 /** Open pull requests in the server's repositories; a tap shows one. */
 @Composable
@@ -641,14 +849,134 @@ fun ProjectWorkScreen(core: Core, nav: Navigator, openIntegrations: () -> Unit, 
     var pullRequests by rememberSaveable { mutableStateOf(true) }
     val tabs: @Composable () -> Unit = {
         Row(Modifier.padding(horizontal = Space.l), horizontalArrangement = Arrangement.spacedBy(Space.s)) {
-            FilterChip(!pullRequests, { pullRequests = false }, { Text("Issues") })
-            FilterChip(pullRequests, { pullRequests = true }, { Text("Pull Requests") })
+            FilterChip(!pullRequests, { pullRequests = false }, { Text("Issues") }, TabRole)
+            FilterChip(pullRequests, { pullRequests = true }, { Text("Pull Requests") }, TabRole)
         }
     }
     val stateHolder = androidx.compose.runtime.saveable.rememberSaveableStateHolder()
     stateHolder.SaveableStateProvider(pullRequests) {
         if (pullRequests) PullRequestsScreen(core, nav, tabs, openIntegrations)
         else IssuesScreen(core, nav, tabs = tabs, openIntegrations = openIntegrations, openRelated = openRelated)
+    }
+}
+
+@Composable
+private fun prStateColor(state: String, draft: Boolean): Color {
+    val tints = LocalTints.current
+    return when {
+        draft -> MaterialTheme.colorScheme.onSurfaceVariant
+        state == "merged" -> tints.plan
+        state == "closed" -> MaterialTheme.colorScheme.error
+        else -> tints.success
+    }
+}
+
+@Composable
+private fun PrStateBadge(state: String, draft: Boolean, number: UInt? = null) {
+    val color = prStateColor(state, draft)
+    val label = buildString {
+        if (number != null) append("#$number ")
+        append(when {
+            draft -> "Draft"
+            state == "merged" -> "Merged"
+            state == "closed" -> "Closed"
+            else -> "Open"
+        })
+    }
+    Surface(color = color.copy(alpha = 0.16f), shape = CircleShape) {
+        Row(
+            Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Icon(Icons.Outlined.MergeType, null, tint = color, modifier = Modifier.size(12.dp))
+            Text(label, style = MaterialTheme.typography.labelSmall, color = color, fontWeight = FontWeight.SemiBold)
+        }
+    }
+}
+
+@Composable
+private fun PrChecksPill(checks: String) {
+    val tints = LocalTints.current
+    val color = when (checks) {
+        "passing" -> tints.success
+        "failing" -> MaterialTheme.colorScheme.error
+        "pending" -> tints.caution
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    Surface(color = color.copy(alpha = 0.14f), shape = CircleShape) {
+        // "passing" alone doesn't say of what.
+        Text(checks, style = MaterialTheme.typography.labelSmall, color = color, modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp).clearAndSetSemantics { contentDescription = "Checks $checks" })
+    }
+}
+
+@Composable
+private fun PrReviewPill(review: String) {
+    val tints = LocalTints.current
+    val color = when (review) {
+        "approved" -> tints.success
+        "changes-requested" -> MaterialTheme.colorScheme.error
+        else -> tints.caution
+    }
+    Surface(color = color.copy(alpha = 0.14f), shape = CircleShape) {
+        Text(review, style = MaterialTheme.typography.labelSmall, color = color, modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp).clearAndSetSemantics { contentDescription = "Review ${review.replace('-', ' ')}" })
+    }
+}
+
+@Composable
+private fun PrDiffStat(additions: UInt, deletions: UInt) {
+    if (additions == 0u && deletions == 0u) return
+    val tints = LocalTints.current
+    // In words: "+3 −1" reads as "plus 3 minus 1".
+    Row(Modifier.clearAndSetSemantics { contentDescription = "$additions added, $deletions removed" }, horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text("+$additions", style = MaterialTheme.typography.labelSmall, fontFamily = Mono, color = tints.success)
+        Text("−$deletions", style = MaterialTheme.typography.labelSmall, fontFamily = Mono, color = MaterialTheme.colorScheme.error)
+    }
+}
+
+@Composable
+fun PullRequestInspectorScreen(
+    core: Core,
+    key: String,
+    nav: Navigator,
+    onBack: () -> Unit,
+) {
+    val prs by core.view.pullRequests.watch()
+    val composer by core.view.composer.watch()
+    val selected = prs.selected?.takeIf { it.key == key }
+    var seenWorktree by rememberSaveable { mutableStateOf(composer.prWorktree) }
+    LaunchedEffect(key) {
+        core.update(Event.InspectPullRequest(key))
+    }
+    LaunchedEffect(composer.prWorktree) {
+        if (composer.prWorktree != seenWorktree) {
+            seenWorktree = composer.prWorktree
+            if (composer.prWorktree.isNotEmpty() && selected != null) nav.open(Screen.NewThread)
+        }
+    }
+    ToolScaffold(
+        title = selected?.let { "#${it.number}" } ?: "Pull Request",
+        onBack = onBack,
+        actions = {
+            IconButton(onClick = { core.update(Event.SelectPullRequest(key)) }) {
+                Icon(Icons.Outlined.Refresh, "Refresh")
+            }
+        },
+    ) { padding ->
+        Box(Modifier.fillMaxSize().padding(padding)) {
+            if (selected != null) {
+                PullRequestDetail(core, selected, prs.busy, nav)
+            } else {
+                Row(
+                    Modifier.padding(Space.l),
+                    horizontalArrangement = Arrangement.spacedBy(Space.m),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                    Text("Loading pull request…", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
     }
 }
 
@@ -666,8 +994,15 @@ fun PullRequestsScreen(
     val selected = prs.selected?.takeIf { it.key == showing }
     var seenWorktree by rememberSaveable { mutableStateOf(composer.prWorktree) }
     val detailState = androidx.compose.runtime.saveable.rememberSaveableStateHolder()
-    fun filter(project: String = prs.projectId.orEmpty(), state: String = prs.stateFilter, involvement: String = prs.involvement) {
-        core.update(Event.FilterPullRequests(project, state, query, involvement))
+    fun filter(
+        project: String = prs.projectId.orEmpty(),
+        state: String = prs.stateFilter,
+        involvement: String = prs.involvement,
+        checks: String = prs.checksFilter,
+        review: String = prs.reviewFilter,
+        draft: String = prs.draftFilter,
+    ) {
+        core.update(Event.FilterPullRequests(project, state, query, involvement, checks, review, draft))
     }
     LaunchedEffect(initialKey) {
         core.update(Event.LoadPullRequests)
@@ -686,40 +1021,120 @@ fun PullRequestsScreen(
         WorkPanes(Modifier.padding(padding), selected != null, { if (onBack != null) onBack() else showing = null }, list = {
             Column {
                 tabs()
-                Column(Modifier.padding(horizontal = Space.l), verticalArrangement = Arrangement.spacedBy(Space.xs)) {
-                    WorkChoice("Project", prs.projectId.orEmpty(), listOf("" to "All Projects") + sidebar.projects.map { it.id to it.title }) { filter(project = it) }
-                    Row(horizontalArrangement = Arrangement.spacedBy(Space.s)) {
+                Column(Modifier.padding(horizontal = Space.l, vertical = Space.xs), verticalArrangement = Arrangement.spacedBy(Space.xs)) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(Space.xs),
+                        verticalArrangement = Arrangement.spacedBy(Space.xs),
+                    ) {
+                        WorkChoice("Project", prs.projectId.orEmpty(), listOf("" to "All Projects") + sidebar.projects.map { it.id to it.title }) { filter(project = it) }
                         WorkChoice("State", prs.stateFilter, listOf("open" to "Open", "closed" to "Closed", "merged" to "Merged", "all" to "All")) { filter(state = it) }
                         WorkChoice("Involvement", prs.involvement, listOf("" to "Everyone", "reviewing" to "Review Requested", "authored" to "My PRs")) { filter(involvement = it) }
+                        WorkChoice("Checks", prs.checksFilter, listOf("" to "Any Checks", "passing" to "Passing", "failing" to "Failing", "pending" to "Pending")) { filter(checks = it) }
+                        WorkChoice("Review", prs.reviewFilter, listOf("" to "Any Review", "approved" to "Approved", "changes-requested" to "Changes Requested", "review-required" to "Review Required")) { filter(review = it) }
+                        WorkChoice("Drafts", prs.draftFilter, listOf("" to "All Drafts", "hide" to "Ready Only", "only" to "Drafts Only")) { filter(draft = it) }
+                        // Back to every open pull request of the project (which project and state stay as picked).
+                        if (prs.involvement.isNotEmpty() || prs.checksFilter.isNotEmpty() || prs.reviewFilter.isNotEmpty() || prs.draftFilter.isNotEmpty() || prs.query.isNotEmpty() || query.isNotEmpty()) {
+                            TextButton(onClick = {
+                                query = ""
+                                core.update(Event.FilterPullRequests(prs.projectId.orEmpty(), prs.stateFilter, "", "", "", "", ""))
+                            }) { Text("Clear") }
+                        }
                     }
                     WorkSearch(query, { query = it }, "Search pull requests") { filter() }
                 }
+                HorizontalDivider()
                 PullToRefreshBox(isRefreshing = prs.loading, onRefresh = { core.update(Event.LoadPullRequests) }) {
                     LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
-                        prs.error?.let { item { Text(it, Modifier.padding(Space.l)) } }
-                        prs.notice?.let { item { Text(it, Modifier.padding(Space.l)) } }
-                        items(prs.projectErrors) { Text(it, Modifier.padding(horizontal = Space.l)) }
-                        if (prs.truncated) item { Text("Only part of the list is available. Narrow your search or choose a project.", Modifier.padding(Space.l)) }
+                        prs.error?.let { err ->
+                            item {
+                                Surface(
+                                    color = MaterialTheme.colorScheme.errorContainer,
+                                    shape = MaterialTheme.shapes.medium,
+                                    modifier = Modifier.fillMaxWidth().padding(Space.l),
+                                ) {
+                                    Row(Modifier.padding(Space.m), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.s)) {
+                                        Text(err, color = MaterialTheme.colorScheme.onErrorContainer, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                                        TextButton(onClick = { core.update(Event.LoadPullRequests) }) { Text("Retry") }
+                                    }
+                                }
+                            }
+                        }
+                        prs.notice?.let { item { Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(Space.l)) } }
+                        items(prs.projectErrors) { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(horizontal = Space.l, vertical = Space.xs)) }
+                        if (prs.truncated) item { Text("Only part of the list is available. Narrow your search or choose a project.", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(Space.l)) }
                         if (!prs.loading && prs.items.isEmpty() && prs.error == null && prs.notice == null && prs.projectErrors.isEmpty()) {
-                            item { Text("No pull requests match this view.", Modifier.padding(Space.l)) }
+                            item {
+                                Box(Modifier.fillMaxWidth().padding(vertical = Space.xxl), contentAlignment = Alignment.Center) {
+                                    EmptyState(Icons.Outlined.MergeType, "No pull requests match", "Adjust your filters or pull to refresh.")
+                                }
+                            }
                         }
                         items(prs.items, key = { it.key }) { pr ->
-                            ListItem(
-                                overlineContent = { Text("${pr.repository} #${pr.number}") },
-                                headlineContent = { Text(pr.title, maxLines = 2, overflow = TextOverflow.Ellipsis) },
-                                supportingContent = {
-                                    Text(listOf(if (pr.draft) "Draft" else pr.state, pr.checks, pr.reviewStatus, pr.author, pr.age)
-                                        .filter { it.isNotEmpty() }.joinToString(" · "))
-                                },
-                                modifier = Modifier.clickable { showing = pr.key; core.update(Event.SelectPullRequest(pr.key)) },
-                            )
+                            val isSelected = pr.key == showing
+                            Surface(
+                                color = if (isSelected) MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f) else Color.Transparent,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable(role = Role.Button) { showing = pr.key; core.update(Event.SelectPullRequest(pr.key)) }
+                                    // Said for the one that is open beside the list; the others say nothing of it.
+                                    .semantics { if (isSelected) this.selected = true },
+                            ) {
+                                Column(Modifier.padding(horizontal = Space.l, vertical = Space.m), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.xs)) {
+                                        PrStateBadge(pr.state, pr.draft, pr.number)
+                                        Text(
+                                            pr.repository,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        if (pr.age.isNotEmpty()) {
+                                            Text(pr.age, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        }
+                                    }
+                                    Text(pr.title, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.s)) {
+                                        if (pr.head.isNotEmpty() && pr.base.isNotEmpty()) {
+                                            Text(
+                                                "${pr.head} → ${pr.base}",
+                                                fontFamily = Mono,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f, fill = false),
+                                            )
+                                        }
+                                        PrDiffStat(pr.additions, pr.deletions)
+                                        if (pr.author.isNotEmpty()) {
+                                            Text("@${pr.author}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        }
+                                    }
+                                    if (pr.checks.isNotEmpty() || pr.reviewStatus.isNotEmpty() || pr.reviewRequested) {
+                                        FlowRow(horizontalArrangement = Arrangement.spacedBy(Space.xs), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                            if (pr.checks.isNotEmpty()) PrChecksPill(pr.checks)
+                                            if (pr.reviewStatus.isNotEmpty()) PrReviewPill(pr.reviewStatus)
+                                            if (pr.reviewRequested) {
+                                                Surface(color = MaterialTheme.colorScheme.tertiaryContainer, shape = CircleShape) {
+                                                    Text("Review Requested", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onTertiaryContainer, modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp))
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            HorizontalDivider()
                         }
                     }
                 }
             }
         }, detail = {
             if (selected != null) detailState.SaveableStateProvider(selected.key) { PullRequestDetail(core, selected, prs.busy, nav) }
-            else Text("Select a pull request", Modifier.padding(Space.l))
+            else Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                EmptyState(Icons.Outlined.MergeType, "Select a pull request", "Pick a pull request from the list to inspect checks, files, and reviews.")
+            }
         })
     }
 }
@@ -738,6 +1153,7 @@ private fun WorkPanes(
         if (wide) {
             Row(Modifier.fillMaxSize()) {
                 Box(Modifier.weight(0.42f)) { list() }
+                VerticalDivider()
                 Box(Modifier.weight(0.58f)) { detail() }
             }
         } else if (selected) detail() else list()
@@ -748,12 +1164,22 @@ private fun WorkPanes(
 private fun WorkChoice(label: String, value: String, options: List<Pair<String, String>>, select: (String) -> Unit) {
     var expanded by remember { mutableStateOf(false) }
     Box {
-        OutlinedButton(onClick = { expanded = true }) {
-            Text(options.firstOrNull { it.first == value }?.second ?: label, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        val chosen = options.firstOrNull { it.first == value }?.second
+        OutlinedButton(
+            onClick = { expanded = true },
+            contentPadding = PaddingValues(start = Space.m, end = Space.s, top = 4.dp, bottom = 4.dp),
+            modifier = Modifier.semantics { role = Role.DropdownList },
+        ) {
+            // What is being chosen, then the choice: "State, Open" (the button shows the choice alone).
+            Text(
+                chosen ?: label, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.clearAndSetSemantics { contentDescription = if (chosen == null || chosen == label) label else "$label, $chosen" },
+            )
+            Icon(Icons.Outlined.ArrowDropDown, null, modifier = Modifier.size(18.dp))
         }
         DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
             options.forEach { (key, title) ->
-                DropdownMenuItem(text = { Text(title) }, onClick = { expanded = false; select(key) })
+                DropdownMenuItem(text = { Text(title) }, onClick = { expanded = false; select(key) }, modifier = Modifier.semantics { if (key == value) selected = true })
             }
         }
     }
@@ -780,7 +1206,7 @@ fun ProjectIntegrationsScreen(core: Core, onBack: () -> Unit) {
     LaunchedEffect(project) { check() }
     ToolScaffold("Integrations", onBack = onBack) { padding ->
         Column(Modifier.padding(padding).padding(Space.l), verticalArrangement = Arrangement.spacedBy(Space.m)) {
-            Text("Domovoi Server · ${connection.environmentLabel}", style = MaterialTheme.typography.titleMedium)
+            Text("Domovoi Server · ${connection.environmentLabel}", style = MaterialTheme.typography.titleMedium, modifier = Modifier.sectionHeading())
             WorkChoice("Project", project, sidebar.projects.map { it.id to it.title }) { project = it }
             if (project.isEmpty()) prs.viewers.forEach { Text(it) }
             if (status?.status == "checking") CircularProgressIndicator()
@@ -798,9 +1224,14 @@ fun ProjectIntegrationsScreen(core: Core, onBack: () -> Unit) {
 @Composable
 private fun PullRequestDetail(core: Core, pr: com.crayen.domovoi.app.PullRequestDetailView, busy: Boolean, nav: Navigator) {
     val uri = LocalUriHandler.current
+    val tints = LocalTints.current
     var merge by remember(pr.key) { mutableStateOf<String?>(null) }
     var mergeMenu by remember { mutableStateOf(false) }
     var moreMenu by remember { mutableStateOf(false) }
+    var updateMenu by remember { mutableStateOf(false) }
+    var reviewMenu by remember { mutableStateOf(false) }
+    val context = LocalContext.current
+    var threadsMenu by remember { mutableStateOf(false) }
     var writing by rememberSaveable(pr.key) { mutableStateOf<String?>(null) }
     var draft by rememberSaveable(pr.key) { mutableStateOf("") }
     var sending by rememberSaveable(pr.key) { mutableStateOf(false) }
@@ -824,22 +1255,141 @@ private fun PullRequestDetail(core: Core, pr: com.crayen.domovoi.app.PullRequest
         }
     }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(Space.l), verticalArrangement = Arrangement.spacedBy(Space.m)) {
-        Text("${pr.repository} #${pr.number}", style = MaterialTheme.typography.labelLarge)
-        Text(pr.title, style = MaterialTheme.typography.titleLarge)
-        Text(listOf(if (pr.draft) "Draft" else pr.state, pr.author, if (pr.head.isNotEmpty() && pr.base.isNotEmpty()) "${pr.head} → ${pr.base}" else "", pr.reviewStatus).filter { it.isNotEmpty() }.joinToString(" · "))
-        if (blocked) Text(if (pr.mergeStatus == "blocked") "A repository rule is blocking the merge." else "Resolve conflicts before merging.")
+        // Header card
+        Surface(color = MaterialTheme.colorScheme.surfaceContainerLow, shape = MaterialTheme.shapes.medium, modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(Space.m), verticalArrangement = Arrangement.spacedBy(Space.s)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.xs)) {
+                    PrStateBadge(pr.state, pr.draft, pr.number)
+                    Text(pr.repository, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                    if (pr.autoMergeEnabled) {
+                        Surface(color = MaterialTheme.colorScheme.primaryContainer, shape = CircleShape) {
+                            Text("Auto-merge", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onPrimaryContainer, modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp))
+                        }
+                    }
+                }
+                Text(pr.title, style = MaterialTheme.typography.titleLarge, modifier = Modifier.sectionHeading())
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(Space.s), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (pr.author.isNotEmpty()) Text("@${pr.author}", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    if (pr.head.isNotEmpty() && pr.base.isNotEmpty()) {
+                        Text("${pr.head} → ${pr.base}", fontFamily = Mono, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    PrDiffStat(pr.additions, pr.deletions)
+                    if (pr.changedFiles > 0u) Text("${pr.changedFiles} files", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    if (pr.reviewStatus.isNotEmpty()) PrReviewPill(pr.reviewStatus)
+                }
+                if (pr.reviewers.isNotEmpty()) {
+                    Text("Reviewers: ${pr.reviewers.joinToString(", ")}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                if (pr.labels.isNotEmpty()) {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(Space.xs), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        pr.labels.forEach { label ->
+                            Surface(color = MaterialTheme.colorScheme.surfaceContainerHigh, shape = CircleShape) {
+                                Text(label, style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (blocked) {
+            Surface(color = MaterialTheme.colorScheme.errorContainer, shape = MaterialTheme.shapes.small, modifier = Modifier.fillMaxWidth()) {
+                Row(Modifier.padding(Space.m), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.s)) {
+                    Icon(Icons.Outlined.Warning, null, tint = MaterialTheme.colorScheme.onErrorContainer, modifier = Modifier.size(18.dp))
+                    Text(
+                        if (pr.mergeStatus == "blocked") "A repository rule is blocking the merge." else "Resolve conflicts before merging.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                    )
+                }
+            }
+        }
+        if (open && pr.behindBy > 0u) {
+            Surface(color = tints.caution.copy(alpha = 0.14f), shape = MaterialTheme.shapes.small, modifier = Modifier.fillMaxWidth()) {
+                Row(Modifier.padding(Space.m), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.s)) {
+                    Text(
+                        "Branch is behind ${pr.base} by ${pr.behindBy} commit${if (pr.behindBy == 1u) "" else "s"}.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = tints.caution,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if ("update-branch" in pr.allowedActions) {
+                        // One way to do it: do it. Two: ask which.
+                        Box {
+                            TextButton(
+                                onClick = { if (pr.updateMethods.size > 1) updateMenu = true else core.update(Event.PullRequestAction(pr.key, "update-branch", pr.updateMethods.firstOrNull() ?: "merge")) },
+                                enabled = !busy,
+                            ) { Text("Update Branch") }
+                            DropdownMenu(expanded = updateMenu, onDismissRequest = { updateMenu = false }) {
+                                pr.updateMethods.forEach { method ->
+                                    DropdownMenuItem(text = { Text(updateTitle(method, pr.base)) }, onClick = { updateMenu = false; core.update(Event.PullRequestAction(pr.key, "update-branch", method)) })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        pr.submissionResult?.takeIf { it.isNotEmpty() }?.let { err ->
+            Surface(color = MaterialTheme.colorScheme.errorContainer, shape = MaterialTheme.shapes.small, modifier = Modifier.fillMaxWidth()) {
+                Text(err, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onErrorContainer, modifier = Modifier.padding(Space.m))
+            }
+        }
         if (busy || pr.loading) LinearProgressIndicator(Modifier.fillMaxWidth())
         pr.error?.let {
-            Text(it)
-            TextButton(onClick = { core.update(Event.SelectPullRequest(pr.key)) }) { Text("Retry") }
+            Surface(color = MaterialTheme.colorScheme.errorContainer, shape = MaterialTheme.shapes.small, modifier = Modifier.fillMaxWidth()) {
+                Row(Modifier.padding(Space.m), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.s)) {
+                    Text(it, color = MaterialTheme.colorScheme.onErrorContainer, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                    TextButton(onClick = { core.update(Event.SelectPullRequest(pr.key)) }) { Text("Retry") }
+                }
+            }
         }
+        // Action bar
         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(Space.s)) {
-            val linked = pr.linkedThreadId
-            if (linked != null) Button(onClick = { core.update(Event.SelectThread(linked)); nav.open(Screen.Thread(linked)) }) { Text("Open Thread") }
-            else Button(onClick = { core.update(Event.StartPullRequestThread(pr.key)) }, enabled = !busy) { Text("Start Thread in Worktree") }
+            when (pr.linkedThreads.size) {
+                0 -> Button(onClick = { core.update(Event.StartPullRequestThread(pr.key)) }, enabled = !busy) { Text("Start Thread in Worktree") }
+                1 -> {
+                    val linked = pr.linkedThreads.first()
+                    Button(onClick = { core.update(Event.SelectThread(linked.id)); nav.open(Screen.Thread(linked.id)) }) { Text("Open Thread") }
+                }
+                else -> Box {
+                    Button(onClick = { threadsMenu = true }) {
+                        Text("Threads (${pr.linkedThreads.size})")
+                        Icon(Icons.Outlined.ArrowDropDown, null, modifier = Modifier.size(18.dp))
+                    }
+                    DropdownMenu(expanded = threadsMenu, onDismissRequest = { threadsMenu = false }) {
+                        pr.linkedThreads.forEach { t ->
+                            DropdownMenuItem(
+                                text = { Text(if (t.settled) "${t.title} (Settled)" else t.title) },
+                                onClick = { threadsMenu = false; core.update(Event.SelectThread(t.id)); nav.open(Screen.Thread(t.id)) },
+                            )
+                        }
+                        HorizontalDivider()
+                        DropdownMenuItem(
+                            text = { Text("Start New Thread in Worktree") },
+                            onClick = { threadsMenu = false; core.update(Event.StartPullRequestThread(pr.key)) },
+                        )
+                    }
+                }
+            }
+            val offered = verdicts.filter { it.first in pr.reviewVerdicts }
+            if (open && offered.isNotEmpty()) {
+                Box {
+                    OutlinedButton(onClick = { reviewMenu = true }, enabled = !busy) {
+                        Text("Review")
+                        Icon(Icons.Outlined.ArrowDropDown, null, modifier = Modifier.size(18.dp))
+                    }
+                    DropdownMenu(expanded = reviewMenu, onDismissRequest = { reviewMenu = false }) {
+                        offered.forEach { (verdict, label) -> DropdownMenuItem(text = { Text(label) }, onClick = { reviewMenu = false; writing = verdict }) }
+                    }
+                }
+            }
+            if (pr.canComment) OutlinedButton(onClick = { writing = "discussion" }, enabled = !busy) { Text("Comment") }
             if (open && !pr.draft && !blocked && "merge" in pr.allowedActions && pr.mergeMethods.isNotEmpty()) {
                 Box {
-                    FilledTonalButton(onClick = { mergeMenu = true }, enabled = !busy) { Text("Merge") }
+                    FilledTonalButton(onClick = { mergeMenu = true }, enabled = !busy) {
+                        Text("Merge")
+                        Icon(Icons.Outlined.ArrowDropDown, null, modifier = Modifier.size(18.dp))
+                    }
                     DropdownMenu(expanded = mergeMenu, onDismissRequest = { mergeMenu = false }) {
                         methods.filter { it.first in pr.mergeMethods }.forEach { (method, label) ->
                             DropdownMenuItem(text = { Text(label) }, onClick = { mergeMenu = false; merge = method })
@@ -847,83 +1397,224 @@ private fun PullRequestDetail(core: Core, pr: com.crayen.domovoi.app.PullRequest
                     }
                 }
             }
-            if (linked != null || pr.allowedActions.any { it in listOf("ready", "draft", "close", "reopen") }) {
-                Box {
-                    TextButton(onClick = { moreMenu = true }, enabled = !busy) { Text("More") }
-                    DropdownMenu(expanded = moreMenu, onDismissRequest = { moreMenu = false }) {
-                        if (linked != null) DropdownMenuItem(
-                            text = { Text("Start New Thread in Worktree") },
-                            onClick = { moreMenu = false; core.update(Event.StartPullRequestThread(pr.key)) },
-                        )
-                        val actions = listOf(
-                            Triple("ready", "Ready for Review", open && pr.draft),
-                            Triple("draft", "Convert to Draft", open && !pr.draft),
-                            Triple("close", "Close Pull Request…", open),
-                            Triple("reopen", "Reopen", pr.state == "closed"),
-                        )
-                        actions.filter { (action, _, eligible) -> eligible && action in pr.allowedActions }.forEach { (action, label) ->
-                            DropdownMenuItem(text = { Text(label) }, onClick = {
+            Box {
+                OutlinedButton(onClick = { moreMenu = true }, enabled = !busy) {
+                    Text("More")
+                    Icon(Icons.Outlined.ArrowDropDown, null, modifier = Modifier.size(18.dp))
+                }
+                DropdownMenu(expanded = moreMenu, onDismissRequest = { moreMenu = false }) {
+                    if (pr.linkedThreads.isNotEmpty()) DropdownMenuItem(
+                        text = { Text("Start New Thread in Worktree") },
+                        onClick = { moreMenu = false; core.update(Event.StartPullRequestThread(pr.key)) },
+                    )
+                    val actions = listOf(
+                        Triple("ready", "Ready for Review", open && pr.draft),
+                        Triple("draft", "Convert to Draft", open && !pr.draft),
+                        Triple("enable-auto-merge", "Enable Auto-Merge", open && !pr.autoMergeEnabled),
+                        Triple("disable-auto-merge", "Disable Auto-Merge", open && pr.autoMergeEnabled),
+                        Triple("update-branch", "Update Branch", open),
+                        Triple("approve-workflows", "Approve Workflows", open),
+                        Triple("delete-branch", "Delete Head Branch", !open),
+                        Triple("revert", "Revert Pull Request", pr.state == "merged"),
+                        Triple("close", "Close Pull Request…", open),
+                        Triple("reopen", "Reopen", pr.state == "closed"),
+                    )
+                    actions.filter { (action, _, eligible) -> eligible && action in pr.allowedActions }.forEach { (action, label) ->
+                        // Where the provider offers several methods, one item for each (no method picked for the user).
+                        val ways = when (action) {
+                            "enable-auto-merge" -> pr.mergeMethods.map { it to if (pr.mergeMethods.size > 1) "$label (${it.replaceFirstChar(Char::uppercase)})" else label }.ifEmpty { listOf("" to label) }
+                            "update-branch" -> pr.updateMethods.map { it to if (pr.updateMethods.size > 1) updateTitle(it, pr.base) else label }.ifEmpty { listOf("merge" to label) }
+                            else -> listOf("" to label)
+                        }
+                        ways.forEach { (method, title) ->
+                            DropdownMenuItem(text = { Text(title) }, onClick = {
                                 moreMenu = false
-                                if (action == "close") merge = action
-                                else core.update(Event.PullRequestAction(pr.key, action, ""))
+                                if (action == "close") merge = action else core.update(Event.PullRequestAction(pr.key, action, method))
                             })
                         }
                     }
+                    if (pr.url.isNotEmpty()) {
+                        HorizontalDivider()
+                        DropdownMenuItem(
+                            text = { Text(providerLink(pr.provider, pr.url)) },
+                            leadingIcon = { Icon(Icons.AutoMirrored.Outlined.OpenInNew, null) },
+                            onClick = { moreMenu = false; uri.openUri(pr.url) },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Copy Link") },
+                            leadingIcon = { Icon(Icons.Outlined.ContentCopy, null) },
+                            onClick = { moreMenu = false; copyText(context, pr.url, "Pull request") },
+                        )
+                    }
                 }
             }
-            if (pr.url.isNotEmpty()) TextButton(onClick = { uri.openUri(pr.url) }) { Text(providerLink(pr.provider, pr.url)) }
         }
         if (!pr.loading && pr.error == null) {
+            val convCount = pr.conversation.size + pr.reviewThreads.size
+            val passChecks = pr.checks.count { it.status == "success" }
+            val guideCount = pr.reviewGuide?.stops?.size ?: 0
+            val aiCount = pr.aiReview?.findings?.size ?: 0
+            val sectionChips = listOf(
+                "Overview" to "Overview",
+                "Conversation" to if (convCount > 0) "Conversation ($convCount)" else "Conversation",
+                "Checks" to if (pr.checks.isNotEmpty()) "Checks ($passChecks/${pr.checks.size})" else "Checks",
+                "Files" to if (pr.changedFiles > 0u) "Files (${pr.changedFiles})" else "Files",
+                "Guide" to if (guideCount > 0) "Guide ($guideCount)" else "Guide",
+                "AI Review" to if (aiCount > 0) "AI Review ($aiCount)" else "AI Review",
+            )
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(Space.xs)) {
-                listOf("Overview", "Conversation", "Checks", "Files", "AI Review").forEach {
-                    FilterChip(section == it, { section = it }, { Text(it) })
+                sectionChips.forEach { (id, label) ->
+                    FilterChip(section == id, { section = id }, { Text(label) }, TabRole)
                 }
             }
             when (section) {
                 "Conversation" -> {
                     if (pr.conversationLoading) LinearProgressIndicator(Modifier.fillMaxWidth())
                     pr.conversationError?.let {
-                        Text(it)
+                        Text(it, color = MaterialTheme.colorScheme.error)
                         TextButton(onClick = { core.update(Event.SelectPullRequest(pr.key)) }) { Text("Retry") }
                     }
-                    if (pr.conversationTruncated) Text("Some comments are available on the provider.")
-                    WorkComments(pr.conversation)
-                    if (pr.canComment) OutlinedButton(onClick = { writing = "discussion" }, enabled = !busy) { Text("Comment") }
-                    if (open) verdicts.filter { it.first in pr.reviewVerdicts }.forEach { (verdict, label) ->
-                        OutlinedButton(onClick = { writing = verdict }, enabled = !busy) { Text(label) }
+                    if (pr.conversationTruncated) Text("Some comments are available on the provider.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    pr.reviewThreads.forEach { rt ->
+                        ReviewThreadCard(core, pr.key, rt, busy, canReply = pr.canComment)
+                    }
+                    if (pr.conversation.isNotEmpty()) {
+                        WorkComments(pr.conversation)
+                    } else if (pr.reviewThreads.isEmpty() && !pr.conversationLoading) {
+                        Text("No comments yet", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(Space.s), verticalArrangement = Arrangement.spacedBy(Space.xs)) {
+                        if (pr.canComment) OutlinedButton(onClick = { writing = "discussion" }, enabled = !busy) { Text("Comment") }
+                        if (open) verdicts.filter { it.first in pr.reviewVerdicts }.forEach { (verdict, label) ->
+                            OutlinedButton(onClick = { writing = verdict }, enabled = !busy) { Text(label) }
+                        }
                     }
                 }
                 "Checks" -> {
-                    if (pr.checks.isEmpty()) Text("No checks reported")
-                    pr.checks.forEach { check ->
-                        Text("${check.name} · ${check.status}")
-                        if (check.url.isNotEmpty()) TextButton(onClick = { uri.openUri(check.url) }) { Text("Details") }
+                    if (pr.checks.isEmpty()) Text("No checks reported", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    pr.checks.sortedBy { checkRank(it.status) }.forEach { check ->
+                        val (icon, color) = when (check.status) {
+                            "success" -> Icons.Outlined.CheckCircle to tints.success
+                            "failure" -> Icons.Outlined.Cancel to MaterialTheme.colorScheme.error
+                            "pending" -> Icons.Outlined.Schedule to tints.caution
+                            "action-required" -> Icons.Outlined.Warning to tints.caution
+                            else -> Icons.Outlined.ErrorOutline to MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                        // Said status first, as the icon shows it: "Failing, build-linux, required".
+                        val spoken = listOfNotNull(checkLabel(check.status), check.name, if (check.required) "required" else null, check.description.ifEmpty { null }).joinToString(", ")
+                        Surface(color = MaterialTheme.colorScheme.surfaceContainerLow, shape = MaterialTheme.shapes.small, modifier = Modifier.fillMaxWidth()) {
+                            Row(
+                                Modifier.fillMaxWidth().semantics(mergeDescendants = true) {}.padding(horizontal = Space.m, vertical = Space.s),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(Space.s),
+                            ) {
+                                Icon(icon, null, tint = color, modifier = Modifier.size(18.dp))
+                                Column(Modifier.weight(1f).clearAndSetSemantics { contentDescription = spoken }, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.xs)) {
+                                        Text(check.name, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f, fill = false))
+                                        if (check.required) {
+                                            Surface(color = MaterialTheme.colorScheme.secondaryContainer, shape = CircleShape) {
+                                                Text("Required", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSecondaryContainer, modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp))
+                                            }
+                                        }
+                                    }
+                                    if (check.description.isNotEmpty()) {
+                                        Text(check.description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                }
+                                Surface(color = color.copy(alpha = 0.14f), shape = CircleShape, modifier = Modifier.clearAndSetSemantics {}) {
+                                    Text(checkLabel(check.status), style = MaterialTheme.typography.labelSmall, color = color, modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp))
+                                }
+                                if (check.url.isNotEmpty()) {
+                                    IconButton(onClick = { uri.openUri(check.url) }) {
+                                        Icon(Icons.AutoMirrored.Outlined.OpenInNew, "Open details of ${check.name}", modifier = Modifier.size(18.dp))
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 "Files" -> {
                     if (pr.filesLoading) LinearProgressIndicator(Modifier.fillMaxWidth())
                     pr.filesError?.let {
-                        Text(it)
+                        Text(it, color = MaterialTheme.colorScheme.error)
                         TextButton(onClick = { core.update(Event.LoadPullRequestFiles(pr.key)) }) { Text("Retry") }
                     }
-                    if (pr.filesTruncated) Text("More files are available on the provider.")
-                    if (pr.filesLoaded && pr.files.isEmpty()) Text("No changed files")
+                    if (pr.filesTruncated) Text("More files are available on the provider.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    if (pr.filesLoaded && pr.files.isEmpty()) Text("No changed files", color = MaterialTheme.colorScheme.onSurfaceVariant)
                     pr.files.forEach { file ->
                         var expanded by rememberSaveable(pr.key, file.path) { mutableStateOf(false) }
-                        TextButton(onClick = { expanded = !expanded }) {
-                            Text(file.path, modifier = Modifier.fillMaxWidth())
-                        }
-                        if (expanded) {
-                            if (file.hunks.isEmpty()) Text("No text diff available")
-                            else com.crayen.domovoi.ui.thread.DiffFileBody(file)
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceContainerLow,
+                            shape = MaterialTheme.shapes.small,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column {
+                                Row(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .clickable(role = Role.Button, onClickLabel = if (expanded) "Hide the diff" else "Show the diff") { expanded = !expanded }
+                                        .padding(horizontal = Space.s, vertical = Space.xs),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(Space.xs),
+                                ) {
+                                    Icon(
+                                        Icons.Outlined.ChevronRight,
+                                        null,
+                                        modifier = Modifier.size(18.dp).rotate(if (expanded) 90f else 0f),
+                                    )
+                                    Text(pathOf(file), fontFamily = Mono, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.StartEllipsis, modifier = Modifier.weight(1f))
+                                    PrDiffStat(file.additions, file.deletions)
+                                    Checkbox(
+                                        checked = file.viewed,
+                                        enabled = !busy,
+                                        onCheckedChange = { viewed -> core.update(Event.SetPullRequestFileViewed(pr.key, file.path, viewed)) },
+                                        // Which file it marks: "Viewed, src/main.rs", checked or not.
+                                        modifier = Modifier.semantics { contentDescription = "Viewed, ${pathOf(file)}" },
+                                    )
+                                }
+                                if (expanded) {
+                                    HorizontalDivider()
+                                    if (file.hunks.isEmpty()) Text("No text diff available", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(Space.m))
+                                    else com.crayen.domovoi.ui.thread.DiffFileBody(file)
+                                }
+                            }
                         }
                     }
                 }
+                "Guide" -> ReviewGuideSection(core, pr, busy)
                 "AI Review" -> AiCodeReviewSection(core, pr, busy)
                 else -> {
-                    Text("+${pr.additions} −${pr.deletions} · ${pr.changedFiles} files", style = MaterialTheme.typography.labelMedium)
-                    if (pr.body.isEmpty()) Text("No description") else MarkdownBlocks(pr.body)
-                    if (pr.url.isNotEmpty()) TextButton(onClick = { uri.openUri(pr.url + if (pr.provider == "gitlab") "/diffs" else "/files") }) { Text("View Changed Files") }
+                    if (pr.breakdownSummary.isNotEmpty()) {
+                        Surface(color = MaterialTheme.colorScheme.surfaceContainerLow, shape = MaterialTheme.shapes.small, modifier = Modifier.fillMaxWidth()) {
+                            Text(pr.breakdownSummary, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(Space.m))
+                        }
+                    }
+                    if (pr.body.isEmpty()) Text("No description", color = MaterialTheme.colorScheme.onSurfaceVariant) else MarkdownBlocks(pr.body)
+                    if (pr.linkedThreads.isNotEmpty()) {
+                        Text("Linked Threads", style = MaterialTheme.typography.titleSmall, modifier = Modifier.sectionHeading())
+                        pr.linkedThreads.forEach { t ->
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                shape = MaterialTheme.shapes.small,
+                                modifier = Modifier.fillMaxWidth().clickable(role = Role.Button, onClickLabel = "Open the thread") {
+                                    core.update(Event.SelectThread(t.id))
+                                    nav.open(Screen.Thread(t.id))
+                                },
+                            ) {
+                                Row(Modifier.padding(Space.m), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.s)) {
+                                    Text(t.title, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+                                    if (t.settled) {
+                                        Surface(color = MaterialTheme.colorScheme.surfaceContainerHigh, shape = CircleShape) {
+                                            Text("Settled", style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp))
+                                        }
+                                    }
+                                    Icon(Icons.Outlined.ChevronRight, null, modifier = Modifier.size(18.dp))
+                                }
+                            }
+                        }
+                    }
+                    if (pr.url.isNotEmpty()) TextButton(onClick = { uri.openUri(pr.url + if (pr.provider == "gitlab") "/diffs" else "/files") }) { Text("View Changed Files on Provider") }
                 }
             }
         }
@@ -950,8 +1641,15 @@ private fun PullRequestDetail(core: Core, pr: com.crayen.domovoi.app.PullRequest
             onDismissRequest = { if (!sending) { writing = null; draft = ""; failure = null } },
             title = { Text("$label · #${pr.number}") },
             text = {
-                Column {
-                    OutlinedTextField(draft, { draft = it }, minLines = 3, enabled = !sending, modifier = Modifier.fillMaxWidth())
+                Column(verticalArrangement = Arrangement.spacedBy(Space.s)) {
+                    OutlinedTextField(
+                        draft,
+                        { draft = it },
+                        label = { Text(if (kind == "discussion") "Write a comment" else "Review message") },
+                        minLines = 3,
+                        enabled = !sending,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                     failure?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                     if (sending) LinearProgressIndicator(Modifier.fillMaxWidth())
                 }
@@ -966,6 +1664,150 @@ private fun PullRequestDetail(core: Core, pr: com.crayen.domovoi.app.PullRequest
             },
             dismissButton = { TextButton(onClick = { writing = null; draft = ""; failure = null }, enabled = !sending) { Text("Cancel") } },
         )
+    }
+}
+
+@Composable
+private fun ReviewThreadCard(
+    core: Core,
+    prKey: String,
+    thread: com.crayen.domovoi.app.PullRequestReviewThreadView,
+    busy: Boolean,
+    canReply: Boolean,
+) {
+    val tints = LocalTints.current
+    var reply by rememberSaveable(prKey, thread.id) { mutableStateOf("") }
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        shape = MaterialTheme.shapes.medium,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(Space.m), verticalArrangement = Arrangement.spacedBy(Space.s)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.xs)) {
+                val loc = buildString {
+                    append(thread.path)
+                    if (thread.line > 0u) append(":${thread.line}")
+                    if (thread.side.isNotEmpty()) append(" (${thread.side})")
+                }
+                // Where the thread is and how it stands, as one element: "Review thread, src/main.rs, line 12, resolved".
+                val spoken = buildList {
+                    add("Review thread")
+                    add(thread.path)
+                    if (thread.line > 0u) add("line ${thread.line}")
+                    if (thread.side.isNotEmpty()) add("${thread.side} side")
+                    if (thread.resolved) add("resolved")
+                    if (thread.outdated) add("outdated")
+                }.filter { it.isNotEmpty() }.joinToString(", ")
+                Text(
+                    loc, fontFamily = Mono, style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.StartEllipsis,
+                    modifier = Modifier.weight(1f).clearAndSetSemantics { contentDescription = spoken; heading() },
+                )
+                if (thread.resolved) {
+                    Surface(color = tints.success.copy(alpha = 0.14f), shape = CircleShape, modifier = Modifier.clearAndSetSemantics {}) {
+                        Text("Resolved", style = MaterialTheme.typography.labelSmall, color = tints.success, modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp))
+                    }
+                }
+                if (thread.outdated) {
+                    Surface(color = MaterialTheme.colorScheme.surfaceContainerHigh, shape = CircleShape, modifier = Modifier.clearAndSetSemantics {}) {
+                        Text("Outdated", style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp))
+                    }
+                }
+                if (thread.canResolve) {
+                    TextButton(
+                        onClick = { core.update(Event.SetPullRequestThreadResolved(prKey, thread.id, !thread.resolved)) },
+                        enabled = !busy,
+                    ) { Text(if (thread.resolved) "Reopen" else "Resolve") }
+                }
+            }
+            WorkComments(thread.comments)
+            if (thread.id.isNotEmpty() && canReply) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.s)) {
+                OutlinedTextField(
+                    value = reply,
+                    onValueChange = { reply = it },
+                    placeholder = { Text("Reply to thread…") },
+                    singleLine = true,
+                    enabled = !busy,
+                    modifier = Modifier.weight(1f),
+                )
+                FilledTonalButton(
+                    onClick = {
+                        val trimmed = reply.trim()
+                        if (trimmed.isNotEmpty()) {
+                            core.update(Event.ReplyToPullRequestThread(prKey, thread.id, trimmed))
+                            reply = ""
+                        }
+                    },
+                    enabled = !busy && reply.isNotBlank(),
+                ) { Text("Reply") }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ReviewGuideSection(
+    core: Core,
+    pr: com.crayen.domovoi.app.PullRequestDetailView,
+    busy: Boolean,
+) {
+    val tints = LocalTints.current
+    val guide = pr.reviewGuide
+    val running = guide?.status == "running"
+    Surface(color = MaterialTheme.colorScheme.surfaceContainerLow, shape = MaterialTheme.shapes.medium, modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(Space.m), verticalArrangement = Arrangement.spacedBy(Space.s)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.s)) {
+                Text("Review Guide", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f).sectionHeading())
+                FilledTonalButton(
+                    onClick = { core.update(Event.GeneratePullRequestGuide(pr.key)) },
+                    enabled = !busy && !running,
+                ) {
+                    Icon(Icons.Outlined.AutoAwesome, null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.size(6.dp))
+                    Text(if (running) "Generating…" else if (guide?.stops?.isNotEmpty() == true) "Regenerate" else "Generate Guide")
+                }
+            }
+            if (running) LinearProgressIndicator(Modifier.fillMaxWidth())
+            if (guide == null) {
+                Text("Generate a guided walkthrough of the most important stops and review questions in this pull request.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            } else {
+                if (guide.isStale) {
+                    Text("PR head changed since this guide was generated.", style = MaterialTheme.typography.bodySmall, color = tints.caution)
+                }
+                guide.error?.takeIf { it.isNotEmpty() }?.let { err ->
+                    Text(err, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                }
+                guide.stops.forEachIndexed { idx, stop ->
+                    Surface(color = MaterialTheme.colorScheme.surfaceContainer, shape = MaterialTheme.shapes.small, modifier = Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(Space.m), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.xs)) {
+                                Text("${idx + 1}. ${stop.title}", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+                                if (stop.attentionKind.isNotEmpty()) {
+                                    Surface(color = MaterialTheme.colorScheme.secondaryContainer, shape = CircleShape) {
+                                        Text(stop.attentionKind, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSecondaryContainer, modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp))
+                                    }
+                                }
+                            }
+                            if (stop.attentionNote.isNotEmpty()) {
+                                Text(stop.attentionNote, style = MaterialTheme.typography.labelSmall, color = tints.caution)
+                            }
+                            if (stop.summary.isNotEmpty()) Text(stop.summary, style = MaterialTheme.typography.bodySmall)
+                            if (stop.files.isNotEmpty()) {
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(Space.xs), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    stop.files.forEach { file ->
+                                        Surface(color = MaterialTheme.colorScheme.surfaceContainerHigh, shape = RoundedCornerShape(4.dp)) {
+                                            Text(file, fontFamily = Mono, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp))
+                                        }
+                                    }
+                                }
+                            }
+                            stop.questions.forEach { q ->
+                                Text("• $q", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -999,14 +1841,15 @@ private fun AiCodeReviewSection(core: Core, pr: com.crayen.domovoi.app.PullReque
     ) {
         Column(Modifier.padding(Space.m), verticalArrangement = Arrangement.spacedBy(Space.s)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.s)) {
-                Text("AI Code Review", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+                Text("AI Code Review", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f).sectionHeading())
                 if (rev != null && rev.busy && rev.runId.isNotEmpty()) {
                     OutlinedButton(onClick = { core.update(Event.CancelPrReview(rev.runId)) }) { Text("Cancel") }
                 } else {
-                    FilledTonalButton(onClick = { core.update(Event.StartPrReview(pr.key, false)) }, enabled = !isBusy) { Text("Run") }
-                    OutlinedButton(onClick = { core.update(Event.StartPrReview(pr.key, true)) }, enabled = !isBusy) { Text("Full") }
+                    FilledTonalButton(onClick = { core.update(Event.StartPrReview(pr.key, false)) }, enabled = !isBusy) { Text("Run Incremental") }
+                    OutlinedButton(onClick = { core.update(Event.StartPrReview(pr.key, true)) }, enabled = !isBusy) { Text("Run Full") }
                 }
             }
+            if (rev != null && rev.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
             if (rev == null) {
                 Text(
                     "Evidence-checked review in a read-only snapshot. Findings stay local until you publish selected items; never auto-approves.",
@@ -1014,14 +1857,34 @@ private fun AiCodeReviewSection(core: Core, pr: com.crayen.domovoi.app.PullReque
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             } else {
-                val meta = buildList {
-                    add(rev.status)
-                    if (rev.phase.isNotEmpty()) add(rev.phase)
-                    if (rev.scopeMode.isNotEmpty()) add(rev.scopeMode)
-                    if (rev.headSha.isNotEmpty()) add(rev.headSha.take(8))
-                    if (rev.riskScore > 0u) add("Risk ${rev.riskScore}/100")
-                }.joinToString(" · ")
-                Text(meta, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(Space.xs), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Surface(color = MaterialTheme.colorScheme.surfaceContainerHigh, shape = CircleShape) {
+                        Text(rev.status, style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp))
+                    }
+                    if (rev.phase.isNotEmpty()) {
+                        Surface(color = MaterialTheme.colorScheme.surfaceContainerHigh, shape = CircleShape) {
+                            Text(rev.phase, style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp))
+                        }
+                    }
+                    if (rev.scopeMode.isNotEmpty()) {
+                        Surface(color = MaterialTheme.colorScheme.surfaceContainerHigh, shape = CircleShape) {
+                            Text(rev.scopeMode, style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp))
+                        }
+                    }
+                    if (rev.headSha.isNotEmpty()) {
+                        Text(rev.headSha.take(8), fontFamily = Mono, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    if (rev.riskScore > 0u) {
+                        val riskColor = when {
+                            rev.riskScore >= 70u -> MaterialTheme.colorScheme.error
+                            rev.riskScore >= 40u -> tints.caution
+                            else -> tints.success
+                        }
+                        Surface(color = riskColor.copy(alpha = 0.16f), shape = CircleShape) {
+                            Text("Risk ${rev.riskScore}/100", style = MaterialTheme.typography.labelSmall, color = riskColor, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp))
+                        }
+                    }
+                }
                 rev.phaseMessage?.takeIf { it.isNotEmpty() }?.let { msg ->
                     Text(msg, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
@@ -1040,7 +1903,19 @@ private fun AiCodeReviewSection(core: Core, pr: com.crayen.domovoi.app.PullReque
                 if (rev.summary.isNotEmpty()) {
                     Text(rev.summary, style = MaterialTheme.typography.bodyMedium)
                 }
+                if (rev.findings.isNotEmpty()) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.xs)) {
+                        Text("${rev.selectedCount} of ${rev.findings.size} selected", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
+                        TextButton(onClick = { core.update(Event.SetAllPrFindingsSelected(rev.runId, true)) }, enabled = !rev.busy) { Text("Select All") }
+                        TextButton(onClick = { core.update(Event.SetAllPrFindingsSelected(rev.runId, false)) }, enabled = !rev.busy) { Text("Clear") }
+                    }
+                }
                 rev.findings.forEach { f ->
+                    val sevColor = when (f.severity) {
+                        "high" -> MaterialTheme.colorScheme.error
+                        "medium" -> tints.caution
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    }
                     Surface(
                         color = MaterialTheme.colorScheme.surfaceContainer,
                         shape = MaterialTheme.shapes.small,
@@ -1052,28 +1927,48 @@ private fun AiCodeReviewSection(core: Core, pr: com.crayen.domovoi.app.PullReque
                                     checked = f.selected,
                                     enabled = !rev.busy,
                                     onCheckedChange = { checked -> core.update(Event.TogglePrFinding(rev.runId, f.id, checked)) },
+                                    // Which finding it picks for publishing.
+                                    modifier = Modifier.semantics { contentDescription = "Select finding: ${f.title}" },
                                 )
-                                Column(Modifier.weight(1f)) {
-                                    Text("[${f.severity}/${f.kind}] ${f.title}", style = MaterialTheme.typography.titleSmall)
+                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(Space.xs), verticalAlignment = Alignment.CenterVertically) {
+                                        Surface(color = sevColor.copy(alpha = 0.16f), shape = CircleShape) {
+                                            Text(f.severity, style = MaterialTheme.typography.labelSmall, color = sevColor, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp))
+                                        }
+                                        Surface(color = MaterialTheme.colorScheme.surfaceContainerHigh, shape = CircleShape) {
+                                            Text(f.kind, style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp))
+                                        }
+                                        if (f.sourceStage.isNotEmpty()) {
+                                            Text(f.sourceStage, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        }
+                                    }
+                                    Text(f.title, style = MaterialTheme.typography.titleSmall)
                                     if (f.path.isNotEmpty()) {
                                         Text("${f.path}:${f.line} (${f.side})", fontFamily = Mono, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                     }
-                                }
-                                if (f.sourceStage.isNotEmpty()) {
-                                    Text(f.sourceStage, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
                             }
                             if (f.detail.isNotEmpty()) Text(f.detail, style = MaterialTheme.typography.bodySmall)
                             if (f.action.isNotEmpty()) Text("Suggested fix: ${f.action}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             f.evidenceQuotes.forEach { q ->
-                                Text(q, fontFamily = Mono, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Surface(color = MaterialTheme.colorScheme.surfaceContainerLowest, shape = RoundedCornerShape(4.dp), modifier = Modifier.fillMaxWidth()) {
+                                    Text(q, fontFamily = Mono, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(Space.xs))
+                                }
+                            }
+                            if (f.counterEvidence.isNotEmpty()) {
+                                Surface(color = tints.caution.copy(alpha = 0.10f), shape = RoundedCornerShape(4.dp), modifier = Modifier.fillMaxWidth()) {
+                                    Text("Counter-evidence: ${f.counterEvidence}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(Space.xs))
+                                }
                             }
                         }
                     }
                 }
+                if (rev.usageSummary.isNotEmpty()) {
+                    Text(rev.usageSummary, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
                 if (rev.findings.isNotEmpty() || rev.canPublish) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.s)) {
-                        Text("${rev.selectedCount} of ${rev.findings.size} selected", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
+                        Spacer(Modifier.weight(1f))
                         Button(
                             onClick = { core.update(Event.PublishPrReview(pr.key, rev.runId)) },
                             enabled = rev.canPublish && !rev.busy,
@@ -1125,11 +2020,19 @@ fun IssuesScreen(
                 LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
                     if (page.issuesLoading) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
                     page.issuesNotice?.let { item { Text(it, Modifier.padding(Space.l)) } }
+                    if (page.issueProject == null) item("choose") {
+                        EmptyState(Icons.Outlined.BugReport, "Issues", "Choose a project to browse its issues.")
+                    } else if (page.issueRows.isEmpty() && !page.issuesLoading && page.issuesNotice == null) item("none") {
+                        EmptyState(Icons.Outlined.BugReport, "No issues", if (query.isNotEmpty()) "Nothing matches “$query”." else "Nothing ${if (page.issueFilter == "all") "" else page.issueFilter + " "}in this project.")
+                    }
                     items(page.issueRows, key = { it.issueId }) { issue ->
+                        val isSelected = showing && page.issueSelected?.issueId == issue.issueId
                         ListItem(
                             headlineContent = { Text(issue.issueLabel) },
                             supportingContent = { Text(listOf(issue.issueSource, issue.issueState, issue.issueAssignees, if (issue.linkedThreadId != null) "Linked thread" else "").filter { it.isNotEmpty() }.joinToString(" · ")) },
-                            modifier = Modifier.clickable { showing = true; core.update(Event.SelectIssue(issue.issueId)) },
+                            modifier = Modifier.clickable(role = Role.Button) { showing = true; core.update(Event.SelectIssue(issue.issueId)) }
+                                // Said for the one that is open beside the list.
+                                .semantics { if (isSelected) this.selected = true },
                         )
                     }
                     if (page.moreIssues) item { TextButton(onClick = { core.update(Event.LoadMoreIssues) }, enabled = !page.issuesLoading) { Text("Load More") } }
@@ -1138,7 +2041,7 @@ fun IssuesScreen(
         }, detail = {
             if (selected == null) Text("Select an issue", Modifier.padding(Space.l))
             else Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(Space.l), verticalArrangement = Arrangement.spacedBy(Space.m)) {
-                Text(selected.issueLabel, style = MaterialTheme.typography.titleLarge)
+                Text(selected.issueLabel, style = MaterialTheme.typography.titleLarge, modifier = Modifier.sectionHeading())
                 Text(listOf(selected.issueSource, selected.issueState, selected.issueAssignees).filter { it.isNotEmpty() }.joinToString(" · "))
                 val thread = selected.linkedThreadId
                 Button(onClick = {
@@ -1153,11 +2056,11 @@ fun IssuesScreen(
                 }
                 page.issueDetail?.let { detail ->
                     if (detail.description.isEmpty()) Text("No description") else MarkdownBlocks(detail.description)
-                    if (detail.related.isNotEmpty()) Text("Related Pull Requests", style = MaterialTheme.typography.titleMedium)
+                    if (detail.related.isNotEmpty()) Text("Related Pull Requests", style = MaterialTheme.typography.titleMedium, modifier = Modifier.sectionHeading())
                     detail.related.forEach { pr ->
                         TextButton(onClick = { val key = pr.key; if (key == null) uri.openUri(pr.url) else openRelated(key) }) { Text("${pr.title} · ${pr.state}") }
                     }
-                    Text("Conversation", style = MaterialTheme.typography.titleMedium)
+                    Text("Conversation", style = MaterialTheme.typography.titleMedium, modifier = Modifier.sectionHeading())
                     if (detail.olderComments) TextButton(onClick = { core.update(Event.LoadOlderIssueComments) }, enabled = !detail.loadingComments) { Text("Load Older Comments") }
                     detail.commentsError?.let { Text(it) }
                     if (detail.comments.isEmpty()) Text("No comments")

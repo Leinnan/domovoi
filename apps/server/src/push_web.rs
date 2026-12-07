@@ -12,23 +12,32 @@
 //! encrypted as RFC 8291 (`aes128gcm`, one record), signed with VAPID
 //! (RFC 8292, ES256) by a key the server makes on first use
 //! (`<home>/webpush-vapid.p8`, owner-only). An endpoint answering 404 or 410
-//! is forgotten. The plaintext is JSON: `{ environmentId, threadId, title,
-//! body, requestId? }`; only the device can read it, so thread titles are
-//! sent (unlike APNs' `privateAlerts` option, which does not apply here).
+//! is forgotten; one that is unreachable, or busy (429, 5xx), is tried again
+//! a few times ([`RETRY_AFTER`]) while the news still holds. The plaintext is
+//! JSON: `{ environmentId, threadId, title, body, requestId?, question? }`;
+//! only the device can read it, so thread titles are sent (unlike APNs'
+//! `privateAlerts` option, which does not apply here). `requestId` is an
+//! approval the notification can answer; `question` (`{ requestId, id, text }`)
+//! is one question with a typed answer, which it can answer too.
 //!
 //! Registrations live in `webpush_devices` (made here when missing, not a
 //! numbered migration), one row per endpoint and session; a session that
 //! expired gets nothing, and rows of sessions that are gone (revoked) are
 //! dropped before each send.
 //!
-//! Limits: an approval's `requestId` lets the Android notification answer
-//! Allow or Decline, but a question cannot be answered from it; no badge
-//! counts and no Live Activity counterpart; `Urgency` is `high` for
-//! approvals and `normal` otherwise; messages wait up to a day (`TTL`) at the
-//! push service; no retry when an endpoint is unreachable; endpoints may be
-//! plain `http` (a distributor on the local network), and a paired device
-//! can point one anywhere; FCM is not supported (it needs a Google project
-//! and its credentials).
+//! An endpoint is `https`. Plain `http` is refused, at registration and
+//! when sending (rows from before are dropped): the message itself is
+//! encrypted, but the endpoint's address and the VAPID token would cross
+//! the network in the clear, and whoever reads them can post to the device.
+//! The one exception is `http` to this machine itself (a push service beside
+//! the server).
+//!
+//! Limits: a question with choices, or several questions, cannot be answered
+//! from the notification; no badge counts and no Live Activity counterpart;
+//! `Urgency` is `high` for approvals and `normal` otherwise; messages wait up
+//! to a day (`TTL`) at the push service; a paired device can point an
+//! endpoint at any `https` address; FCM is not supported (it needs a Google
+//! project and its credentials).
 
 #![expect(clippy::disallowed_types, clippy::disallowed_macros, reason = "the push message is JSON the device reads, and the registration bodies")]
 
@@ -69,6 +78,11 @@ const RECORD_SIZE: u32 = 4096;
 const TITLE_CHARS: usize = 120;
 /// A VAPID token's lifetime (RFC 8292: at most 24 hours).
 const VAPID_LIFETIME_SECS: i64 = 12 * 60 * 60;
+/// The waits before a push that did not get through is sent again; after
+/// the last it is given up.
+const RETRY_AFTER: [Duration; 3] = [Duration::from_secs(2), Duration::from_secs(15), Duration::from_secs(60)];
+/// A question's text is user-facing model text: clipped like the title.
+const QUESTION_CHARS: usize = 300;
 
 fn b64(bytes: &[u8]) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
@@ -249,9 +263,28 @@ pub fn devices(db: &Db) -> rusqlite::Result<Vec<WebPushDevice>> {
     Ok(out)
 }
 
-/// What a registration must be: an http(s) URL and the device's keys.
+/// Where a push may be sent: `https`, or plain `http` to this machine itself
+/// (see the module's notes).
+fn endpoint_allowed(endpoint: &str) -> bool {
+    if endpoint.starts_with("https://") {
+        return true;
+    }
+    let Some(rest) = endpoint.strip_prefix("http://") else { return false };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    // `http://127.0.0.1@elsewhere/`: the host is what follows the `@`.
+    if authority.contains('@') {
+        return false;
+    }
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or_default(),
+        None => authority.rsplit_once(':').map_or(authority, |(host, _port)| host),
+    };
+    host == "localhost" || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// What a registration must be: an endpoint a push may go to and the device's keys.
 fn valid(endpoint: &str, p256dh: &str, auth: &str) -> bool {
-    let url_ok = (endpoint.starts_with("https://") || endpoint.starts_with("http://")) && endpoint.len() <= 2048 && !endpoint.chars().any(char::is_whitespace);
+    let url_ok = endpoint_allowed(endpoint) && endpoint.len() <= 2048 && !endpoint.chars().any(char::is_whitespace);
     let key_ok = unb64(p256dh).is_some_and(|k| k.len() == 65 && k[0] == 4);
     let auth_ok = unb64(auth).is_some_and(|a| a.len() == 16);
     url_ok && key_ok && auth_ok
@@ -351,6 +384,9 @@ pub enum Delivery {
     Sent,
     /// The push service no longer knows the endpoint: forget it.
     Gone(u16),
+    /// Not this time, maybe the next: the service could not be reached, or
+    /// said it is busy (429, 5xx).
+    Later(String),
     Failed(String),
 }
 
@@ -397,18 +433,33 @@ impl WebPush {
         match sent {
             Ok(r) if r.status().is_success() => Delivery::Sent,
             Ok(r) if matches!(r.status().as_u16(), 404 | 410) => Delivery::Gone(r.status().as_u16()),
+            Ok(r) if r.status().as_u16() == 429 || r.status().is_server_error() => Delivery::Later(format!("HTTP {}", r.status())),
             Ok(r) => Delivery::Failed(format!("HTTP {}", r.status())),
-            Err(e) => Delivery::Failed(e.to_string()),
+            Err(e) => Delivery::Later(e.to_string()),
         }
     }
 }
 
+/// What a notification can answer without the app: an approval (Allow or
+/// Decline), or one question by typing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answerable<'a> {
+    Approval { request_id: &'a str },
+    Question { request_id: &'a str, question_id: &'a str, text: &'a str },
+}
+
 /// The message for a thread that needs the user (or finished, or failed).
-pub fn message(environment_id: &str, thread_id: &str, title: &str, body: &str, request_id: Option<&str>) -> Value {
+pub fn message(environment_id: &str, thread_id: &str, title: &str, body: &str, answerable: Option<Answerable<'_>>) -> Value {
     let title: String = title.chars().take(TITLE_CHARS).collect();
     let mut m = json!({ "environmentId": environment_id, "threadId": thread_id, "title": title, "body": body });
-    if let Some(id) = request_id {
-        m["requestId"] = json!(id);
+    match answerable {
+        Some(Answerable::Approval { request_id }) => m["requestId"] = json!(request_id),
+        // Not `requestId`: an app from before questions would offer Allow and Decline for it.
+        Some(Answerable::Question { request_id, question_id, text }) => {
+            let text: String = text.chars().take(QUESTION_CHARS).collect();
+            m["question"] = json!({ "requestId": request_id, "id": question_id, "text": text });
+        }
+        None => {}
     }
     m
 }
@@ -491,32 +542,70 @@ fn check_pull_requests(state: &SharedState, sender: &Arc<WebPush>, sends: &Arc<t
     let before = seen.insert(thread_id.to_owned(), now.clone()).unwrap_or_default();
     for body in pull_request_notices(&before, &now) {
         let message = Arc::new(message(&state.environment.environment_id, thread_id, &shell.title, &body, None));
-        deliver(state, sender, sends, message, thread_id, false, body);
+        deliver(state, sender, sends, message, thread_id, false, body, None);
     }
 }
 
-/// Sends a message to every endpoint whose app is closed, each on a task of its own.
-fn deliver(state: &SharedState, sender: &Arc<WebPush>, sends: &Arc<tokio::sync::Semaphore>, message: Arc<Value>, thread_id: &str, urgent: bool, body: String) {
+/// Sends a message to every endpoint whose app is closed, each on a task of
+/// its own. `while_status` is the status the message tells of: one that did
+/// not get through is tried again only while the thread still has it (an
+/// approval answered on the computer is no longer news).
+#[expect(clippy::too_many_arguments, reason = "one call site per kind of news")]
+fn deliver(state: &SharedState, sender: &Arc<WebPush>, sends: &Arc<tokio::sync::Semaphore>, message: Arc<Value>, thread_id: &str, urgent: bool, body: String, while_status: Option<ShellStatus>) {
     let topic = topic(thread_id);
     let db = state.store.db();
     for device in devices(&db).unwrap_or_default() {
+        // Registered before plain http was refused: not sent to, and forgotten.
+        if !endpoint_allowed(&device.endpoint) {
+            tracing::info!("web push endpoint dropped (plain http)");
+            let _ = forget_endpoint(&db, &device.endpoint);
+            continue;
+        }
         // An open app (any of the device's sessions has a socket) notifies itself.
         if device.sessions.iter().any(|s| state.connections.is_live(s)) {
             continue;
         }
-        let (sender, sends, message, db, topic, thread_id, body) = (sender.clone(), sends.clone(), message.clone(), db.clone(), topic.clone(), thread_id.to_owned(), body.clone());
+        let (state, sender, sends, message, db, topic, thread_id, body) = (state.clone(), sender.clone(), sends.clone(), message.clone(), db.clone(), topic.clone(), thread_id.to_owned(), body.clone());
         tokio::spawn(async move {
-            let Ok(_permit) = sends.acquire().await else { return };
-            match sender.deliver(&device, &message, &topic, urgent).await {
-                Delivery::Sent => tracing::info!(thread = %thread_id, "web push sent: {body}"),
-                Delivery::Gone(status) => {
-                    tracing::info!("web push endpoint dropped (HTTP {status})");
-                    let _ = forget_endpoint(&db, &device.endpoint);
+            let mut waits = RETRY_AFTER.iter();
+            loop {
+                let outcome = {
+                    let Ok(_permit) = sends.acquire().await else { return };
+                    sender.deliver(&device, &message, &topic, urgent).await
+                };
+                let why = match outcome {
+                    Delivery::Sent => return tracing::info!(thread = %thread_id, "web push sent: {body}"),
+                    Delivery::Gone(status) => {
+                        tracing::info!("web push endpoint dropped (HTTP {status})");
+                        let _ = forget_endpoint(&db, &device.endpoint);
+                        return;
+                    }
+                    Delivery::Failed(e) => return tracing::warn!("web push failed: {e}"),
+                    Delivery::Later(why) => why,
+                };
+                let Some(wait) = waits.next() else { return tracing::warn!("web push given up after {} tries: {why}", RETRY_AFTER.len() + 1) };
+                tracing::info!("web push not delivered ({why}), again in {}s", wait.as_secs());
+                tokio::select! {
+                    () = state.shutdown.cancelled() => return,
+                    () = tokio::time::sleep(*wait) => {}
                 }
-                Delivery::Failed(e) => tracing::warn!("web push failed: {e}"),
+                if !still_news(&state, &device, &thread_id, while_status) {
+                    return;
+                }
             }
         });
     }
+}
+
+/// Whether a push that did not get through is still worth sending: the app
+/// has not been opened since (it shows the news itself), and the thread still
+/// has the status the push tells of.
+fn still_news(state: &SharedState, device: &WebPushDevice, thread_id: &str, while_status: Option<ShellStatus>) -> bool {
+    if device.sessions.iter().any(|s| state.connections.is_live(s)) {
+        return false;
+    }
+    let Some(status) = while_status else { return true };
+    matches!(crate::orchestration::projection::thread_shell(&state.store, thread_id), Ok(Some(shell)) if shell_status(&shell) == status)
 }
 
 fn check(state: &SharedState, sender: &Arc<WebPush>, sends: &Arc<tokio::sync::Semaphore>, statuses: &mut HashMap<String, ShellStatus>, thread_id: &str) {
@@ -524,10 +613,17 @@ fn check(state: &SharedState, sender: &Arc<WebPush>, sends: &Arc<tokio::sync::Se
     let status = shell_status(&shell);
     let previous = statuses.insert(thread_id.to_owned(), status).unwrap_or(ShellStatus::Idle);
     let Some(body) = notice(Some(previous), status) else { return };
-    let pending = shell.pending_runtime_request.as_ref().filter(|p| status == ShellStatus::Approval && p.kind != RuntimeRequestKind::UserInput);
+    let pending = shell.pending_runtime_request.as_ref().filter(|_| status == ShellStatus::Approval);
+    // One question with a typed answer is answered from the notification, as an approval is (`push::check`).
+    let question = pending.filter(|p| p.kind == RuntimeRequestKind::UserInput).and_then(|p| crate::push::free_text_question(state, thread_id, p.id.as_str()));
+    let answerable = match (pending, &question) {
+        (Some(p), _) if p.kind != RuntimeRequestKind::UserInput => Some(Answerable::Approval { request_id: p.id.as_str() }),
+        (Some(p), Some((id, text))) => Some(Answerable::Question { request_id: p.id.as_str(), question_id: id, text }),
+        _ => None,
+    };
     let urgent = status == ShellStatus::Approval;
-    let message = Arc::new(message(&state.environment.environment_id, thread_id, &shell.title, body, pending.map(|p| p.id.as_str())));
-    deliver(state, sender, sends, message, thread_id, urgent, body.to_owned());
+    let message = Arc::new(message(&state.environment.environment_id, thread_id, &shell.title, body, answerable));
+    deliver(state, sender, sends, message, thread_id, urgent, body.to_owned(), Some(status));
 }
 
 #[cfg(test)]
@@ -555,11 +651,31 @@ mod tests {
     }
 
     #[test]
+    fn a_message_says_what_its_notification_can_answer() {
+        let plain = message("srv", "t1", "Fix the tests", "Finished", None);
+        assert_eq!(plain, json!({ "environmentId": "srv", "threadId": "t1", "title": "Fix the tests", "body": "Finished" }));
+        let approval = message("srv", "t1", "Fix the tests", "Needs your approval", Some(Answerable::Approval { request_id: "rq1" }));
+        assert_eq!(approval["requestId"], "rq1");
+        assert!(approval.get("question").is_none());
+        // A question keeps out of `requestId`, which an older app reads as an approval.
+        let asked = "Which branch? ".repeat(40);
+        let question = message("srv", "t1", "Fix the tests", "Needs your approval", Some(Answerable::Question { request_id: "rq2", question_id: "q1", text: &asked }));
+        assert!(question.get("requestId").is_none());
+        assert_eq!(question["question"]["requestId"], "rq2");
+        assert_eq!(question["question"]["id"], "q1");
+        assert_eq!(question["question"]["text"].as_str().map(|t| t.chars().count()), Some(QUESTION_CHARS));
+    }
+
+    #[test]
     fn registrations_are_checked_and_vapid_signs_for_the_endpoints_origin() {
         let key = b64(&[[4u8].as_slice(), &[7u8; 64]].concat());
         let auth = b64(&[1u8; 16]);
         assert!(valid("https://ntfy.sh/upAbc?up=1", &key, &auth));
         assert!(!valid("ftp://x", &key, &auth) && !valid("https://x", &auth, &auth) && !valid("https://x", &key, &key));
+        // Plain http only to this machine itself.
+        assert!(!valid("http://ntfy.example.org/upAbc", &key, &auth) && !valid("http://192.168.1.20:8080/upAbc", &key, &auth));
+        assert!(endpoint_allowed("http://127.0.0.1:8080/up/a") && endpoint_allowed("http://localhost/up") && endpoint_allowed("http://[::1]:8080/up"));
+        assert!(!endpoint_allowed("http://127.0.0.1@ntfy.example.org/up") && !endpoint_allowed("http://localhost.example.org/up") && !endpoint_allowed("http://127.0.0.1.example.org/up"));
         assert_eq!(origin("https://push.example.org:8443/wpush/v2/abc"), "https://push.example.org:8443");
         assert_eq!(topic("6421f1e6-14f6-4d7a-89b3-6e82dac38210").len(), 32);
 

@@ -4,9 +4,11 @@ import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import android.util.Log
 import com.crayen.domovoi.ffi.tunnelGenerateKey
 import java.io.File
 import java.security.KeyStore
+import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -19,9 +21,29 @@ interface KeyValueStore {
     fun delete(key: String)
 }
 
+/** What a read of the encrypted store found. */
+sealed interface Lookup {
+    data class Found(val value: String) : Lookup
+    data object Missing : Lookup
+    /** The Keystore could not be used: not the same as "nothing saved". */
+    data class Unreadable(val cause: Throwable) : Lookup
+}
+
+/**
+ * The device identity from what the store holds: the saved key, a new one
+ * when none was ever saved (only if it is kept: a key that isn't would be
+ * a new identity on every start), and nothing while the store can't be read.
+ */
+internal fun deviceKeyFrom(found: Lookup, generate: () -> String?, keep: (String) -> Boolean): String? = when (found) {
+    is Lookup.Found -> found.value.takeIf { it.length == 64 }
+    is Lookup.Unreadable -> null
+    Lookup.Missing -> generate()?.takeIf(keep)
+}
+
 /** For tests and `DOMOVOI_STORE=memory`-style runs. */
 class MemoryStore : KeyValueStore {
-    private val values = HashMap<String, String>()
+    // Cached copies are read and written on a thread of their own (`StoreEffects`).
+    private val values = java.util.concurrent.ConcurrentHashMap<String, String>()
     override fun load(key: String) = values[key]
     override fun save(key: String, value: String) { values[key] = value }
     override fun delete(key: String) { values.remove(key) }
@@ -40,8 +62,23 @@ class SecureStore(context: Context) : KeyValueStore {
 
     override fun load(key: String): String? {
         if (key.startsWith(CACHE)) return cacheFile(key).takeIf { it.exists() }?.readText()
-        val sealed = prefs.getString(key, null) ?: return null
-        return runCatching { open(sealed) }.getOrNull()
+        return (lookup(key) as? Lookup.Found)?.value
+    }
+
+    /** What is saved under `key`, telling "nothing" from "can't be read now". */
+    fun lookup(key: String): Lookup {
+        val sealed = prefs.getString(key, null) ?: return Lookup.Missing
+        return try {
+            Lookup.Found(open(sealed))
+        } catch (_: AEADBadTagException) {
+            // Sealed with a Keystore key that no longer exists (or damaged): gone for good.
+            Lookup.Missing
+        } catch (_: IllegalArgumentException) {
+            Lookup.Missing
+        } catch (e: Exception) {
+            // The Keystore itself failed (locked, its service down): the value may well be there.
+            Lookup.Unreadable(e)
+        }
     }
 
     override fun save(key: String, value: String) {
@@ -61,10 +98,16 @@ class SecureStore(context: Context) : KeyValueStore {
     }
 
     /** This device's iroh identity (64 hex characters), made on first use.
-     *  Losing it makes every remote server ask to pair again. */
-    fun deviceKey(): String? = runCatching {
-        load(DEVICE_KEY) ?: tunnelGenerateKey().also { prefs.edit().putString(DEVICE_KEY, seal(it)).commit() }
-    }.getOrNull()
+     *  Losing it makes every remote server ask to pair again, so a key
+     *  that can't be read right now is never replaced (`SecureStore.deviceKey`
+     *  in the Apple shells). */
+    fun deviceKey(): String? = deviceKeyFrom(
+        found = lookup(DEVICE_KEY),
+        generate = { runCatching { tunnelGenerateKey() }.getOrNull() },
+        keep = { key ->
+            runCatching { prefs.edit().putString(DEVICE_KEY, seal(key)).commit() }.getOrDefault(false) && load(DEVICE_KEY) == key
+        },
+    ).also { if (it == null) Log.w("Domovoi", "the device key could not be read or kept") }
 
     private fun cacheFile(key: String) = File(cacheDir, key.replace(Regex("[^A-Za-z0-9-]"), "_") + ".json")
 

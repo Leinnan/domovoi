@@ -31,14 +31,17 @@ import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextOverflow
 import com.crayen.domovoi.app.Event
@@ -61,6 +64,17 @@ fun ImportSessionsScreen(core: Core, onBack: () -> Unit) {
     LaunchedEffect(sessions.scanned) {
         if (sessions.scanned && chosen == null) chosen = sessions.candidates.filter { it.recent && !it.alreadyImported }.map { it.path }.toSet()
     }
+    // Done: back to the list, where the projects now are. A scan that failed
+    // meanwhile stays, its error showing (`ImportSessionsScreen.onChange`).
+    val close by rememberUpdatedState(onBack)
+    LaunchedEffect(Unit) {
+        var was = false
+        // Every state the core publishes, not only those a frame drew: a short import counts too.
+        core.view.agentSessions.collect { s ->
+            if (was && !s.importing && s.error == null) close()
+            was = s.importing
+        }
+    }
     val picked = chosen.orEmpty()
     ToolScaffold(
         "Import sessions", onBack,
@@ -72,7 +86,13 @@ fun ImportSessionsScreen(core: Core, onBack: () -> Unit) {
                         LinearProgressIndicator(progress = { if (sessions.total > 0u) sessions.done.toFloat() / sessions.total.toFloat() else 0f }, modifier = Modifier.fillMaxWidth())
                         Text("Importing ${sessions.done} of ${sessions.total}…", style = MaterialTheme.typography.bodySmall)
                     }
-                    sessions.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                    sessions.error?.let {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.s)) {
+                            Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.weight(1f))
+                            // Scanning again clears the error.
+                            TextButton(onClick = { core.update(Event.ScanAgentSessions) }) { Text("Try again") }
+                        }
+                    }
                     Button(onClick = { core.update(Event.ImportAgentSessions(picked.toList())) }, enabled = picked.isNotEmpty() && !sessions.importing, modifier = Modifier.fillMaxWidth()) {
                         Icon(Icons.Outlined.Download, null); Text("  Import ${picked.size} folder${if (picked.size == 1) "" else "s"}")
                     }
@@ -87,12 +107,14 @@ fun ImportSessionsScreen(core: Core, onBack: () -> Unit) {
             if (fresh.isNotEmpty()) item("new-h") { SectionHeader("Not imported") }
             items(fresh, key = { it.path }) { c ->
                 val on = c.path in picked
+                // Nothing from the last 30 days: nothing to import.
+                val empty = c.threadCount == 0u
                 ListItem(
                     headlineContent = { Text(c.title) },
-                    supportingContent = { Text(listOf(c.detail, c.sources, "${c.threadCount} sessions").filter { it.isNotEmpty() }.joinToString(" · "), maxLines = 2, overflow = TextOverflow.Ellipsis) },
+                    supportingContent = { Text(listOf(c.detail, c.sources).filter { it.isNotEmpty() }.joinToString(" · "), maxLines = 2, overflow = TextOverflow.Ellipsis) },
                     leadingContent = { Checkbox(checked = on, onCheckedChange = null) },
                     colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-                    modifier = Modifier.clickable { chosen = if (on) picked - c.path else picked + c.path },
+                    modifier = Modifier.alpha(if (empty) 0.5f else 1f).clickable(enabled = !empty && !sessions.importing) { chosen = if (on) picked - c.path else picked + c.path },
                 )
             }
             if (done.isNotEmpty()) item("done-h") { SectionHeader("Already projects") }
@@ -114,6 +136,13 @@ private fun Int.dp() = androidx.compose.ui.unit.Dp(this.toFloat())
 fun FolderBrowserScreen(core: Core, nav: Navigator, onBack: () -> Unit) {
     val browser by core.view.folderBrowser.watch()
     LaunchedEffect(Unit) { core.update(Event.BrowseFolders(browser.path)) }
+    val sidebar by core.view.sidebar.watch()
+    // The project this folder already is, when the list shows it (`FolderBrowserScreen.existing`).
+    val existing = remember(sidebar.projects, browser.path) {
+        sidebar.projects.firstOrNull { it.workspaceRoot.trimEnd('/') == browser.path.trimEnd('/') && browser.path.isNotEmpty() }
+    }
+    // The server has it as a project already, one this list doesn't show.
+    val unlisted = browser.isProject && existing == null
     val crumbs = remember(browser.path) {
         val parts = browser.path.split('/').filter { it.isNotEmpty() }
         parts.indices.map { i -> parts[i] to "/" + parts.take(i + 1).joinToString("/") }
@@ -123,13 +152,18 @@ fun FolderBrowserScreen(core: Core, nav: Navigator, onBack: () -> Unit) {
         bottomBar = {
             Surface(tonalElevation = 3.dp()) {
                 Box(Modifier.fillMaxWidth().navigationBarsPadding().padding(Space.l)) {
-                    if (browser.isProject) {
+                    if (existing != null) {
                         Button(onClick = {
-                            core.update(Event.AddProject(browser.path))
+                            // In this folder's project, not whichever one was selected.
+                            core.update(Event.NewThread(existing.id))
                             nav.show(Screen.NewThread)
-                        }, modifier = Modifier.fillMaxWidth()) { Text("Start a thread here") }
+                        }, enabled = !browser.loading, modifier = Modifier.fillMaxWidth()) { Text("Start a thread here") }
                     } else {
-                        Button(onClick = { core.update(Event.AddProject(browser.path)); onBack() }, enabled = browser.path.isNotEmpty(), modifier = Modifier.fillMaxWidth()) { Text("Add this folder") }
+                        Button(
+                            onClick = { core.update(Event.AddProject(browser.path)); onBack() },
+                            enabled = browser.path.isNotEmpty() && !browser.loading && !unlisted,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) { Text(if (unlisted) "Already a project" else "Add this folder") }
                     }
                 }
             }
@@ -149,6 +183,12 @@ fun FolderBrowserScreen(core: Core, nav: Navigator, onBack: () -> Unit) {
                         colors = ListItemDefaults.colors(containerColor = Color.Transparent),
                         modifier = Modifier.clickable { core.update(Event.BrowseFolders(browser.parentPath)) },
                     )
+                }
+                if (browser.entries.isEmpty() && !browser.loading && browser.error == null) item("empty") {
+                    Text("No folders inside", color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(Space.l))
+                }
+                if (unlisted) item("unlisted") {
+                    Text("This folder is already a project.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = Space.l, vertical = Space.s))
                 }
                 items(browser.entries, key = { it.fullPath }) { e ->
                     ListItem(

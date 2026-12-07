@@ -2,7 +2,8 @@
 //! service: a phone registers an endpoint with its keys; a thread that fails
 //! pushes "Failed" to it as an RFC 8291 message the phone's key decrypts,
 //! signed with VAPID for the endpoint's origin; a phone with the app open is
-//! skipped; an endpoint the service calls gone (410) is forgotten; bad
+//! skipped; an endpoint the service calls gone (410) is forgotten; one it is
+//! too busy for (503) is tried again; plain http beyond this machine and bad
 //! registrations and unsigned requests are refused.
 
 use axum::extract::{Path, State};
@@ -44,8 +45,14 @@ async fn mock_push_service() -> (u16, Received) {
         .route(
             "/up/{name}",
             post(|State(r): State<Received>, Path(name): Path<String>, headers: HeaderMap, body: axum::body::Bytes| async move {
-                r.lock().unwrap().push((name.clone(), headers, body.to_vec()));
-                if name == "gone" { StatusCode::GONE } else { StatusCode::CREATED }
+                let mut received = r.lock().unwrap();
+                received.push((name.clone(), headers, body.to_vec()));
+                match name.as_str() {
+                    "gone" => StatusCode::GONE,
+                    // Busy the first time, there the second.
+                    "busy" if received.iter().filter(|(n, _, _)| n == "busy").count() == 1 => StatusCode::SERVICE_UNAVAILABLE,
+                    _ => StatusCode::CREATED,
+                }
             }),
         )
         .with_state(received.clone());
@@ -231,6 +238,9 @@ async fn a_failed_turn_pushes_an_encrypted_message_to_closed_android_apps() {
         .unwrap();
     assert_eq!(res.status(), 400);
 
+    // Plain http is for this machine alone: the endpoint and the VAPID token would cross the network in the clear.
+    assert_eq!(register(&server, &closed, "http://ntfy.example.org/up/far", &keys()).await.status(), 400);
+
     let good = keys();
     let res = register(&server, &closed, &format!("{base}/good"), &good).await;
     assert_eq!(res.status(), 200);
@@ -239,6 +249,8 @@ async fn a_failed_turn_pushes_an_encrypted_message_to_closed_android_apps() {
     assert_eq!(unb64(&vapid_key).len(), 65, "an uncompressed P-256 key");
     let gone = keys();
     assert_eq!(register(&server, &closed, &format!("{base}/gone"), &gone).await.status(), 200);
+    let busy = keys();
+    assert_eq!(register(&server, &closed, &format!("{base}/busy"), &busy).await.status(), 200);
     // This phone has the app open (a socket), so it notifies itself.
     let open = phone(&server).await;
     let open_keys = keys();
@@ -257,7 +269,8 @@ async fn a_failed_turn_pushes_an_encrypted_message_to_closed_android_apps() {
 
     // The provider binary exits at once: the turn fails and pushes go out.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    while received.lock().unwrap().len() < 2 && tokio::time::Instant::now() < deadline {
+    // Four in all: `good`, `gone`, and `busy` twice (it is tried again after a moment).
+    while received.lock().unwrap().len() < 4 && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -265,6 +278,11 @@ async fn a_failed_turn_pushes_an_encrypted_message_to_closed_android_apps() {
     let names: Vec<&str> = got.iter().map(|(n, _, _)| n.as_str()).collect();
     assert!(names.contains(&"good") && names.contains(&"gone"), "pushed to {names:?}");
     assert!(!names.contains(&"open"), "the open app is skipped");
+    assert_eq!(names.iter().filter(|n| **n == "busy").count(), 2, "a busy service is tried again, once it answers no more: {names:?}");
+    // What got through the second time is the same news.
+    let (_, _, again) = got.iter().rfind(|(n, _, _)| n == "busy").unwrap();
+    let retried: Value = serde_json::from_slice(&decrypt(busy, again)).unwrap();
+    assert_eq!(retried["body"], "Failed", "{retried}");
 
     let (_, headers, body) = got.iter().find(|(n, _, _)| n == "good").unwrap();
     assert_eq!(headers["content-encoding"], "aes128gcm");
@@ -289,7 +307,7 @@ async fn a_failed_turn_pushes_an_encrypted_message_to_closed_android_apps() {
     let mut endpoints: Vec<String> =
         db.prepare("SELECT endpoint FROM webpush_devices").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
     endpoints.sort();
-    assert_eq!(endpoints, [format!("{base}/good"), format!("{base}/open")]);
+    assert_eq!(endpoints, [format!("{base}/busy"), format!("{base}/good"), format!("{base}/open")]);
 
     // A session removes its own registration.
     let res = http()
@@ -301,5 +319,5 @@ async fn a_failed_turn_pushes_an_encrypted_message_to_closed_android_apps() {
         .unwrap();
     assert_eq!(res.status(), 200);
     let left: i64 = db.query_row("SELECT count(*) FROM webpush_devices", [], |r| r.get(0)).unwrap();
-    assert_eq!(left, 1);
+    assert_eq!(left, 2);
 }

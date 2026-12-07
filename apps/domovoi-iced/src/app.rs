@@ -139,6 +139,9 @@ pub enum Overlay {
     ConfirmRemoveProject { project_id: String, title: String },
     ConfirmForgetServer { env_id: String, label: String },
     ConfirmFullAccess,
+    ConfirmDeleteSideChat { title: String },
+    /// The thread's other side chats, to switch to.
+    SideChatMenu,
     ConfirmPullRequest { key: String, action: String, method: String, title: String, message: String },
     SnoozeThread { thread_id: String, title: String },
     NewProject { name: String, path: String },
@@ -249,22 +252,44 @@ impl TerminalSplitGrid {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub enum StoreStartup {
+    Checking,
+    Blocked { error: host::StoreOpenError, retry: tokio::sync::mpsc::Sender<()> },
+    Ready,
+}
+
 pub struct App {
     pub host: Option<HostHandle>,
+    #[cfg(target_os = "macos")]
+    pub store_startup: StoreStartup,
     pub vm: ViewModel,
     pub issue_picker_query: String,
     pub pr_body: iced::widget::text_editor::Content,
     pub images: HashMap<String, image::Handle>,
     /// Image URLs whose fetch failed: shown with Retry, not asked for again by themselves.
     pub failed_images: HashSet<String>,
+    pub artifact_diagram: Option<(String, iced::widget::svg::Handle)>,
+    pub artifact_diagram_zoom: f32,
+    pub artifact_diagram_viewport: iced::Size,
     /// Project icon thumbnails asked for, as `revision:path` (once each, like Apple's `.task(id:)`).
     requested_thumbnails: HashSet<String>,
     pub prefs: Prefs,
     pub system_dark: bool,
+    /// Accent, contrast, motion and scrollbar preferences of the OS.
+    pub system: crate::ui::system::SystemPrefs,
     pub focused: bool,
     last_focus: Instant,
     pub window_size: iced::Size,
+    /// The title bar this window was opened with (the preference applies on
+    /// next launch).
+    pub chrome: crate::ui::chrome::Chrome,
+    pub main_window: Option<iced::window::Id>,
+    pub fullscreen: bool,
+    pub maximized: bool,
     pub drag: Option<ResizeSide>,
+    /// The pane edge under the pointer.
+    pub resize_hover: Option<ResizeSide>,
     pub tick_phase: f32,
     /// Wall clock (Unix ms) as of the last `Clock`/`Tick`, for elapsed times.
     pub clock_ms: i64,
@@ -287,6 +312,9 @@ pub struct App {
     // Sidebar local state
     pub search_input: String,
     pub earlier_shown: HashSet<String>,
+    pub hovered_thread: Option<String>,
+    pub hovered_project: Option<String>,
+    pub needs_you_expanded: bool,
 
     // Thread local state
     pub expanded_groups: HashSet<String>,
@@ -302,6 +330,10 @@ pub struct App {
     // Composer local state
     pub draft: text_editor::Content,
     last_draft_rev: u32,
+    /// The side chat pane's composer; `None` revision while none is open.
+    pub side_chat_draft: text_editor::Content,
+    last_side_chat_draft_rev: Option<u32>,
+    last_side_chat_focus_rev: u32,
     /// Highlighted row of the composer's `/command` / `$skill` list (shell-side; the core has none).
     pub command_highlight: usize,
     last_model_picker_req: u32,
@@ -329,12 +361,16 @@ pub struct App {
 
     // Pull Requests local state
     pub pr_review_drafts: std::collections::HashMap<String, PrReviewDraft>,
+    pub pr_review_editor: text_editor::Content,
+    pub pr_comment_editor: text_editor::Content,
+    pub pr_reply_drafts: HashMap<String, String>,
+    pub pr_link_ref: String,
     pub pr_sending: Option<(String, bool)>,
     pub pr_search: String,
     pub issue_search: String,
     pub work_show_detail: bool,
     pub pr_section: String,
-    pub pr_expanded_file: Option<String>,
+    pub pr_expanded_files: HashSet<String>,
 
     // Settings local state
     pub provider_redirect_inputs: HashMap<String, String>,
@@ -350,12 +386,15 @@ pub struct App {
 #[derive(Debug, Clone)]
 pub enum Message {
     Host(HostMsg),
+    #[cfg(target_os = "macos")]
+    RetryStore,
     Core(Box<Event>),
     IssuePickerQuery(String),
     SubmitIssueSearch,
     EditPullRequestBody(iced::widget::text_editor::Action),
     // System & window
     SystemTheme(iced::theme::Mode),
+    SystemPrefs(crate::ui::system::SystemPrefs),
     Tick,
     /// One-second clock while a turn runs (elapsed time, pulsing mark).
     Clock,
@@ -371,15 +410,30 @@ pub enum Message {
     NetworkProbed(Option<std::net::IpAddr>),
     WindowFocused(bool),
     WindowResized(iced::Size),
+    MainWindow(Option<iced::window::Id>),
+    WindowMode(iced::window::Mode),
+    WindowMaximized(bool),
+    /// Pressed on the top bar's empty space: move the window.
+    WindowDrag,
+    WindowToggleMaximize,
+    WindowMinimize,
+    /// The platform's window menu (Windows: move, size, close…).
+    WindowMenu,
+    /// Pressed on a window edge (drawn chrome): resize from it.
+    WindowResizeEdge(iced::window::Direction),
+    TitleBar(crate::ui::prefs::TitleBar),
+    UiFont(crate::ui::prefs::UiFont),
     CloseRequested,
     Shortcut(&'static str),
     Escape,
     FileDropped(PathBuf),
     // Layout & prefs
     Appearance(Appearance),
+    Palette(theme::PaletteChoice),
     TextSize(f32),
     ToggleSidebar,
     ResizeStart(ResizeSide),
+    ResizeHover(Option<ResizeSide>),
     ResizeMove(f32),
     ResizeEnd,
     // Connect form
@@ -394,6 +448,11 @@ pub enum Message {
     // Sidebar
     SearchChanged(String),
     ToggleEarlier(String),
+    HoverThread(String),
+    HoverThreadExit(String),
+    HoverProject(String),
+    HoverProjectExit(String),
+    ToggleNeedsYou,
     // Thread & Markdown
     ToggleGroup(String),
     ToggleItem(String),
@@ -423,6 +482,7 @@ pub enum Message {
     DraftAction(text_editor::Action),
     /// Plain Enter in the composer: picks the open list's entry, else sends.
     ComposerEnter,
+    SideChatDraftAction(text_editor::Action),
     /// Up/Down through the open `/command` or `$skill` list.
     MoveCommand(i32),
     /// Earlier messages of the thread, like a shell's history.
@@ -474,11 +534,17 @@ pub enum Message {
     WorktreeBranchChanged(String),
     SubmitCreateWorktree,
     ArtifactQuickEditChanged(String),
+    ArtifactDiagramZoom(i8),
+    ArtifactDiagramViewport(iced::Size),
     SubmitArtifactQuickEdit,
     // Pull requests
     PrReviewVerdictChanged(String),
-    PrReviewBodyChanged(String),
-    PrCommentChanged(String),
+    PrReviewEditorAction(text_editor::Action),
+    PrCommentEditorAction(text_editor::Action),
+    PrThreadReplyChanged(String, String),
+    SubmitPrThreadReply(String, String),
+    PrLinkRefChanged(String),
+    SubmitPrLink,
     PrMergeMethodChanged(String),
     WorkShowList,
     OpenRelatedPullRequest(String),
@@ -528,18 +594,29 @@ impl App {
         let pending_deep_link = crate::links::from_args();
         let app = Self {
             host: None,
+            #[cfg(target_os = "macos")]
+            store_startup: if cfg!(test) { StoreStartup::Ready } else { StoreStartup::Checking },
             vm: ViewModel::default(),
             issue_picker_query: String::new(),
             pr_body: iced::widget::text_editor::Content::new(),
             images: HashMap::new(),
             failed_images: HashSet::new(),
+            artifact_diagram: None,
+            artifact_diagram_zoom: 1.0,
+            artifact_diagram_viewport: iced::Size::ZERO,
             requested_thumbnails: HashSet::new(),
             prefs: Prefs::load(),
             system_dark: true,
+            system: Default::default(),
             focused: true,
             last_focus: Instant::now(),
             window_size: iced::Size::new(1440.0, 900.0),
             drag: None,
+            resize_hover: None,
+            chrome: crate::ui::chrome::Chrome::Native,
+            main_window: None,
+            fullscreen: false,
+            maximized: false,
             tick_phase: 0.0,
             clock_ms: now_ms(),
             last_tick_ms: now_ms(),
@@ -554,6 +631,9 @@ impl App {
             connect: ConnectForm::initial(),
             search_input: String::new(),
             earlier_shown: HashSet::new(),
+            hovered_thread: None,
+            hovered_project: None,
+            needs_you_expanded: true,
             expanded_groups: HashSet::new(),
             expanded_items: HashSet::new(),
             find_input: String::new(),
@@ -563,6 +643,9 @@ impl App {
             progress_open: None,
             draft: text_editor::Content::new(),
             last_draft_rev: 0,
+            side_chat_draft: text_editor::Content::new(),
+            last_side_chat_draft_rev: None,
+            last_side_chat_focus_rev: 0,
             command_highlight: 0,
             last_model_picker_req: 0,
             composer_popover: None,
@@ -582,12 +665,16 @@ impl App {
             file_editor: text_editor::Content::new(),
             artifact_quick_edit: String::new(),
             pr_review_drafts: Default::default(),
+            pr_review_editor: text_editor::Content::new(),
+            pr_comment_editor: text_editor::Content::new(),
+            pr_reply_drafts: HashMap::new(),
+            pr_link_ref: String::new(),
             pr_sending: None,
             pr_search: String::new(),
             issue_search: String::new(),
             work_show_detail: false,
             pr_section: "overview".into(),
-            pr_expanded_file: None,
+            pr_expanded_files: HashSet::new(),
             provider_redirect_inputs: HashMap::new(),
             settings_server_picker_open: false,
             pairing_qr: None,
@@ -595,15 +682,91 @@ impl App {
             overlay: None,
             app_icon_handle: image::Handle::from_bytes(crate::WINDOW_ICON_PNG),
         };
-        (app, iced::system::theme().map(Message::SystemTheme))
+        // The OS preference stream is created here, on the main thread, as macOS requires.
+        let mut app = app;
+        app.chrome = crate::ui::chrome::Chrome::for_pref(app.prefs.titlebar);
+        let system = Task::batch([
+            iced::system::theme().map(Message::SystemTheme),
+            crate::ui::system::watch().map(Message::SystemPrefs),
+            iced::window::latest().map(Message::MainWindow),
+        ]);
+        (app, system)
     }
 
     pub fn is_dark(&self) -> bool {
         self.prefs.appearance.is_dark(self.system_dark)
     }
 
+    /// The semantic colours of the chosen mode and palette.
+    pub fn colors(&self) -> theme::Hearth {
+        self.colors_for(self.prefs.palette)
+    }
+
+    /// The colours `palette` would give in the current mode (for previews).
+    pub fn colors_for(&self, palette: theme::PaletteChoice) -> theme::Hearth {
+        use crate::ui::system_palette;
+        let dark = self.is_dark();
+        let high_contrast = self.system.high_contrast;
+        match palette {
+            theme::PaletteChoice::Hearth if high_contrast => system_palette::high_contrast(theme::hearth(dark)),
+            theme::PaletteChoice::Hearth => theme::hearth(dark),
+            // No accent reported (e.g. Linux without the settings portal): seed from Hearth's ember.
+            theme::PaletteChoice::SystemAccent => {
+                system_palette::generate(self.system.accent.unwrap_or(theme::DARK.accent), dark, high_contrast)
+            }
+        }
+    }
+
     pub fn theme(&self) -> Theme {
-        theme::theme(self.is_dark())
+        theme::theme(&self.colors())
+    }
+
+    /// "Hearth Dark", "System Light": the palette and mode in use.
+    /// Whether this route has a side panel at all.
+    pub fn shows_panel(&self) -> bool {
+        !matches!(self.vm.route.as_str(), "pull-requests" | "issues" | "usage")
+    }
+
+    /// The sidebar and panel widths that fit this window, `None` for a pane
+    /// that is closed or has no room. The main column keeps `MAIN_MIN`: the
+    /// panel shrinks to its minimum, then the sidebar does, then the sidebar
+    /// hides (the panel was opened for something). Saved widths never change.
+    pub fn pane_widths(&self) -> (Option<f32>, Option<f32>) {
+        use tokens::{MAIN_MIN, PANEL_MIN, RESIZE_HIT, SIDEBAR_MIN};
+        let room = self.window_size.width - MAIN_MIN;
+        let mut sidebar = self.prefs.show_sidebar.then_some(self.prefs.sidebar_width);
+        let mut panel = (self.vm.panel.open && self.shows_panel()).then_some(self.prefs.panel_width);
+        let over = |s: Option<f32>, p: Option<f32>| s.map_or(0.0, |w| w + RESIZE_HIT) + p.map_or(0.0, |w| w + RESIZE_HIT) - room;
+        let excess = over(sidebar, panel);
+        if excess > 0.0 {
+            panel = panel.map(|p| (p - excess).max(PANEL_MIN));
+        }
+        let excess = over(sidebar, panel);
+        if excess > 0.0 {
+            sidebar = sidebar.map(|s| (s - excess).max(SIDEBAR_MIN));
+        }
+        if over(sidebar, panel) > 0.0 {
+            if panel.is_some() {
+                // The sidebar makes way, and the panel takes back what it can.
+                sidebar = None;
+                panel = Some(self.prefs.panel_width.min(room - RESIZE_HIT).max(PANEL_MIN));
+            }
+            if over(sidebar, panel) > 0.0 {
+                // Narrower than the minimum window: whatever is left fits as it can.
+                panel = None;
+                sidebar = sidebar.filter(|_| room - RESIZE_HIT >= SIDEBAR_MIN).map(|s| s.min(room - RESIZE_HIT));
+            }
+        }
+        (sidebar, panel)
+    }
+
+    pub fn theme_label(&self) -> &'static str {
+        match (self.prefs.palette, self.is_dark()) {
+            (theme::PaletteChoice::Hearth, true) => "Hearth Dark",
+            (theme::PaletteChoice::Hearth, false) => "Hearth Light",
+            (theme::PaletteChoice::SystemAccent, true) => "System Dark",
+            (theme::PaletteChoice::SystemAccent, false) => "System Light",
+        }
     }
 
     pub fn title(&self) -> String {
@@ -694,8 +857,16 @@ impl App {
     pub fn update(&mut self, msg: Message) -> Task<Message> {
         match msg {
             Message::Host(host_msg) => return self.handle_host(host_msg),
+            #[cfg(target_os = "macos")]
+            Message::RetryStore => {
+                if let StoreStartup::Blocked { retry, .. } = &self.store_startup
+                    && retry.try_send(()).is_ok()
+                {
+                    self.store_startup = StoreStartup::Checking;
+                }
+            }
             Message::Core(ev) => {
-                if matches!(*ev, Event::OpenIssuePicker { .. }) {
+                if matches!(*ev, Event::OpenIssuePicker { .. } | Event::OpenSideChat { .. }) {
                     self.overlay = None;
                 }
                 if matches!(*ev, Event::SelectIssue { .. } | Event::SelectPullRequest { .. }) {
@@ -726,6 +897,10 @@ impl App {
             }
             Message::SystemTheme(mode) => {
                 self.system_dark = mode != iced::theme::Mode::Light;
+            }
+            Message::SystemPrefs(prefs) => {
+                crate::ui::system::apply(&prefs);
+                self.system = prefs;
             }
             Message::Clock => {
                 self.clock_ms = now_ms();
@@ -761,7 +936,10 @@ impl App {
                 let slept = now - self.last_tick_ms > SLEEP_GAP_MS;
                 self.last_tick_ms = now;
                 self.clock_ms = now;
-                self.tick_phase = (self.tick_phase + 1.0) % 1000.0;
+                // Reduce Motion keeps the companion still (no bob, no blink).
+                if !self.system.reduced_motion {
+                    self.tick_phase = (self.tick_phase + 1.0) % 1000.0;
+                }
                 self.send_core(Event::Tick { now_ms: now });
                 self.poll_terminal_servers();
                 let probe = Task::perform(probe_route(), Message::NetworkProbed);
@@ -817,6 +995,60 @@ impl App {
             }
             Message::WindowResized(size) => {
                 self.window_size = size;
+                // Fullscreen drops the traffic-light inset; maximized swaps
+                // the maximize glyph and turns off edge resizing.
+                if let Some(id) = self.main_window {
+                    return Task::batch([iced::window::mode(id).map(Message::WindowMode), iced::window::is_maximized(id).map(Message::WindowMaximized)]);
+                }
+            }
+            Message::MainWindow(id) => {
+                self.main_window = id;
+                if let Some(id) = id {
+                    let overlay = self.chrome == crate::ui::chrome::Chrome::Overlay;
+                    // On the main thread, after AppKit finished launching.
+                    return iced::window::run(id, move |w| {
+                        crate::set_macos_app_icon();
+                        if overlay {
+                            crate::ui::chrome::install_compact_toolbar(w);
+                        }
+                    })
+                    .discard();
+                }
+            }
+            Message::WindowMode(mode) => self.fullscreen = mode == iced::window::Mode::Fullscreen,
+            Message::WindowMaximized(maximized) => self.maximized = maximized,
+            Message::WindowDrag => {
+                if let Some(id) = self.main_window {
+                    return iced::window::drag(id);
+                }
+            }
+            Message::WindowToggleMaximize => {
+                if let Some(id) = self.main_window {
+                    return iced::window::toggle_maximize(id);
+                }
+            }
+            Message::WindowMinimize => {
+                if let Some(id) = self.main_window {
+                    return iced::window::minimize(id, true);
+                }
+            }
+            Message::WindowMenu => {
+                if let Some(id) = self.main_window {
+                    return iced::window::show_system_menu(id);
+                }
+            }
+            Message::WindowResizeEdge(direction) => {
+                if let Some(id) = self.main_window {
+                    return iced::window::drag_resize(id, direction);
+                }
+            }
+            Message::TitleBar(titlebar) => {
+                self.prefs.titlebar = titlebar;
+                self.prefs.save();
+            }
+            Message::UiFont(font) => {
+                self.prefs.ui_font = font;
+                self.prefs.save();
             }
             Message::CloseRequested => {
                 if let Some(h) = &self.host {
@@ -856,24 +1088,38 @@ impl App {
                 self.prefs.appearance = a;
                 self.prefs.save();
             }
+            Message::Palette(p) => {
+                self.prefs.palette = p;
+                self.prefs.save();
+            }
             Message::TextSize(sz) => {
                 self.prefs.text_size = sz.clamp(tokens::TEXT_MIN, tokens::TEXT_MAX);
                 self.prefs.save();
             }
             Message::ToggleSidebar => {
+                // Hidden for lack of room: showing it closes the panel instead
+                // of flipping a preference that changes nothing on screen.
+                if self.prefs.show_sidebar && self.pane_widths().0.is_none() {
+                    return Task::done(Message::Core(Box::new(Event::TogglePanel)));
+                }
                 self.prefs.show_sidebar = !self.prefs.show_sidebar;
                 self.prefs.save();
             }
+            Message::ResizeHover(side) => self.resize_hover = side,
             Message::ResizeStart(side) => {
                 self.drag = Some(side);
             }
             Message::ResizeMove(x) => match self.drag {
+                // A drag stops where the main column would go under `MAIN_MIN`.
                 Some(ResizeSide::Sidebar) => {
-                    self.prefs.sidebar_width = x.clamp(tokens::SIDEBAR_MIN, tokens::SIDEBAR_MAX);
+                    let panel = self.pane_widths().1.map_or(0.0, |w| w + tokens::RESIZE_HIT);
+                    let max = (self.window_size.width - tokens::MAIN_MIN - panel - tokens::RESIZE_HIT).min(tokens::SIDEBAR_MAX);
+                    self.prefs.sidebar_width = x.clamp(tokens::SIDEBAR_MIN, max.max(tokens::SIDEBAR_MIN));
                 }
                 Some(ResizeSide::Panel) => {
-                    let w = (self.window_size.width - x).clamp(tokens::PANEL_MIN, tokens::PANEL_MAX);
-                    self.prefs.panel_width = w;
+                    let sidebar = self.pane_widths().0.map_or(0.0, |w| w + tokens::RESIZE_HIT);
+                    let max = (self.window_size.width - tokens::MAIN_MIN - sidebar - tokens::RESIZE_HIT).min(tokens::PANEL_MAX);
+                    self.prefs.panel_width = (self.window_size.width - x).clamp(tokens::PANEL_MIN, max.max(tokens::PANEL_MIN));
                 }
                 None => {}
             },
@@ -917,6 +1163,21 @@ impl App {
                     self.earlier_shown.insert(project_id.clone());
                     self.send_core(Event::ShowAllThreads { project_id });
                 }
+            }
+            Message::HoverThread(id) => self.hovered_thread = Some(id),
+            Message::HoverThreadExit(id) => {
+                if self.hovered_thread.as_deref() == Some(id.as_str()) {
+                    self.hovered_thread = None;
+                }
+            }
+            Message::HoverProject(id) => self.hovered_project = Some(id),
+            Message::HoverProjectExit(id) => {
+                if self.hovered_project.as_deref() == Some(id.as_str()) {
+                    self.hovered_project = None;
+                }
+            }
+            Message::ToggleNeedsYou => {
+                self.needs_you_expanded = !self.needs_you_expanded;
             }
             // Thread & Markdown
             Message::ToggleGroup(id) => {
@@ -1046,6 +1307,13 @@ impl App {
                     self.send_core(Event::SetDraft { text });
                 }
             }
+            Message::SideChatDraftAction(action) => {
+                self.side_chat_draft.perform(action);
+                let text = self.side_chat_draft.text();
+                if self.vm.side_chat.as_ref().is_some_and(|sc| sc.draft != text) {
+                    self.send_core(Event::SetSideChatDraft { text });
+                }
+            }
             Message::ComposerEnter => {
                 let comp = &self.vm.composer;
                 if let Some(m) = comp.mention.as_ref().filter(|m| !m.suggestions.is_empty()) {
@@ -1158,6 +1426,9 @@ impl App {
             Message::CancelTerminalName => self.terminal_rename = None,
             Message::ToggleAllTerminalServers => {
                 self.all_terminal_servers = !self.all_terminal_servers;
+                if matches!(self.overlay, Some(Overlay::ServerMenu)) {
+                    self.overlay = None;
+                }
                 self.poll_terminal_servers();
             }
             Message::ResizeTerminalDivider(ratio) => {
@@ -1231,6 +1502,14 @@ impl App {
                 }
             }
             Message::ArtifactQuickEditChanged(s) => self.artifact_quick_edit = s,
+            Message::ArtifactDiagramZoom(step) => {
+                self.artifact_diagram_zoom = match step {
+                    1 => (self.artifact_diagram_zoom * 1.4).min(4.0),
+                    -1 => (self.artifact_diagram_zoom / 1.4).max(1.0),
+                    _ => 1.0,
+                };
+            }
+            Message::ArtifactDiagramViewport(size) => self.artifact_diagram_viewport = size,
             Message::SubmitArtifactQuickEdit => {
                 let prompt = self.artifact_quick_edit.trim().to_owned();
                 if !prompt.is_empty()
@@ -1247,7 +1526,9 @@ impl App {
             }
             Message::WorkShowList => self.work_show_detail = false,
             Message::TogglePullRequestDiff(path) => {
-                self.pr_expanded_file = (self.pr_expanded_file.as_ref() != Some(&path)).then_some(path);
+                if !self.pr_expanded_files.remove(&path) {
+                    self.pr_expanded_files.insert(path);
+                }
             }
             Message::PullRequestSection(section) => {
                 if section == "files" && let Some(pr) = self.vm.pull_requests.selected.as_ref().filter(|pr| !pr.files_loaded && !pr.files_loading) {
@@ -1260,11 +1541,33 @@ impl App {
             Message::PrReviewVerdictChanged(value) => {
                 if let Some(draft) = self.current_pr_draft() { draft.verdict = value; }
             }
-            Message::PrReviewBodyChanged(value) => {
-                if let Some(draft) = self.current_pr_draft() { draft.body = value; }
+            Message::PrReviewEditorAction(action) => {
+                self.pr_review_editor.perform(action);
+                let text = self.pr_review_editor.text();
+                if let Some(draft) = self.current_pr_draft() { draft.body = text; }
             }
-            Message::PrCommentChanged(value) => {
-                if let Some(draft) = self.current_pr_draft() { draft.comment = value; }
+            Message::PrCommentEditorAction(action) => {
+                self.pr_comment_editor.perform(action);
+                let text = self.pr_comment_editor.text();
+                if let Some(draft) = self.current_pr_draft() { draft.comment = text; }
+            }
+            Message::PrThreadReplyChanged(thread_id, value) => {
+                self.pr_reply_drafts.insert(thread_id, value);
+            }
+            Message::SubmitPrThreadReply(key, thread_id) => {
+                if !self.vm.pull_requests.busy
+                    && let Some(body) = self.pr_reply_drafts.remove(&thread_id)
+                    && !body.trim().is_empty()
+                {
+                    self.send_core(Event::ReplyToPullRequestThread { key, thread_id, body });
+                }
+            }
+            Message::PrLinkRefChanged(value) => self.pr_link_ref = value,
+            Message::SubmitPrLink => {
+                let reference = std::mem::take(&mut self.pr_link_ref).trim().to_owned();
+                if !reference.is_empty() {
+                    self.send_core(Event::LinkPullRequest { reference });
+                }
             }
             Message::PrMergeMethodChanged(value) => {
                 if let Some(draft) = self.current_pr_draft() { draft.merge_method = value; }
@@ -1343,6 +1646,10 @@ impl App {
             }
             // Overlays
             Message::Overlay(ov) => {
+                if ov.is_some() {
+                    self.hovered_thread = None;
+                    self.hovered_project = None;
+                }
                 if matches!(ov, Some(Overlay::FolderBrowser)) {
                     self.send_core(Event::BrowseFolders { path: String::new() });
                 } else if matches!(ov, Some(Overlay::ImportSessions { .. })) {
@@ -1382,6 +1689,9 @@ impl App {
                         }
                         Overlay::ConfirmPullRequest { key, action, method, .. } => {
                             self.send_core(Event::PullRequestAction { key, action, merge_method: method });
+                        }
+                        Overlay::ConfirmDeleteSideChat { .. } => {
+                            self.send_core(Event::DeleteSideChat);
                         }
                         Overlay::ConfirmFullAccess => {
                             self.send_core(Event::SetRuntimeMode { mode: "full-access".into() });
@@ -1536,7 +1846,13 @@ impl App {
 
     fn handle_host(&mut self, msg: HostMsg) -> Task<Message> {
         match msg {
+            #[cfg(target_os = "macos")]
+            HostMsg::StoreBlocked { error, retry } => self.store_startup = StoreStartup::Blocked { error, retry },
             HostMsg::Ready(handle) => {
+                #[cfg(target_os = "macos")]
+                {
+                    self.store_startup = StoreStartup::Ready;
+                }
                 self.host = Some(handle.clone());
                 handle.send(Event::Tick { now_ms: now_ms() });
                 let (iana, utc_offset_secs) = host::local_timezone();
@@ -1559,14 +1875,33 @@ impl App {
                 let old_query = self.vm.issues.issue_query.clone();
                 let old_pr_query = self.vm.pull_requests.query.clone();
                 let old_pr_key = self.vm.pull_requests.selected.as_ref().map(|pr| pr.key.clone());
+                let old_artifact = self.vm.panel.artifacts.active.as_ref().map(|art| (art.id.clone(), art.version));
                 delta.apply(&mut self.vm);
+                if old_artifact.as_ref().map(|(id, version)| (id.as_str(), *version))
+                    != self.vm.panel.artifacts.active.as_ref().map(|art| (art.id.as_str(), art.version))
+                {
+                    self.artifact_diagram_zoom = 1.0;
+                }
                 if old_query != self.vm.issues.issue_query { self.issue_search.clone_from(&self.vm.issues.issue_query); }
                 if old_pr_query != self.vm.pull_requests.query { self.pr_search.clone_from(&self.vm.pull_requests.query); }
-                if old_pr_key.as_ref() != self.vm.pull_requests.selected.as_ref().map(|pr| &pr.key) { self.pr_section = "overview".into(); self.pr_expanded_file = None; }
+                if old_pr_key.as_ref() != self.vm.pull_requests.selected.as_ref().map(|pr| &pr.key) {
+                    self.pr_section = "overview".into();
+                    self.pr_expanded_files.clear();
+                    let next_key = self.vm.pull_requests.selected.as_ref().map(|pr| pr.key.as_str()).unwrap_or("");
+                    let (body, comment) = self.pr_review_drafts.get(next_key).map_or(("", ""), |d| (d.body.as_str(), d.comment.as_str()));
+                    self.pr_review_editor = text_editor::Content::with_text(body);
+                    self.pr_comment_editor = text_editor::Content::with_text(comment);
+                }
                 if let Some((key, comment)) = &self.pr_sending
                     && let Some(result) = self.vm.pull_requests.selected.as_ref().filter(|pr| pr.key == *key).and_then(|pr| pr.submission_result.as_ref()) {
                     if result.is_empty() && let Some(draft) = self.pr_review_drafts.get_mut(key) {
-                        if *comment { draft.comment.clear(); } else { draft.body.clear(); }
+                        if *comment {
+                            draft.comment.clear();
+                            self.pr_comment_editor = text_editor::Content::new();
+                        } else {
+                            draft.body.clear();
+                            self.pr_review_editor = text_editor::Content::new();
+                        }
                     }
                     self.pr_sending = None;
                 }
@@ -1619,6 +1954,28 @@ impl App {
                         self.draft = text_editor::Content::with_text(&self.vm.composer.draft);
                     }
                 }
+                // The side chat's composer, likewise; it takes focus when the core asks.
+                let mut focus_side_chat = Task::none();
+                match &self.vm.side_chat {
+                    Some(sc) => {
+                        if self.last_side_chat_draft_rev != Some(sc.draft_revision) {
+                            self.last_side_chat_draft_rev = Some(sc.draft_revision);
+                            if self.side_chat_draft.text() != sc.draft {
+                                self.side_chat_draft = text_editor::Content::with_text(&sc.draft);
+                            }
+                        }
+                        if sc.focus_revision != self.last_side_chat_focus_rev {
+                            self.last_side_chat_focus_rev = sc.focus_revision;
+                            focus_side_chat = iced::widget::operation::focus(crate::views::panel::side_chat::draft_id());
+                        }
+                    }
+                    None => {
+                        self.last_side_chat_draft_rev = None;
+                        if matches!(self.overlay, Some(Overlay::ConfirmDeleteSideChat { .. } | Overlay::SideChatMenu)) {
+                            self.overlay = None;
+                        }
+                    }
+                }
                 if self.vm.composer.model_picker_requested > self.last_model_picker_req {
                     self.last_model_picker_req = self.vm.composer.model_picker_requested;
                     self.composer_popover = Some(ComposerPopover::Model);
@@ -1646,7 +2003,7 @@ impl App {
 
                 // Request any newly visible server image URLs & project icon loads.
                 self.prefetch_media();
-                let mut scroll = self.transcript.after_render(self.vm.thread.as_ref());
+                let mut scroll = Task::batch([self.transcript.after_render(self.vm.thread.as_ref()), focus_side_chat]);
                 if let Some(thread_id) = self.presenting.take_if(|id| self.vm.thread.as_ref().is_some_and(|t| t.id == *id)) {
                     // The next frame has laid the transcript out.
                     let presented = Task::perform(async { tokio::time::sleep(Duration::from_millis(16)).await }, move |()| {
@@ -1685,6 +2042,12 @@ impl App {
                     let wanted: HashSet<String> = self.wanted_media().into_iter().collect();
                     self.images.retain(|u, _| wanted.contains(u));
                     self.failed_images.retain(|u| wanted.contains(u));
+                }
+            }
+            HostMsg::DiagramSvgLoaded { url, handle } => {
+                self.failed_images.remove(&url);
+                if self.vm.panel.artifacts.active.as_ref().and_then(|art| art.preview_url.as_deref()) == Some(url.as_str()) {
+                    self.artifact_diagram = Some((url, handle));
                 }
             }
             HostMsg::TerminalDetails { environment_id, outcome } => {
@@ -1736,7 +2099,9 @@ impl App {
         }
         let keys = self.media_keys();
         for url in self.wanted_media() {
-            if !self.images.contains_key(&url) && !self.failed_images.contains(&url) {
+            if !self.images.contains_key(&url) && !self.failed_images.contains(&url)
+                && self.artifact_diagram.as_ref().is_none_or(|(loaded, _)| loaded != &url)
+            {
                 match keys.get(&url) {
                     Some(key) => host.fetch_cached_image(url, key.clone()),
                     None => host.fetch_image(url),

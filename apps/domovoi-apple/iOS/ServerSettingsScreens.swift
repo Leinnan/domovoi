@@ -115,7 +115,7 @@ struct ServerHubScreen: View {
 
                 Section {
                     NavigationLink(value: Screen.serverSettings) {
-                        Label("General Settings", systemImage: "gearshape.2")
+                        Label("General Settings", systemImage: "gearshape")
                     }
                     NavigationLink(value: Screen.providers) {
                         LabeledContent {

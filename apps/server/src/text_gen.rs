@@ -253,6 +253,11 @@ pub async fn generate_with_failover<A: DeserializeOwned>(
     let mut failovers = 0u32;
     let mut last_err = None;
     for (idx, cand) in candidates.iter().enumerate() {
+        // An instance that is switched off is no candidate (`crate::provider_switch`).
+        if let Some(off) = crate::provider_switch::of(&cand.instance_id).message(&crate::provider_switch::label(&cand.instance_id)) {
+            last_err = Some(error(operation, off));
+            continue;
+        }
         // A Claude whose account may not pay for this is no candidate: the
         // next one is tried, and its refusal is the answer if none is left.
         if cand.driver == crate::providers::CLAUDE

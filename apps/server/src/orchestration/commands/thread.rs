@@ -264,15 +264,54 @@ impl Orchestrator {
         self.write_thread(&c.command_id, ThreadChange::IssueSynced, thread, true)
     }
 
+    /// The side chats beside `parent` that are not deleted.
+    pub(super) fn side_chats_of(&self, parent: &ThreadId) -> Result<Vec<AppThread>, Refusal> {
+        Ok(self
+            .store
+            .app_threads()?
+            .into_iter()
+            .filter(|t| t.deleted_at.is_none() && t.lineage.side_chat == Some(true) && t.lineage.parent_thread_id.as_ref() == Some(parent))
+            .collect())
+    }
+
+    /// Archiving a thread archives its side chats with it; unarchiving brings
+    /// back the ones archived together with it (not one archived on its own).
+    pub(super) fn archive(&self, thread_id: &ThreadId, command_id: &CommandId, archive: bool) -> Result<DispatchResult, Refusal> {
+        let parent = self.thread(thread_id)?;
+        let at = now();
+        for side in self.side_chats_of(thread_id)? {
+            let goes = if archive { side.archived_at.is_none() } else { side.archived_at.is_some() && side.archived_at == parent.archived_at };
+            if goes {
+                let archived_at = archive.then(|| at.clone());
+                self.edit_thread(&side.id, command_id, if archive { ThreadChange::Archived } else { ThreadChange::Unarchived }, true, |t| t.archived_at = archived_at)?;
+            }
+        }
+        // The parent last: its sequence is the command's answer.
+        let archived_at = archive.then_some(at);
+        self.edit_thread(thread_id, command_id, if archive { ThreadChange::Archived } else { ThreadChange::Unarchived }, true, |t| t.archived_at = archived_at)
+    }
+
     /// Deleting a thread also stops its work: the active run is interrupted,
     /// queued runs are cancelled and its terminals closed (t3code ThreadDeletion).
+    /// Its side chats go with it. With `onlyIfUnused`, a thread that has run
+    /// anything is kept (an empty side chat closed, or one whose first message failed).
     pub(super) fn delete_thread(&self, c: &ThreadDelete) -> Result<DispatchResult, Refusal> {
         self.thread(&c.thread_id)?;
-        let thread_id = c.thread_id.as_str();
+        if c.only_if_unused == Some(true) && !self.store.thread_outline(c.thread_id.as_str())?.runs.is_empty() {
+            return self.answer(None);
+        }
+        for side in self.side_chats_of(&c.thread_id)? {
+            self.delete_one(&side.id, &c.command_id)?;
+        }
+        self.delete_one(&c.thread_id, &c.command_id)
+    }
+
+    fn delete_one(&self, id: &ThreadId, command_id: &CommandId) -> Result<DispatchResult, Refusal> {
+        let thread_id = id.as_str();
         let outline = self.store.thread_outline(thread_id)?;
         for run in &outline.runs {
             if run.status == RunStatus::Queued {
-                self.cancel_run(thread_id, &outline, (**run).clone(), &Self::run_origin(&c.command_id, run))?;
+                self.cancel_run(thread_id, &outline, (**run).clone(), &Self::run_origin(command_id, run))?;
             } else if is_active(&run.status) {
                 self.send_effect(Effect::Interrupt { thread_id: thread_id.to_owned(), run_id: run.id.as_str().to_owned() });
             }
@@ -280,7 +319,7 @@ impl Orchestrator {
         self.send_effect(Effect::CloseTerminals { thread_id: thread_id.to_owned() });
         self.send_effect(Effect::DeleteThreadTasks { thread_id: thread_id.to_owned() });
         // Read again: cancelling its runs moved the thread's `updatedAt`.
-        self.edit_thread(&c.thread_id, &c.command_id, ThreadChange::Deleted, true, |thread| thread.deleted_at = Some(now()))
+        self.edit_thread(id, command_id, ThreadChange::Deleted, true, |thread| thread.deleted_at = Some(now()))
     }
 
     /// Hides the thread until `snoozedUntil`; then it wakes (`wake_snoozed`).

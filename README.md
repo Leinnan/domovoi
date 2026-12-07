@@ -50,6 +50,9 @@ Kiro, and fx).
 - **Approvals, questions, and turn control**: approve or decline tool calls,
   answer agent questions, steer an active turn, or edit and reorder queued
   follow-ups.
+- **Side chats**: select text in a reply and ask about it beside the thread
+  (or `/side`), in Plan mode, without interrupting the agent; add the answer
+  back to the main chat as a reference.
 - **Interactive terminals**: terminals stay live when you disconnect and recover
   their screen when catching up. Watch a terminal from another device without
   resizing the shell, use split panes and an All Servers terminal view on
@@ -185,6 +188,7 @@ Want to build from source instead? See [docs/development.md](docs/development.md
 - [Features and workflows](docs/features.md)
 - [Native apps and platform guides (macOS, iOS, Android, Linux)](docs/platforms.md)
 - [Remote access, pairing, push notifications, webhooks & Linux servers](docs/remote-access.md)
+- [Configuring the server (files, flags, environment variables, turning a provider off)](docs/configuration.md)
 - [Windows guide (installers, apps, server & known limits)](docs/windows.md)
 - [Upgrading from older T3 Code-compatible versions](docs/upgrading.md)
 

@@ -11,11 +11,12 @@ mod palette;
 pub mod panel;
 pub mod provider_editor;
 pub mod scheduled_editor;
+pub mod window_controls;
 mod issues;
 mod pull_requests;
-mod settings;
-mod sidebar;
-mod thread;
+pub(crate) mod settings;
+pub(crate) mod sidebar;
+pub(crate) mod thread;
 mod usage;
 
 use domovoi_core::Event;
@@ -23,6 +24,7 @@ use iced::widget::{Column, Space, button, column, container, mouse_area, row, st
 use iced::{Alignment, Element, Length};
 
 use crate::app::{App, Message, Overlay, ResizeSide, SettingsSection, now_ms};
+use crate::ui::chrome::Chrome;
 use crate::ui::fonts;
 use crate::ui::icons::{Icon, PROJECT_SYMBOLS, project_symbol};
 use crate::ui::theme::{Appearance, PROJECT_KEYS, project_color};
@@ -36,8 +38,12 @@ fn core(e: Event) -> Message {
 pub fn view(app: &App) -> Element<'_, Message> {
     let body: Element<'_, Message> = if app.show_main() && !app.connect.adding_server {
         workspace(app)
-    } else {
+    } else if app.chrome == Chrome::Native {
         connect::view(app)
+    } else {
+        // No top bar here, so a bare strip to move the window by (and the
+        // window buttons, where we draw them).
+        column![title_region(app, Space::new().width(Length::Fill).height(TOP_BAR).into()), connect::view(app)].into()
     };
 
     let mut layers = vec![body];
@@ -74,18 +80,48 @@ pub fn view(app: &App) -> Element<'_, Message> {
         layers.push(connect::link_dialog(request));
     }
 
+    // Topmost, so the edges resize the window over any layer.
+    if app.chrome == Chrome::Drawn && !app.maximized && !app.fullscreen {
+        layers.push(window_controls::resize_edges());
+    }
+
     stack(layers).into()
 }
 
+/// The title bar's job for our own top bar: room for the traffic lights,
+/// the window buttons where we draw them, and its empty space moves the
+/// window (double-click zooms; right-click opens the window menu).
+fn title_region<'a>(app: &App, bar: Element<'a, Message>) -> Element<'a, Message> {
+    if app.chrome == Chrome::Native {
+        return bar;
+    }
+    let inset = app.chrome.leading_inset(app.fullscreen);
+    let mut content = row![Space::new().width(inset), container(bar).width(Length::Fill)].align_y(Alignment::Center);
+    if app.chrome == Chrome::Drawn {
+        content = content.push(window_controls::buttons(app));
+    }
+    let mut area = mouse_area(content).on_press(Message::WindowDrag);
+    if let Some(msg) = crate::ui::chrome::double_click_message() {
+        area = area.on_double_click(msg);
+    }
+    if app.chrome == Chrome::Drawn {
+        area = area.on_right_press(Message::WindowMenu);
+    }
+    area.into()
+}
+
+/// Widget id of the main column (layout tests read its bounds).
+pub const MAIN_ID: &str = "main-column";
+
 fn workspace(app: &App) -> Element<'_, Message> {
-    let shows_panel = !matches!(app.vm.route.as_str(), "pull-requests" | "issues" | "usage");
-    let panel_open = app.vm.panel.open && shows_panel;
+    let shows_panel = app.shows_panel();
+    let (sidebar_w, panel_w) = app.pane_widths();
 
     let mut split = row![];
-    if app.prefs.show_sidebar {
+    if let Some(width) = sidebar_w {
         split = split
-            .push(container(sidebar::view(app)).width(app.prefs.sidebar_width).height(Length::Fill).style(w::surface))
-            .push(resize_handle(ResizeSide::Sidebar));
+            .push(container(sidebar::view(app)).width(width).height(Length::Fill).style(w::surface))
+            .push(resize_handle(app, ResizeSide::Sidebar));
     }
 
     let route_body: Element<'_, Message> = match app.vm.route.as_str() {
@@ -100,12 +136,12 @@ fn workspace(app: &App) -> Element<'_, Message> {
     };
 
     let main_col = column![thread::status_strip(app), route_body].height(Length::Fill).width(Length::Fill);
-    split = split.push(container(main_col).width(Length::Fill).height(Length::Fill).style(w::page));
+    split = split.push(container(main_col).id(MAIN_ID).width(Length::Fill).height(Length::Fill).style(w::page));
 
-    if panel_open {
+    if let Some(width) = panel_w {
         split = split
-            .push(resize_handle(ResizeSide::Panel))
-            .push(container(panel::view(app)).width(app.prefs.panel_width).height(Length::Fill).style(w::surface));
+            .push(resize_handle(app, ResizeSide::Panel))
+            .push(container(panel::view(app)).width(width).height(Length::Fill).style(w::surface));
     }
 
     column![top_bar(app, shows_panel), w::divider(), split.height(Length::Fill), w::divider(), status_bar(app)]
@@ -128,13 +164,14 @@ fn top_bar(app: &App, shows_panel: bool) -> Element<'_, Message> {
             iced::widget::mouse_area(companion::view(conn.companion.look.clone(), mood, 24.0, app.tick_phase, app.companion_poked))
                 .on_press(Message::PokeCompanion)
                 .interaction(iced::mouse::Interaction::Pointer),
-            text(env_label).size(TEXT_UI).font(fonts::SEMIBOLD),
+            text(env_label).size(TEXT_UI).font(fonts::semibold()),
             w::themed_icon(Icon::ChevronDown, ICON_XS, |c| c.muted),
         ]
         .spacing(TIGHT)
+        .height(CONTROL_H - 2.0 * XXS)
         .align_y(Alignment::Center),
     )
-    .padding([4.0, S])
+    .padding([XXS, S])
     .style(w::ghost_style)
     .on_press(Message::Overlay(Some(Overlay::ServerMenu)));
 
@@ -148,7 +185,7 @@ fn top_bar(app: &App, shows_panel: bool) -> Element<'_, Message> {
     let route_tabs = w::segmented(
         &[
             ("thread", Some(Icon::MessageSquare), "Threads"),
-            ("issues", None, "Issues"),
+            ("issues", Some(Icon::CircleDot), "Issues"),
             ("pull-requests", Some(Icon::GitPullRequest), "Pull Requests"),
             ("usage", Some(Icon::BarChart2), "Usage"),
         ],
@@ -157,7 +194,13 @@ fn top_bar(app: &App, shows_panel: bool) -> Element<'_, Message> {
             "issues" => core(Event::ShowRoute { route: "issues".into() }),
             "pull-requests" => core(Event::ShowRoute { route: "pull-requests".into() }),
             "usage" => core(Event::ShowRoute { route: "usage".into() }),
-            _ => core(Event::NewThread { project_id: None }),
+            _ => {
+                if app.vm.thread.is_some() {
+                    core(Event::ShowRoute { route: "thread".into() })
+                } else {
+                    core(Event::NewThread { project_id: None })
+                }
+            }
         },
     );
 
@@ -166,7 +209,7 @@ fn top_bar(app: &App, shows_panel: bool) -> Element<'_, Message> {
             Icon::PanelLeft,
             &format!("Toggle sidebar ({})", w::shortcut_label("Mod+B")),
             Some(Message::ToggleSidebar),
-            app.prefs.show_sidebar,
+            app.pane_widths().0.is_some(),
         ),
         server_btn,
         Space::new().width(XS),
@@ -183,9 +226,10 @@ fn top_bar(app: &App, shows_panel: bool) -> Element<'_, Message> {
                 w::kbd("Mod+K"),
             ]
             .spacing(S)
+            .height(CONTROL_H - 2.0 * TIGHT)
             .align_y(Alignment::Center)
         )
-        .padding([4.0, S])
+        .padding([TIGHT, S])
         .style(w::secondary_style)
         .on_press(core(Event::OpenPalette)),
         Space::new().width(XS),
@@ -193,7 +237,7 @@ fn top_bar(app: &App, shows_panel: bool) -> Element<'_, Message> {
             Icon::PanelRight,
             &format!("Toggle side panel ({})", w::shortcut_label("Mod+J")),
             shows_panel.then(|| core(Event::TogglePanel)),
-            app.vm.panel.open && shows_panel,
+            app.pane_widths().1.is_some(),
         ),
         w::icon_button(
             Icon::Settings,
@@ -204,12 +248,12 @@ fn top_bar(app: &App, shows_panel: bool) -> Element<'_, Message> {
     .spacing(XS)
     .align_y(Alignment::Center);
 
-    container(row![nav, Space::new().width(Length::Fill), right].align_y(Alignment::Center))
+    let bar = container(row![nav, Space::new().width(Length::Fill), right].align_y(Alignment::Center))
         .height(TOP_BAR)
-        .padding([0.0, CHROME_PAD_X])
-        .width(Length::Fill)
-        .style(w::sunken)
-        .into()
+        .align_y(Alignment::Center)
+        .padding(iced::Padding { top: 0.0, bottom: app.chrome.content_nudge(), left: CHROME_PAD_X, right: CHROME_PAD_X })
+        .width(Length::Fill);
+    container(title_region(app, bar.into())).width(Length::Fill).style(w::sunken).into()
 }
 
 fn status_bar(app: &App) -> Element<'_, Message> {
@@ -231,7 +275,7 @@ fn status_bar(app: &App) -> Element<'_, Message> {
     };
 
     let mut left = row![
-        w::dot(dot_tone, 7.0),
+        w::dot(dot_tone, DOT),
         w::muted(conn_text, TEXT_CAPTION),
     ]
     .spacing(TIGHT)
@@ -252,12 +296,12 @@ fn status_bar(app: &App) -> Element<'_, Message> {
         button(
             row![
                 w::themed_icon(if app.is_dark() { Icon::Moon } else { Icon::Sun }, ICON_XS, |c| c.muted),
-                w::faint(if app.is_dark() { "Hearth Dark" } else { "Hearth Light" }, TEXT_CAPTION),
+                w::faint(app.theme_label(), TEXT_CAPTION),
             ]
             .spacing(XS)
             .align_y(Alignment::Center)
         )
-        .padding([2.0, TIGHT])
+        .padding(CAPSULE_PAD)
         .style(w::ghost_style)
         .on_press(Message::Appearance(next_theme)),
     ]
@@ -272,9 +316,18 @@ fn status_bar(app: &App) -> Element<'_, Message> {
         .into()
 }
 
-fn resize_handle(side: ResizeSide) -> Element<'static, Message> {
-    mouse_area(row![Space::new().width(2), w::vdivider(), Space::new().width(2)].height(Length::Fill))
+/// A pane edge to drag: a hairline that turns into an accent bar under the
+/// pointer or while dragging, in a `RESIZE_HIT`-wide target.
+fn resize_handle(app: &App, side: ResizeSide) -> Element<'static, Message> {
+    let active = app.drag == Some(side) || app.resize_hover == Some(side);
+    let line = container(Space::new().width(if active { 2.0 } else { 1.0 }).height(Length::Fill)).style(move |t: &iced::Theme| {
+        let c = crate::ui::theme::colors(t);
+        container::Style { background: Some(iced::Background::Color(if active { c.accent } else { c.border })), ..Default::default() }
+    });
+    mouse_area(container(line).center_x(RESIZE_HIT).height(Length::Fill))
         .on_press(Message::ResizeStart(side))
+        .on_enter(Message::ResizeHover(Some(side)))
+        .on_exit(Message::ResizeHover(None))
         .interaction(iced::mouse::Interaction::ResizingHorizontally)
         .into()
 }
@@ -295,7 +348,7 @@ fn render_overlay<'a>(app: &'a App, ov: &'a Overlay) -> Element<'a, Message> {
                         row![
                             w::themed_icon(if env.remote { Icon::Globe } else { Icon::Laptop }, ICON_SMALL, move |c| if env.active { c.accent } else { c.muted }),
                             column![
-                                text(&env.label).size(TEXT_UI).font(if env.active { fonts::SEMIBOLD } else { fonts::INTER }),
+                                text(&env.label).size(TEXT_UI).font(if env.active { fonts::semibold() } else { fonts::ui() }),
                                 w::faint(&env.detail, TEXT_CAPTION),
                             ]
                             .width(Length::Fill),
@@ -337,13 +390,36 @@ fn render_overlay<'a>(app: &'a App, ov: &'a Overlay) -> Element<'a, Message> {
                         true,
                     ));
             }
+            let all_servers = app.all_terminal_servers;
             col = col
                 .push(w::divider())
+                .push(
+                    w::list_row(
+                        row![
+                            w::themed_icon(
+                                if all_servers { Icon::Globe } else { Icon::Terminal },
+                                ICON_SMALL,
+                                move |c| if all_servers { c.accent } else { c.muted },
+                            ),
+                            text("All Servers’ Terminals").size(TEXT_UI).width(Length::Fill),
+                            if all_servers {
+                                w::themed_icon(Icon::Check, ICON_SMALL, |c| c.accent)
+                            } else {
+                                Space::new().into()
+                            },
+                        ]
+                        .spacing(ICON_GAP)
+                        .align_y(Alignment::Center),
+                        all_servers,
+                        false,
+                    )
+                    .on_press(Message::ToggleAllTerminalServers),
+                )
                 .push(w::menu_item(Icon::Server, "Manage Servers…", Message::OpenSettings(SettingsSection::Servers), false))
                 .push(w::menu_item(Icon::Plus, "Add Server…", Message::ShowAddServer(true), false))
                 .push(w::menu_item(Icon::Smile, "Customize Companion…", Message::OpenSettings(SettingsSection::Companion), false))
                 .push(w::menu_item(Icon::Power, "Disconnect", core(Event::Disconnect), true));
-            w::menu_dialog(col, 360.0).into()
+            w::menu_dialog(col, MENU_W).into()
         }
         Overlay::SidebarAddMenu => {
             let col = column![
@@ -370,7 +446,7 @@ fn render_overlay<'a>(app: &'a App, ov: &'a Overlay) -> Element<'a, Message> {
                 w::menu_item(Icon::MessageSquare, "New Scratch Thread", core(Event::OpenScratch), false),
             ]
             .spacing(XXS);
-            w::menu_dialog(col, 320.0).into()
+            w::menu_dialog(col, MENU_W).into()
         }
         Overlay::ThreadMenu(tid) => {
             let found = find_thread_row(app, tid);
@@ -394,6 +470,12 @@ fn render_overlay<'a>(app: &'a App, ov: &'a Overlay) -> Element<'a, Message> {
             }
             extra = extra
                 .push(w::menu_item(Icon::Shield, "Forget Allowed Tools", core(Event::ForgetThreadPermissions { thread_id: tid.clone() }), false));
+            if let Some(p) = page.filter(|p| !p.side_chats.is_empty()) {
+                extra = extra.push(w::divider()).push(w::muted("Side Chats", TEXT_CAPTION));
+                for link in &p.side_chats {
+                    extra = extra.push(w::menu_item(Icon::MessageSquare, &link.title, core(Event::OpenSideChat { thread_id: link.thread_id.clone() }), false));
+                }
+            }
             let col = column![
                 w::dialog_header(Some((Icon::MessageSquare, |c| c.accent)), if title.is_empty() { "Thread Actions".to_owned() } else { title.clone() }, Some(close.clone())),
                 w::menu_item(Icon::Pencil, "Rename…", Message::Overlay(Some(Overlay::RenameThread { thread_id: tid.clone(), value: title.clone() })), false),
@@ -410,7 +492,7 @@ fn render_overlay<'a>(app: &'a App, ov: &'a Overlay) -> Element<'a, Message> {
                 w::menu_item(Icon::Trash2, "Delete Thread…", Message::Overlay(Some(Overlay::ConfirmDeleteThread { thread_id: tid.clone(), title })), true),
             ]
             .spacing(XXS);
-            w::menu_dialog(col, 340.0).into()
+            w::menu_dialog(col, MENU_W).into()
         }
         Overlay::ProjectMenu(pid) => {
             let proj = app.vm.sidebar.projects.iter().find(|p| p.id == *pid);
@@ -452,7 +534,7 @@ fn render_overlay<'a>(app: &'a App, ov: &'a Overlay) -> Element<'a, Message> {
                     ));
                 }
             }
-            w::menu_dialog(col, 340.0).into()
+            w::menu_dialog(col, MENU_W).into()
         }
         Overlay::RenameThread { thread_id, value } => {
             let tid = thread_id.clone();
@@ -547,17 +629,53 @@ fn render_overlay<'a>(app: &'a App, ov: &'a Overlay) -> Element<'a, Message> {
             440.0,
         )
         .into(),
-        Overlay::ConfirmPullRequest { title, message, .. } => w::dialog(
+        Overlay::ConfirmPullRequest { action, title, message, .. } => {
+            let is_close = action == "close";
+            w::dialog(
+                column![
+                    w::dialog_header(
+                        Some((Icon::GitPullRequest, if is_close { |c| c.danger } else { |c| c.accent })),
+                        title.clone(),
+                        None,
+                    ),
+                    w::muted(message, TEXT_UI),
+                    w::dialog_actions(vec![
+                        w::label_button("Cancel", w::secondary_style, Some(close.clone())).into(),
+                        w::label_button(
+                            if is_close { "Close Pull Request" } else { "Merge Pull Request" },
+                            if is_close { w::danger_style } else { w::primary_style },
+                            Some(Message::SubmitOverlay),
+                        )
+                        .into(),
+                    ]),
+                ]
+                .spacing(M),
+                460.0,
+            )
+            .into()
+        }
+        Overlay::ConfirmDeleteSideChat { title } => w::dialog(
             column![
-                w::dialog_header(Some((Icon::GitPullRequest, |c| c.warning)), title.clone(), None),
-                w::muted(message, TEXT_UI),
+                w::dialog_header(Some((Icon::Trash2, |c| c.danger)), format!("Delete “{title}”?"), None),
+                w::muted("This permanently deletes the side chat and its transcript from the server.", TEXT_UI),
                 w::dialog_actions(vec![
                     w::label_button("Cancel", w::secondary_style, Some(close.clone())).into(),
-                    w::label_button("Confirm", w::danger_style, Some(Message::SubmitOverlay)).into(),
+                    w::label_button("Delete", w::danger_style, Some(Message::SubmitOverlay)).into(),
                 ]),
-            ].spacing(M),
-            460.0,
-        ).into(),
+            ]
+            .spacing(M),
+            440.0,
+        )
+        .into(),
+        Overlay::SideChatMenu => {
+            let mut col = Column::new()
+                .spacing(XXS)
+                .push(w::dialog_header(Some((Icon::MessageSquare, |c| c.accent)), "Side Chats", Some(close.clone())));
+            for link in app.vm.side_chat.iter().flat_map(|sc| &sc.others) {
+                col = col.push(w::menu_item(Icon::MessageSquare, &link.title, core(Event::OpenSideChat { thread_id: link.thread_id.clone() }), false));
+            }
+            w::menu_dialog(col, MENU_W).into()
+        }
         Overlay::ConfirmFullAccess => w::dialog(
             column![
                 w::dialog_header(Some((Icon::Shield, |c| c.danger)), "Allow Full Access?", None),
@@ -591,7 +709,7 @@ fn render_overlay<'a>(app: &'a App, ov: &'a Overlay) -> Element<'a, Message> {
                         .on_press(core(Event::SnoozeThread { thread_id: thread_id.clone(), until_ms })),
                 );
             }
-            w::menu_dialog(col, 360.0).into()
+            w::menu_dialog(col, MENU_W).into()
         }
         Overlay::NewProject { name, path } => {
             let p_clone = path.clone();
@@ -673,7 +791,7 @@ fn render_overlay<'a>(app: &'a App, ov: &'a Overlay) -> Element<'a, Message> {
                                 move |c| if checked { c.accent } else { c.muted },
                             ),
                             column![
-                                text(&cand.title).size(TEXT_UI).font(fonts::MEDIUM),
+                                text(&cand.title).size(TEXT_UI).font(fonts::medium()),
                                 w::muted(format!("{} · {}", cand.sources, cand.detail), TEXT_CAPTION),
                             ]
                             .width(Length::Fill),
@@ -819,7 +937,7 @@ fn render_overlay<'a>(app: &'a App, ov: &'a Overlay) -> Element<'a, Message> {
             ));
             let usage = app.vm.thread.as_ref().and_then(|t| t.usage.as_ref());
             if let Some(ctx) = usage.and_then(|u| u.context.as_ref()) {
-                col = col.push(text(&ctx.label).size(TEXT_UI).font(fonts::SEMIBOLD));
+                col = col.push(text(&ctx.label).size(TEXT_UI).font(fonts::semibold()));
                 if !ctx.remaining_label.is_empty() {
                     col = col.push(w::muted(&ctx.remaining_label, TEXT_SMALL));
                 }
@@ -849,7 +967,7 @@ fn render_overlay<'a>(app: &'a App, ov: &'a Overlay) -> Element<'a, Message> {
                     "now" => "Updated now".to_owned(),
                     ago => format!("Updated {ago} ago"),
                 };
-                col = col.push(row![text(format!("{} Limits", lim.provider)).size(TEXT_UI).font(fonts::SEMIBOLD).width(Length::Fill), w::faint(checked, TEXT_CAPTION)].align_y(Alignment::Center));
+                col = col.push(row![text(format!("{} Limits", lim.provider)).size(TEXT_UI).font(fonts::semibold()).width(Length::Fill), w::faint(checked, TEXT_CAPTION)].align_y(Alignment::Center));
                 if !u.limits_notice.is_empty() {
                     col = col.push(w::muted(&u.limits_notice, TEXT_SMALL));
                 }
@@ -866,7 +984,7 @@ fn render_overlay<'a>(app: &'a App, ov: &'a Overlay) -> Element<'a, Message> {
                 w::secondary_style,
                 Some(Message::ShowRoute("usage")),
             ));
-            w::dialog(col, 400.0).into()
+            w::dialog(col, DIALOG_S).into()
         }
     };
 

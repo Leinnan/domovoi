@@ -94,7 +94,7 @@ pub fn view<'a>(app: &'a App, images: &'a [ImageView], index: usize) -> Element<
     let loaded = app.images.contains_key(&current.url);
     let act = |action: ImageAction| loaded.then(|| Message::Image { action, image: current.clone() });
 
-    let mut title = row![on_dark(&current.name, TEXT_UI, 0.95).font(fonts::SEMIBOLD)].spacing(S).align_y(Alignment::Center);
+    let mut title = row![on_dark(&current.name, TEXT_UI, 0.95).font(fonts::semibold())].spacing(S).align_y(Alignment::Center);
     if n > 1 {
         title = title.push(on_dark(format!("{} of {n}", index + 1), TEXT_SMALL, 0.6));
     }
@@ -188,7 +188,7 @@ pub fn menu<'a>(images: &'a [ImageView], index: usize) -> Element<'a, Message> {
             w::menu_item(Icon::ExternalLink, "Open in Default App", act(ImageAction::OpenExternally), false),
         ]
         .spacing(XXS),
-        320.0,
+        MENU_W,
     )
     .into()
 }

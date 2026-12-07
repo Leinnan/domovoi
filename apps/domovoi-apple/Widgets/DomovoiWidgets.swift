@@ -17,7 +17,7 @@ enum StatusLook {
         switch status {
         case "working": return "circle.dotted"
         case "approval": return "hand.raised.fill"
-        case "failed": return "exclamationmark.triangle.fill"
+        case "failed": return "exclamationmark.circle.fill"
         case "completed": return "checkmark.circle.fill"
         case "interrupted": return "stop.circle.fill"
         default: return "circle"
@@ -90,7 +90,7 @@ struct ThreadsWidget: Widget {
         }
         .configurationDisplayName("Threads")
         .description("What your agents are doing, and what waits on you.")
-        .supportedFamilies([.systemSmall, .systemMedium, .accessoryRectangular, .accessoryCircular])
+        .supportedFamilies([.systemSmall, .systemMedium, .systemLarge, .accessoryRectangular, .accessoryCircular, .accessoryInline])
     }
 }
 
@@ -120,6 +120,8 @@ private struct ThreadsWidgetView: View {
                     Text("\(waiting > 0 ? waiting : working)").font(.headline)
                 }
             }
+        case .accessoryInline:
+            Label(waiting > 0 ? "\(waiting) need\(waiting == 1 ? "s" : "") you" : "\(working) working", systemImage: waiting > 0 ? "hand.raised.fill" : "circle.dotted")
         case .accessoryRectangular:
             VStack(alignment: .leading, spacing: 2) {
                 Text("Domovoi").font(.headline)
@@ -150,13 +152,22 @@ private struct ThreadsWidgetView: View {
                 if threads.isEmpty {
                     Text("Open Domovoi to see your threads here.").font(.caption).foregroundStyle(.secondary)
                 }
-                ForEach(threads.prefix(4), id: \.id) { thread in
+                // A large widget has room for every thread kept, and its project.
+                let large = family == .systemLarge
+                ForEach(threads.prefix(large ? 8 : 4), id: \.id) { thread in
                     Link(destination: threadURL(thread.id, server: entry.snapshot?.serverId) ?? URL(string: "domovoi://")!) {
                         HStack(spacing: 6) {
-                            Image(systemName: StatusLook.icon(thread.status)).foregroundStyle(StatusLook.color(thread.status)).font(.caption)
-                            Text(thread.title).font(.caption).lineLimit(1)
+                            // Accented: in a tinted or clear Home Screen the
+                            // status keeps the accent, the text stays plain.
+                            Image(systemName: StatusLook.icon(thread.status)).foregroundStyle(StatusLook.color(thread.status)).font(.caption).widgetAccentable()
+                            VStack(alignment: .leading, spacing: 0) {
+                                Text(thread.title).font(.caption).lineLimit(1)
+                                if large, !thread.project.isEmpty {
+                                    Text(thread.project).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                                }
+                            }
                             Spacer(minLength: 0)
-                            if thread.unread { Circle().fill(.blue).frame(width: 6, height: 6) }
+                            if thread.unread { Circle().fill(.blue).frame(width: 6, height: 6).widgetAccentable() }
                         }
                     }
                 }
@@ -172,5 +183,6 @@ private struct ThreadsWidgetView: View {
             Label("\(working)", systemImage: "circle.dotted").foregroundStyle(.blue)
         }
         .font(.headline)
+        .widgetAccentable()
     }
 }

@@ -96,6 +96,17 @@ struct ThreadView: View {
                         Button("Fork Thread") { core.update(.forkThread(threadId: thread.id)) }
                             .disabled(!thread.canFork)
                             .help("A new thread that starts from this conversation")
+                        if thread.canAskSideChat {
+                            Button("New Side Chat") { core.update(.askInSideChat(itemId: nil, quote: "", question: nil)) }
+                                .help("Ask about this thread beside it, without interrupting it")
+                        }
+                        if !thread.sideChats.isEmpty {
+                            Menu("Side Chats") {
+                                ForEach(thread.sideChats, id: \.threadId) { side in
+                                    Button(side.title) { core.update(.openSideChat(threadId: side.threadId)) }
+                                }
+                            }
+                        }
                         if thread.canMergeBack, let parent = thread.parentTitle {
                             Button("Merge Back into “\(parent)”") { core.update(.mergeBack) }
                         }
@@ -109,6 +120,13 @@ struct ThreadView: View {
                             Button("Make This Folder a Project") { core.update(.promoteScratchThread(threadId: thread.id)) }
                         }
                         Divider()
+                        if core.view.threadChrome?.pullRequestStatus != nil {
+                            Button("Inspect Pull Request") {
+                                core.update(.inspectPullRequest(key: core.view.threadChrome?.pullRequestStatus?.prStatusKey ?? ""))
+                            }
+                        } else if core.view.threadChrome?.canCreatePullRequest == true {
+                            Button("Create Pull Request…") { core.update(.preparePullRequest) }
+                        }
                         if core.view.connection.isOnThisMac {
                             Button("Reveal Working Folder") { NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: thread.cwd) }
                         }
@@ -219,8 +237,9 @@ private struct ThreadContent: View {
             }
             // One per thread: another thread starts at its own end (or where
             // it was read), not with this one's scroll state.
-            ThreadPullRequestControls(core: core)
-            WorkLinksStrip(links: thread.links)
+            ThreadPullRequestControls(core: core) { key in
+                core.update(.inspectPullRequest(key: key))
+            }
             ThreadScheduledTasksStrip(
                 core: core,
                 tasks: thread.scheduledTasks,
@@ -413,7 +432,7 @@ struct NewThreadView: View {
                     ProjectIconTile(icon: project.icon, size: 52, core: core)
                 } else {
                     Image(systemName: "bubble.left.and.text.bubble.right")
-                        .font(.system(size: 32))
+                        .font(.system(size: Size.heroIcon))
                         .foregroundStyle(.tertiary)
                 }
                 Text(title)

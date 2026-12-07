@@ -94,11 +94,36 @@ struct AiCodeReviewBody: View {
                     }
                 }
                 if !rev.summary.isEmpty {
-                    Text(rev.summary).font(.callout)
+                    Text(rev.summary)
+                        .font(.callout)
+                        .padding(Space.m)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .cardSurface(Radius.chip + 2)
+                }
+
+                if !rev.findings.isEmpty {
+                    HStack(spacing: Space.s) {
+                        Text("\(rev.selectedCount) of \(rev.findings.count) selected")
+                            .font(TypeRole.meta)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Select All") {
+                            core.update(.setAllPrFindingsSelected(runId: rev.runId, selected: true))
+                        }
+                        .buttonStyle(.borderless)
+                        .font(TypeRole.meta)
+                        .disabled(rev.busy || rev.selectedCount == UInt32(rev.findings.count))
+                        Button("Clear") {
+                            core.update(.setAllPrFindingsSelected(runId: rev.runId, selected: false))
+                        }
+                        .buttonStyle(.borderless)
+                        .font(TypeRole.meta)
+                        .disabled(rev.busy || rev.selectedCount == 0)
+                    }
                 }
 
                 ForEach(rev.findings, id: \.id) { f in
-                    VStack(alignment: .leading, spacing: Space.xxs) {
+                    VStack(alignment: .leading, spacing: Space.xs) {
                         HStack(alignment: .firstTextBaseline, spacing: Space.xs) {
                             Button {
                                 core.update(.togglePrFinding(runId: rev.runId, findingId: f.id, selected: !f.selected))
@@ -109,11 +134,11 @@ struct AiCodeReviewBody: View {
                             .buttonStyle(.plain)
                             .disabled(rev.busy)
                             Text(f.severity.uppercased())
-                                .font(.caption2.weight(.semibold))
                                 .foregroundStyle(f.severity == "high" ? Tint.danger : (f.severity == "medium" ? Tint.caution : .secondary))
+                                .badgeCapsule(tint: f.severity == "high" ? Tint.danger : (f.severity == "medium" ? Tint.caution : nil))
                             Text(f.kind)
-                                .font(.caption2)
                                 .foregroundStyle(.secondary)
+                                .badgeCapsule()
                             Text(f.title)
                                 .font(.callout.weight(.medium))
                             Spacer()
@@ -139,16 +164,35 @@ struct AiCodeReviewBody: View {
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 4))
                         }
+                        if !f.counterEvidence.isEmpty {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Counter-evidence")
+                                    .font(TypeRole.metaSmall.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                Text(f.counterEvidence)
+                                    .font(TypeRole.monoSmall)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(Space.xs)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 4))
+                        }
                     }
-                    .padding(Space.s)
-                    .background(.quaternary.opacity(0.25), in: RoundedRectangle(cornerRadius: Radius.chip))
+                    .padding(Space.m)
+                    .cardSurface(Radius.chip + 2)
                 }
 
                 if !rev.findings.isEmpty || rev.canPublish {
                     HStack {
-                        Text("\(rev.selectedCount) of \(rev.findings.count) selected for publication")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                        if !rev.usageSummary.isEmpty {
+                            Text(rev.usageSummary)
+                                .font(TypeRole.metaSmall)
+                                .foregroundStyle(.tertiary)
+                        } else {
+                            Text("\(rev.selectedCount) of \(rev.findings.count) selected for publication")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                         Spacer()
                         Button("Publish Selected") {
                             core.update(.publishPrReview(key: detail.key, runId: rev.runId))
@@ -157,6 +201,10 @@ struct AiCodeReviewBody: View {
                         .controlSize(.small)
                         .disabled(!rev.canPublish || rev.busy)
                     }
+                } else if !rev.usageSummary.isEmpty {
+                    Text(rev.usageSummary)
+                        .font(TypeRole.metaSmall)
+                        .foregroundStyle(.tertiary)
                 }
             } else {
                 Text("Runs an evidence-checked review in a read-only snapshot. Findings stay local until you publish selected items; never auto-approves.")

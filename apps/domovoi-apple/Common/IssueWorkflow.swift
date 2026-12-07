@@ -419,105 +419,17 @@ struct ThreadPullRequestControls: View {
     @ObservedObject var core: Core
     var showStatus = true
     var showSheet = true
+    var onInspectPr: (String) -> Void = { _ in }
 
     var body: some View {
-        let thread = core.view.threadChrome
         Group {
-            if !showStatus {
-                Color.clear.frame(width: 0, height: 0)
-            } else if let pr = thread?.pullRequestStatus {
-                HStack {
-                    if let url = URL(string: pr.prStatusUrl) { Link(pr.prStatusLabel, destination: url).lineLimit(1) }
-                    if let checks = pr.prStatusChecks { Text(checks) }
-                    if let review = pr.prStatusReview { Text(review) }
-                    Menu("Actions") {
-                        if pr.prStatusHasComments { Button("Send review to agent") { core.update(.handReviewCommentsToAgent) } }
-                        if pr.prStatusFollowing { Button("Stop following") { core.update(.stopFollowingPullRequest) } }
-                        if thread?.canCreatePullRequest == true { Button("Create pull request") { core.update(.preparePullRequest) } }
-                    }
-                }
-            } else if thread?.canCreatePullRequest == true {
-                Button("Create pull request") { core.update(.preparePullRequest) }
+            if showStatus {
+                ThreadWorkBar(core: core, onInspectPr: onInspectPr)
+            }
+            if showSheet {
+                CreatePullRequestSheetHost(core: core)
             }
         }
-        .sheet(isPresented: Binding(
-            get: { showSheet && core.view.threadChrome?.pullRequestSheet != nil },
-            set: { if !$0 { core.update(.closePullRequestSheet) } }
-        )) {
-            if let sheet = core.view.threadChrome?.pullRequestSheet {
-                VStack(alignment: .leading) {
-                    Text("Create pull request").font(.headline)
-                    Form {
-                        if let repository = sheet.prSheetRepository { LabeledContent("Repository", value: repository) }
-                        if let branch = sheet.prSheetBranch { Text("\(branch) → \(sheet.prSheetBase)") }
-                        if let notice = sheet.prSheetNotice { Text(notice).foregroundStyle(.secondary) }
-                        if let value = sheet.prSheetExistingUrl, let url = URL(string: value) {
-                            Link("Open existing pull request", destination: url)
-                        } else {
-                            TextField("Title", text: field("title", \.prSheetTitle))
-                            TextEditor(text: field("body", \.prSheetBody))
-                                .accessibilityLabel("Description")
-                                .frame(minHeight: 100)
-                            if let ticket = sheet.prSheetLinkedTicket {
-                                LabeledContent("Ticket", value: ticket)
-                            } else if sheet.prSheetTicket != nil {
-                                TextField("Ticket number (optional)", text: Binding(
-                                    get: { core.view.thread?.pullRequestSheet?.prSheetTicket ?? "" },
-                                    set: { core.update(.setPullRequestSheetField(field: "ticket", value: $0)) }
-                                ))
-                            }
-                            if sheet.prSheetTemplates.count > 1 {
-                                Picker("PR template", selection: Binding(
-                                    get: { core.view.thread?.pullRequestSheet?.prSheetTemplate ?? "" },
-                                    set: { core.update(.setPullRequestSheetField(field: "template", value: $0)) }
-                                )) {
-                                    if sheet.prSheetTemplate == nil { Text("Choose a template").tag("") }
-                                    ForEach(sheet.prSheetTemplates, id: \.self) { Text($0).tag($0) }
-                                }
-                            }
-                            if sheet.prSheetTicket != nil || sheet.prSheetLinkedTicket != nil {
-                                Button(sheet.prSheetGenerating ? "Generating…" : "Generate with AI") {
-                                    core.update(.generatePullRequestDraft)
-                                }
-                                .disabled(!sheet.prSheetCanGenerate)
-                            }
-                            if !sheet.prSheetBases.isEmpty {
-                                Picker("Base branch", selection: field("base", \.prSheetBase)) {
-                                    ForEach(sheet.prSheetBases, id: \.self) { Text($0).tag($0) }
-                                }
-                            }
-                            if sheet.prSheetSupportsDraft {
-                                Toggle("Draft", isOn: Binding(get: { core.view.thread?.pullRequestSheet?.prSheetDraft ?? false }, set: {
-                                    core.update(.setPullRequestSheetField(field: "draft", value: $0 ? "true" : "false"))
-                                }))
-                            }
-                            ForEach(sheet.prSheetFiles, id: \.prFilePath) { file in
-                                Toggle(file.prFilePath, isOn: Binding(get: { file.prFileSelected }, set: { _ in
-                                    core.update(.togglePullRequestFile(path: file.prFilePath))
-                                }))
-                            }
-                        }
-                    }
-                    HStack {
-                        Button("Close") { core.update(.closePullRequestSheet) }
-                        Spacer()
-                        if let step = sheet.prSheetProgress { Text(step).font(.caption).foregroundStyle(.secondary) }
-                        if sheet.prSheetLoading { ProgressView().controlSize(.small) }
-                        Button(sheet.prSheetFiles.contains(where: \.prFileSelected) ? "Commit, Push & Create PR" : "Create Pull Request") { core.update(.createPullRequest) }
-                            .disabled(!sheet.prSheetCanCreate)
-                    }
-                }
-                .padding()
-                #if os(macOS)
-                .frame(width: 560, height: 460)
-                #endif
-            }
-        }
-    }
-
-    private func field(_ field: String, _ key: KeyPath<PullRequestSheetView, String>) -> Binding<String> {
-        Binding(get: { core.view.thread?.pullRequestSheet?[keyPath: key] ?? "" },
-                set: { core.update(.setPullRequestSheetField(field: field, value: $0)) })
     }
 }
 

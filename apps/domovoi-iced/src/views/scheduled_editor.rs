@@ -5,7 +5,7 @@
 
 use domovoi_core::app::ScheduledTaskEdit;
 use domovoi_core::view::{ScheduledTaskView, ScheduledThreadChoiceView, ThreadPageView};
-use iced::widget::{Column, checkbox, column, container, row, text};
+use iced::widget::{Column, column, container, row, text};
 use iced::{Alignment, Element, Length};
 use jiff::{Timestamp, Zoned, civil, tz::TimeZone};
 
@@ -204,12 +204,12 @@ fn update(d: &ScheduledDraft, f: impl FnOnce(&mut ScheduledDraft)) -> Message {
 }
 
 fn field<'a>(label: &'a str, control: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
-    row![w::muted(label, TEXT_SMALL).width(Length::Fixed(96.0)), control.into()].spacing(S).align_y(Alignment::Center).into()
+    row![w::muted(label, TEXT_SMALL).width(Length::Fixed(FORM_LABEL_W)), control.into()].spacing(S).align_y(Alignment::Center).into()
 }
 
 fn pick<'a>(options: Vec<Choice>, current: &str, placeholder: &'a str, on_pick: impl Fn(Choice) -> Message + 'a) -> Element<'a, Message> {
     let selected = options.iter().find(|c| c.key == current).cloned();
-    iced::widget::pick_list(options, selected, on_pick).placeholder(placeholder).text_size(TEXT_UI).padding(INPUT_PAD).width(Length::Fill).into()
+    w::pick_list(options, selected, on_pick).placeholder(placeholder).width(Length::Fill).into()
 }
 
 fn choices<K: ToString + Copy>(items: &[(K, &str)]) -> Vec<Choice> {
@@ -310,7 +310,7 @@ pub fn view<'a>(app: &'a App, d: &'a ScheduledDraft) -> Element<'a, Message> {
         where_ = where_.push(field(
             "Which",
             row![
-                text(label).size(TEXT_UI).font(fonts::MEDIUM).width(Length::Fill),
+                text(label).size(TEXT_UI).font(fonts::medium()).width(Length::Fill),
                 w::small_button(if d.picking_thread { "Done" } else { "Choose…" }, w::secondary_style, Some(update(d, |n| n.picking_thread = !n.picking_thread))),
             ]
             .spacing(S)
@@ -371,9 +371,9 @@ pub fn view<'a>(app: &'a App, d: &'a ScheduledDraft) -> Element<'a, Message> {
             n.edit.model = model.to_owned();
         }))));
         agent = agent.push(field("Permissions", pick(choices(&PERMISSIONS), &permissions, "Permissions", move |c| update(d, |n| n.edit.runtime_mode = c.key))));
-        agent = agent.push(checkbox(e.interaction_mode == "plan").label("Plan first").text_size(TEXT_UI).on_toggle(move |on| update(d, |n| n.edit.interaction_mode = if on { "plan" } else { "default" }.into())));
+        agent = agent.push(w::checkbox(e.interaction_mode == "plan").label("Plan first").on_toggle(move |on| update(d, |n| n.edit.interaction_mode = if on { "plan" } else { "default" }.into())));
     }
-    agent = agent.push(checkbox(e.enabled).label("Enabled").text_size(TEXT_UI).on_toggle(move |on| update(d, |n| n.edit.enabled = on)));
+    agent = agent.push(w::checkbox(e.enabled).label("Enabled").on_toggle(move |on| update(d, |n| n.edit.enabled = on)));
     if permissions == "approval-required" {
         let note = if d.bound_to_chosen_thread() { format!("{ASKS_WARNING} The permissions are the thread's own: a change here changes the thread.") } else { ASKS_WARNING.to_owned() };
         agent = agent.push(w::colored(note, TEXT_CAPTION, |c| c.warning));
@@ -392,7 +392,7 @@ pub fn view<'a>(app: &'a App, d: &'a ScheduledDraft) -> Element<'a, Message> {
     ]));
     col = col.push(actions);
 
-    w::dialog(w::scroll(col).height(Length::Shrink), 560.0).into()
+    w::dialog(w::scroll(col).height(Length::Shrink), DIALOG_L).into()
 }
 
 /// The project's threads, searched by title; for a task not bound yet, the
@@ -411,7 +411,7 @@ fn thread_picker<'a>(d: &'a ScheduledDraft, threads: &[&'a ScheduledThreadChoice
         shown += 1;
         let id = t.id.clone();
         list = list.push(
-            w::list_row(column![text(&t.title).size(TEXT_UI).font(fonts::MEDIUM), w::faint(&t.detail, TEXT_CAPTION)].spacing(XXS), t.id == d.edit.thread_id, true).on_press(update(d, move |n| {
+            w::list_row(column![text(&t.title).size(TEXT_UI).font(fonts::medium()), w::faint(&t.detail, TEXT_CAPTION)].spacing(XXS), t.id == d.edit.thread_id, true).on_press(update(d, move |n| {
                 n.edit.thread_id = id;
                 n.thread_runtime_mode = None;
                 n.picking_thread = false;

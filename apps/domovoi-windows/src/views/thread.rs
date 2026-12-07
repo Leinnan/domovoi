@@ -10,13 +10,14 @@
 use domovoi_core::Event;
 use domovoi_core::view::{SidebarView, ThreadPageView, ThreadRowView};
 use windows_reactor::{
-    Border, Button, ButtonStyle, Callback, ElementRef, FontWeight, Grid, GridLength, HorizontalAlignment, Key, MenuExt as _, Orientation, ProgressBar, ProgressRing,
+    Border, Button, ButtonStyle, Callback, ElementRef, FontWeight, Grid, GridLength, HorizontalAlignment, Key, Menu, MenuExt as _, MenuItem, Orientation, ProgressBar, ProgressRing,
     ScrollBarVisibility, ScrollViewer, StackPanel, TextBlock, TextBox, TextTrimming, TextWrapping, Thickness, TooltipExt as _, VerticalAlignment, View,
 };
 
 use crate::core_link::{CoreLink, now_ms};
 use crate::store::Thread;
 use crate::theme;
+use crate::widgets;
 use crate::views::sidebar::{self, Icons};
 use crate::views::transcript::{self, Act, Draw, duration};
 use crate::views::{items, markdown, pending};
@@ -99,15 +100,52 @@ pub fn thread(core: &CoreLink, thread: &Thread, sidebar: &SidebarView, icons: Ic
         top.push(status);
     }
     if !page.links.is_empty() {
-        let chips = page.links.iter().map(|link| {
-            let (on_act, url) = (draw.on_act.clone(), link.url.clone());
-            let label = [link.label.as_str(), link.title.as_str(), link.state.as_str()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
-            Button::new()
-                .content(TextBlock::new().text(label).font_size(theme::CAPTION).max_width(360.0).text_trimming(TextTrimming::CharacterEllipsis))
-                .on_click(move || on_act.call(Act::Open(url.clone())))
-                .tooltip(if link.kind == "pull_request" { "Open the pull request in the browser" } else { "Open the issue in the browser" })
-        });
-        top.push(StackPanel::new().orientation(Orientation::Horizontal).spacing(6.0).children(chips.collect::<Vec<View>>()).into());
+        let chips: Vec<View> = page
+            .links
+            .iter()
+            .map(|link| {
+                let is_pr = link.kind == "pull_request";
+                let icon_name = if is_pr {
+                    if link.state == "merged" { "git-merge" } else { "git-pull-request" }
+                } else {
+                    "circle-dot"
+                };
+                let label = [link.label.as_str(), link.title.as_str(), link.state.as_str()]
+                    .into_iter()
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                let content = StackPanel::new()
+                    .orientation(Orientation::Horizontal)
+                    .spacing(6.0)
+                    .children(vec![
+                        widgets::line_icon(icon_name, 13.0, draw.dark).vertical_alignment(VerticalAlignment::Center).into(),
+                        TextBlock::new()
+                            .text(label)
+                            .font_size(theme::CAPTION)
+                            .max_width(340.0)
+                            .text_trimming(TextTrimming::CharacterEllipsis)
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .into(),
+                    ]);
+                if is_pr && !link.pr_key.is_empty() {
+                    let (core_c, key) = (core.clone(), link.pr_key.clone());
+                    Button::new()
+                        .style(ButtonStyle::Subtle)
+                        .content(content)
+                        .on_click(move || core_c.send(Event::InspectPullRequest { key: key.clone() }))
+                        .tooltip("Inspect pull request in Domovoi")
+                } else {
+                    let (on_act, url) = (draw.on_act.clone(), link.url.clone());
+                    Button::new()
+                        .style(ButtonStyle::Subtle)
+                        .content(content)
+                        .on_click(move || on_act.call(Act::Open(url.clone())))
+                        .tooltip(if is_pr { "Open pull request in browser" } else { "Open issue in browser" })
+                }
+            })
+            .collect();
+        top.push(StackPanel::new().orientation(Orientation::Horizontal).spacing(6.0).children(chips).into());
     }
     if !page.scheduled_tasks.is_empty() {
         for task in &page.scheduled_tasks {
@@ -300,6 +338,11 @@ fn header(core: &CoreLink, page: &ThreadPageView, sidebar: &SidebarView, icons: 
     }
     if page.artifact_count > 0 {
         right.push(tell(core, &format!("Artifacts {}", page.artifact_count), Event::ShowPanel { tab: "artifacts".into() }).style(ButtonStyle::Subtle).tooltip("What this thread made (Ctrl+Shift+A)"));
+    }
+    // The side chats asked beside this thread, to open again.
+    if !page.side_chats.is_empty() {
+        let items: Vec<MenuItem> = page.side_chats.iter().map(|chat| MenuItem::item(format!("side-chat:{}", chat.thread_id), if chat.title.is_empty() { "Side chat" } else { chat.title.as_str() })).collect();
+        right.push(icon_button("\u{E8BD}", "Side chats").menu(Menu::new(items, on_menu.clone())).tooltip(format!("Side chats ({})", page.side_chats.len())));
     }
     {
         let core = core.clone();

@@ -1127,7 +1127,10 @@ command! {
         target_thread_id: ThreadId,
         source_point: ForkSourcePoint,
         title?: String,
+        /// A hidden side chat beside the source (no nesting, kept out of thread lists).
         side_chat?: bool,
+        /// The new thread's interaction mode instead of the source's (a side chat starts in `plan`).
+        interaction_mode?: InteractionMode,
         created_at?: Timestamp,
     }
 }

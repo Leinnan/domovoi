@@ -39,11 +39,14 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshots.SnapshotStateList
@@ -59,12 +62,15 @@ import com.crayen.domovoi.core.Core
 import com.crayen.domovoi.ui.common.ArtifactsScreen
 import com.crayen.domovoi.ui.common.EmptyState
 import com.crayen.domovoi.ui.common.ToastEffect
+import com.crayen.domovoi.ui.common.rememberNotificationAccess
 import com.crayen.domovoi.ui.common.watch
 import com.crayen.domovoi.ui.pairing.PairingScreen
 import com.crayen.domovoi.ui.thread.NewThreadScreen
+import com.crayen.domovoi.ui.thread.SideChatScreen
 import com.crayen.domovoi.ui.thread.ThreadScreen
 import com.crayen.domovoi.ui.projects.FolderBrowserScreen
 import com.crayen.domovoi.ui.projects.ImportSessionsScreen
+import com.crayen.domovoi.ui.share.ShareSheetHost
 import com.crayen.domovoi.ui.settings.AccessScreen
 import com.crayen.domovoi.ui.settings.ArchivedThreadsScreen
 import com.crayen.domovoi.ui.settings.MaintenanceScreen
@@ -81,9 +87,12 @@ import com.crayen.domovoi.ui.tools.FilesScreen
 import com.crayen.domovoi.ui.tools.GitScreen
 import com.crayen.domovoi.ui.tools.IssuesScreen
 import com.crayen.domovoi.ui.tools.ProjectWorkScreen
+import com.crayen.domovoi.ui.tools.PullRequestInspectorScreen
 import com.crayen.domovoi.ui.tools.PullRequestsScreen
 import com.crayen.domovoi.ui.tools.ProjectIntegrationsScreen
 import com.crayen.domovoi.ui.tools.UsageScreen
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Density
 
 /** The app's top-level places, in the navigation bar (phone) or rail (tablet). */
 enum class Tab(val label: String, val icon: ImageVector, val selectedIcon: ImageVector, val root: Screen) {
@@ -93,8 +102,22 @@ enum class Tab(val label: String, val icon: ImageVector, val selectedIcon: Image
     Settings("Settings", Icons.Outlined.Settings, Icons.Filled.Settings, Screen.Settings),
 }
 
+/** Told apart from the process that saved the back stacks: its core, and what it had open, are gone. */
+private val processToken = java.util.UUID.randomUUID().toString()
+
+/** Each tab's back stack, kept through rotation, a theme change and process death (`decodeStack`). */
+private val BackStacksSaver = Saver<Map<Tab, SnapshotStateList<Screen>>, ArrayList<String>>(
+    save = { stacks -> arrayListOf(processToken).apply { Tab.entries.forEach { add(encodeStack(stacks.getValue(it))) } } },
+    restore = { saved ->
+        val sameProcess = saved.firstOrNull() == processToken
+        Tab.entries.withIndex().associate { (i, tab) ->
+            tab to mutableStateListOf<Screen>().apply { addAll(decodeStack(saved.getOrNull(i + 1), tab.root, sameProcess)) }
+        }
+    },
+)
+
 /** Screens that belong in a list-detail layout's extra pane, beside the thread. */
-private val toolScreens = setOf(Screen.Diff, Screen.Artifacts, Screen.Terminal, Screen.Files, Screen.Git)
+private val toolScreens = setOf(Screen.Diff, Screen.Artifacts, Screen.Terminal, Screen.Files, Screen.Git, Screen.SideChat)
 
 /**
  * The connected app: a navigation bar or rail of tabs; in Threads, the list
@@ -103,12 +126,12 @@ private val toolScreens = setOf(Screen.Diff, Screen.Artifacts, Screen.Terminal, 
  * a phone.
  */
 private fun Screen.isProjectWork(): Boolean =
-    this == Screen.Issues || this == Screen.PullRequests || this is Screen.RelatedPullRequest
+    this == Screen.Issues || this == Screen.PullRequests
 
 @Composable
 fun MainScaffold(core: Core) {
     var tab by rememberSaveable { mutableStateOf(Tab.Threads) }
-    val stacks = remember { Tab.entries.associateWith { mutableStateListOf(it.root) } }
+    val stacks = rememberSaveable(saver = BackStacksSaver) { Tab.entries.associateWith { mutableStateListOf(it.root) } }
     val stack = stacks.getValue(tab)
     val snackbars = remember { SnackbarHostState() }
     val sidebar by core.view.sidebar.watch()
@@ -118,6 +141,10 @@ fun MainScaffold(core: Core) {
     val expanded = windowInfo.windowSizeClass.isWidthAtLeastBreakpoint(WindowSizeClass.WIDTH_DP_MEDIUM_LOWER_BOUND)
 
     ToastEffect(core, snackbars)
+    // The first notice with nowhere to go: asked then, while it means something (`Core.post` on iOS).
+    val notifications = rememberNotificationAccess()
+    val notificationsWanted by core.notificationsWanted.collectAsState()
+    LaunchedEffect(notificationsWanted) { if (notificationsWanted) notifications.askOnce() }
     com.crayen.domovoi.ui.thread.IssuePickerDialog(core)
     com.crayen.domovoi.ui.thread.PullRequestReviewDialog(core)
 
@@ -155,7 +182,10 @@ fun MainScaffold(core: Core) {
         }
     }
 
-    // Shared from another app, the New thread shortcut, a notification or a
+    // Shared from another app: its sheet asks what to do with it and where,
+    // then posts the new thread below.
+    ShareSheetHost(core)
+    // A share its sheet added, the New thread shortcut, a notification or a
     // link: acted on once the server's projects are there.
     val request by AppRequests.pending.collectAsState()
     LaunchedEffect(request, sidebar.projects.isEmpty()) {
@@ -164,7 +194,9 @@ fun MainScaffold(core: Core) {
             is AppRequest.OpenThread -> { AppRequests.take(); threadsNav.show(Screen.Thread(r.id)) }
             is AppRequest.NewThread -> if (sidebar.projects.isNotEmpty()) {
                 AppRequests.take()
-                core.update(Event.NewThread(sidebar.selectedProjectId ?: sidebar.projects.firstOrNull()?.id))
+                // The project picked in the share sheet, while it is still there (`openSharedDraft` on iOS).
+                val picked = r.projectId?.takeIf { id -> sidebar.projects.any { it.id == id } }
+                core.update(Event.NewThread(picked ?: sidebar.selectedProjectId ?: sidebar.projects.firstOrNull()?.id))
                 if (r.text.isNotEmpty()) core.update(Event.SetDraft(r.text))
                 r.images.forEach { core.update(it.attachEvent()) }
                 threadsNav.show(Screen.NewThread)
@@ -177,7 +209,10 @@ fun MainScaffold(core: Core) {
     LaunchedEffect(connection.activeEnvironmentId) {
         if (connection.activeEnvironmentId == lastEnvironment) return@LaunchedEffect
         val newId = connection.activeEnvironmentId
+        // The first server known (a new process restoring its stacks before the core has loaded): nothing to reset.
+        val first = lastEnvironment.isEmpty()
         lastEnvironment = newId
+        if (first) return@LaunchedEffect
         stacks.forEach { (stackTab, s) ->
             if (stackTab == Tab.Settings) {
                 if (s.size > 1) {
@@ -208,6 +243,22 @@ fun MainScaffold(core: Core) {
         if (!showing && threads.lastOrNull() !is Screen.NewThread && threads.size > 1) threadsNav.show(Screen.Thread(id))
     }
 
+    // A side chat opened beside its thread (Ask, `/side`): the extra pane shows
+    // it, over the thread on a phone. Closed by the core, it leaves; left, it closes.
+    // Only whose it is: a side chat's streamed reply doesn't recompose the scaffold.
+    val sideChatNow = remember(core) { core.view.sideChat.value?.parentThreadId }
+    val sideChatParent by remember(core) { core.view.sideChat.map { it?.parentThreadId }.distinctUntilChanged() }
+        .collectAsState(sideChatNow)
+    LaunchedEffect(sideChatParent) {
+        val parent = sideChatParent
+        if (parent == null) stacks.values.forEach { it.remove(Screen.SideChat) }
+        else if (Screen.SideChat !in stack && Screen.Thread(parent) in stack) stack.add(Screen.SideChat)
+    }
+    val showingSideChat = stacks.values.any { Screen.SideChat in it }
+    LaunchedEffect(showingSideChat) {
+        if (stacks.values.none { Screen.SideChat in it } && core.view.sideChat.value != null) core.update(Event.CloseSideChat)
+    }
+
     val inDetail = tab == Tab.Threads && stack.size > 1
     val layout = when {
         expanded -> NavigationSuiteScaffoldDefaults.navigationSuiteType(windowInfo)
@@ -215,6 +266,19 @@ fun MainScaffold(core: Core) {
         else -> NavigationSuiteType.NavigationBar
     }
     val searchRequests = remember { MutableSharedFlow<Unit>(extraBufferCapacity = 1) }
+    // "No project" was asked for and there is none yet: the composer opens once
+    // the core has selected the one the server makes (before that it would be
+    // another project's composer).
+    var awaitingScratch by remember { mutableStateOf(false) }
+    val toast by core.view.toast.watch()
+    LaunchedEffect(awaitingScratch, sidebar.selectedProjectId, sidebar.projects) {
+        if (awaitingScratch && sidebar.projects.any { it.isScratch && it.id == sidebar.selectedProjectId }) {
+            awaitingScratch = false
+            threadsNav.show(Screen.NewThread)
+        }
+    }
+    // A failed create leaves nothing to wait for.
+    LaunchedEffect(toast?.id) { if (toast?.kind == "error") awaitingScratch = false }
     // A palette item ran: the core changed its own state; where the app goes is ours.
     fun runPalette(id: String) {
         core.update(Event.RunPaletteItem(id))
@@ -225,7 +289,8 @@ fun MainScaffold(core: Core) {
             // A file or a search match: the core opens it in the files panel.
             id.startsWith("file:") || id.startsWith("match:") -> threadsNav.open(Screen.Files)
             else -> when (id) {
-                "action:new-thread", "action:scratch" -> threadsNav.show(Screen.NewThread)
+                "action:new-thread" -> threadsNav.show(Screen.NewThread)
+                "action:scratch" -> awaitingScratch = true
                 "action:diff" -> threadsNav.open(Screen.Diff)
                 "action:artifacts" -> threadsNav.open(Screen.Artifacts)
                 "action:files" -> threadsNav.open(Screen.Files)
@@ -243,8 +308,9 @@ fun MainScaffold(core: Core) {
             }
         }
     }
-    // Hardware keyboard: Ctrl+N new thread, Ctrl+F find in the thread, Ctrl+K the
-    // command palette, Ctrl+Shift+K search threads.
+    // Hardware keyboard: Ctrl+N new thread, Ctrl+F find in the thread, Ctrl+G and
+    // Ctrl+Shift+G its next and previous match, Ctrl+K the command palette,
+    // Ctrl+Shift+K search threads.
     val shortcuts = Modifier.onPreviewKeyEvent { e ->
         if (e.type != KeyEventType.KeyDown || !e.isCtrlPressed) return@onPreviewKeyEvent false
         when (e.key) {
@@ -257,6 +323,14 @@ fun MainScaffold(core: Core) {
                 val open = tab == Tab.Threads && stacks.getValue(Tab.Threads).lastOrNull() is Screen.Thread
                 if (open) core.update(Event.FindInThread(""))
                 open
+            }
+            Key.G -> {
+                // As the find bar's arrows: only with matches to step through in the
+                // thread on screen (alone, or beside its tools); otherwise the key goes on.
+                val page = core.view.thread.value
+                val matches = page != null && Screen.Thread(page.id) in stack && (page.find?.total ?: 0u) > 0u
+                if (matches) core.update(Event.FindNext(!e.isShiftPressed))
+                matches
             }
             Key.K -> {
                 if (!e.isShiftPressed) {
@@ -283,7 +357,13 @@ fun MainScaffold(core: Core) {
                         if (t == tab) { val s = stacks.getValue(t); while (s.size > 1) s.removeAt(s.lastIndex) } else tab = t
                     },
                     icon = { Icon(if (t == tab) t.selectedIcon else t.icon, null) },
-                    label = { Text(t.label) },
+                    // The bar's cells don't grow with the text: past 1.3 times a label would break
+                    // inside a word ("Thread", "s"), so it stops growing there, as a tab bar's does on iOS.
+                    label = {
+                        val density = LocalDensity.current
+                        if (density.fontScale <= 1.3f) Text(t.label)
+                        else CompositionLocalProvider(LocalDensity provides Density(density.density, fontScale = 1.3f)) { Text(t.label) }
+                    },
                     badge = if (t == Tab.Threads && sidebar.threadsNeedingAttention > 0u) {
                         { androidx.compose.material3.Badge { Text("${sidebar.threadsNeedingAttention}") } }
                     } else null,
@@ -339,14 +419,25 @@ private fun Content(core: Core, tab: Tab, stack: SnapshotStateList<Screen>, nav:
             entry<Screen.Diff>(metadata = tool) { DiffScreen(core, threadNav, onBack = threadNav::back) }
             entry<Screen.Artifacts>(metadata = tool) { ArtifactsScreen(core, onBack = threadNav::back) }
             entry<Screen.Files>(metadata = tool) { FilesScreen(core, onBack = threadNav::back) }
-            entry<Screen.Git>(metadata = tool) { GitScreen(core, onBack = threadNav::back, openTerminal = { threadNav.open(Screen.Terminal) }) }
+            entry<Screen.Git>(metadata = tool) {
+                GitScreen(
+                    core,
+                    onBack = threadNav::back,
+                    openTerminal = { threadNav.open(Screen.Terminal) },
+                    openPullRequest = { key ->
+                        core.update(Event.InspectPullRequest(key))
+                        threadNav.open(Screen.RelatedPullRequest(key))
+                    },
+                )
+            }
             entry<Screen.Terminal>(metadata = tool) { TerminalScreen(core, onBack = threadNav::back) }
+            entry<Screen.SideChat>(metadata = tool) { SideChatScreen(core, threadNav, onClose = { core.update(Event.CloseSideChat) }) }
             entry<Screen.ImportSessions> { ImportSessionsScreen(core, onBack = nav::back) }
             entry<Screen.BrowseFolders> { FolderBrowserScreen(core, threadsNav, onBack = nav::back) }
             entry<Screen.Issues> { IssuesScreen(core, workNav, onBack = nav::back, openIntegrations = { nav.open(Screen.Integrations) }, openRelated = { nav.open(Screen.RelatedPullRequest(it)) }) }
             entry<Screen.PullRequests> { ProjectWorkScreen(core, workNav, openIntegrations = { nav.open(Screen.Integrations) }, openRelated = { nav.open(Screen.RelatedPullRequest(it)) }) }
             entry<Screen.RelatedPullRequest> { key ->
-                PullRequestsScreen(core, workNav, {}, { nav.open(Screen.Integrations) }, initialKey = key.key, onBack = nav::back)
+                PullRequestInspectorScreen(core, key.key, if (fromProjectWork) workNav else threadsNav, onBack = nav::back)
             }
             entry<Screen.Integrations> { ProjectIntegrationsScreen(core, onBack = nav::back) }
             entry<Screen.Usage> { UsageScreen(core) }

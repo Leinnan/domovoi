@@ -110,7 +110,7 @@ pub const LIGHT: Hearth = Hearth {
     code_function: color!(0x6B46B0),
 };
 
-/// The user's appearance choice.
+/// The user's light/dark choice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Appearance {
     #[default]
@@ -129,12 +129,48 @@ impl Appearance {
     }
 }
 
-pub fn colors(theme: &Theme) -> &'static Hearth {
-    if theme.extended_palette().is_dark { &DARK } else { &LIGHT }
+/// Which colours fill the chosen mode: Domovoi's own Hearth palette, or one
+/// built from the operating system's accent colour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PaletteChoice {
+    #[default]
+    Hearth,
+    SystemAccent,
 }
 
-pub fn theme(dark: bool) -> Theme {
-    let h = if dark { DARK } else { LIGHT };
+/// The Hearth palette for one mode.
+pub fn hearth(dark: bool) -> Hearth {
+    if dark { DARK } else { LIGHT }
+}
+
+/// The semantic colours of `theme`, read back from the palette that
+/// [`theme`] filled, so style closures need no state beyond the theme.
+/// Roles iced's palette has no slot for come from Hearth.
+pub fn colors(theme: &Theme) -> Hearth {
+    let e = theme.extended_palette();
+    let b = &e.background;
+    Hearth {
+        dark: e.is_dark,
+        sunken: b.weakest.color,
+        bg: b.base.color,
+        surface: b.weaker.color,
+        raised: b.weak.color,
+        border: b.neutral.color,
+        border_strong: b.strong.color,
+        faint: b.stronger.color,
+        muted: b.strongest.color,
+        text: b.base.text,
+        accent: e.primary.base.color,
+        on_accent: e.primary.base.text,
+        accent_soft: e.primary.weak.color,
+        accent_hover: e.primary.strong.color,
+        ..hearth(e.is_dark)
+    }
+}
+
+/// An iced theme carrying every role of `h`, so [`colors`] gives `h` back.
+pub fn theme(h: &Hearth) -> Theme {
+    let h = *h;
     let palette = Palette {
         background: h.bg,
         text: h.text,
@@ -143,35 +179,37 @@ pub fn theme(dark: bool) -> Theme {
         warning: h.warning,
         danger: h.danger,
     };
-    Theme::custom_with_fn(
-        std::borrow::Cow::Borrowed(if dark { "Hearth Dark" } else { "Hearth Light" }),
-        palette,
-        move |p| {
-            let mut e = Extended::generate(p);
-            e.is_dark = dark;
-            e.background = Background {
-                base: Pair::new(h.bg, h.text),
-                weakest: Pair::new(h.surface, h.text),
-                weaker: Pair::new(h.surface, h.text),
-                weak: Pair::new(h.raised, h.text),
-                neutral: Pair::new(h.border, h.text),
-                strong: Pair::new(h.border_strong, h.text),
-                stronger: Pair::new(h.faint, h.text),
-                strongest: Pair::new(h.muted, h.text),
-            };
-            e.primary = Primary {
-                base: Pair { color: h.accent, text: h.on_accent },
-                weak: Pair { color: h.accent_soft, text: h.text },
-                strong: Pair { color: h.accent_hover, text: h.on_accent },
-            };
-            e.secondary = Secondary {
-                base: Pair { color: h.raised, text: h.text },
-                weak: Pair { color: h.surface, text: h.text },
-                strong: Pair { color: h.border, text: h.text },
-            };
-            e
-        },
-    )
+    let name = match (h == hearth(h.dark), h.dark) {
+        (true, true) => "Hearth Dark",
+        (true, false) => "Hearth Light",
+        (false, true) => "System Dark",
+        (false, false) => "System Light",
+    };
+    Theme::custom_with_fn(std::borrow::Cow::Borrowed(name), palette, move |p| {
+        let mut e = Extended::generate(p);
+        e.is_dark = h.dark;
+        e.background = Background {
+            base: Pair::new(h.bg, h.text),
+            weakest: Pair::new(h.sunken, h.text),
+            weaker: Pair::new(h.surface, h.text),
+            weak: Pair::new(h.raised, h.text),
+            neutral: Pair::new(h.border, h.text),
+            strong: Pair::new(h.border_strong, h.text),
+            stronger: Pair::new(h.faint, h.text),
+            strongest: Pair::new(h.muted, h.text),
+        };
+        e.primary = Primary {
+            base: Pair { color: h.accent, text: h.on_accent },
+            weak: Pair { color: h.accent_soft, text: h.text },
+            strong: Pair { color: h.accent_hover, text: h.on_accent },
+        };
+        e.secondary = Secondary {
+            base: Pair { color: h.raised, text: h.text },
+            weak: Pair { color: h.surface, text: h.text },
+            strong: Pair { color: h.border, text: h.text },
+        };
+        e
+    })
 }
 
 pub fn alpha(c: Color, a: f32) -> Color {
@@ -276,13 +314,11 @@ pub fn xterm_color(value: i32) -> Option<Color> {
     None
 }
 
-#[cfg(test)]
 pub fn luminance(c: Color) -> f32 {
     let f = |v: f32| if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
     0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b)
 }
 
-#[cfg(test)]
 pub fn contrast(a: Color, b: Color) -> f32 {
     let (la, lb) = (luminance(a), luminance(b));
     (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
@@ -292,19 +328,48 @@ pub fn contrast(a: Color, b: Color) -> f32 {
 mod tests {
     use super::*;
 
+    fn assert_meets_contrast_floors(h: &Hearth, label: &str) {
+        use crate::ui::system_palette::{MUTED_MIN, ON_ACCENT_MIN, TEXT_MIN, TONE_MIN};
+        for (name, surface) in [("bg", h.bg), ("surface", h.surface), ("raised", h.raised), ("sunken", h.sunken)] {
+            assert!(contrast(h.text, surface) >= TEXT_MIN, "{label}: text on {name}: {}", contrast(h.text, surface));
+            assert!(contrast(h.muted, surface) >= MUTED_MIN, "{label}: muted on {name}: {}", contrast(h.muted, surface));
+            assert!(contrast(h.accent, surface) >= TONE_MIN, "{label}: accent on {name}: {}", contrast(h.accent, surface));
+            for (k, c) in [("success", h.success), ("warning", h.warning), ("danger", h.danger), ("info", h.info), ("violet", h.violet)] {
+                assert!(contrast(c, surface) >= TONE_MIN, "{label}: {k} on {name}: {}", contrast(c, surface));
+            }
+        }
+        assert!(contrast(h.on_accent, h.accent) >= ON_ACCENT_MIN, "{label}: on_accent: {}", contrast(h.on_accent, h.accent));
+    }
+
     #[test]
     fn hearth_tones_meet_wcag_contrast_on_every_surface() {
         for h in [DARK, LIGHT] {
-            for (name, surface) in [("bg", h.bg), ("surface", h.surface), ("raised", h.raised), ("sunken", h.sunken)] {
-                assert!(contrast(h.text, surface) >= 7.0, "text on {name} (dark={}): {}", h.dark, contrast(h.text, surface));
-                assert!(contrast(h.muted, surface) >= 4.5, "muted on {name} (dark={}): {}", h.dark, contrast(h.muted, surface));
-                assert!(contrast(h.accent, surface) >= 3.0, "accent on {name} (dark={}): {}", h.dark, contrast(h.accent, surface));
-                for (k, c) in [("success", h.success), ("warning", h.warning), ("danger", h.danger), ("info", h.info), ("violet", h.violet)] {
-                    assert!(contrast(c, surface) >= 3.0, "{k} on {name} (dark={}): {}", h.dark, contrast(c, surface));
+            assert_meets_contrast_floors(&h, &format!("hearth dark={}", h.dark));
+            assert_meets_contrast_floors(&crate::ui::system_palette::high_contrast(h), &format!("hearth high-contrast dark={}", h.dark));
+        }
+    }
+
+    #[test]
+    fn system_accent_palettes_meet_wcag_contrast_for_every_platform_accent() {
+        for seed in [0x007AFF, 0x953D96, 0xF74F9E, 0xE0383E, 0xF7821B, 0xFFC600, 0x62BA46, 0x8C8C8C, 0x7A7F86, 0xF29932] {
+            for dark in [true, false] {
+                for hc in [false, true] {
+                    let h = crate::ui::system_palette::generate(rgb_u32(seed), dark, hc);
+                    assert_meets_contrast_floors(&h, &format!("seed {seed:06x} dark={dark} high_contrast={hc}"));
                 }
             }
-            assert!(contrast(h.on_accent, h.accent) >= 4.5, "on_accent (dark={}): {}", h.dark, contrast(h.on_accent, h.accent));
         }
+    }
+
+    #[test]
+    fn colors_reads_back_every_role_the_theme_was_built_from() {
+        for h in [DARK, LIGHT] {
+            assert_eq!(colors(&theme(&h)), h);
+        }
+        let mut tinted = DARK;
+        tinted.accent = color!(0x3B82F6);
+        tinted.sunken = color!(0x101418);
+        assert_eq!(colors(&theme(&tinted)), tinted);
     }
 
     #[test]

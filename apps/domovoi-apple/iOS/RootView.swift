@@ -274,7 +274,7 @@ struct MainStack: View {
         case .diff: DiffScreen(core: core)
         case .terminal: TerminalScreenIOS(core: core)
         case .files: FilesScreen(core: core)
-        case .git: GitScreen(core: core)
+        case .git: GitScreen(core: core, openPullRequest: { open(.relatedPullRequest($0)) })
         case .issues:
             IssueBrowser(core: core, openThread: { open(.thread($0)) }, openPullRequest: { open(.relatedPullRequest($0)) })
         case .pullRequests:
@@ -374,13 +374,13 @@ struct ServerChangedView: View {
 private struct ProjectWorkScreen: View {
     @ObservedObject var core: Core
     var open: (Screen) -> Void
-    @State private var pullRequests = false
+    @State private var pullRequests = true
 
     var body: some View {
         VStack(spacing: 0) {
             Picker("Project Work", selection: $pullRequests) {
-                Text("Issues").tag(false)
                 Text("Pull Requests").tag(true)
+                Text("Issues").tag(false)
             }
             .pickerStyle(.segmented)
             .padding(.horizontal, Space.m)

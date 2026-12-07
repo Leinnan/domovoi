@@ -32,7 +32,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
             container(w::with_tooltip(
                 row![
                     w::themed_icon(Icon::FolderOpen, ICON_SMALL, |c| c.accent),
-                    text(name).size(TEXT_SMALL).font(fonts::SEMIBOLD),
+                    text(name).size(TEXT_SMALL).font(fonts::semibold()),
                 ]
                 .spacing(XS)
                 .align_y(Alignment::Center),
@@ -221,7 +221,7 @@ fn contents<'a>(app: &'a App, preview: &'a FilePreviewView) -> Element<'a, Messa
         }
     } else {
         let mut body_col = Column::new().spacing(XS).padding(M);
-        body_col = body_col.push(w::code_spans_view(&preview.spans, &preview.text, app.is_dark(), TEXT_CODE));
+        body_col = body_col.push(w::code_spans_view(&preview.spans, &preview.text, &app.colors(), TEXT_CODE));
         if preview.truncated {
             body_col = body_col.push(w::colored("File preview was truncated.", TEXT_CAPTION, |c| c.warning));
         }
@@ -247,7 +247,7 @@ fn file_row<'a>(entry: &'a FileEntryView, show_path: bool, selected_path: Option
         w::themed_icon(ic, ICON_SMALL, move |c| if entry.directory { c.accent } else if entry.ignored { c.faint } else { c.muted }),
         text(if show_path { &entry.path } else { &entry.name })
             .size(TEXT_SMALL)
-            .font(if entry.directory { fonts::MEDIUM } else { fonts::INTER })
+            .font(if entry.directory { fonts::medium() } else { fonts::ui() })
             .width(Length::Fill),
     ]
     .spacing(XS)

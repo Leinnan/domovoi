@@ -1,0 +1,6 @@
+# Overlay for `boltffi pack android --overlay`: the emulator's ABI only.
+# CI uses it (`DOMOVOI_ANDROID_OVERLAY`, see `just android-ffi`) so the core is
+# cross-compiled once instead of twice; it is also the quick local build for
+# an emulator run.
+[targets.android]
+architectures = ["x86_64"]

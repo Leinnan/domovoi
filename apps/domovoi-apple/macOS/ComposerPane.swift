@@ -465,8 +465,7 @@ struct ComposerPane: View {
                             ProgressView().controlSize(.mini)
                         } else {
                             Button { core.update(.removeAttachment(id: a.id)) } label: { Image(systemName: "xmark.circle.fill") }
-                                .buttonStyle(.plain)
-                                .foregroundStyle(.secondary)
+                                .buttonStyle(.iconCompact)
                                 .help("Remove")
                                 .accessibilityLabel("Remove \(a.name)")
                         }

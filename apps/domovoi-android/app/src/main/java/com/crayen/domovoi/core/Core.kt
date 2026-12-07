@@ -17,7 +17,6 @@ import com.crayen.domovoi.app.NotifyOutput
 import com.crayen.domovoi.app.Request
 import com.crayen.domovoi.app.SocketEvent
 import com.crayen.domovoi.app.SocketOperation
-import com.crayen.domovoi.app.StoreOperation
 import com.crayen.domovoi.app.StoreOutput
 import com.crayen.domovoi.app.TunnelOperation
 import com.crayen.domovoi.app.TunnelOutput
@@ -31,11 +30,23 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.time.ZoneId
 import java.time.ZonedDateTime
+
+/** The Rust core itself, through its JNI library. */
+private class RustCore : CoreBridge {
+    private val ffi = CoreFfi()
+    override fun update(event: ByteArray) = ffi.update(event)
+    override fun resolve(id: UInt, output: ByteArray) = ffi.resolve(id, output)
+    override fun view() = ffi.view()
+    override fun takeReset() = ffi.takeReset()
+}
 
 /**
  * Bridges the Rust core: forwards events, runs effects (HTTP, WebSocket, the
@@ -53,31 +64,33 @@ import java.time.ZonedDateTime
 class Core(
     private val context: Context,
     private val store: KeyValueStore = SecureStore(context),
+    /** The Rust core. A screenshot test passes a stand-in that holds one view. */
+    bridge: CoreBridge = RustCore(),
 ) {
-    private val ffi = CoreFfi()
     private val loop = CoreLoop(
-        object : CoreBridge {
-            override fun update(event: ByteArray) = ffi.update(event)
-            override fun resolve(id: UInt, output: ByteArray) = ffi.resolve(id, output)
-            override fun view() = ffi.view()
-            override fun takeReset() = ffi.takeReset()
-        },
+        bridge,
         handle = ::handle,
         show = ::show,
         reset = ::coreReplaced,
     )
     /** The core's thread: everything launched here runs there, in order. */
     private val scope = loop.scope
+    private val storeEffects = StoreEffects(store)
     private val http = Http()
     private val socket = Socket(scope, ::emitSocket)
     private val tunnel = Tunnel()
     private val notifier = Notifier(context)
+    private val network = NetworkWatcher(context, online = { update(Event.NetworkStatus(it)) }, changed = { update(Event.NetworkChanged) })
+
+    /** A notice was dropped for want of the notification permission (`Notifier.wanted`). */
+    val notificationsWanted: StateFlow<Boolean> get() = notifier.wanted
 
     /** A notice the server pushed (UnifiedPush) while the app had no connection. */
-    fun notifyFromPush(note: com.crayen.domovoi.app.NotifyOperation) = notifier.post(note, foreground = false, page = null)
+    fun notifyFromPush(note: com.crayen.domovoi.app.NotifyOperation, question: Pair<String, com.crayen.domovoi.app.QuestionView>? = null) =
+        notifier.post(note, foreground = false, page = null, asked = question)
 
     /** From the core's first view, which carries every part. */
-    val view = LiveView(ViewDelta.bincodeDeserialize(ffi.view()))
+    val view = LiveView(ViewDelta.bincodeDeserialize(bridge.view()))
 
     /** When the scheduled retry happens (Unix ms); the banner counts down to it. */
     private val _retryAt = MutableStateFlow<Long?>(null)
@@ -105,7 +118,7 @@ class Core(
                 delay(5_000)
             }
         }
-        NetworkWatcher(context, online = { update(Event.NetworkStatus(it)) }, changed = { update(Event.NetworkChanged) }).start()
+        network.start()
         // Usage's "Today" and hours follow the device's zone, and move with it.
         val zoneChanges = IntentFilter().apply {
             addAction(Intent.ACTION_TIMEZONE_CHANGED)
@@ -169,12 +182,8 @@ class Core(
             }
             is Effect.Tunnel -> runTunnel(effect.value, request.id)
             is Effect.Store -> {
-                val value = when (val op = effect.value) {
-                    is StoreOperation.Load -> store.load(op.key)
-                    is StoreOperation.Save -> { store.save(op.key, op.value); null }
-                    is StoreOperation.Delete -> { store.delete(op.key); null }
-                }
-                resolve(request.id, StoreOutput.Value(value).bincodeSerialize())
+                // Cached copies are written off this thread (`StoreEffects`).
+                resolve(request.id, StoreOutput.Value(storeEffects.run(effect.value)).bincodeSerialize())
             }
             is Effect.Local -> resolve(request.id, localAnswer(effect.value).bincodeSerialize())
         }
@@ -254,6 +263,27 @@ class Core(
         if (!keepAlive) startGrace()
     }
 
+    /**
+     * The process was started with no screen (for a push, or a button on a
+     * notification) and none has come. Nothing else would ever say it is in
+     * the background: its socket would stay open for as long as the process
+     * lives, and the server sends no push to a device that is connected. The
+     * grace period is not for this: Android freezes such a process within
+     * seconds, timers and all, with the socket still open. So the connection
+     * is closed now, or as soon as an answer on its way has gone.
+     */
+    fun startedWithoutScreen() = onCore {
+        if (backgroundAt != null || foreground) return@onCore
+        backgroundAt = System.currentTimeMillis()
+        noScreen = true
+        if (!keepAlive && answering == 0) suspendNow()
+    }
+
+    /** Set by [startedWithoutScreen] until a screen shows. */
+    private var noScreen = false
+    /** Answers from notifications still on their way. */
+    private var answering = 0
+
     private fun startGrace() {
         graceJob?.cancel()
         graceJob = scope.launch {
@@ -280,8 +310,11 @@ class Core(
     fun enterForeground() = onCore {
         // The offset may have moved (daylight saving) while away.
         now(timeZone())
+        // So may the network, unseen by a process that was frozen.
+        network.recheck()
         val since = backgroundAt ?: return@onCore
         backgroundAt = null
+        noScreen = false
         graceJob?.cancel()
         graceJob = null
         // A frozen process misses its timer: the grace ran out all the same.
@@ -308,24 +341,43 @@ class Core(
         now(Event.Suspend)
     }
 
-    /** Allow or Decline from a notification; `done` runs once the answer had
-     *  time to go out (the receiver keeps the process up until then). */
+    /** Allow or Decline from a notification; `done` runs once the answer has
+     *  gone out (the receiver keeps the process up until then). */
     fun respondFromNotification(environment: String, thread: String, request: String, decision: String, done: () -> Unit) =
-        answerInBackground(Event.RespondFromNotification(environment, thread, request, decision), done)
+        answerInBackground(Event.RespondFromNotification(environment, thread, request, decision), thread, done)
 
     /** Allow or Decline from the turn notification, which knows the thread
      *  but not the request: the core answers the approval the thread waits on. */
     fun respondToThread(environment: String, thread: String, decision: String, done: () -> Unit) =
-        answerInBackground(Event.RespondToThread(environment, thread, decision), done)
+        answerInBackground(Event.RespondToThread(environment, thread, decision), thread, done)
 
     /** A question's answer typed in its notification. */
     fun answerFromNotification(environment: String, thread: String, request: String, question: String, text: String, done: () -> Unit) =
-        answerInBackground(Event.AnswerFromNotification(environment, thread, request, question, text), done)
+        answerInBackground(Event.AnswerFromNotification(environment, thread, request, question, text), thread, done)
 
-    private fun answerInBackground(event: Event, done: () -> Unit) {
+    /**
+     * Sends an answer given outside the app and calls `done` when the server
+     * has it: connected, and the thread no longer waiting. A process started
+     * for this alone has to connect first, so that can take a while; one
+     * already connected is done in a moment. [ANSWER_BUDGET_MS] at most, which
+     * is what a broadcast receiver is given.
+     */
+    private fun answerInBackground(event: Event, thread: String, done: () -> Unit) {
         update(event)
+        // After the event, on the core's thread: the view read here already has what it did.
         scope.launch {
-            delay(8_000)
+            answering += 1
+            // The core reconnects for the answer by itself: closed until now, closed again after.
+            val wasSuspended = suspended
+            suspended = false
+            withTimeoutOrNull(ANSWER_BUDGET_MS) {
+                combine(view.connection, view.sidebar) { c, s -> answerArrived(c.state, s.surfaceThreads.firstOrNull { it.id == thread }?.status) }.first { it }
+                // What the answer changed is saved before the process may be frozen.
+                delay(ANSWER_SETTLE_MS)
+            }
+            answering -= 1
+            // A process up for this alone is done (`startedWithoutScreen`).
+            if ((noScreen || wasSuspended) && backgroundAt != null && !keepAlive && answering == 0) suspendNow()
             withContext(Dispatchers.Main) { done() }
         }
     }
@@ -393,9 +445,20 @@ class Core(
     private companion object {
         const val TAG = "DomovoiCore"
         const val GRACE_MS = 25_000L
+        /** A receiver has ten seconds; the answer's wait leaves a margin. */
+        const val ANSWER_BUDGET_MS = 9_000L
+        const val ANSWER_SETTLE_MS = 300L
         val TRACE = BuildConfig.DEBUG && Log.isLoggable("DomovoiTrace", Log.DEBUG)
     }
 }
+
+/**
+ * An answer sent from a notification has arrived: the server is connected and
+ * the thread's row (`status`; null when the list doesn't have it) no longer
+ * waits on the user. A thread the list doesn't show can't be watched, so
+ * being connected has to do.
+ */
+internal fun answerArrived(connection: String, status: String?): Boolean = connection == "connected" && status != "approval"
 
 /**
  * The answer to the core's search for a server on the same computer. A phone

@@ -20,7 +20,7 @@ use crate::store::Store;
 use rusqlite::{OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -135,7 +135,7 @@ impl Failure {
 
 /// Reads a setting as the scan did before it had a record for them: a value
 /// of another type than the setting's counts as not set.
-fn lenient<'de, T: serde::de::DeserializeOwned, D: serde::Deserializer<'de>>(set: D) -> Result<Option<T>, D::Error> {
+pub(crate) fn lenient<'de, T: serde::de::DeserializeOwned, D: serde::Deserializer<'de>>(set: D) -> Result<Option<T>, D::Error> {
     Ok(serde_json::from_value(Value::deserialize(set)?).ok())
 }
 
@@ -160,10 +160,9 @@ struct ScanInstances {
     pi: Option<ScanInstance>,
 }
 
+/// Whether an instance is read at all is `crate::provider_switch`'s to say.
 #[derive(Debug, Default, Deserialize)]
 struct ScanInstance {
-    #[serde(default, deserialize_with = "lenient")]
-    enabled: Option<bool>,
     #[serde(default, deserialize_with = "lenient")]
     config: Option<ScanInstanceConfig>,
 }
@@ -172,8 +171,6 @@ struct ScanInstance {
 #[serde(rename_all = "camelCase")]
 struct ScanInstanceConfig {
     #[serde(default, deserialize_with = "lenient")]
-    enabled: Option<bool>,
-    #[serde(default, deserialize_with = "lenient")]
     home_path: Option<String>,
 }
 
@@ -181,8 +178,12 @@ struct ScanInstanceConfig {
 #[derive(Debug, Clone)]
 pub struct ScanEnv {
     pub home: PathBuf,
-    /// (source, provider instance id, config / home directory)
+    /// (source, provider instance id, config / home directory): every
+    /// instance that is on. Usage history reads them all.
     pub homes: Vec<(Source, String, PathBuf)>,
+    /// The instances of `homes` whose sessions are not imported
+    /// (`importSessions: false`).
+    pub no_import: BTreeSet<String>,
     /// The server's own data directory.
     pub base_dir: PathBuf,
     pub worktrees_dir: PathBuf,
@@ -194,6 +195,7 @@ impl ScanEnv {
     /// the home directory (and the `CLAUDE_CONFIG_DIR` / `CODEX_HOME`
     /// overrides), so tests never read a real one.
     pub fn new(settings: &crate::settings::Settings, base_dir: &Path) -> ScanEnv {
+        let switches = crate::provider_switch::Switches::from_settings(settings);
         // Its own view of the settings: a provider instance is read whether or not it names a driver.
         let settings: ScanSettings = settings.view().unwrap_or_default();
         let instances = settings.provider_instances.unwrap_or_default();
@@ -201,6 +203,7 @@ impl ScanEnv {
         let home = isolated.clone().unwrap_or_else(crate::util::home_dir);
         let env_home = |name: &str| if isolated.is_some() { None } else { std::env::var(name).ok().filter(|v| !v.trim().is_empty()) };
         let mut homes = vec![];
+        let mut no_import = BTreeSet::new();
         let pi_instance = instances.pi;
         for (source, instance, env_name, default_dir) in
             [(Source::Claude, instances.claude_agent, "CLAUDE_CONFIG_DIR", ".claude"), (Source::Codex, instances.codex, "CODEX_HOME", ".codex")]
@@ -208,9 +211,12 @@ impl ScanEnv {
             let id = source.as_str();
             let instance = instance.unwrap_or_default();
             let config = instance.config.unwrap_or_default();
-            let enabled = instance.enabled.or(config.enabled).unwrap_or(true);
-            if !enabled {
+            let switch = switches.of(id);
+            if !switch.on() {
                 continue;
+            }
+            if !switch.import_sessions {
+                no_import.insert(id.to_owned());
             }
             let configured = config.home_path.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
             let dir = configured
@@ -224,7 +230,11 @@ impl ScanEnv {
         // `sessions` in PI_CODING_AGENT_DIR (default `~/.pi/agent`).
         let pi_instance = pi_instance.unwrap_or_default();
         let pi_config = pi_instance.config.unwrap_or_default();
-        if pi_instance.enabled.or(pi_config.enabled).unwrap_or(true) {
+        let pi_switch = switches.of(Source::Pi.as_str());
+        if pi_switch.on() {
+            if !pi_switch.import_sessions {
+                no_import.insert(Source::Pi.as_str().to_owned());
+            }
             let args = crate::pi_rpc::tokenize(&std::env::var(crate::pi_rpc::PI_ARGS_ENV).unwrap_or_default());
             let from_args = (isolated.is_none()).then(|| args.windows(2).find(|w| w[0] == "--session-dir").map(|w| w[1].clone())).flatten()
                 .or_else(|| args.iter().find_map(|a| a.strip_prefix("--session-dir=").map(str::to_owned)).filter(|_| isolated.is_none()));
@@ -241,6 +251,7 @@ impl ScanEnv {
             base_dir: resolve(&base_dir.to_string_lossy()),
             temp_dir: std::env::temp_dir(),
             homes,
+            no_import,
             home,
         }
     }
@@ -1317,7 +1328,7 @@ fn collect_candidates(env: &ScanEnv, store: &Store) -> Result<Collected, Failure
     for source in [Source::Claude, Source::Codex, Source::Pi] {
         let mut seen = HashSet::new();
         let homes: Vec<&(Source, String, PathBuf)> =
-            env.homes.iter().filter(|(s, _, p)| *s == source && seen.insert(directory_identity(p))).collect();
+            env.homes.iter().filter(|(s, id, p)| *s == source && !env.no_import.contains(id) && seen.insert(directory_identity(p))).collect();
         let mut transcripts = vec![];
         let n = homes.len().max(1);
         for (i, (_, instance, home)) in homes.iter().enumerate() {
@@ -1978,6 +1989,12 @@ fn write_thread(store: &Store, project_id: &str, cwd: &str, thread: &ParsedThrea
         if existing.history_origin != Some(HistoryOrigin::V1Import) {
             return Err(format!("Imported thread '{thread_id}' already contains non-imported activity."));
         }
+        // A thread that was removed stays removed: nothing is added to it,
+        // and its transcript as it is now is not read again.
+        if existing.deleted_at.is_some() {
+            record_import(store, &thread_id, cwd, source).map_err(|e| e.to_string())?;
+            return Ok(Some(false));
+        }
         // Other recorded transcripts mean this one changed after the import:
         // work went on in the terminal. While Domovoi has not run the thread, the
         // new messages are added; once it has, Domovoi's own turns land in the same
@@ -2091,6 +2108,24 @@ fn write_thread(store: &Store, project_id: &str, cwd: &str, thread: &ParsedThrea
     store.append_events(&thread_id, events).map_err(|e| e.to_string())?;
     record_import(store, &thread_id, cwd, source).map_err(|e| e.to_string())?;
     Ok(Some(true))
+}
+
+/// The imported threads of provider instance `instance` that are still
+/// there: each one's id, and whether Domovoi has run it since (work went on
+/// in it here, so it is more than a copy of the terminal's session).
+pub fn imported_threads(store: &Store, instance: &str) -> Result<Vec<(String, bool)>, Failure> {
+    let ids: BTreeSet<String> =
+        recorded_imports(store).map_err(Failure::read_projects)?.into_iter().filter(|(_, _, source)| source.provider_instance_id == instance).map(|(id, _, _)| id).collect();
+    let mut threads = vec![];
+    for id in ids {
+        let Some(thread) = store.app_thread(&id).map_err(Failure::read_projects)? else { continue };
+        if thread.deleted_at.is_some() || thread.history_origin != Some(HistoryOrigin::V1Import) {
+            continue;
+        }
+        let continued = !store.records::<Run>(&id).map_err(Failure::read_projects)?.is_empty();
+        threads.push((id, continued));
+    }
+    Ok(threads)
 }
 
 /// `importRecentAgentThreads`.
@@ -2301,6 +2336,7 @@ mod tests {
             base_dir: root.join("domovoi-home"),
             worktrees_dir: root.join("domovoi-home/worktrees"),
             temp_dir: root.join("tmp"),
+            no_import: BTreeSet::new(),
             home,
         };
         Fixture { root, env, project }
@@ -2352,6 +2388,11 @@ mod tests {
         } }));
         assert_eq!(set, [(Source::Codex, PathBuf::from("/elsewhere/codex"))], "the instance's own switch wins over its config's");
         assert_eq!(homes(json!({ "providerInstances": { "codex": { "enabled": false } } })).len(), 1);
+        // `importSessions: false` keeps the home (usage history reads it) and names the instance as not imported.
+        let left_out = ScanEnv::new(&of(json!({ "providerInstances": { "codex": { "importSessions": false }, "pi": { "importSessions": false }, "claudeAgent": { "enabled": false, "importSessions": false } } })), Path::new("/domovoi"));
+        assert_eq!(left_out.homes.iter().map(|(source, _, _)| *source).collect::<Vec<_>>(), [Source::Codex, Source::Pi]);
+        assert_eq!(left_out.no_import.iter().map(String::as_str).collect::<Vec<_>>(), ["codex", "pi"]);
+        assert!(ScanEnv::new(&of(json!({})), Path::new("/domovoi")).no_import.is_empty());
         let env = ScanEnv::new(&of(json!({ "worktreesDirectory": " /wt " })), Path::new("/domovoi"));
         assert_eq!((env.worktrees_dir, ScanEnv::new(&of(json!({ "worktreesDirectory": 3 })), Path::new("/domovoi")).worktrees_dir), (PathBuf::from("/wt"), PathBuf::from("/domovoi/worktrees")));
     }
@@ -2497,6 +2538,39 @@ mod tests {
     }
 
     #[test]
+    fn imported_sessions_are_listed_for_removal_and_stay_removed() {
+        let f = fixture("remove");
+        let store = Store::new(Db::open_in_memory().unwrap());
+        store.create_project(project_shell("p1", &f.project), None).unwrap();
+        import_recent(&f.env, &store, "p1", None).unwrap();
+        let claude = format!("import:claudeAgent:{CLAUDE_SESSION}");
+        let codex = format!("import:codex:{CODEX_SESSION}");
+        assert_eq!(imported_threads(&store, "claudeAgent").unwrap(), [(claude.clone(), false)]);
+        assert_eq!(imported_threads(&store, "codex").unwrap(), [(codex.clone(), false)]);
+        assert!(imported_threads(&store, "pi").unwrap().is_empty());
+
+        // Work went on in the Codex thread here: it is told apart.
+        crate::test_records::append(&store, &codex, "run.created", crate::test_records::run(&codex, "r1", "completed"), &Origin::default()).unwrap();
+        assert_eq!(imported_threads(&store, "codex").unwrap(), [(codex, true)]);
+
+        // Removed, as `thread.delete` does: no longer listed, and what the terminal adds to its session stays out.
+        let mut removed = json!(store.app_thread(&claude).unwrap().unwrap());
+        removed["deletedAt"] = json!(crate::test_records::AT);
+        crate::test_records::append(&store, &claude, "thread.deleted", removed, &Origin::default()).unwrap();
+        assert!(imported_threads(&store, "claudeAgent").unwrap().is_empty());
+        let messages = store.records::<ConversationMessage>(&claude).unwrap().len();
+        let transcript = f.env.home.join(format!(".claude/projects/-work-calc/{CLAUDE_SESSION}.jsonl"));
+        append_lines(&transcript, &turn("2026-11-13T11:00:00Z", "2026-11-13T11:00:04Z", "And mul?"));
+        import_recent(&f.env, &store, "p1", None).unwrap();
+        assert_eq!(store.records::<ConversationMessage>(&claude).unwrap().len(), messages);
+        assert!(store.app_thread(&claude).unwrap().unwrap().deleted_at.is_some());
+        // The file as it is now is known: the next pass writes nothing.
+        let before = store.latest_sequence().unwrap();
+        import_recent(&f.env, &store, "p1", None).unwrap();
+        assert_eq!(store.latest_sequence().unwrap(), before);
+    }
+
+    #[test]
     fn automatic_import_adds_recent_folders_once() {
         let f = fixture("auto");
         let store = Store::new(Db::open_in_memory().unwrap());
@@ -2558,6 +2632,36 @@ mod tests {
         assert_eq!(crate::agent_sync::sync(&f.env, &store, &mut seen), 1);
         let t = store.app_thread(&format!("import:claudeAgent:{session}")).unwrap().unwrap();
         assert_eq!(t.title, "New from the terminal");
+    }
+
+    #[test]
+    fn a_provider_left_out_of_import_is_not_scanned_imported_or_synced() {
+        let mut f = fixture("left-out");
+        f.env.no_import.insert("codex".into());
+        let store = Store::new(Db::open_in_memory().unwrap());
+        let found = json!(scan(&f.env, &store).unwrap());
+        assert_eq!((found["candidates"][0]["threadCount"].as_u64(), &found["candidates"][0]["sources"]), (Some(1), &json!(["claudeAgent"])), "{found}");
+        let r = crate::agent_sync::auto_import(&f.env, &store);
+        assert_eq!((r.projects, r.sessions), (1, 1));
+        assert!(store.app_thread(&format!("import:codex:{CODEX_SESSION}")).unwrap().is_none());
+
+        // New Codex work in the terminal is not followed either.
+        let mut seen = crate::agent_sync::Seen::default();
+        assert_eq!(crate::agent_sync::sync(&f.env, &store, &mut seen), 0, "the first pass learns the files");
+        let today = crate::agent_sync::codex_recent_dirs(&f.env.home.join(".codex")).swap_remove(1);
+        std::fs::create_dir_all(&today).unwrap();
+        let later = "019a1b2c-3d4e-7f60-8a1b-0000000000aa";
+        std::fs::write(today.join(format!("rollout-2026-11-14T09-00-00-{later}.jsonl")), codex_rollout(&f.project.to_string_lossy(), false).replace(CODEX_SESSION, later)).unwrap();
+        assert_eq!(crate::agent_sync::sync(&f.env, &store, &mut seen), 0);
+        assert!(store.app_thread(&format!("import:codex:{later}")).unwrap().is_none());
+
+        // Import switched on again: what was left out comes in, and nothing twice.
+        f.env.no_import.clear();
+        assert_eq!(crate::agent_sync::sync(&f.env, &store, &mut seen), 1, "its files are new to the sync");
+        for session in [CODEX_SESSION, later] {
+            assert!(store.app_thread(&format!("import:codex:{session}")).unwrap().is_some(), "{session}");
+        }
+        assert_eq!(crate::agent_sync::auto_import(&f.env, &store), crate::agent_sync::Report::default());
     }
 
     #[test]

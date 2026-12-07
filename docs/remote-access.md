@@ -201,9 +201,9 @@ not private (`private`).
 domovoi-server --tray
 ```
 
-The icon shows a prompt (`>_`): faded when remote access is off, solid when it
-is on, with a dot while a remote device is connected and an exclamation mark
-when remote access failed to start. The menu:
+The icon shows Domovoi's lantern: faded when remote access is off, solid when
+it is on, with a green dot while a remote device is connected and a red
+exclamation badge when remote access failed to start. The menu:
 
 - the status ("Remote access on · 2 devices, 1 connected")
 - **Remote Access** on or off
@@ -227,10 +227,14 @@ domovoi-server remote status          # state, relay, addresses, devices, push
 domovoi-server remote on | off
 domovoi-server remote devices
 domovoi-server remote revoke <id>     # the first characters of an id from `devices`
+domovoi-server providers list         # each provider: on or off, imported or not, status
+domovoi-server providers disable <id> # or: enable <id>, import <id> on|off
 domovoi-server stop                   # a clean shutdown
 ```
 
-With no server running, `remote on|off` changes the setting for the next start.
+With no server running, `remote on|off` and `providers enable|disable|import`
+change the setting for the next start. [Configuring the server](configuration.md)
+has every file, flag and variable.
 
 ## Launch at login
 
@@ -292,6 +296,15 @@ under their project as "sessions" with a Claude Code or Codex badge.
 `domovoi-server --no-session-import` (or `DOMOVOI_NO_SESSION_IMPORT=1`) turns off
 the automatic import and the sync; the picker still works.
 
+To leave out one of them, turn off **Import Terminal Sessions** under that
+provider in **Settings > Providers**, or run
+`domovoi-server providers import codex off`. The provider still runs your
+turns. Threads imported before stay until you remove them (**Remove Imported
+Sessions**, or `domovoi-server providers remove-imported codex --yes`); the
+CLI's own session files are never touched. Sessions made with pi in the
+terminal are imported the same way and have the same switch. See
+[Providers: turning one off, and what is imported](configuration.md#providers-turning-one-off-and-what-is-imported).
+
 The apps can also add any folder on the server ("Add Folder on Server"
 browses the server's folders), make a new project, or start a thread with
 no project.
@@ -303,7 +316,7 @@ With an APNs key, the server pushes "Needs your approval", "Finished" and
 wait for approval:
 
 ```sh
-domovoi-server --apns-key AuthKey_XXXX.p8 --apns-key-id XXXX --apns-team-id YYYY [--apns-private-alerts]
+domovoi-server --apns-key AuthKey_XXXX.p8 --apns-key-id XXXX --apns-team-id YYYY [--apns-private-alerts] [--apns-activity-start approval|always|off]
 ```
 
 The same key keeps the iPhone's Live Activities current while the app sleeps:
@@ -311,14 +324,40 @@ the step under way (a command, a file, a tool), the turn's to-do progress, what
 an approval or a question asks, and how the turn came out (how long it took, the
 start of its answer or its error). A change of status is pushed at once;
 progress alone at most every 15 seconds, at a priority that does not use up
-the activity's budget.
+the activity's budget. A push Apple did not take is sent again (an end for as
+long as the activity would stay on the Lock Screen), and an activity with
+nothing new is sent what it shows every five minutes, so one that says
+"Not updated for a while" (after fifteen) has really lost its server.
+
+The server can also start a Live Activity on a phone whose app is closed.
+`--apns-activity-start` says when: `approval` (the default) when a turn starts
+waiting on you, `always` when any turn starts, `off` never. A start carries an
+alert, as Apple requires, and takes the place of the "Needs your approval"
+alert on that phone; it happens once per phone and turn, so an activity you
+swiped away stays away. The phone gets no start while its app has a
+connection open, or when it already shows that thread.
+
+On the activity, Decline works on a locked phone; Allow, Allow for the
+session, a question's answer and Stop ask for it to be unlocked first. An
+answer names the request it was shown for, so a late tap never answers a
+newer one. A question that offers two or three answers shows them as buttons;
+any other question opens the app.
+
+Activity tokens are kept in the server's database with the session that
+registered them: they survive a restart of the server, and signing a device
+out (`domovoi-server remote revoke`, or Settings > Remote Access) stops its
+activities as well as its alerts.
 
 `--apns-private-alerts` keeps thread titles away from Apple, and Live
 Activities then say only what kind of step runs and how far the to-do list has
-got, never what a command, file, question or answer says. The same settings
-can live in `<home>/push.json` (`keyPath`, `keyId`, `teamId`, `topic`,
-`privateAlerts`). The topic defaults to the iPhone app's bundle id,
+got, never what a command, file, question or answer says (a question's
+answers are then given in the app). The same settings can live in
+`<home>/push.json` (`keyPath`, `keyId`, `teamId`, `topic`, `privateAlerts`,
+`activityStart`). The topic defaults to the iPhone app's bundle id,
 `com.crayen.domovoi`.
+
+An alert also gives the app a moment in the background, in which it brings
+its Home Screen and Lock Screen widgets up to date.
 
 ## Push notifications (Android)
 
@@ -329,8 +368,28 @@ the distributor's endpoint with each server it connects to
 approval", "Finished" and "Failed" as encrypted Web Push messages (RFC 8291,
 signed with the server's own VAPID key, made on first use at
 `<home>/webpush-vapid.p8`) whenever the app has no connection open. Approvals
-can be allowed or declined from the notification. Without a distributor the app
-keeps its local notifications while it runs.
+can be allowed or declined from the notification, and a question that asks for
+one typed answer can be answered there too; a question with choices opens the
+app. Without a distributor the app keeps its local notifications while it runs.
+
+**Settings > This Device** and **Access & devices** say where push stands on
+the phone: not set up (no distributor installed), registering, on (and through
+which distributor and host), refused or failed, each with what to do about it
+and a **Try again**. A distributor installed or removed later is noticed the
+next time the app comes to the front; with several installed, **Choose
+distributor** picks one.
+
+The endpoint must be `https`. The message is encrypted either way, but over
+plain `http` the endpoint's address and the server's token would cross the
+network in the clear, so the server refuses such an endpoint and the app says
+so (the one exception is a push service on the server's own machine). A push
+service that cannot be reached, or answers 429 or a 5xx, is tried again after
+2, 15 and 60 seconds, as long as the thread is still in the state the message
+was about.
+
+A distributor that takes pushes only from a server whose VAPID key it was given
+beforehand is not supported yet: the app reports the refusal and suggests one
+that does not need it, such as ntfy.
 
 ## Webhook tasks
 

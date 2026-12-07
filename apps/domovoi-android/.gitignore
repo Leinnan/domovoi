@@ -2,6 +2,8 @@
 /shared/src/main/kotlin/
 /shared/src/main/jniLibs/
 /shared-types/
+# Written by `just android-fixtures` (the core's views, for the screenshot tests)
+/app/src/test/fixtures/
 # Gradle and Android Studio
 .gradle/
 .kotlin/

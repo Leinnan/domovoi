@@ -33,16 +33,23 @@ pub(crate) fn window_icon() -> Option<iced::window::Icon> {
 }
 
 /// Winit ignores `window::Settings::icon` on macOS because Dock and app-switcher
-/// icons belong to `NSApplication`, not individual windows.
+/// icons belong to `NSApplication`, not individual windows. Called once the
+/// main window exists: an unbundled process only becomes a Dock app in winit's
+/// `applicationDidFinishLaunching:`, which puts back the generic icon, so an
+/// icon set before `run()` is lost. A bundle (`just package-mac-iced`) keeps
+/// the icon its Info.plist names, the Liquid Glass one from `AppIcon.icon`.
 #[cfg(target_os = "macos")]
-fn set_macos_app_icon() {
+pub(crate) fn set_macos_app_icon() {
     use objc2::{AnyThread, MainThreadMarker};
     use objc2_app_kit::{NSApplication, NSImage};
-    use objc2_foundation::NSData;
+    use objc2_foundation::{NSBundle, NSData};
 
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
+    if NSBundle::mainBundle().bundleIdentifier().is_some() {
+        return;
+    }
     if !MACOS_DOCK_ICON_PNG.starts_with(PNG_MAGIC) {
         tracing::warn!("Dock icon unavailable: run `git lfs pull`");
         return;
@@ -54,6 +61,9 @@ fn set_macos_app_icon() {
         unsafe { app.setApplicationIconImage(Some(&image)) };
     }
 }
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn set_macos_app_icon() {}
 
 /// Taskbar grouping and toasts under this app's own name and icon. The icon
 /// is handed to Windows as a file, kept in the data folder.
@@ -78,26 +88,26 @@ fn main() -> iced::Result {
     if links::start(links::from_args().as_deref()) {
         return Ok(());
     }
-    #[cfg(target_os = "macos")]
-    set_macos_app_icon();
     #[cfg(windows)]
     register_with_windows();
     #[cfg(target_os = "linux")]
     let platform_specific = iced::window::settings::PlatformSpecific { application_id: "domovoi".into(), ..Default::default() };
     #[cfg(not(target_os = "linux"))]
     let platform_specific = Default::default();
+    let prefs = ui::prefs::Prefs::load();
+    ui::fonts::init(prefs.ui_font);
     iced::application(app::App::new, app::App::update, views::view)
         .settings(ui::fonts::settings())
         .title(app::App::title)
         .theme(app::App::theme)
         .subscription(app::App::subscription)
-        .window(iced::window::Settings {
+        .window(ui::chrome::Chrome::for_pref(prefs.titlebar).window_settings(iced::window::Settings {
             min_size: Some(iced::Size::new(840.0, 560.0)),
             size: iced::Size::new(1440.0, 900.0),
             icon: window_icon(),
             platform_specific,
             ..Default::default()
-        })
+        }))
         .exit_on_close_request(false)
         .run()
 }

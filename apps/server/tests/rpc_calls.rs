@@ -310,6 +310,31 @@ async fn mermaid_diagrams(transport: Transport) {
         assert_eq!(same["relativeUrl"], asset["relativeUrl"], "asked again, the same URL");
     }
     assert_eq!(http.get(format!("{base}/api/blob/forged.token/display")).send().await.unwrap().status(), 404);
+    let plan = include_str!("../../../fixtures/native/antigravity-plan.md");
+    let plan_diagrams = plan.split("```mermaid\n").skip(1).map(|section| section.split_once("\n```").unwrap().0);
+    let mut id = 100;
+    for source in plan_diagrams {
+        for theme in ["light", "dark"] {
+            for (resource, mime) in [("mermaid-diagram", "image/png"), ("mermaid-diagram-svg", "image/svg+xml")] {
+                id += 1;
+                let request = json!({ "resource": { "_tag": resource, "source": source, "theme": theme } });
+                let asset = icon_call(&mut ws, id, "assets.createUrl", request).await;
+                let url = asset["relativeUrl"].as_str().expect("diagram URL");
+                let response = http.get(format!("{base}{url}")).send().await.unwrap();
+                assert_eq!(response.status(), 200, "{resource} in {theme}");
+                assert!(response.headers()["content-type"].to_str().unwrap().starts_with(mime));
+                let bytes = response.bytes().await.unwrap();
+                if mime == "image/png" {
+                    let size = imagesize::blob_size(&bytes).expect("diagram dimensions");
+                    if source.starts_with("flowchart LR") {
+                        assert!(size.width > 4 * size.height, "{size:?}");
+                    }
+                } else {
+                    assert!(std::str::from_utf8(&bytes).unwrap().contains("<svg"));
+                }
+            }
+        }
+    }
     for (id, source) in [(3, "not a Mermaid diagram".to_owned()), (4, "a".repeat(50_001))] {
         let exit = call(&mut ws, id, "assets.createUrl", &diagram(&source, "light")).await.unwrap()["exit"].clone();
         assert_eq!(exit["_tag"], "Failure", "{exit}");

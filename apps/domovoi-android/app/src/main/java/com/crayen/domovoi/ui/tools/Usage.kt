@@ -48,6 +48,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.drawText
@@ -68,6 +69,7 @@ import com.crayen.domovoi.ui.common.agentColor
 import com.crayen.domovoi.ui.common.watch
 import com.crayen.domovoi.ui.theme.LocalTints
 import com.crayen.domovoi.ui.theme.Space
+import com.crayen.domovoi.ui.common.isLargeText
 
 /**
  * Tokens used over a span: by provider, a chart by day (or hour, for
@@ -88,7 +90,12 @@ fun UsageScreen(core: Core) {
         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(top = padding.calculateTopPadding(), bottom = Space.xl)) {
             item("range") {
                 val ranges = listOf(1u to "Today", 7u to "7 days", 30u to "30 days", 90u to "90 days")
-                SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().padding(horizontal = Space.l, vertical = Space.s)) {
+                // Large text: four segments cut their labels, so chips that wrap take their place.
+                if (isLargeText()) FlowRow(Modifier.fillMaxWidth().padding(horizontal = Space.l, vertical = Space.s), horizontalArrangement = Arrangement.spacedBy(Space.s)) {
+                    ranges.forEach { (d, label) ->
+                        FilterChip(selected = usage.days == d, onClick = { if (usage.days != d) core.update(Event.LoadUsage(d)) }, label = { Text(label) })
+                    }
+                } else SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().padding(horizontal = Space.l, vertical = Space.s)) {
                     ranges.forEachIndexed { i, (d, label) ->
                         SegmentedButton(
                             selected = usage.days == d, onClick = { if (usage.days != d) core.update(Event.LoadUsage(d)) },
@@ -108,15 +115,19 @@ fun UsageScreen(core: Core) {
             if (usage.tokenMix.isNotEmpty()) item("mix") { TokenMix(usage.tokenMix) }
             if (usage.limits.isNotEmpty()) {
                 item("limits") {
-                    SectionHeader("Limits")
+                    SectionHeader("Limits", Modifier.sectionHeading())
                 }
                 usage.limits.forEach { provider ->
                     item("limits/${provider.instanceId}") { ProviderLimits(provider) { runCatching { uri.openUri(it) } } }
                 }
             }
             if (usage.byModel.isNotEmpty()) {
-                item("by-model") { SectionHeader("By model") }
+                item("by-model") { SectionHeader("By model", Modifier.sectionHeading()) }
                 usage.byModel.forEachIndexed { i, row -> item("model/$i") { UsageRow(row, row.model) } }
+            }
+            // A row, not a full-screen state: the range and totals stay above it.
+            if (usage.rows.isEmpty() && !usage.loading && usage.error == null) item("empty") {
+                Text("No usage yet. Turns run in this range show up here.", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = Space.l, vertical = Space.m))
             }
             // Newest first, under a header per day (Today: per hour).
             var lastGroup = ""
@@ -124,7 +135,7 @@ fun UsageScreen(core: Core) {
                 val group = if (usage.hourly && row.hourLabel.isNotEmpty()) row.hourLabel else row.day
                 if (group != lastGroup) {
                     lastGroup = group
-                    item("group/$i") { SectionHeader(group) }
+                    item("group/$i") { SectionHeader(group, Modifier.sectionHeading()) }
                 }
                 item("row/$i") { UsageRow(row, row.model) }
             }
@@ -195,8 +206,10 @@ private fun Totals(usage: UsageView) {
     Column(Modifier.fillMaxWidth().padding(Space.l), verticalArrangement = Arrangement.spacedBy(Space.s)) {
         Surface(color = MaterialTheme.colorScheme.primaryContainer, shape = MaterialTheme.shapes.large, modifier = Modifier.fillMaxWidth()) {
             Row(Modifier.padding(Space.l), verticalAlignment = Alignment.Bottom) {
-                Column(Modifier.weight(1f).semantics(mergeDescendants = true) {
-                    if (usage.totalTokensExact.isNotEmpty()) contentDescription = "${usage.totalTokensExact} tokens"
+                // One element, the count in full: "Last 7 days, 1,234,567 tokens" (the short "1.2M" is for the eye).
+                Column(Modifier.weight(1f).clearAndSetSemantics {
+                    contentDescription = usage.rangeLabel.ifEmpty { "Total" } + ", " +
+                        if (usage.totalTokensExact.isNotEmpty()) "${usage.totalTokensExact} tokens" else "${usage.totalTokens.ifEmpty { "no" }} tokens"
                 }) {
                     Text(usage.rangeLabel.ifEmpty { "Total" }, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onPrimaryContainer)
                     Text(usage.totalTokens.ifEmpty { "—" }, style = MaterialTheme.typography.displaySmall, color = MaterialTheme.colorScheme.onPrimaryContainer)
@@ -206,7 +219,7 @@ private fun Totals(usage: UsageView) {
                     )
                 }
                 if (usage.totalCost.isNotEmpty()) {
-                    Column(horizontalAlignment = Alignment.End) {
+                    Column(Modifier.semantics(mergeDescendants = true) {}, horizontalAlignment = Alignment.End) {
                         Text(usage.totalCost, style = MaterialTheme.typography.headlineSmall, color = MaterialTheme.colorScheme.onPrimaryContainer, fontWeight = FontWeight.SemiBold)
                         Text("estimated cost", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onPrimaryContainer)
                     }
@@ -223,7 +236,8 @@ private fun Totals(usage: UsageView) {
 @Composable
 private fun Kpi(label: String, value: String, sub: String, modifier: Modifier = Modifier) {
     Surface(color = MaterialTheme.colorScheme.surfaceContainer, shape = MaterialTheme.shapes.medium, modifier = modifier) {
-        Column(Modifier.padding(Space.m), verticalArrangement = Arrangement.spacedBy(Space.xxs)) {
+        // One element: what it is, the number, and what it counts.
+        Column(Modifier.semantics(mergeDescendants = true) {}.padding(Space.m), verticalArrangement = Arrangement.spacedBy(Space.xxs)) {
             Text(label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Text(value.ifEmpty { "—" }, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold, maxLines = 1)
             Text(sub, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2)
@@ -242,6 +256,7 @@ private fun ActivityChart(usage: UsageView) {
     val measurer = rememberTextMeasurer()
     val axisStyle = MaterialTheme.typography.labelSmall.copy(color = MaterialTheme.colorScheme.onSurfaceVariant)
     val highlight = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f)
+    val grid = MaterialTheme.colorScheme.outlineVariant
     val accent = MaterialTheme.colorScheme.primary
     val keys = series.flatMap { p -> p.byProvider.map { it.providerKey } }.distinct()
     val colors = keys.associateWith { providerColor(it) }
@@ -249,17 +264,27 @@ private fun ActivityChart(usage: UsageView) {
     val peak = series.maxByOrNull { it.totalTokens }
     Surface(color = MaterialTheme.colorScheme.surfaceContainer, shape = MaterialTheme.shapes.medium, modifier = Modifier.fillMaxWidth().padding(horizontal = Space.l)) {
         Column(Modifier.padding(Space.m), verticalArrangement = Arrangement.spacedBy(Space.s)) {
-            Text(if (usage.hourly) "Today by hour" else "Daily activity", style = MaterialTheme.typography.titleSmall)
+            Text(if (usage.hourly) "Today by hour" else "Daily activity", style = MaterialTheme.typography.titleSmall, modifier = Modifier.sectionHeading())
             Text(
                 point?.let { callout(it) } ?: "Tap a bar for its total",
                 style = MaterialTheme.typography.labelMedium,
                 color = if (point != null) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
                 fontWeight = if (point != null) FontWeight.SemiBold else FontWeight.Normal,
                 maxLines = 1, overflow = TextOverflow.Ellipsis,
+                // The hint is for a finger on the bars; TalkBack has the chart's summary and the rows below.
+                modifier = if (point == null) Modifier.clearAndSetSemantics {} else Modifier,
             )
             Canvas(
                 Modifier.fillMaxWidth().height(170.dp)
-                    .semantics { contentDescription = (if (usage.hourly) "Tokens by hour" else "Tokens by day") + (peak?.let { ", most on ${it.detailLabel}: ${it.totalLabel}" } ?: "") }
+                    // The chart in words: what it spans, the total, and the tallest bar. Each day (or hour) is a row further down.
+                    .semantics {
+                        contentDescription = listOfNotNull(
+                            if (usage.hourly) "Chart of tokens by hour" else "Chart of tokens by day",
+                            usage.rangeLabel.ifEmpty { null },
+                            (usage.totalTokensExact.ifEmpty { usage.totalTokens }).ifEmpty { null }?.let { "$it tokens in all" },
+                            peak?.takeIf { it.totalTokens > 0uL }?.let { "most on ${it.detailLabel}: ${it.totalLabel}" },
+                        ).joinToString(", ")
+                    }
                     .pointerInput(series) {
                         detectTapGestures { at ->
                             val i = (at.x / (size.width.toFloat() / series.size)).toInt().coerceIn(0, series.lastIndex)
@@ -271,8 +296,15 @@ private fun ActivityChart(usage: UsageView) {
                 val chartH = size.height - bottom
                 val slot = size.width / series.size
                 val barW = (slot * 0.72f).coerceIn(2.dp.toPx(), 24.dp.toPx())
-                val max = (series.maxOfOrNull { it.totalTokens } ?: 1uL).coerceAtLeast(1uL).toFloat()
+                // The scale: a round number at or above the tallest bar, marked there and half way.
+                val max = roundUp((series.maxOfOrNull { it.totalTokens } ?: 1uL).coerceAtLeast(1uL).toDouble()).toFloat()
                 val radius = CornerRadius(2.dp.toPx())
+                listOf(1f, 0.5f).forEach { part ->
+                    val y = chartH * (1f - part)
+                    drawLine(grid, Offset(0f, y), Offset(size.width, y), strokeWidth = 1.dp.toPx())
+                    drawText(measurer.measure(compact((max * part).toDouble().toULong()), axisStyle), topLeft = Offset(0f, y + 1.dp.toPx()))
+                }
+                drawLine(grid, Offset(0f, chartH), Offset(size.width, chartH), strokeWidth = 1.dp.toPx())
                 series.forEachIndexed { i, p ->
                     val x = i * slot + (slot - barW) / 2
                     if (selected == i) drawRect(highlight, Offset(x - 2.dp.toPx(), 0f), Size(barW + 4.dp.toPx(), chartH))
@@ -315,15 +347,22 @@ private fun callout(p: UsageSeriesPointView): String {
     return "${p.detailLabel}: ${p.totalLabel}$parts" + if (p.cost.isNotEmpty()) " (${p.cost})" else ""
 }
 
-/** `1.2M`, `340k`, `512`. */
+/** `1.2M`, `340k`, `512` (`2M`, not `2.0M`). */
 private fun compact(tokens: ULong): String {
     val n = tokens.toDouble()
+    fun short(value: Double, unit: String) = "%.1f".format(value).removeSuffix(".0").removeSuffix(",0") + unit
     return when {
-        n >= 1e9 -> "%.1fB".format(n / 1e9)
-        n >= 1e6 -> "%.1fM".format(n / 1e6)
+        n >= 1e9 -> short(n / 1e9, "B")
+        n >= 1e6 -> short(n / 1e6, "M")
         n >= 1e3 -> "%.0fk".format(n / 1e3)
         else -> tokens.toString()
     }
+}
+
+/** The next of 1, 2, 5 times a power of ten at or above `value` (a chart's top mark). */
+private fun roundUp(value: Double): Double {
+    val power = Math.pow(10.0, Math.floor(Math.log10(value)))
+    return listOf(1.0, 2.0, 5.0, 10.0).map { it * power }.first { it >= value }
 }
 
 @Composable
@@ -340,7 +379,7 @@ private fun TokenMix(slices: List<UsageSliceView>) {
     val colors = slices.map { sliceColor(it.kind) }
     Surface(color = MaterialTheme.colorScheme.surfaceContainer, shape = MaterialTheme.shapes.medium, modifier = Modifier.fillMaxWidth().padding(Space.l)) {
         Column(Modifier.padding(Space.m), verticalArrangement = Arrangement.spacedBy(Space.s)) {
-            Text("Token composition", style = MaterialTheme.typography.titleSmall)
+            Text("Token composition", style = MaterialTheme.typography.titleSmall, modifier = Modifier.sectionHeading())
             Canvas(Modifier.fillMaxWidth().height(10.dp).clip(CircleShape)) {
                 val total = slices.sumOf { it.tokens.toDouble() }.coerceAtLeast(1.0).toFloat()
                 var x = 0f
@@ -351,7 +390,8 @@ private fun TokenMix(slices: List<UsageSliceView>) {
                 }
             }
             slices.forEachIndexed { i, s ->
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.s)) {
+                // One element a kind: "Input, 1.2M, 45%".
+                Row(Modifier.semantics(mergeDescendants = true) {}, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.s)) {
                     Box(Modifier.size(8.dp).background(colors[i], CircleShape))
                     Text(s.label, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
                     Text(s.tokensLabel, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
@@ -380,7 +420,7 @@ private fun sliceColor(kind: String): Color {
 private fun ProviderLimits(provider: ProviderLimitsView, open: (String) -> Unit) {
     Column(Modifier.fillMaxWidth().padding(horizontal = Space.l, vertical = Space.s), verticalArrangement = Arrangement.spacedBy(Space.m)) {
         Row(verticalAlignment = Alignment.Bottom) {
-            Text(provider.provider, style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+            Text(provider.provider, style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f).sectionHeading())
             if (provider.checked.isNotEmpty()) {
                 Text(
                     if (provider.checked == "now") "Checked now" else "Checked ${provider.checked} ago",
@@ -429,5 +469,7 @@ private fun UsageRow(row: UsageRowView, title: String) {
             }
         },
         colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+        // One element a row: the model, what its tokens were, the total, its share and cost.
+        modifier = Modifier.semantics(mergeDescendants = true) {},
     )
 }

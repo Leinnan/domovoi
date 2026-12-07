@@ -4,11 +4,11 @@
 //! - `DOMOVOI_STORE=memory`: in-memory only.
 //! - `cache:*` keys: atomic JSON files in the platform cache directory so large
 //!   offline thread caches never hit the OS keyring.
-//! - Secret keys (`deviceKey`, `token:*`, `environments`, `activeEnvironment`):
-//!   OS keyring in release builds, falling back (and defaulting in debug builds
-//!   to avoid repeated ad-hoc macOS Keychain prompts) to a `0600`-permissioned
-//!   atomic JSON file under the platform config directory (`DOMOVOI_DATA`
-//!   overrides the directory).
+//! - macOS Iced releases keep one encryption key in the Keychain and the
+//!   saved values in an authenticated, encrypted file.
+//! - Other releases use the OS keyring with a file fallback. Debug builds
+//!   and `DOMOVOI_STORE=file` use a private JSON file under the platform
+//!   config directory (`DOMOVOI_DATA` overrides the directory).
 //!
 //! Each client keeps its own folder and keyring service ([`Identity`]).
 
@@ -20,6 +20,11 @@ use domovoi_remote::SecretKey;
 
 use crate::Identity;
 
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+pub use macos::StoreOpenError;
+
 const DEVICE_KEY_NAME: &str = "deviceKey";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,6 +32,8 @@ enum Backend {
     Memory,
     File,
     KeyringWithFileFallback,
+    #[cfg(target_os = "macos")]
+    Encrypted,
 }
 
 pub struct SecureStore {
@@ -36,6 +43,8 @@ pub struct SecureStore {
     cache_dir: PathBuf,
     memory: Mutex<BTreeMap<String, String>>,
     file_lock: Mutex<()>,
+    #[cfg(target_os = "macos")]
+    encrypted: std::sync::OnceLock<macos::EncryptedStore>,
 }
 
 impl SecureStore {
@@ -50,6 +59,12 @@ impl SecureStore {
         } else {
             Backend::KeyringWithFileFallback
         };
+        #[cfg(target_os = "macos")]
+        let backend = if backend == Backend::KeyringWithFileFallback && identity.dir_name == Identity::ICED.dir_name {
+            Backend::Encrypted
+        } else {
+            backend
+        };
         Self {
             backend,
             keyring_service: identity.keyring_service,
@@ -57,6 +72,8 @@ impl SecureStore {
             cache_dir,
             memory: Mutex::new(BTreeMap::new()),
             file_lock: Mutex::new(()),
+            #[cfg(target_os = "macos")]
+            encrypted: std::sync::OnceLock::new(),
         }
     }
 
@@ -69,6 +86,8 @@ impl SecureStore {
             cache_dir: PathBuf::new(),
             memory: Mutex::new(BTreeMap::new()),
             file_lock: Mutex::new(()),
+            #[cfg(target_os = "macos")]
+            encrypted: std::sync::OnceLock::new(),
         }
     }
 
@@ -82,7 +101,23 @@ impl SecureStore {
             cache_dir,
             memory: Mutex::new(BTreeMap::new()),
             file_lock: Mutex::new(()),
+            #[cfg(target_os = "macos")]
+            encrypted: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Open the macOS Iced release store before starting the core. This may
+    /// block for system authorization. File and memory stores need no setup.
+    #[cfg(target_os = "macos")]
+    pub fn prepare(&self) -> Result<(), StoreOpenError> {
+        if self.backend == Backend::Encrypted {
+            let _guard = self.file_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if self.encrypted.get().is_none() {
+                let store = macos::EncryptedStore::open(&self.data_dir, self.keyring_service)?;
+                let _ = self.encrypted.set(store);
+            }
+        }
+        Ok(())
     }
 
     pub fn load(&self, key: &str) -> Option<String> {
@@ -91,6 +126,10 @@ impl SecureStore {
         }
         if let Some(path) = self.cache_file(key) {
             return std::fs::read_to_string(path).ok();
+        }
+        #[cfg(target_os = "macos")]
+        if self.backend == Backend::Encrypted {
+            return self.encrypted.get()?.load(key);
         }
         if self.backend == Backend::KeyringWithFileFallback
             && let Ok(entry) = keyring::Entry::new(self.keyring_service, key) {
@@ -116,6 +155,10 @@ impl SecureStore {
         if let Some(path) = self.cache_file(key) {
             return write_atomic(&path, value.as_bytes(), false);
         }
+        #[cfg(target_os = "macos")]
+        if self.backend == Backend::Encrypted {
+            return self.encrypted.get().is_some_and(|store| store.save(key, value));
+        }
         if self.backend == Backend::KeyringWithFileFallback
             && let Ok(entry) = keyring::Entry::new(self.keyring_service, key)
                 && entry.set_password(value).is_ok() {
@@ -139,6 +182,10 @@ impl SecureStore {
             let _ = std::fs::remove_file(path);
             return true;
         }
+        #[cfg(target_os = "macos")]
+        if self.backend == Backend::Encrypted {
+            return self.encrypted.get().is_some_and(|store| store.delete(key));
+        }
         if self.backend == Backend::KeyringWithFileFallback
             && let Ok(entry) = keyring::Entry::new(self.keyring_service, key) {
                 let _ = entry.delete_credential();
@@ -155,6 +202,10 @@ impl SecureStore {
 
     /// Persistent 64-hex-char iroh device identity key, created on first use.
     pub fn device_key(&self) -> Result<SecretKey, String> {
+        #[cfg(target_os = "macos")]
+        if self.backend == Backend::Encrypted {
+            return self.encrypted.get().ok_or("secure storage has not opened")?.device_key();
+        }
         if let Some(existing) = self.load(DEVICE_KEY_NAME) {
             return parse_secret_key(&existing);
         }
@@ -183,12 +234,7 @@ impl SecureStore {
     }
 
     fn read_file(&self) -> Result<BTreeMap<String, String>, String> {
-        let path = self.store_file();
-        match std::fs::read_to_string(&path) {
-            Ok(text) => serde_json::from_str(&text).map_err(|e| e.to_string()),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
-            Err(err) => Err(err.to_string()),
-        }
+        read_store_file(&self.store_file())
     }
 
     fn write_file(&self, values: &BTreeMap<String, String>) -> bool {
@@ -196,6 +242,14 @@ impl SecureStore {
             return false;
         };
         write_atomic(&self.store_file(), &bytes, true)
+    }
+}
+
+fn read_store_file(path: &Path) -> Result<BTreeMap<String, String>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => serde_json::from_str(&text).map_err(|e| e.to_string()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(err) => Err(err.to_string()),
     }
 }
 

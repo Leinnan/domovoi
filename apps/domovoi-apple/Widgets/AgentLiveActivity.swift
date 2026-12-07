@@ -69,7 +69,7 @@ enum ActivityLook {
     static func actionSymbol(_ kind: String?) -> String {
         switch kind {
         case "command": "terminal"
-        case "file_change": "doc.badge.gearshape"
+        case "file_change": "pencil.line"
         case "search": "magnifyingglass"
         case "tool": "wrench.and.screwdriver"
         case "subagent": "person.2"
@@ -152,7 +152,10 @@ private struct LockScreenActivity: View {
             }
             ActivityDetail(attributes: attributes, state: state, isStale: isStale, compact: false)
         }
-        .padding(16)
+        // The Lock Screen gives 160 points: with less above and below, what
+        // is asked keeps a second line over its buttons.
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
     }
 }
 
@@ -168,14 +171,21 @@ private struct ActivityDetail: View {
         VStack(alignment: .leading, spacing: 8) {
             switch state.status {
             case "working":
-                ActionLine(state: state)
+                HStack(spacing: 8) {
+                    ActionLine(state: state)
+                    Spacer(minLength: 0)
+                    StopButton(attributes: attributes)
+                }
                 if state.taskFraction != nil { TaskProgress(state: state, tint: ActivityLook.tint(state)) }
             case "approval":
-                Asked(state: state, lines: compact ? 2 : 3)
+                let answers = state.offeredAnswers
+                Asked(state: state, lines: compact || !answers.isEmpty ? 2 : 3)
                 if state.canAnswerHere {
-                    ApprovalButtons(attributes: attributes)
+                    ApprovalButtons(attributes: attributes, requestId: state.requestId)
+                } else if let request = state.requestId, let question = state.questionId, !answers.isEmpty {
+                    AnswerButtons(attributes: attributes, requestId: request, questionId: question, answers: answers)
                 } else {
-                    AnswerInApp(attributes: attributes)
+                    AnswerInApp(attributes: attributes, tint: ActivityLook.tint(state))
                 }
             default:
                 Outcome(state: state, lines: compact ? 1 : 2)
@@ -273,30 +283,80 @@ private struct Outcome: View {
     }
 }
 
-/// Allow and Decline right on the Lock Screen and in the Dynamic Island:
-/// the app answers in the background (`RespondToApprovalIntent`).
+/// Decline, Allow for the session and Allow, right on the Lock Screen and in
+/// the Dynamic Island: the app answers in the background, the request the
+/// buttons were shown for. Allowing asks for the phone to be unlocked.
 private struct ApprovalButtons: View {
     let attributes: AgentActivityAttributes
+    let requestId: String?
 
     var body: some View {
         HStack(spacing: 8) {
-            Button(intent: RespondToApprovalIntent(threadId: attributes.threadId, serverId: attributes.serverId, decision: "decline")) {
+            Button(intent: DeclineApprovalIntent(threadId: attributes.threadId, serverId: attributes.serverId, requestId: requestId)) {
                 Text("Decline").frame(maxWidth: .infinity)
             }
             .tint(.secondary)
-            Button(intent: RespondToApprovalIntent(threadId: attributes.threadId, serverId: attributes.serverId, decision: "accept")) {
+            Button(intent: AllowApprovalIntent(threadId: attributes.threadId, serverId: attributes.serverId, requestId: requestId, forSession: true)) {
+                Text("Session").frame(maxWidth: .infinity)
+            }
+            .tint(.secondary)
+            .accessibilityLabel("Allow for Session")
+            Button(intent: AllowApprovalIntent(threadId: attributes.threadId, serverId: attributes.serverId, requestId: requestId)) {
                 Text("Allow").fontWeight(.semibold).frame(maxWidth: .infinity)
             }
             .tint(.orange)
         }
+        .lineLimit(1)
+        .minimumScaleFactor(0.8)
         .buttonStyle(.borderedProminent)
         .controlSize(.small)
     }
 }
 
-/// A question is answered in the app (a Live Activity takes no typing).
+/// A question's answers, when it offers a few to pick one from.
+private struct AnswerButtons: View {
+    let attributes: AgentActivityAttributes
+    let requestId: String
+    let questionId: String
+    let answers: [(label: String, value: String)]
+
+    var body: some View {
+        HStack(spacing: 8) {
+            ForEach(Array(answers.enumerated()), id: \.offset) { _, answer in
+                Button(intent: AnswerQuestionIntent(threadId: attributes.threadId, serverId: attributes.serverId, requestId: requestId, questionId: questionId, answer: answer.value)) {
+                    Text(answer.label).frame(maxWidth: .infinity)
+                }
+            }
+        }
+        .lineLimit(1)
+        .minimumScaleFactor(0.75)
+        .tint(.indigo)
+        .buttonStyle(.borderedProminent)
+        .controlSize(.small)
+    }
+}
+
+/// Ends the turn under way (after unlocking: a stopped turn loses work).
+private struct StopButton: View {
+    let attributes: AgentActivityAttributes
+
+    var body: some View {
+        Button(intent: StopTurnIntent(threadId: attributes.threadId, serverId: attributes.serverId)) {
+            Image(systemName: "stop.fill").font(.caption2)
+        }
+        .tint(.secondary)
+        .buttonStyle(.bordered)
+        .buttonBorderShape(.circle)
+        .controlSize(.mini)
+        .accessibilityLabel("Stop")
+    }
+}
+
+/// Answered in the app: a question to type an answer to (a Live Activity
+/// takes no typing), or a request of a server the app is not connected to.
 private struct AnswerInApp: View {
     let attributes: AgentActivityAttributes
+    let tint: Color
 
     var body: some View {
         if let url = threadURL(attributes.threadId, server: attributes.serverId) {
@@ -306,7 +366,7 @@ private struct AnswerInApp: View {
                     .foregroundStyle(.white)
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 6)
-                    .background(Color.indigo, in: Capsule())
+                    .background(tint, in: Capsule())
             }
         }
     }
@@ -438,8 +498,12 @@ extension AgentActivityAttributes.ContentState {
         status: "working", detail: "", startedAtMs: started, actionKind: "file_change", action: "crates/domovoi-model/src/typed/live.rs",
         tasksDone: 3, tasksTotal: 7, taskCurrent: "Teach the parser nested lists"
     )
-    fileprivate static let approval = Self(status: "approval", detail: "git push origin fix/parser", startedAtMs: started, request: "approval")
-    fileprivate static let question = Self(status: "approval", detail: "Should the old parser stay behind a flag?", startedAtMs: started, request: "question")
+    fileprivate static let approval = Self(status: "approval", detail: "git push origin fix/parser", startedAtMs: started, request: "approval", requestId: "rq1")
+    fileprivate static let question = Self(status: "approval", detail: "What should the release be called?", startedAtMs: started, request: "question", requestId: "rq2")
+    fileprivate static let choice = Self(
+        status: "approval", detail: "Should the old parser stay behind a flag?", startedAtMs: started, request: "question", requestId: "rq3",
+        questionId: "q1", options: ["Keep it", "Remove it"], optionValues: ["keep", "remove"]
+    )
     fileprivate static let finished = Self(
         status: "completed", detail: "Finished", startedAtMs: started, endedAtMs: Date.now.timeIntervalSince1970 * 1000,
         tasksDone: 7, tasksTotal: 7, summary: "Fixed the three failing tests: nested lists were closed one level early."
@@ -456,6 +520,7 @@ extension AgentActivityAttributes.ContentState {
     AgentActivityAttributes.ContentState.tasks
     AgentActivityAttributes.ContentState.approval
     AgentActivityAttributes.ContentState.question
+    AgentActivityAttributes.ContentState.choice
     AgentActivityAttributes.ContentState.finished
     AgentActivityAttributes.ContentState.failed
 }

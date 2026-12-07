@@ -7,6 +7,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  # By hand: the Android job then records its screens instead of comparing them.
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -95,3 +97,57 @@ jobs:
         run: just windows-test
       - name: Server integration tests that run on Windows
         run: just windows-test-server
+
+  android:
+    name: Android app (build, unit tests, screenshots, lint)
+    runs-on: ubuntu-latest
+    env:
+      # One ABI is enough to compile, test and lint the shell: the emulator's.
+      DOMOVOI_ANDROID_OVERLAY: boltffi.x86_64.toml
+      ANDROID_NDK_VERSION: "29.0.13846066"
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          lfs: true
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - uses: extractions/setup-just@v3
+      # Sets JAVA_HOME, which the just recipes read (their default is Android Studio's JDK on a Mac).
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+      # The runner image ships the SDK (ANDROID_HOME); the app's platform and the NDK the core is built with are added.
+      - name: Android platform and NDK
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37" "ndk;$ANDROID_NDK_VERSION"
+      # The version the core's `boltffi` dependency is pinned to (apps/domovoi-core/Cargo.toml).
+      - name: boltffi
+        run: cargo install boltffi_cli --version 0.32.1 --locked
+      - name: Build (the core for x86_64, then the debug APK)
+        run: just android-build x86_64
+      # The screens are drawn from the core's views and compared with the
+      # recorded ones (apps/domovoi-android/app/src/test/screenshots).
+      - name: Unit tests and screenshots
+        if: github.event_name != 'workflow_dispatch'
+        run: just android-test
+      # Run by hand (Actions, CI, Run workflow) to get the screens as this
+      # runner draws them, should they differ from ones recorded on a Mac.
+      - name: Record the screens
+        if: github.event_name == 'workflow_dispatch'
+        run: just android-screenshots
+      - name: Keep the screens (recorded, or what differs)
+        if: failure() || github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-screens
+          if-no-files-found: ignore
+          path: |
+            apps/domovoi-android/app/build/outputs/roborazzi
+            apps/domovoi-android/app/src/test/screenshots
+      - name: Lint
+        run: just android-lint

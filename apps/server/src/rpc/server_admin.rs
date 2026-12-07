@@ -49,28 +49,49 @@ struct UpdateSettingsInput {
     provider_instance_mutation: Option<crate::settings::InstanceMutation>,
 }
 
-/// `server.updateSettings`: the settings after the change, once they are saved.
-async fn update_settings(ctx: Arc<ConnCtx>, input: UpdateSettingsInput) -> Result<crate::settings::Settings, ConfigFailure> {
-    let mut settings = ctx.state.settings.write().await;
-    let mut next = settings.patched(&input.patch);
-    if let Some(mutation) = &input.provider_instance_mutation {
-        next = next.with_instance(mutation);
+/// After a save that switched provider instances off
+/// (`crate::provider_switch`): each one is listed as off at once, the apps
+/// are sent that, and its idle processes are stopped. Nothing of its CLI is
+/// run for it. An instance switched on is not looked at here: whoever
+/// switched it on asks for its status (`server.refreshProviders`), and a
+/// second look from here would run its CLI twice.
+pub(crate) fn switches_changed(state: &crate::state::SharedState, before: &crate::provider_switch::Switches) {
+    let now = crate::provider_switch::current();
+    let off: Vec<String> = crate::provider_switch::changed(before, &now).into_iter().filter(|id| !now.of(id).on()).collect();
+    if off.is_empty() {
+        return;
     }
-    // The managed policy vets the write before anything is stored (`vetWrite`).
-    let policy = crate::policy::current();
-    if policy.is_managed() {
-        let patch = crate::settings::Settings::patch_fields(&input.patch);
-        if let Err(refusal) = policy.vet_write(&settings.document_fields(), &next.document_fields(), patch) {
-            return Err(ConfigFailure::managed(&crate::settings::path(&ctx.state.paths.userdata), refusal));
+    let state = state.clone();
+    tokio::spawn(async move {
+        if let Some(host) = crate::adapters::HOST.get() {
+            host.close_switched_off().await;
         }
-        next = next.with_locks();
-    }
+        for id in &off {
+            state.providers.refresh(Some(id)).await;
+        }
+        let _ = state.provider_updates.send(state.providers.snapshot().await);
+    });
+}
+
+/// Stores the settings `change` makes of the current ones and applies what
+/// follows from them: refused by the managed policy when it moves a locked
+/// value (`patch` is what the caller sent, vetted too). The settings after
+/// the change, once they are saved.
+pub(crate) async fn change_settings(
+    state: &crate::state::SharedState,
+    patch: &serde_json::Map<String, serde_json::Value>,
+    change: impl FnOnce(&crate::settings::Settings) -> crate::settings::Settings,
+) -> Result<crate::settings::Settings, ConfigFailure> {
+    let mut settings = state.settings.write().await;
+    // The managed policy vets the write before anything is stored (`vetWrite`).
+    let next = crate::settings::vetted(&state.paths.userdata, &settings, change(&settings), patch)?;
     // Credentials go to the secret store; the settings keep a mark in their place.
-    let next = crate::secrets::stash(&ctx.state.paths.userdata, next);
+    let next = crate::secrets::stash(&state.paths.userdata, next);
     let launches = crate::antigravity::launch_keys();
-    crate::settings::save(&ctx.state.paths.userdata, &next)?;
+    let switches = crate::provider_switch::current();
+    crate::settings::save(&state.paths.userdata, &next)?;
     if next.save_terminal_screens.unwrap_or(false) != settings.save_terminal_screens.unwrap_or(false)
-        && let Err(error) = ctx.state.terminals.configure_screen_saving(next.save_terminal_screens.unwrap_or(false))
+        && let Err(error) = state.terminals.configure_screen_saving(next.save_terminal_screens.unwrap_or(false))
     {
         tracing::warn!(%error, "Could not update terminal screen storage");
     }
@@ -78,7 +99,20 @@ async fn update_settings(ctx: Arc<ConnCtx>, input: UpdateSettingsInput) -> Resul
     drop(settings);
     // Sessions started with an instance's old sign-in settings stop now (t3code's do).
     crate::antigravity::stop_changed(&launches).await;
+    switches_changed(state, &switches);
     Ok(next)
+}
+
+/// `server.updateSettings`: the settings after the change, once they are saved.
+async fn update_settings(ctx: Arc<ConnCtx>, input: UpdateSettingsInput) -> Result<crate::settings::Settings, ConfigFailure> {
+    change_settings(&ctx.state, crate::settings::Settings::patch_fields(&input.patch), |settings| {
+        let next = settings.patched(&input.patch);
+        match &input.provider_instance_mutation {
+            Some(mutation) => next.with_instance(mutation),
+            None => next,
+        }
+    })
+    .await
 }
 
 /// `AcpRegistrySearchInput`.

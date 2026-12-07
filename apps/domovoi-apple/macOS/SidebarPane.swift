@@ -4,6 +4,7 @@ import SwiftUI
 
 struct SidebarPane: View {
     @ObservedObject var core: Core
+    @Environment(\.controlActiveState) private var controlActiveState
     @State private var search = ""
     /// The footer's width: a narrow sidebar shows Group By as its icon alone.
     @State private var footerWidth: CGFloat = 0
@@ -15,6 +16,8 @@ struct SidebarPane: View {
     @State private var showBrowser = false
     /// Projects whose earlier sessions are shown.
     @State private var earlierShown: Set<String> = []
+    @State private var needsYouExpanded = true
+    @State private var snoozedExpanded = true
     @State private var deleting: ThreadRowView?
 
     /// The row just clicked, shown selected until the core's selection
@@ -22,36 +25,64 @@ struct SidebarPane: View {
     @State private var picked: String?
 
     private var sidebar: SidebarView { core.view.sidebar }
+    private var activeSelection: String? { picked ?? sidebar.selectedThreadId }
+
+    /// Whether a row is drawn on macOS's accent-colored selection pill (key window).
+    private func isAccentSelected(_ tag: String) -> Bool {
+        activeSelection == tag && controlActiveState != .inactive
+    }
 
     var body: some View {
         #if DEBUG
         let _ = DebugViews.printChanges ? Self._printChanges() : ()
         #endif
         List(selection: Binding(
-            get: { picked ?? sidebar.selectedThreadId },
+            get: { activeSelection },
             set: { tag in
                 // Search hits are tagged apart from the rows, so one thread
                 // is never selected twice in the list.
-                guard let tag, tag != (picked ?? sidebar.selectedThreadId) else { return }
+                guard let tag, tag != activeSelection else { return }
                 picked = tag
                 let id = tag.hasPrefix(Self.hitTag) ? String(tag.dropFirst(Self.hitTag.count)) : tag
                 core.update(.selectThread(threadId: id))
             }
         )) {
-            Section("Project Work") {
-                workDestination("Issues", icon: "number", route: "issues")
-                workDestination("Pull Requests", icon: "arrow.triangle.pull", route: "pull-requests")
-            }
+            SidebarQuickNavStrip(
+                activeRoute: core.view.route,
+                openIssues: { core.update(.showRoute(route: "issues")) },
+                openPullRequests: { core.update(.showRoute(route: "pull-requests")) }
+            )
+            .listRowInsets(EdgeInsets(top: Space.xs, leading: 0, bottom: Space.xs, trailing: 0))
+            .listRowSeparator(.hidden)
+
             if !sidebar.searchQuery.isEmpty, !sidebar.searchResults.isEmpty {
+                let listed = Dictionary(sidebar.listedRows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
                 Section("Messages") {
                     ForEach(Array(sidebar.searchResults.enumerated()), id: \.offset) { _, hit in
-                        VStack(alignment: .leading, spacing: Space.xxs) {
-                            Text(hit.title).lineLimit(1)
-                            Text(hit.snippet).font(.caption).foregroundStyle(.secondary).lineLimit(2)
-                            Text(hit.projectTitle).font(.caption2).foregroundStyle(.tertiary)
+                        let hitTag = Self.hitTag + hit.threadId
+                        let selected = isAccentSelected(hitTag)
+                        HStack(alignment: .center, spacing: ThreadListMetrics.leadingGap) {
+                            if let match = listed[hit.threadId] {
+                                ThreadAvatar(icon: match.projectIcon, status: match.status, unread: match.unread, selected: selected, size: ThreadListMetrics.avatar, core: core)
+                            } else {
+                                Image(systemName: "text.magnifyingglass")
+                                    .font(.caption)
+                                    .foregroundStyle(selected ? .white : .secondary)
+                                    .frame(width: ThreadListMetrics.avatar, height: ThreadListMetrics.avatar)
+                            }
+                            VStack(alignment: .leading, spacing: ThreadListMetrics.titleMetaGap) {
+                                Text(hit.title)
+                                    .font(TypeRole.rowTitle)
+                                    .foregroundStyle(selected ? .white : .primary)
+                                    .lineLimit(1)
+                                Text("\(hit.projectTitle) · \(hit.snippet)")
+                                    .font(.caption2)
+                                    .foregroundStyle(selected ? AnyShapeStyle(Color.white.opacity(0.8)) : AnyShapeStyle(.secondary))
+                                    .lineLimit(2)
+                            }
                         }
-                        .padding(.vertical, Space.xxs)
-                        .tag(Self.hitTag + hit.threadId)
+                        .padding(.vertical, ThreadListMetrics.rowVerticalInset)
+                        .tag(hitTag)
                     }
                 }
             }
@@ -71,51 +102,112 @@ struct SidebarPane: View {
                     Section {
                         if section.expanded {
                             ForEach(section.rows, id: \.id) { thread in
-                                ThreadRow(thread: thread, showsProject: true, core: core).equatable()
-                                    .tag(thread.id)
-                                    .contextMenu { threadMenu(thread) }
+                                ThreadRow(
+                                    thread: thread,
+                                    showsProject: true,
+                                    sectionKind: section.kind,
+                                    isSelected: isAccentSelected(thread.id),
+                                    core: core
+                                )
+                                .equatable()
+                                .tag(thread.id)
+                                .contextMenu { threadMenu(thread) }
                             }
                             if section.hiddenCount > 0 {
-                                Button("Show \(section.hiddenCount) more") { core.update(.showAllInSection(section: section.kind)) }
-                                    .buttonStyle(.link)
-                                    .font(.caption)
+                                utilityRow(
+                                    title: "Show \(section.hiddenCount) more",
+                                    slotWidth: ThreadListMetrics.avatar,
+                                    icon: { Image(systemName: "ellipsis").font(.caption2).foregroundStyle(.tertiary) }
+                                ) {
+                                    core.update(.showAllInSection(section: section.kind))
+                                }
                             }
                         }
                     } header: {
                         SectionHeader(section: section, core: core)
                     }
                 }
-            }
-            ForEach(byStatus ? [] : sidebar.projects, id: \.id) { project in
-                Section {
-                    if project.expanded {
-                        ForEach(project.threads, id: \.id) { thread in
-                            ThreadRow(thread: thread, core: core).equatable()
+            } else {
+                let waiting = search.isEmpty ? sidebar.projects.flatMap(\.threads).filter { $0.status == "approval" } : []
+                if !waiting.isEmpty {
+                    Section {
+                        if needsYouExpanded {
+                            ForEach(waiting, id: \.id) { thread in
+                                ThreadRow(
+                                    thread: thread,
+                                    showsProject: true,
+                                    isSelected: isAccentSelected(thread.id),
+                                    core: core
+                                )
+                                .equatable()
                                 .tag(thread.id)
                                 .contextMenu { threadMenu(thread) }
+                            }
                         }
-                        if project.hiddenCount > 0 {
-                            Button("Show \(project.hiddenCount) more") { core.update(.showAllThreads(projectId: project.id)) }
-                                .buttonStyle(.link)
-                                .font(.caption)
-                        }
-                        if project.earlierCount > 0 {
-                            earlier(project)
-                        }
+                    } header: {
+                        StaticSectionHeader(
+                            title: "Needs You",
+                            kind: "needs-you",
+                            count: UInt32(waiting.count),
+                            expanded: needsYouExpanded,
+                            toggle: { needsYouExpanded.toggle() }
+                        )
                     }
-                } header: {
-                    ProjectHeader(project: project, core: core)
                 }
-            }
-            if !byStatus, !sidebar.snoozed.isEmpty, search.isEmpty {
-                Section {
-                    ForEach(sidebar.snoozed, id: \.id) { thread in
-                        ThreadRow(thread: thread, core: core).equatable()
-                            .tag(thread.id)
-                            .contextMenu { threadMenu(thread) }
+                ForEach(sidebar.projects, id: \.id) { project in
+                    Section {
+                        if project.expanded {
+                            ForEach(project.threads, id: \.id) { thread in
+                                ThreadRow(
+                                    thread: thread,
+                                    isSelected: isAccentSelected(thread.id),
+                                    core: core
+                                )
+                                .equatable()
+                                .tag(thread.id)
+                                .contextMenu { threadMenu(thread) }
+                            }
+                            if project.hiddenCount > 0 {
+                                utilityRow(
+                                    title: "Show \(project.hiddenCount) more",
+                                    slotWidth: ThreadListMetrics.projectStatusSlot,
+                                    icon: { Image(systemName: "ellipsis").font(.caption2).foregroundStyle(.tertiary) }
+                                ) {
+                                    core.update(.showAllThreads(projectId: project.id))
+                                }
+                            }
+                            if project.earlierCount > 0 {
+                                earlier(project)
+                            }
+                        }
+                    } header: {
+                        ProjectHeader(project: project, core: core)
                     }
-                } header: {
-                    Label { Text("Snoozed") } icon: { SectionGlyph(kind: "snoozed") }
+                }
+                if !sidebar.snoozed.isEmpty, search.isEmpty {
+                    Section {
+                        if snoozedExpanded {
+                            ForEach(sidebar.snoozed, id: \.id) { thread in
+                                ThreadRow(
+                                    thread: thread,
+                                    showsProject: true,
+                                    isSelected: isAccentSelected(thread.id),
+                                    core: core
+                                )
+                                .equatable()
+                                .tag(thread.id)
+                                .contextMenu { threadMenu(thread) }
+                            }
+                        }
+                    } header: {
+                        StaticSectionHeader(
+                            title: "Snoozed",
+                            kind: "snoozed",
+                            count: UInt32(sidebar.snoozed.count),
+                            expanded: snoozedExpanded,
+                            toggle: { snoozedExpanded.toggle() }
+                        )
+                    }
                 }
             }
             // Settled threads show under their project ("Earlier sessions").
@@ -191,76 +283,79 @@ struct SidebarPane: View {
     }
 
     private var footer: some View {
-        HStack(spacing: Space.m) {
-            Menu {
-                Button("New Thread") { core.update(.newThread(projectId: nil)) }
-                Divider()
-                Button("Import from Claude Code…") { showImport = true }
-                Button("Add Existing Folder…", action: addFolder)
-                Button("New Project…") { showNewProject = true }
-                Button("New Thread Without a Project") { core.update(.openScratch) }
-            } label: {
-                Label("Add", systemImage: "plus")
-            }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
-            Menu {
-                Toggle("Unread Only", isOn: Binding(get: { sidebar.unreadOnly }, set: { core.update(.setUnreadOnly(on: $0)) }))
-                Divider()
-                Picker("Group By", selection: Binding(get: { sidebar.grouping }, set: { core.update(.setSidebarGrouping(grouping: $0)) })) {
-                    Text("Status").tag("status")
-                    Text("Project").tag("project")
+        VStack(spacing: 0) {
+            Divider()
+            HStack(spacing: Space.xxs) {
+                Button {
+                    core.update(.newThread(projectId: sidebar.selectedProjectId ?? sidebar.projects.first?.id))
+                } label: {
+                    Image(systemName: "square.and.pencil")
                 }
-                .pickerStyle(.inline)
-            } label: {
-                // Its title only where there's room beside a "needs you" badge.
-                let compact = footerWidth > 0 && footerWidth < (sidebar.threadsNeedingAttention > 0 ? 320 : 230)
-                // Filled while only unread threads are listed.
-                Label(sidebar.unreadOnly ? "Unread" : "Group By", systemImage: sidebar.unreadOnly ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
-                    .labelStyle(GroupByLabelStyle(compact: compact))
-            }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .fixedSize()
-            .help(sidebar.unreadOnly ? "Only unread threads are listed; group threads by status or by project" : "Show only unread threads, or group them by status or by project")
-            Spacer()
-            if sidebar.threadsNeedingAttention > 0 {
-                let count = sidebar.threadsNeedingAttention
-                Button(action: nextNeedingYou) {
-                    // On one line: "1 needs you" where it fits, the hand and
-                    // the count in a narrow sidebar (never wrapped letter by letter).
-                    ViewThatFits(in: .horizontal) {
-                        attentionBadge(Label("\(count) \(count == 1 ? "needs" : "need") you", systemImage: "hand.raised.fill"))
-                        attentionBadge(Label("\(count)", systemImage: "hand.raised.fill"))
+                .buttonStyle(.icon)
+                .disabled(sidebar.projects.isEmpty)
+                .help("New thread (⌘N)")
+                .accessibilityLabel("New thread")
+
+                Menu {
+                    Button("New Thread") { core.update(.newThread(projectId: nil)) }
+                    Divider()
+                    Button("Import from Claude Code…") { showImport = true }
+                    Button("Add Existing Folder…", action: addFolder)
+                    Button("New Project…") { showNewProject = true }
+                    Button("New Thread Without a Project") { core.update(.openScratch) }
+                } label: {
+                    Image(systemName: "plus").iconGlyph()
+                }
+                .iconMenu()
+                .help("Add project or import sessions")
+                .accessibilityLabel("Add project")
+
+                Menu {
+                    Toggle("Unread Only", isOn: Binding(get: { sidebar.unreadOnly }, set: { core.update(.setUnreadOnly(on: $0)) }))
+                    Divider()
+                    Picker("Group By", selection: Binding(get: { sidebar.grouping }, set: { core.update(.setSidebarGrouping(grouping: $0)) })) {
+                        Text("Status").tag("status")
+                        Text("Project").tag("project")
                     }
+                    .pickerStyle(.inline)
+                } label: {
+                    let compact = footerWidth > 0 && footerWidth < (sidebar.threadsNeedingAttention > 0 ? 310 : 220)
+                    Label(sidebar.unreadOnly ? "Unread" : (byStatus ? "Status" : "Project"),
+                          systemImage: sidebar.unreadOnly ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
+                        .labelStyle(GroupByLabelStyle(compact: compact))
+                        .foregroundStyle(sidebar.unreadOnly ? AnyShapeStyle(.tint) : AnyShapeStyle(.primary))
                 }
-                .buttonStyle(.plain)
-                .help("Go to the next thread waiting for you")
-                .accessibilityLabel("\(count) \(count == 1 ? "thread needs" : "threads need") you")
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .padding(.leading, Space.xs)
+                .help(sidebar.unreadOnly ? "Only unread threads are listed; group threads by status or by project" : "Show only unread threads, or group them by status or by project")
+
+                Spacer(minLength: Space.xs)
+
+                if sidebar.threadsNeedingAttention > 0 {
+                    let count = sidebar.threadsNeedingAttention
+                    Button(action: nextNeedingYou) {
+                        ViewThatFits(in: .horizontal) {
+                            attentionBadge(Label("\(count) \(count == 1 ? "needs" : "need") you", systemImage: "hand.raised.fill"))
+                            attentionBadge(Label("\(count)", systemImage: "hand.raised.fill"))
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .help("Go to the next thread waiting for you")
+                    .accessibilityLabel("\(count) \(count == 1 ? "thread needs" : "threads need") you")
+                }
+
+                SettingsLink { Image(systemName: "gearshape") }
+                    .buttonStyle(.icon)
+                    .help("Settings")
+                    .accessibilityLabel("Settings")
             }
-            SettingsLink { Image(systemName: "gearshape") }
-                .buttonStyle(.borderless)
-                .help("Settings")
-                .accessibilityLabel("Settings")
+            .padding(.horizontal, Space.s)
+            .padding(.vertical, Space.xs)
         }
-        .padding(.horizontal, Space.m)
-        .padding(.vertical, Space.s + Space.xxs)
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { footerWidth = $0 }
         .background(.bar)
-    }
-
-    private func workDestination(_ title: String, icon: String, route: String) -> some View {
-        let active = core.view.route == route
-        return Button {
-            core.update(.showRoute(route: route))
-        } label: {
-            Label(title, systemImage: icon)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .listRowBackground(active ? Color.accentColor.opacity(0.15) : nil)
-        .accessibilityAddTraits(active ? [.isSelected] : [])
     }
 
     private func attentionBadge(_ label: some View) -> some View {
@@ -272,6 +367,34 @@ struct SidebarPane: View {
             .padding(.horizontal, Space.s)
             .padding(.vertical, Space.xxs)
             .background(Tint.caution.opacity(0.14), in: Capsule())
+    }
+
+    /// Aligned utility row for "Show N more" / "Show all N" matching the thread leading rail.
+    private func utilityRow<Icon: View>(
+        title: String,
+        slotWidth: CGFloat,
+        count: UInt32? = nil,
+        @ViewBuilder icon: () -> Icon,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: ThreadListMetrics.leadingGap) {
+                icon()
+                    .frame(width: slotWidth, alignment: .center)
+                Text(title)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer(minLength: Space.xs)
+                if let count, count > 0 {
+                    CountCapsule(count: count, muted: true)
+                }
+            }
+            .padding(.vertical, Space.xxs)
+            .contentShape(Rectangle())
+            .hoverHighlight(Radius.chip)
+        }
+        .buttonStyle(.plain)
     }
 
     /// The next thread waiting for an answer, after the open one.
@@ -318,29 +441,59 @@ struct SidebarPane: View {
         Button("Delete…", role: .destructive) { deleting = thread }
     }
 
-    /// A project's settled threads (imported sessions among them), folded.
+    /// A project's settled threads (imported sessions among them), folded on the
+    /// same leading rail as active rows. Projects with no active threads show up
+    /// to 3 recent sessions inline (matching iOS).
     @ViewBuilder
     private func earlier(_ project: SidebarProjectView) -> some View {
         let shown = earlierShown.contains(project.id)
-        Button {
-            if shown { earlierShown.remove(project.id) } else { earlierShown.insert(project.id) }
-        } label: {
-            Label(project.threads.isEmpty ? "Sessions (\(project.earlierCount))" : "Earlier sessions (\(project.earlierCount))",
-                  systemImage: shown ? "chevron.down" : "chevron.right")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+        let inline = project.threads.isEmpty ? Array(project.earlier.prefix(3)) : []
+        ForEach(inline, id: \.id) { thread in
+            ThreadRow(
+                thread: thread,
+                isSelected: isAccentSelected(thread.id),
+                dimmed: false,
+                core: core
+            )
+            .equatable()
+            .tag(thread.id)
+            .contextMenu { threadMenu(thread) }
         }
-        .buttonStyle(.plain)
+        let remaining = Int(project.earlierCount) - inline.count
+        if remaining > 0 {
+            utilityRow(
+                title: project.threads.isEmpty ? "More sessions" : "Earlier sessions",
+                slotWidth: ThreadListMetrics.projectStatusSlot,
+                count: UInt32(remaining),
+                icon: {
+                    Image(systemName: shown ? "chevron.down" : "chevron.right")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.tertiary)
+                }
+            ) {
+                if shown { earlierShown.remove(project.id) } else { earlierShown.insert(project.id) }
+            }
+        }
         if shown {
-            ForEach(project.earlier, id: \.id) { thread in
-                ThreadRow(thread: thread, core: core).equatable()
-                    .tag(thread.id)
-                    .contextMenu { threadMenu(thread) }
+            ForEach(project.earlier.dropFirst(inline.count), id: \.id) { thread in
+                ThreadRow(
+                    thread: thread,
+                    isSelected: isAccentSelected(thread.id),
+                    dimmed: true,
+                    core: core
+                )
+                .equatable()
+                .tag(thread.id)
+                .contextMenu { threadMenu(thread) }
             }
             if project.earlier.count < Int(project.earlierCount) {
-                Button("Show all \(project.earlierCount)") { core.update(.showAllThreads(projectId: project.id)) }
-                    .buttonStyle(.link)
-                    .font(.caption)
+                utilityRow(
+                    title: "Show all \(project.earlierCount)",
+                    slotWidth: ThreadListMetrics.projectStatusSlot,
+                    icon: { Image(systemName: "ellipsis").font(.caption2).foregroundStyle(.tertiary) }
+                ) {
+                    core.update(.showAllThreads(projectId: project.id))
+                }
             }
         }
     }
@@ -374,26 +527,76 @@ struct ProjectHeader: View {
     @State private var pickingIcon = false
 
     var body: some View {
-        HStack(spacing: Space.tight) {
+        HStack(spacing: ThreadListMetrics.headerGap) {
             Button { core.update(.toggleProject(projectId: project.id)) } label: {
-                Image(systemName: project.expanded ? "chevron.down" : "chevron.right")
-                    .font(.caption2.weight(.bold))
-                    .frame(width: 10)
+                HStack(spacing: ThreadListMetrics.headerGap) {
+                    Image(systemName: project.expanded ? "chevron.down" : "chevron.right")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.tertiary)
+                        .frame(width: ThreadListMetrics.chevronWidth)
+                    ProjectIconTile(icon: project.icon, size: ThreadListMetrics.projectHeaderIcon, core: core)
+                    HStack(spacing: Space.xs) {
+                        Text(project.title)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        if project.pinned {
+                            Image(systemName: "pin.fill")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                    .padding(.leading, Space.xxs)
+                    .help(project.workspaceRoot)
+                    .layoutPriority(1)
+                }
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help(project.expanded ? "Collapse" : "Expand")
-            .accessibilityLabel(project.expanded ? "Collapse \(project.title)" : "Expand \(project.title)")
-            ProjectIconTile(icon: project.icon, size: 16, core: core)
-            Text(project.title).lineLimit(1).help(project.workspaceRoot).layoutPriority(1)
-            Spacer()
-            Button { core.update(.newThread(projectId: project.id)) } label: { Image(systemName: "square.and.pencil") }
-                .buttonStyle(.plain)
+            .help(project.expanded ? "Collapse \(project.title)" : "Expand \(project.title)")
+            .accessibilityLabel("\(project.title), \(project.displayCount) threads, \(project.expanded ? "expanded" : "collapsed")")
+
+            Spacer(minLength: Space.xs)
+
+            if !project.expanded {
+                if project.hasApproval {
+                    Image(systemName: "hand.raised.fill")
+                        .font(.caption2)
+                        .foregroundStyle(Tint.caution)
+                        .help("Needs your attention")
+                } else if project.hasWorking {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .help("Running")
+                } else if project.hasUnread {
+                    Circle()
+                        .fill(Color.accentColor)
+                        .frame(width: 6, height: 6)
+                        .help("Unread threads")
+                }
+            }
+
+            // Swap the count capsule for the compose button on hover in the same
+            // trailing slot so project titles never lose width at rest.
+            ZStack(alignment: .trailing) {
+                if project.displayCount > 0 {
+                    CountCapsule(count: project.displayCount, muted: project.activeCount == 0)
+                        .opacity(hovering ? 0 : 1)
+                }
+                Button { core.update(.newThread(projectId: project.id)) } label: {
+                    Image(systemName: "square.and.pencil")
+                }
+                .buttonStyle(.iconCompact)
+                // Reaches out of the header's line instead of making it taller.
+                .padding(.vertical, -Space.xxs)
                 .help("New thread in \(project.title)")
                 .opacity(hovering ? 1 : 0)
-                // Invisible means not there: no thread from a stray click.
                 .allowsHitTesting(hovering)
                 .accessibilityLabel("New thread in \(project.title)")
+            }
         }
+        .padding(.top, Space.xs)
         .contentShape(Rectangle())
         .onHover { hovering = $0 }
         .contextMenu {
@@ -402,7 +605,7 @@ struct ProjectHeader: View {
             Button("Browse Issues") { core.update(.loadIssues(projectId: project.id)) }
             Button("Browse Pull Requests") {
                 let prs = core.view.pullRequests
-                core.update(.filterPullRequests(projectId: project.id, state: prs.stateFilter, query: "", involvement: ""))
+                core.update(.filterPullRequests(projectId: project.id, state: prs.stateFilter, query: "", involvement: "", checks: "", review: "", draft: ""))
                 core.update(.showRoute(route: "pull-requests"))
             }
             Button("Start from Issue…") { core.update(.openIssuePicker(projectId: project.id, fromDraft: false)) }
@@ -430,72 +633,139 @@ struct ProjectHeader: View {
     }
 }
 
-/// A status section's header: a chevron, its title and how many threads it holds.
+/// A status section's header: a chevron, fixed-width glyph, title, and count capsule.
 struct SectionHeader: View {
     let section: SidebarSectionView
     let core: Core
 
     var body: some View {
-        Button { core.update(.toggleSection(section: section.kind)) } label: {
-            HStack(spacing: Space.tight) {
-                Image(systemName: section.expanded ? "chevron.down" : "chevron.right")
+        StaticSectionHeader(
+            title: section.title,
+            kind: section.kind,
+            count: section.count,
+            expanded: section.expanded,
+            toggle: { core.update(.toggleSection(section: section.kind)) }
+        )
+    }
+}
+
+/// Shared collapsible section header for Status sections, Needs You, and Snoozed.
+struct StaticSectionHeader: View {
+    let title: String
+    let kind: String
+    let count: UInt32
+    let expanded: Bool
+    let toggle: () -> Void
+
+    var body: some View {
+        Button(action: toggle) {
+            HStack(spacing: ThreadListMetrics.headerGap) {
+                Image(systemName: expanded ? "chevron.down" : "chevron.right")
                     .font(.caption2.weight(.bold))
-                    .frame(width: 10)
-                SectionGlyph(kind: section.kind, count: section.count)
-                Text(section.title)
-                Spacer()
-                if section.count > 0 {
-                    CountCapsule(count: section.count)
+                    .foregroundStyle(.tertiary)
+                    .frame(width: ThreadListMetrics.chevronWidth)
+                SectionGlyph(kind: kind, count: count)
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(.leading, Space.xxs)
+                Spacer(minLength: Space.xs)
+                if count > 0 {
+                    CountCapsule(count: count)
                 }
             }
+            .padding(.top, Space.xxs)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help(section.expanded ? "Collapse" : "Expand")
-        .accessibilityLabel("\(section.title), \(section.count) threads, \(section.expanded ? "expanded" : "collapsed")")
+        .help(expanded ? "Collapse" : "Expand")
+        .accessibilityLabel("\(title), \(count) threads, \(expanded ? "expanded" : "collapsed")")
     }
 }
 
 struct ThreadRow: View, Equatable {
     let thread: ThreadRowView
     var showsProject = false
+    var sectionKind: String? = nil
+    var isSelected = false
+    var dimmed = false
     let core: Core
 
     static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.thread == rhs.thread && lhs.showsProject == rhs.showsProject
+        lhs.thread == rhs.thread
+            && lhs.showsProject == rhs.showsProject
+            && lhs.sectionKind == rhs.sectionKind
+            && lhs.isSelected == rhs.isSelected
+            && lhs.dimmed == rhs.dimmed
     }
 
     var body: some View {
-        HStack(alignment: .top, spacing: Space.s) {
-            Circle().fill(thread.unread ? Color.accentColor : .clear).frame(width: 7, height: 7).padding(.top, 7)
-                .accessibilityHidden(true)
-            Group {
-                if showsProject { ThreadAvatar(icon: thread.projectIcon, status: thread.status, size: 20, core: core) }
-                else { StatusIcon(status: thread.status).frame(width: 20, height: 20) }
+        let timeLabel = thread.displayStatusLabel(inSection: sectionKind)
+        let subtitleText = thread.subtitle(showsProject: showsProject)
+        HStack(alignment: showsProject ? .center : .top, spacing: ThreadListMetrics.leadingGap) {
+            if showsProject {
+                ThreadAvatar(
+                    icon: thread.projectIcon,
+                    status: thread.status,
+                    unread: thread.unread,
+                    selected: isSelected,
+                    size: ThreadListMetrics.avatar,
+                    core: core
+                )
+            } else {
+                StatusIcon(
+                    status: thread.status,
+                    unread: thread.unread,
+                    selected: isSelected,
+                    quietIdleDot: true,
+                    slotSize: ThreadListMetrics.projectStatusSlot
+                )
+                .padding(.top, 2)
             }
-            VStack(alignment: .leading, spacing: Space.xxs) {
-                HStack(alignment: .firstTextBaseline, spacing: Space.s) {
+            VStack(alignment: .leading, spacing: ThreadListMetrics.titleMetaGap) {
+                HStack(alignment: .firstTextBaseline, spacing: Space.tight) {
                     Text(thread.title.isEmpty ? "New thread" : thread.title)
-                        .font(TypeRole.rowTitle).foregroundStyle(.primary).fontWeight(thread.unread ? .semibold : .regular).lineLimit(1)
-                    Spacer(minLength: 0)
-                    Text(thread.statusLabel.isEmpty ? (thread.snoozedUntilMs > 0 ? SnoozeTimes.label(thread.snoozedUntilMs) : thread.age) : thread.statusLabel)
-                        .font(.caption2).monospacedDigit()
-                        .foregroundStyle(thread.statusTint).fontWeight(thread.isPlanning ? .medium : nil)
-                        .lineLimit(1).planningPill(thread).fixedSize()
+                        .font(TypeRole.rowTitle)
+                        .foregroundStyle(isSelected ? .white : .primary)
+                        .opacity(dimmed && !isSelected ? 0.78 : 1)
+                        .fontWeight(thread.unread ? .semibold : .regular)
+                        .lineLimit(1)
+                    Spacer(minLength: Space.xs)
+                    if !timeLabel.isEmpty {
+                        Text(timeLabel)
+                            .font(.caption2).monospacedDigit()
+                            .foregroundStyle(thread.statusTint(selected: isSelected))
+                            .fontWeight(thread.isPlanning ? .medium : nil)
+                            .lineLimit(1)
+                            .planningPill(thread, selected: isSelected)
+                            .fixedSize()
+                    }
                 }
                 HStack(spacing: Space.xs) {
-                    Text(thread.subtitle(showsProject: showsProject).isEmpty ? " " : thread.subtitle(showsProject: showsProject)).lineLimit(1)
-                    Spacer(minLength: 0)
-                    ThreadRowBadges(thread: thread)
-                    if thread.relation == "fork" { Image(systemName: "arrow.triangle.branch") }
-                    if !thread.source.isEmpty { Text(thread.source).foregroundStyle(Tint.agent(thread.source)).fixedSize() }
-                    if thread.pinned { Image(systemName: "pin.fill") }
-                }.font(.caption2).foregroundStyle(.secondary)
+                    Text(subtitleText.isEmpty ? " " : subtitleText)
+                        .lineLimit(1)
+                    Spacer(minLength: Space.xs)
+                    ThreadRowBadges(thread: thread, selected: isSelected)
+                    if thread.relation == "fork" {
+                        Image(systemName: "arrow.branch")
+                            .foregroundStyle(isSelected ? AnyShapeStyle(Color.white.opacity(0.85)) : AnyShapeStyle(.secondary))
+                    }
+                    if !thread.source.isEmpty {
+                        ThreadSourceMark(source: thread.source, selected: isSelected)
+                    }
+                    if thread.pinned {
+                        Image(systemName: "pin.fill")
+                            .foregroundStyle(isSelected ? AnyShapeStyle(Color.white.opacity(0.85)) : AnyShapeStyle(.secondary))
+                    }
+                }
+                .font(.caption2)
+                .foregroundStyle(isSelected ? AnyShapeStyle(Color.white.opacity(0.8)) : AnyShapeStyle(.secondary))
             }
         }
-        .padding(.vertical, Space.xxs)
+        .padding(.vertical, ThreadListMetrics.rowVerticalInset)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .accessibilityElement(children: .ignore).accessibilityLabel([thread.spokenLabel, thread.spokenBadges].filter { !$0.isEmpty }.joined(separator: ", "))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel([thread.spokenLabel, thread.spokenBadges].filter { !$0.isEmpty }.joined(separator: ", "))
     }
 }
 

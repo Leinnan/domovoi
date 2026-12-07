@@ -351,6 +351,12 @@ const MIGRATIONS: &[&str] = &[
         processed_at TEXT NOT NULL,
         PRIMARY KEY (project_id, comment_id)
     );",
+    // 21: Live Activity push tokens, each tied to the session that registered
+    // it: a thread's activity, or (with an empty `thread_id`) the token that
+    // starts activities on that device.
+    "CREATE TABLE push_activities (
+        token TEXT PRIMARY KEY, thread_id TEXT NOT NULL, session_hash TEXT NOT NULL, environment TEXT NOT NULL, created_at TEXT NOT NULL);
+     CREATE INDEX push_activities_session ON push_activities (session_hash);",
 ];
 
 impl Db {

@@ -27,6 +27,12 @@ fn head(checkpoints: &[Arc<Checkpoint>], scope: &str) -> Option<Arc<Checkpoint>>
 
 /// Captures `name:0` before the first run if the workspace is a git repo.
 pub async fn ensure_baseline(store: &Store, thread_id: &str, run: &Run) {
+    // A side chat shares its parent's worktree: a snapshot would capture the
+    // parent's edits, and rewinding it would undo them. Without a baseline,
+    // `capture_after_run` captures nothing either.
+    if store.app_thread(thread_id).ok().flatten().is_some_and(|t| t.lineage.side_chat == Some(true)) {
+        return;
+    }
     let Ok(checkpoints) = store.records::<Checkpoint>(thread_id) else { return };
     let scope = scope_id(thread_id);
     if head(&checkpoints, &scope).is_some() {
@@ -213,6 +219,20 @@ mod tests {
         assert!(d.diff.contains("+two"));
         let failed = turn_diff(&store, "t", 0, 9, DiffCall::FullThreadDiff).await.unwrap_err();
         assert_eq!(serde_json::json!(failed), serde_json::json!({ "_tag": "OrchestrationGetFullThreadDiffError", "message": "No checkpoint for turn 9." }));
+
+        // A side chat in the same folder takes no checkpoints: they would hold its parent's edits.
+        o.launch_thread(crate::test_records::launch("c2", "s", "p", "codex", "why?")).await.unwrap();
+        store
+            .update_thread("s", domovoi_model::typed::ThreadChange::MetadataUpdated, &crate::orchestration::events::Origin::default(), |t| {
+                t.lineage.side_chat = Some(true);
+                true
+            })
+            .unwrap();
+        let run = store.records::<Run>("s").unwrap().remove(0);
+        ensure_baseline(&store, "s", &run).await;
+        std::fs::write(dir.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+        assert!(capture_after_run(&store, "s", &run).await.is_none());
+        assert!(store.records::<Checkpoint>("s").unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

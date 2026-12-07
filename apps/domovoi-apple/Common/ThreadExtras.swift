@@ -12,7 +12,7 @@ struct ParentBanner: View {
 
     var body: some View {
         HStack(spacing: Space.s) {
-            Image(systemName: parent.relation == "subagent" ? "person.2" : "arrow.triangle.branch")
+            Image(systemName: parent.relation == "subagent" ? "person.2" : "arrow.branch")
                 .foregroundStyle(.secondary)
             Text(parent.relation == "subagent" ? "Subagent of" : "Forked from")
                 .foregroundStyle(.secondary)
@@ -122,7 +122,7 @@ struct QueuedSection: View {
 
     @ViewBuilder private func menuItems(_ item: QueuedMessageView) -> some View {
         if item.canSteer {
-            Button { actions.send(.steerQueued(runId: item.runId)) } label: { Label("Send Now", systemImage: "arrow.up.circle") }
+            Button { actions.send(.steerQueued(runId: item.runId)) } label: { Label("Send Now", systemImage: "arrow.turn.down.right") }
         }
         Button {
             editText = item.text
@@ -201,7 +201,7 @@ struct SubagentRow: View {
     private var header: some View {
         // The status dot trails, as on every other row.
         HStack(alignment: .firstTextBaseline, spacing: Space.s) {
-            Image(systemName: "person.2").foregroundStyle(.secondary).iconColumn()
+            Image(systemName: "person.2").font(IconRole.row).foregroundStyle(.secondary).iconColumn()
             Text(item.title).font(TypeRole.cardTitle).lineLimit(2).fixedSize(horizontal: false, vertical: true)
             StatusDot(status: item.status)
         }
@@ -428,6 +428,8 @@ struct WorkProgressPanel: View {
     }
 
     var body: some View {
+        let plan = header?.plan
+        let tasks = header?.tasks
         VStack(alignment: .leading, spacing: 0) {
             HStack {
                 Text("Plan and checklist").font(.headline).accessibilityAddTraits(.isHeader)
@@ -436,41 +438,81 @@ struct WorkProgressPanel: View {
             }
             .padding(Space.l)
             Divider()
-            ScrollView {
-                VStack(alignment: .leading, spacing: Space.l) {
-                    if let plan = header?.plan {
-                        Text(plan.label).font(TypeRole.sectionHeader).accessibilityAddTraits(.isHeader)
-                        MarkdownBlocks(blocks: plan.blocks)
-                        if plan.canImplement {
-                            Button("Implement plan", systemImage: "play.fill") {
-                                close()
-                                core.update(.implementPlan(planId: plan.planId))
-                            }
-                            .buttonStyle(.borderedProminent)
+            #if os(macOS)
+            if let plan, let tasks {
+                GeometryReader { geometry in
+                    if geometry.size.width >= 1_000 {
+                        HStack(spacing: 0) {
+                            panelScroll { planSection(plan) }
+                            Divider()
+                            panelScroll { checklistSection(tasks) }
+                                .frame(width: 280)
                         }
-                    }
-                    if let tasks = header?.tasks {
-                        if header?.plan != nil { Divider() }
-                        Text("Checklist · \(tasks.done)/\(tasks.total)")
-                            .font(TypeRole.sectionHeader).accessibilityAddTraits(.isHeader)
-                        if tasks.previousRun {
-                            Text("Previous run").font(TypeRole.meta).foregroundStyle(.secondary)
-                        }
-                        if let explanation = tasks.explanation { Text(explanation).font(.callout) }
-                        TodoSteps(todos: tasks.todos)
-                    }
-                    if header?.plan == nil && header?.tasks == nil {
-                        Text("No plan or checklist is available.").foregroundStyle(.secondary)
+                    } else {
+                        stacked(plan: plan, tasks: tasks)
                     }
                 }
+            } else {
+                stacked(plan: plan, tasks: tasks)
+            }
+            #else
+            stacked(plan: plan, tasks: tasks)
+            #endif
+        }
+        #if os(macOS)
+        .adaptivePreviewSheet(maxWidth: maxSheetWidth(plan: plan, tasks: tasks))
+        #endif
+    }
+
+    #if os(macOS)
+    private func maxSheetWidth(plan: PlanProgressView?, tasks: TaskProgressView?) -> CGFloat {
+        guard plan != nil else { return 760 }
+        return tasks == nil ? 960 : 1_240
+    }
+    #endif
+
+    private func panelScroll(@ViewBuilder content: () -> some View) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: Space.l, content: content)
                 .frame(maxWidth: Space.column, alignment: .leading)
                 .padding(Space.l)
                 .frame(maxWidth: .infinity)
+        }
+    }
+
+    private func stacked(plan: PlanProgressView?, tasks: TaskProgressView?) -> some View {
+        panelScroll {
+            if let plan { planSection(plan) }
+            if let tasks {
+                if plan != nil { Divider() }
+                checklistSection(tasks)
+            }
+            if plan == nil && tasks == nil {
+                Text("No plan or checklist is available.").foregroundStyle(.secondary)
             }
         }
-        #if os(macOS)
-        .frame(minWidth: 460, idealWidth: 620, minHeight: 320, idealHeight: 520)
-        #endif
+    }
+
+    @ViewBuilder private func planSection(_ plan: PlanProgressView) -> some View {
+        Text(plan.label).font(TypeRole.sectionHeader).accessibilityAddTraits(.isHeader)
+        MarkdownBlocks(blocks: plan.blocks, beforeOpenArtifact: close)
+        if plan.canImplement {
+            Button("Implement plan", systemImage: "play.fill") {
+                close()
+                core.update(.implementPlan(planId: plan.planId))
+            }
+            .buttonStyle(.borderedProminent)
+        }
+    }
+
+    @ViewBuilder private func checklistSection(_ tasks: TaskProgressView) -> some View {
+        Text("Checklist · \(tasks.done)/\(tasks.total)")
+            .font(TypeRole.sectionHeader).accessibilityAddTraits(.isHeader)
+        if tasks.previousRun {
+            Text("Previous run").font(TypeRole.meta).foregroundStyle(.secondary)
+        }
+        if let explanation = tasks.explanation { Text(explanation).font(.callout) }
+        TodoSteps(todos: tasks.todos)
     }
 }
 
@@ -557,7 +599,7 @@ struct TerminalAttentionRow: View {
             .buttonStyle(.plain)
             if let thread = terminal.agentThreadId {
                 Button { openConversation(thread) } label: { Image(systemName: "bubble.left") }
-                    .buttonStyle(.borderless)
+                    .buttonStyle(.icon)
                     .help("Open conversation")
                     .accessibilityLabel("Open the conversation of \(terminal.title ?? terminal.label)")
             }

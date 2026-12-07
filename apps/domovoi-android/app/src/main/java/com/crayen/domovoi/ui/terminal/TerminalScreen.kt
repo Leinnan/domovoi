@@ -40,6 +40,8 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
@@ -61,9 +63,11 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.InputChip
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -71,14 +75,16 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
@@ -98,9 +104,11 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.crayen.domovoi.app.Event
 import com.crayen.domovoi.app.TerminalLineView
+import com.crayen.domovoi.core.AppPreferences
 import com.crayen.domovoi.core.Core
 import com.crayen.domovoi.ui.common.EmptyState
 import com.crayen.domovoi.ui.common.clipboardText
+import com.crayen.domovoi.ui.common.copyText
 import com.crayen.domovoi.ui.common.watch
 import com.crayen.domovoi.ui.theme.Mono
 import com.crayen.domovoi.ui.theme.Space
@@ -151,6 +159,13 @@ private fun line(line: TerminalLineView): AnnotatedString = buildAnnotatedString
 }
 
 /**
+ * What's on screen as plain text, without trailing blanks or blank lines at
+ * the end: for Copy screen and Select text (`TerminalColors.swift` `plainText`).
+ */
+private fun TerminalScreenView.plainText(): String =
+    lines.map { l -> l.spans.joinToString("") { it.text }.trimEnd(' ') }.dropLastWhile { it.isEmpty() }.joinToString("\n")
+
+/**
  * The server's terminals. The core emulates the terminal; this draws its
  * grid, sends keys (soft keyboard, hardware keyboard, the extra-keys row)
  * and the size that fits.
@@ -161,11 +176,15 @@ fun TerminalScreen(core: Core, onBack: (() -> Unit)?) {
     val terminal = panel.terminal
     val screen = terminal.active
     val context = LocalContext.current
-    var scale by rememberSaveable { mutableFloatStateOf(1f) }
+    // The terminal's own text size, kept across launches (iOS: `terminalTextScale`).
+    var scale by remember { mutableFloatStateOf(AppPreferences.terminalTextScale.value) }
+    LaunchedEffect(scale) { AppPreferences.setTerminalTextScale(context, scale) }
     var ctrl by remember { mutableStateOf(false) }
     var menu by remember { mutableStateOf(false) }
     // The name being typed for the active terminal, while renaming it.
     var renaming by remember { mutableStateOf<String?>(null) }
+    // The screen's text in a sheet, to select part of it.
+    var selecting by remember { mutableStateOf<String?>(null) }
     var input by remember { mutableStateOf<TerminalInputView?>(null) }
     val fontSize = (13f * scale).sp
     val measurer = rememberTextMeasurer()
@@ -191,6 +210,7 @@ fun TerminalScreen(core: Core, onBack: (() -> Unit)?) {
             dismissButton = { TextButton(onClick = { renaming = null }) { Text("Cancel") } },
         )
     }
+    selecting?.let { text -> SelectTextSheet(text) { selecting = null } }
     LaunchedEffect(viewport, cell, screen?.id, screen?.watching, terminal.split == null) {
         val s = screen ?: return@LaunchedEffect
         // A split sizes each pane on its own (`SplitPanes`).
@@ -207,11 +227,13 @@ fun TerminalScreen(core: Core, onBack: (() -> Unit)?) {
         Box {
             IconButton(onClick = { menu = true }) { Icon(Icons.Outlined.MoreVert, "Terminal actions") }
             DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                screen?.takeUnless { it.exited }?.let { active ->
-                    DropdownMenuItem(text = { Text(if (active.watching) "Interact" else "Watch") }, onClick = {
+                screen?.let { active ->
+                    if (!active.exited) DropdownMenuItem(text = { Text(if (active.watching) "Interact" else "Watch") }, onClick = {
                         menu = false
                         core.update(Event.SetTerminalWatch(!active.watching))
                     })
+                    DropdownMenuItem(text = { Text("Copy screen") }, onClick = { menu = false; copyText(context, active.plainText()) })
+                    DropdownMenuItem(text = { Text("Select text…") }, onClick = { menu = false; selecting = active.plainText() })
                 }
                 if (screen?.exited == true) {
                     DropdownMenuItem(text = { Text("Open fresh shell") }, onClick = {
@@ -246,7 +268,11 @@ fun TerminalScreen(core: Core, onBack: (() -> Unit)?) {
             if (terminal.tabs.size > 1) {
                 Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = Space.m, vertical = Space.xs), horizontalArrangement = Arrangement.spacedBy(Space.s)) {
                     terminal.tabs.forEach { tab ->
-                        FilterChip(selected = tab.active, onClick = { core.update(Event.SelectTerminal(tab.id)) }, label = { Text(tab.label + if (tab.running) "" else " (exited)") })
+                        FilterChip(
+                            selected = tab.active, onClick = { core.update(Event.SelectTerminal(tab.id)) }, label = { Text(tab.label + if (tab.running) "" else " (exited)") },
+                            // A tab to TalkBack, which says the selected one.
+                            modifier = Modifier.semantics { role = Role.Tab },
+                        )
                     }
                 }
             }
@@ -306,7 +332,7 @@ fun TerminalScreen(core: Core, onBack: (() -> Unit)?) {
                         TextButton(onClick = { core.update(Event.NewTerminal) }) { Text("New terminal") }
                     }
                 } else {
-                    TerminalGrid(screen, fontSize, cell)
+                    TerminalGrid(screen, fontSize, cell) { core.update(Event.NewTerminal) }
                     keyTarget(Modifier.fillMaxSize())
                 }
                 // Looking back through the history: where in it (a scrollbar on the
@@ -328,7 +354,8 @@ fun TerminalScreen(core: Core, onBack: (() -> Unit)?) {
                         leadingIcon = { Icon(Icons.Outlined.VerticalAlignBottom, null, modifier = Modifier.size(16.dp)) },
                         colors = AssistChipDefaults.assistChipColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
                         modifier = Modifier.align(Alignment.BottomCenter)
-                            .padding(bottom = if (s.exited) 48.dp else Space.s)
+                            // Above the exited notice, which is a button tall.
+                            .padding(bottom = if (s.exited) 64.dp else Space.s)
                             .semantics { contentDescription = "Back to the live screen" },
                     )
                 }
@@ -336,22 +363,35 @@ fun TerminalScreen(core: Core, onBack: (() -> Unit)?) {
             ExtraKeys(
                 ctrl = ctrl,
                 onCtrl = { ctrl = !ctrl },
-                send = { key -> sendKey(key, "") },
+                send = sendKey,
+                // Whatever the sticky Ctrl says, and without spending it.
+                interrupt = { core.update(Event.TerminalKey("char", "c", true, false)) },
                 paste = { clipboardText(context)?.let { core.update(Event.TerminalPaste(it)) } },
             )
         }
     }
 }
 
-/** One terminal's screen: its lines, the cursor, and how it ended. */
+/** One terminal's screen: its lines, the cursor, and how it ended (with the way to a new one). */
 @Composable
-private fun TerminalGrid(screen: TerminalScreenView, fontSize: TextUnit, cell: IntSize) {
+private fun TerminalGrid(screen: TerminalScreenView, fontSize: TextUnit, cell: IntSize, onNew: () -> Unit) {
     val density = LocalDensity.current
     Box(Modifier.fillMaxSize()) {
         Box(Modifier.padding(6.dp)) {
-            Column {
+            // Named for TalkBack, with how it stands; its lines follow one by one, the blank ones left out.
+            val spoken = listOfNotNull(
+                "Terminal screen",
+                if (screen.watching) "watching" else null,
+                if (screen.exited) "process exited" else null,
+                if (screen.scrollbackOffset > 0u) "${screen.scrollbackOffset} lines back" else null,
+            ).joinToString(", ")
+            Column(Modifier.semantics { contentDescription = spoken }) {
                 screen.lines.forEach { l ->
-                    Text(line(l), fontFamily = Mono, fontSize = fontSize, lineHeight = fontSize, softWrap = false, maxLines = 1, style = TextStyle(color = TerminalForeground))
+                    val blank = l.spans.all { it.text.isBlank() }
+                    Text(
+                        line(l), fontFamily = Mono, fontSize = fontSize, lineHeight = fontSize, softWrap = false, maxLines = 1, style = TextStyle(color = TerminalForeground),
+                        modifier = if (blank) Modifier.clearAndSetSemantics {} else Modifier,
+                    )
                 }
             }
             if (screen.cursorVisible && !screen.exited && screen.scrollbackOffset == 0u) {
@@ -371,7 +411,11 @@ private fun TerminalGrid(screen: TerminalScreenView, fontSize: TextUnit, cell: I
                     screen.restored -> "Ended after server restart"
                     else -> "Process exited"
                 }
-                Text(status, modifier = Modifier.padding(horizontal = Space.m, vertical = Space.xs))
+                Row(Modifier.padding(start = Space.m), verticalAlignment = Alignment.CenterVertically) {
+                    // In a narrow pane the status wraps and the button keeps its size.
+                    Text(status, modifier = Modifier.weight(1f, fill = false))
+                    TextButton(onClick = onNew) { Text("New terminal") }
+                }
             }
         }
     }
@@ -412,7 +456,7 @@ private fun SplitPanes(
                 .border(1.dp, if (active) accent else Color.Transparent)
                 .pointerInput(s.id, active) { if (!active) detectTapGestures { core.update(Event.SelectTerminal(s.id)) } },
         ) {
-            TerminalGrid(s, fontSize, cell)
+            TerminalGrid(s, fontSize, cell) { core.update(Event.NewTerminal) }
             if (active) keyTarget(Modifier.fillMaxSize())
         }
     }
@@ -449,19 +493,46 @@ private fun SplitPanes(
     }
 }
 
-/** Esc, a sticky Ctrl, Tab, arrows and Paste: what a phone keyboard lacks. */
+/** Esc, a sticky Ctrl, Tab, ^C, arrows, the shell's punctuation and Paste: what a phone keyboard lacks or buries. */
 @Composable
-private fun ExtraKeys(ctrl: Boolean, onCtrl: () -> Unit, send: (String) -> Unit, paste: () -> Unit) {
+private fun ExtraKeys(ctrl: Boolean, onCtrl: () -> Unit, send: (key: String, text: String) -> Unit, interrupt: () -> Unit, paste: () -> Unit) {
     Surface(color = MaterialTheme.colorScheme.surfaceContainer) {
         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = Space.s, vertical = Space.xs), horizontalArrangement = Arrangement.spacedBy(Space.xs), verticalAlignment = Alignment.CenterVertically) {
-            TextButton(onClick = { send("escape") }) { Text("Esc") }
-            FilterChip(selected = ctrl, onClick = onCtrl, label = { Text("Ctrl") })
-            TextButton(onClick = { send("tab") }) { Text("Tab") }
-            IconButton(onClick = { send("left") }) { Icon(Icons.AutoMirrored.Outlined.KeyboardArrowLeft, "Left") }
-            IconButton(onClick = { send("down") }) { Icon(Icons.Outlined.KeyboardArrowDown, "Down") }
-            IconButton(onClick = { send("up") }) { Icon(Icons.Outlined.KeyboardArrowUp, "Up") }
-            IconButton(onClick = { send("right") }) { Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, "Right") }
+            // Each key's name is said in place of its cap: "Escape" for Esc, "Control C" for ^C, "Pipe" for |.
+            TextButton(onClick = { send("escape", "") }) { Text("Esc", Modifier.clearAndSetSemantics { contentDescription = "Escape" }) }
+            // Sticky: the chip says whether it is on (selected) for the next key.
+            FilterChip(selected = ctrl, onClick = onCtrl, label = { Text("Ctrl", Modifier.clearAndSetSemantics { contentDescription = "Control" }) })
+            TextButton(onClick = { send("tab", "") }) { Text("Tab") }
+            TextButton(onClick = interrupt) { Text("^C", Modifier.clearAndSetSemantics { contentDescription = "Control C" }) }
+            IconButton(onClick = { send("left", "") }) { Icon(Icons.AutoMirrored.Outlined.KeyboardArrowLeft, "Left arrow") }
+            IconButton(onClick = { send("down", "") }) { Icon(Icons.Outlined.KeyboardArrowDown, "Down arrow") }
+            IconButton(onClick = { send("up", "") }) { Icon(Icons.Outlined.KeyboardArrowUp, "Up arrow") }
+            IconButton(onClick = { send("right", "") }) { Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, "Right arrow") }
+            // (title, what TalkBack says). Typed as the keyboard's own characters are, the sticky Ctrl included.
+            for ((title, spoken) in listOf("|" to "Pipe", "~" to "Tilde", "/" to "Slash", "-" to "Hyphen")) {
+                TextButton(onClick = { send("char", title) }) { Text(title, Modifier.clearAndSetSemantics { contentDescription = spoken }) }
+            }
             IconButton(onClick = paste) { Icon(Icons.Outlined.ContentPaste, "Paste") }
+        }
+    }
+}
+
+/** The screen's text to select part of, or copy whole. */
+@Composable
+private fun SelectTextSheet(text: String, onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+        Row(Modifier.fillMaxWidth().padding(start = Space.xl, end = Space.m), verticalAlignment = Alignment.CenterVertically) {
+            Text("Select text", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+            TextButton(onClick = { copyText(context, text) }) { Text("Copy all") }
+            TextButton(onClick = onDismiss) { Text("Done") }
+        }
+        // Lines keep their columns: it scrolls sideways rather than wrapping.
+        SelectionContainer(Modifier.weight(1f, fill = false)) {
+            Text(
+                text, fontFamily = Mono, fontSize = 12.sp, lineHeight = 16.sp, softWrap = false,
+                modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).horizontalScroll(rememberScrollState()).padding(horizontal = Space.xl, vertical = Space.s),
+            )
         }
     }
 }
@@ -475,6 +546,8 @@ class TerminalInputView(context: Context, private val send: (key: String, text: 
     init {
         isFocusable = true
         isFocusableInTouchMode = true
+        // It lies over the screen and draws nothing: named, so TalkBack doesn't call it unlabelled.
+        contentDescription = "Terminal input, shows the keyboard"
         setOnClickListener { showKeyboard() }
     }
 
@@ -501,6 +574,25 @@ class TerminalInputView(context: Context, private val send: (key: String, text: 
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        // Ctrl or Alt (Shift with them) on an arrow, Home or End: xterm's
+        // `ESC [ 1 ; modifiers final`, so ⌃→ moves a word and the like. The
+        // core's named keys carry no modifiers, so the sequence goes as text.
+        if (event.isCtrlPressed || event.isAltPressed) {
+            val final = when (keyCode) {
+                KeyEvent.KEYCODE_DPAD_UP -> 'A'
+                KeyEvent.KEYCODE_DPAD_DOWN -> 'B'
+                KeyEvent.KEYCODE_DPAD_RIGHT -> 'C'
+                KeyEvent.KEYCODE_DPAD_LEFT -> 'D'
+                KeyEvent.KEYCODE_MOVE_HOME -> 'H'
+                KeyEvent.KEYCODE_MOVE_END -> 'F'
+                else -> null
+            }
+            if (final != null) {
+                val modifiers = 1 + (if (event.isShiftPressed) 1 else 0) + (if (event.isAltPressed) 2 else 0) + (if (event.isCtrlPressed) 4 else 0)
+                sendWith("\u001b[1;$modifiers$final", false, false)
+                return true
+            }
+        }
         val key = when (keyCode) {
             KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> "enter"
             KeyEvent.KEYCODE_DEL -> "backspace"

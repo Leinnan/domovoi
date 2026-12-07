@@ -2,7 +2,10 @@ package com.crayen.domovoi
 
 import android.app.Application
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
 import coil3.ImageLoader
@@ -26,7 +29,13 @@ class DomovoiApp : Application(), SingletonImageLoader.Factory {
         super.onCreate()
         core.launch()
         surfaces.start()
-        ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {
+        val lifecycle = ProcessLifecycleOwner.get().lifecycle
+        // No screen after a moment: the process was started for a push or a button
+        // on a notification, and nothing below will ever say it is in the background.
+        Handler(Looper.getMainLooper()).postDelayed({
+            if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) core.startedWithoutScreen()
+        }, NO_SCREEN_MS)
+        lifecycle.addObserver(object : DefaultLifecycleObserver {
             override fun onStart(owner: LifecycleOwner) = core.enterForeground()
             override fun onResume(owner: LifecycleOwner) = core.setFocused(true)
             override fun onPause(owner: LifecycleOwner) = core.setFocused(false)
@@ -42,6 +51,9 @@ class DomovoiApp : Application(), SingletonImageLoader.Factory {
         .build()
 
     companion object {
+        /** How long a process may take to show its first screen before it counts as started without one. */
+        private const val NO_SCREEN_MS = 3_000L
+
         fun core(context: Context): Core = (context.applicationContext as DomovoiApp).core
     }
 }

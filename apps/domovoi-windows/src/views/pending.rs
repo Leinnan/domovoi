@@ -89,21 +89,7 @@ impl State {
                 self.answers.entry(request_id).or_default().entry(question_id).or_default().custom = text.to_string();
                 None
             }
-            Edit::Submit { request_id } => {
-                let request = page?.pending_requests.iter().find(|r| r.id == request_id)?;
-                if !self.answered(request) {
-                    return None;
-                }
-                let answers = self.answers.remove(&request_id).unwrap_or_default();
-                // In the order asked, whatever order they were answered in.
-                let answers = request
-                    .questions
-                    .iter()
-                    .filter_map(|q| answers.get(&q.id).map(|a| QuestionAnswer { question_id: q.id.clone(), values: a.values() }))
-                    .filter(|a| !a.values.is_empty())
-                    .collect();
-                Some(Event::RespondUserInput { request_id, answers })
-            }
+            Edit::Submit { request_id } => self.submit(page?.pending_requests.iter().find(|r| r.id == request_id)?),
             Edit::Secret { item_id, text } => {
                 self.secrets.insert(item_id, text.to_string());
                 None
@@ -135,9 +121,26 @@ impl State {
         }
     }
 
-    /// Forgets what was typed for requests the thread no longer has.
-    pub fn prune(&mut self, page: Option<&ThreadPageView>) {
-        let requests: Vec<&str> = page.map(|p| p.pending_requests.iter().map(|r| r.id.as_str()).collect()).unwrap_or_default();
+    /// The answers to `request`, once each required question has one.
+    pub fn submit(&mut self, request: &RequestView) -> Option<Event> {
+        if !self.answered(request) {
+            return None;
+        }
+        let answers = self.answers.remove(&request.id).unwrap_or_default();
+        // In the order asked, whatever order they were answered in.
+        let answers = request
+            .questions
+            .iter()
+            .filter_map(|q| answers.get(&q.id).map(|a| QuestionAnswer { question_id: q.id.clone(), values: a.values() }))
+            .filter(|a| !a.values.is_empty())
+            .collect();
+        Some(Event::RespondUserInput { request_id: request.id.clone(), answers })
+    }
+
+    /// Forgets what was typed for requests neither the thread nor its side chat (`side`) has.
+    pub fn prune(&mut self, page: Option<&ThreadPageView>, side: &[RequestView]) {
+        let mut requests: Vec<&str> = page.map(|p| p.pending_requests.iter().map(|r| r.id.as_str()).collect()).unwrap_or_default();
+        requests.extend(side.iter().map(|r| r.id.as_str()));
         let secrets: Vec<&str> = page.map(|p| p.secret_requests.iter().map(|r| r.item_id.as_str()).collect()).unwrap_or_default();
         self.answers.retain(|id, _| requests.contains(&id.as_str()));
         self.secrets.retain(|id, _| secrets.contains(&id.as_str()));
@@ -458,7 +461,7 @@ mod tests {
         state.apply(Edit::StartQueued { run_id: "run1".into(), text: "later".into() }, Some(&page));
         state.apply(Edit::Secret { item_id: "s1".into(), text: "x".into() }, Some(&page));
         // The thread moved on: the message went, the secret was answered elsewhere.
-        state.prune(Some(&ThreadPageView::default()));
+        state.prune(Some(&ThreadPageView::default()), &[]);
         assert!(state.editing.is_none() && state.secrets.is_empty());
         assert!(state.apply(Edit::CommitQueued, None).is_none());
     }

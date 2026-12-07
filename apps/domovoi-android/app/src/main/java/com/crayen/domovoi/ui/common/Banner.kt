@@ -1,5 +1,7 @@
 package com.crayen.domovoi.ui.common
 
+import android.view.accessibility.AccessibilityManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -105,6 +107,7 @@ fun ConnectionBanner(core: Core, modifier: Modifier = Modifier) {
 @Composable
 fun ToastEffect(core: Core, host: SnackbarHostState) {
     val toast by core.view.toast.watch()
+    val accessibility = LocalContext.current.getSystemService(AccessibilityManager::class.java)
     LaunchedEffect(toast?.id) {
         val t = toast ?: return@LaunchedEffect
         val extra = t.message.length / 40 * 1000L
@@ -113,15 +116,21 @@ fun ToastEffect(core: Core, host: SnackbarHostState) {
             t.kind == "error" -> 6_000L
             else -> 3_000L
         }
+        val action = t.actionLabel.isNotEmpty()
+        // With TalkBack an action (Undo) can't be found and tapped in seconds: it stays
+        // until answered or closed. Otherwise as long as the system's "time to take
+        // action" setting asks, which is this long unless the user wants more.
+        val stays = action && accessibility?.isTouchExplorationEnabled == true
+        val content = AccessibilityManager.FLAG_CONTENT_TEXT or if (action) AccessibilityManager.FLAG_CONTENT_CONTROLS else 0
+        val time = accessibility?.getRecommendedTimeoutMillis((base + extra).toInt(), content)?.toLong() ?: (base + extra)
         host.currentSnackbarData?.dismiss()
-        val shown = kotlinx.coroutines.withTimeoutOrNull(base + extra) {
-            host.showSnackbar(
-                message = if (t.queued > 0u) "${t.message}  (+${t.queued})" else t.message,
-                actionLabel = t.actionLabel.ifEmpty { null },
-                withDismissAction = t.actionLabel.isEmpty(),
-                duration = SnackbarDuration.Indefinite,
-            )
-        }
+        suspend fun show() = host.showSnackbar(
+            message = if (t.queued > 0u) "${t.message}  (+${t.queued})" else t.message,
+            actionLabel = t.actionLabel.ifEmpty { null },
+            withDismissAction = !action || stays,
+            duration = SnackbarDuration.Indefinite,
+        )
+        val shown = if (stays) show() else kotlinx.coroutines.withTimeoutOrNull(time) { show() }
         if (shown == SnackbarResult.ActionPerformed) core.update(Event.ToastAction) else core.update(Event.DismissToast)
     }
 }

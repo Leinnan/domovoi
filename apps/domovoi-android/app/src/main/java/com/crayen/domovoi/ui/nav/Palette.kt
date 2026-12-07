@@ -56,6 +56,11 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.TextFieldValue
@@ -162,12 +167,12 @@ fun PaletteDialog(palette: PaletteView, expanded: Boolean, send: (Event) -> Unit
                     placeholder = { Text(palette.placeholder.ifEmpty { "Search actions, threads and projects" }) },
                     leadingIcon = {
                         if (expanded) Icon(Icons.Outlined.Search, null)
-                        else IconButton(onClick = { send(Event.ClosePalette) }) { Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Close") }
+                        else IconButton(onClick = { send(Event.ClosePalette) }) { Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Close command palette") }
                     },
                     trailingIcon = {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            if (palette.searching) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-                            if (query.text.isNotEmpty()) IconButton(onClick = { query = TextFieldValue(""); send(Event.SetPaletteQuery("")) }) { Icon(Icons.Outlined.Close, "Clear") }
+                            if (palette.searching) CircularProgressIndicator(Modifier.size(18.dp).semantics { contentDescription = "Searching" }, strokeWidth = 2.dp)
+                            if (query.text.isNotEmpty()) IconButton(onClick = { query = TextFieldValue(""); send(Event.SetPaletteQuery("")) }) { Icon(Icons.Outlined.Close, "Clear search") }
                         }
                     },
                     singleLine = true,
@@ -213,7 +218,7 @@ fun PaletteDialog(palette: PaletteView, expanded: Boolean, send: (Event) -> Unit
                     LazyColumn(state = list, modifier = Modifier.weight(1f, fill = !expanded).fillMaxWidth()) {
                         itemsIndexed(rows, key = { _, row -> if (row is PaletteRow.Item) "${row.index}/${row.item.id}" else "header:${(row as PaletteRow.Header).kind}" }) { _, row ->
                             when (row) {
-                                is PaletteRow.Header -> SectionHeader(sectionTitle(row.kind))
+                                is PaletteRow.Header -> SectionHeader(sectionTitle(row.kind), modifier = Modifier.semantics { heading() })
                                 is PaletteRow.Item -> PaletteItemRow(row.item, row.index == highlighted) { run(row.item.id) }
                             }
                         }
@@ -224,14 +229,25 @@ fun PaletteDialog(palette: PaletteView, expanded: Boolean, send: (Event) -> Unit
     }
 }
 
+/**
+ * One item. To TalkBack it is a single label, "New thread, Ctrl+N" or a
+ * file's name and folder, and the row Enter would run says it is selected.
+ */
 @Composable
 private fun PaletteItemRow(item: PaletteItemView, highlighted: Boolean, onClick: () -> Unit) {
     val content = if (highlighted) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurface
+    val spoken = listOfNotNull(item.title, item.subtitle, androidShortcut(item.shortcut)).filter { it.isNotEmpty() }.joinToString(", ")
     Row(
         Modifier.fillMaxWidth().padding(horizontal = Space.s)
             .clip(MaterialTheme.shapes.medium)
             .background(if (highlighted) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent)
             .clickable(onClick = onClick)
+            // After the click, which it keeps: it replaces only the texts inside.
+            .clearAndSetSemantics {
+                contentDescription = spoken
+                // Only on the one row: the others would each say "not selected".
+                if (highlighted) selected = true
+            }
             .padding(horizontal = Space.m, vertical = Space.s),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(Space.m),

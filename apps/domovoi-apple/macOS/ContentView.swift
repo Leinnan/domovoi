@@ -71,10 +71,7 @@ struct MainView: View {
     @ObservedObject var core: Core
     var addServer: () -> Void = {}
     @State private var columns = NavigationSplitViewVisibility.all
-    /// The window's width, read from the window itself: the split view's own
-    /// width is no guide, it is laid out wider than the window when its
-    /// columns don't fit.
-    @State private var windowWidth: CGFloat = 0
+    @State private var windowMetrics = MainWindowMetrics()
     /// The width the split view is laid out at.
     @State private var splitWidth: CGFloat = 0
     /// Set when the sidebar was hidden because the columns didn't fit: the
@@ -110,7 +107,16 @@ struct MainView: View {
                 }
         }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { splitWidth = $0; fitColumns() }
-        .background(WindowWidthReader { windowWidth = $0; fitColumns() })
+        .background(WindowMetricsReader { window in
+            if windowMetrics.backingScale != window.backingScaleFactor {
+                windowMetrics.backingScale = window.backingScaleFactor
+            }
+            let size = window.contentLayoutRect.size
+            guard windowMetrics.contentSize != size else { return }
+            windowMetrics.contentSize = size
+            fitColumns()
+        })
+        .environment(\.mainWindowMetrics, windowMetrics)
         .onChange(of: panelShown) { _, shown in
             // The panel closed: the room it took is back, so try the sidebar
             // again (it hides once more if that still doesn't fit).
@@ -163,6 +169,9 @@ extension MainView {
     /// (the window doesn't grow to fit them), and shows it again once the
     /// window is as wide as they needed.
     private func fitColumns() {
+        // The split view can report its columns' combined width even when
+        // they overflow the window.
+        let windowWidth = windowMetrics.contentSize.width
         guard windowWidth > 0, splitWidth > 0 else { return }
         if columns != .detailOnly, splitWidth > windowWidth + 1 {
             sidebarHiddenNeeding = splitWidth
@@ -174,35 +183,97 @@ extension MainView {
     }
 }
 
-/// Reports its window's width now and whenever the window resizes.
-private struct WindowWidthReader: NSViewRepresentable {
-    let changed: (CGFloat) -> Void
+@Observable
+final class MainWindowMetrics {
+    var contentSize: CGSize = .zero
+    var backingScale: CGFloat?
+}
+
+private struct MainWindowMetricsKey: EnvironmentKey {
+    static let defaultValue: MainWindowMetrics? = nil
+}
+
+extension EnvironmentValues {
+    var mainWindowMetrics: MainWindowMetrics? {
+        get { self[MainWindowMetricsKey.self] }
+        set { self[MainWindowMetricsKey.self] = newValue }
+    }
+}
+
+extension View {
+    func adaptivePreviewSheet(maxWidth: CGFloat = .infinity) -> some View {
+        modifier(AdaptivePreviewSheet(maxWidth: maxWidth))
+    }
+}
+
+private struct AdaptivePreviewSheet: ViewModifier {
+    @Environment(\.mainWindowMetrics) private var windowMetrics
+    let maxWidth: CGFloat
+
+    func body(content: Content) -> some View {
+        let size = windowMetrics?.contentSize ?? .zero
+        let width = size.width > 2 * Space.xl ? size.width - 2 * Space.xl : 640
+        let height = size.height > 2 * Space.xxl ? size.height - 2 * Space.xxl : 480
+        let target = CGSize(width: min(width, maxWidth), height: height)
+        content
+            .frame(width: target.width, height: target.height)
+            .background(PreviewSheetResizer(size: target))
+            .presentationSizing(.fitted)
+    }
+}
+
+/// SwiftUI uses the fitted size when the sheet opens. Once it is attached,
+/// AppKit can leave the sheet's window at the previous size after re-layout.
+private struct PreviewSheetResizer: NSViewRepresentable {
+    let size: CGSize
+
+    func makeNSView(context: Context) -> NSView { NSView() }
+
+    func updateNSView(_ view: NSView, context: Context) {
+        DispatchQueue.main.async { [weak view] in
+            guard let window = view?.window, window.isSheet,
+                  window.contentRect(forFrameRect: window.frame).size != size else { return }
+            window.setContentSize(size)
+        }
+    }
+}
+
+/// Reports the usable window area and the backing scale of its current display.
+private struct WindowMetricsReader: NSViewRepresentable {
+    let changed: (NSWindow) -> Void
 
     func makeNSView(context: Context) -> ReaderView { ReaderView() }
 
     func updateNSView(_ view: ReaderView, context: Context) { view.changed = changed }
 
     final class ReaderView: NSView {
-        var changed: ((CGFloat) -> Void)?
-        private var observer: NSObjectProtocol?
+        var changed: ((NSWindow) -> Void)?
+        private var layoutObservation: NSKeyValueObservation?
+        private var backingObservation: NSObjectProtocol?
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
-            observer.map(NotificationCenter.default.removeObserver)
-            observer = nil
+            layoutObservation = nil
+            backingObservation.map(NotificationCenter.default.removeObserver)
+            backingObservation = nil
             guard let window else { return }
-            observer = NotificationCenter.default.addObserver(forName: NSWindow.didResizeNotification, object: window, queue: .main) { [weak self] _ in
+            layoutObservation = window.observe(\.contentLayoutRect, options: [.initial]) { [weak self] _, _ in
+                DispatchQueue.main.async { [weak self] in
+                    self?.report()
+                }
+            }
+            backingObservation = NotificationCenter.default.addObserver(
+                forName: NSWindow.didChangeBackingPropertiesNotification, object: window, queue: .main
+            ) { [weak self] _ in
                 MainActor.assumeIsolated { self?.report() }
             }
-            DispatchQueue.main.async { [weak self] in self?.report() }
         }
 
         private func report() {
-            guard let window else { return }
-            changed?(window.contentLayoutRect.width)
+            if let window { changed?(window) }
         }
 
-        deinit { observer.map(NotificationCenter.default.removeObserver) }
+        deinit { backingObservation.map(NotificationCenter.default.removeObserver) }
     }
 }
 
@@ -378,7 +449,7 @@ private struct ServerOrderButtons: View {
                 .help("Move down")
                 .accessibilityLabel("Move \(env.label) down")
         }
-        .buttonStyle(.borderless)
+        .buttonStyle(.iconCompact)
     }
 }
 
@@ -480,7 +551,7 @@ struct ConnectView: View {
                                 Button("Connect") { core.update(.selectEnvironment(id: env.id)) }
                                     .disabled(busy)
                                 Button(role: .destructive) { forgetting = env } label: { Image(systemName: "trash") }
-                                    .buttonStyle(.borderless)
+                                    .buttonStyle(.icon)
                                     .help("Forget this server and its sign-in")
                             }
                         }

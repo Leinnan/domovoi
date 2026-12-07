@@ -48,6 +48,44 @@ enum Size {
     static let chevron: CGFloat = 12
     /// The big symbol over an empty state or the pairing screen.
     static let heroIcon: CGFloat = 44
+    /// An icon-only button: a panel header's, a message's actions, the sidebar's footer.
+    static let iconButton: CGFloat = 28
+    /// An icon-only button inside a row or a chip.
+    static let iconButtonCompact: CGFloat = 22
+}
+
+/// Shared layout geometry for the thread list across macOS, iPadOS, and iPhone,
+/// keeping headers, rows, utility disclosures, and quick-nav controls on one
+/// consistent 2-rail grid.
+enum ThreadListMetrics {
+    #if os(macOS)
+    static let avatar: CGFloat = 22
+    static let projectStatusSlot: CGFloat = 14
+    static let projectHeaderIcon: CGFloat = 18
+    static let sectionHeaderIcon: CGFloat = 16
+    static let chevronWidth: CGFloat = 10
+    static let leadingGap: CGFloat = Space.tight      // 6 pt
+    static let headerGap: CGFloat = Space.xs          // 4 pt
+    static let rowVerticalInset: CGFloat = 3
+    static let titleMetaGap: CGFloat = Space.xxs      // 2 pt
+    static let unreadBadge: CGFloat = 7
+    static let quietDot: CGFloat = 4.5
+    #else
+    static let avatar: CGFloat = 30
+    static let projectStatusSlot: CGFloat = 16
+    static let projectHeaderIcon: CGFloat = 20
+    static let sectionHeaderIcon: CGFloat = 18
+    static let chevronWidth: CGFloat = Size.chevron   // 12 pt
+    static let leadingGap: CGFloat = 10
+    static let projectLeadingGap: CGFloat = Space.s   // 8 pt
+    static let headerGap: CGFloat = Space.tight       // 6 pt
+    static let rowHorizontalInset: CGFloat = 14
+    static let rowVerticalInset: CGFloat = 7
+    static let titleMetaGap: CGFloat = 3
+    static let sectionSpacing: CGFloat = Space.s      // 8 pt
+    static let unreadBadge: CGFloat = 8
+    static let quietDot: CGFloat = 5
+    #endif
 }
 
 /// Corner radii. One per kind of thing, never adjusted by a point or two:
@@ -131,6 +169,104 @@ enum TypeRole {
     /// Text in a badge capsule.
     static let badge = Font.caption2.weight(.medium)
 }
+
+/// Symbol sizes for icons that stand alone. A symbol beside text in a label
+/// or a badge takes the text's font instead. The Mac's are fixed: its small
+/// text styles are all 10 pt, too small for a symbol to read.
+enum IconRole {
+    #if os(macOS)
+    /// An icon-only button.
+    static let action = Font.system(size: 15, weight: .medium)
+    /// An icon-only button inside a row or a chip.
+    static let compact = Font.system(size: 12, weight: .medium)
+    /// The icon column of a transcript row or card.
+    static let row = Font.system(size: 14, weight: .medium)
+    /// `pencil` as an icon-only button: it draws small in its box, so two
+    /// points up it weighs the same as the symbols beside it.
+    static let pencil = Font.system(size: pencilPointSize, weight: .medium)
+    #else
+    static let action = Font.body.weight(.medium)
+    static let compact = Font.subheadline.weight(.medium)
+    static let row = Font.body.weight(.medium)
+    static let pencil = action
+    #endif
+    /// `action` and `pencil` for AppKit buttons.
+    static let actionPointSize: CGFloat = 15
+    static let pencilPointSize: CGFloat = 17
+}
+
+/// How big an icon-only control is.
+enum IconControl {
+    case regular, compact
+
+    var font: Font { self == .regular ? IconRole.action : IconRole.compact }
+    var side: CGFloat { self == .regular ? Size.iconButton : Size.iconButtonCompact }
+}
+
+/// An icon-only button: one symbol size, a square to click with a quiet
+/// fill under the pointer on the Mac, a full tap target on a touch screen.
+struct IconButtonStyle: ButtonStyle {
+    var size = IconControl.regular
+
+    func makeBody(configuration: Configuration) -> some View {
+        IconButtonBody(configuration: configuration, size: size)
+    }
+}
+
+extension ButtonStyle where Self == IconButtonStyle {
+    static var icon: IconButtonStyle { IconButtonStyle() }
+    static var iconCompact: IconButtonStyle { IconButtonStyle(size: .compact) }
+}
+
+private struct IconButtonBody: View {
+    let configuration: ButtonStyleConfiguration
+    let size: IconControl
+    @Environment(\.isEnabled) private var enabled
+    @State private var hovering = false
+
+    var body: some View {
+        configuration.label
+            .iconGlyph(size)
+            #if os(macOS)
+            .foregroundStyle(tint)
+            .background {
+                RoundedRectangle(cornerRadius: Radius.chip, style: .continuous)
+                    .fill(Color.primary.opacity(!enabled ? 0 : configuration.isPressed ? 0.14 : hovering ? 0.08 : 0))
+                    .padding(Space.xxs)
+            }
+            .onHover { hovering = $0 }
+            .opacity(enabled ? 1 : 0.4)
+            #else
+            .foregroundStyle(configuration.role == .destructive ? AnyShapeStyle(Tint.danger) : AnyShapeStyle(.tint))
+            .opacity(!enabled ? 0.4 : configuration.isPressed ? 0.5 : 1)
+            #endif
+    }
+
+    private var tint: AnyShapeStyle {
+        guard hovering, enabled else { return AnyShapeStyle(.secondary) }
+        return configuration.role == .destructive ? AnyShapeStyle(Tint.danger) : AnyShapeStyle(.primary)
+    }
+}
+
+#if os(macOS)
+/// What `IconButtonStyle` draws around its symbol, for a `Menu`.
+private struct IconMenuChrome: ViewModifier {
+    @Environment(\.isEnabled) private var enabled
+    @State private var hovering = false
+
+    func body(content: Content) -> some View {
+        content
+            .foregroundStyle(hovering && enabled ? .primary : .secondary)
+            .background {
+                RoundedRectangle(cornerRadius: Radius.chip, style: .continuous)
+                    .fill(Color.primary.opacity(hovering && enabled ? 0.08 : 0))
+                    .padding(Space.xxs)
+            }
+            .onHover { hovering = $0 }
+            .opacity(enabled ? 1 : 0.4)
+    }
+}
+#endif
 
 extension View {
     /// A quiet card: one fill and a hairline edge, the same everywhere.
@@ -328,6 +464,30 @@ extension View {
             .padding(.horizontal, Space.tight)
             .padding(.vertical, Space.xxs)
             .background(tint.map { AnyShapeStyle($0.opacity(0.15)) } ?? AnyShapeStyle(.fill.tertiary), in: Capsule())
+    }
+
+    /// The symbol of an icon-only control at its size: a square to click on
+    /// the Mac, a full tap target on a touch screen. `IconButtonStyle` adds
+    /// it; a `Menu`'s label, which takes no button style of ours, wears it
+    /// directly.
+    @ViewBuilder
+    func iconGlyph(_ size: IconControl = .regular) -> some View {
+        #if os(macOS)
+        font(size.font).frame(width: size.side, height: size.side).contentShape(Rectangle())
+        #else
+        font(size.font).tapTarget(width: true)
+        #endif
+    }
+
+    /// A `Menu` whose label is one symbol (wearing `iconGlyph`), drawn like
+    /// an icon button: no indicator, the same fill under the pointer.
+    @ViewBuilder
+    func iconMenu() -> some View {
+        #if os(macOS)
+        menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize().modifier(IconMenuChrome())
+        #else
+        menuIndicator(.hidden).buttonStyle(.borderless)
+        #endif
     }
 
     /// A fixed-width icon column, so the titles beside icons line up.

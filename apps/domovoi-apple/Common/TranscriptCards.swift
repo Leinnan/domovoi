@@ -104,11 +104,10 @@ struct PlanItemCard: View {
             Button("Export Markdown…", action: export)
             #endif
         } label: {
-            Image(systemName: "ellipsis.circle").foregroundStyle(.secondary).tapTarget(width: true)
+            Image(systemName: "ellipsis.circle").iconGlyph().foregroundStyle(.secondary)
         }
-        .menuIndicator(.hidden)
+        .iconMenu()
         .fixedSize()
-        .buttonStyle(.borderless)
         .accessibilityLabel("Plan actions")
     }
 
@@ -211,7 +210,7 @@ struct TodoCard: View {
             } label: {
                 HStack(alignment: .firstTextBaseline, spacing: Space.s) {
                     DisclosureChevron(open: isOpen)
-                    Image(systemName: "checklist").iconColumn().accessibilityHidden(true)
+                    Image(systemName: "checklist").font(IconRole.row).iconColumn().accessibilityHidden(true)
                     Text(item.title.isEmpty ? "To-dos" : item.title)
                         .lineLimit(isOpen ? 3 : 1)
                     Spacer(minLength: Space.s)
@@ -271,7 +270,7 @@ struct NoticeRow: View {
             // A card like the notices that open, its icon in the same place
             // (past the chevron column they have).
             HStack(alignment: .firstTextBaseline, spacing: Space.s) {
-                Image(systemName: "info.circle").iconColumn().accessibilityHidden(true)
+                Image(systemName: "info.circle").font(IconRole.row).iconColumn().accessibilityHidden(true)
                 Text(item.title)
             }
             .font(TypeRole.rowTitle)

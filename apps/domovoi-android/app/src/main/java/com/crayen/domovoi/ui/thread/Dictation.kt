@@ -21,6 +21,16 @@ class Dictation(private val context: Context) {
         private set
     var error by mutableStateOf<String?>(null)
         private set
+
+    /** The error is a refusal only the app's settings can lift (the microphone). */
+    var needsSettings by mutableStateOf(false)
+        private set
+
+    /** The microphone was asked for and refused. */
+    fun refused() {
+        error = "Domovoi may not use the microphone."
+        needsSettings = true
+    }
     private var recognizer: SpeechRecognizer? = null
     private var finished = ""
 
@@ -28,6 +38,7 @@ class Dictation(private val context: Context) {
 
     private fun start(onText: (String) -> Unit) {
         error = null
+        needsSettings = false
         if (!SpeechRecognizer.isRecognitionAvailable(context)) {
             error = "Speech recognition isn't available on this device."
             return
@@ -68,7 +79,7 @@ class Dictation(private val context: Context) {
                     return
                 }
                 if (code != SpeechRecognizer.ERROR_NO_MATCH && code != SpeechRecognizer.ERROR_SPEECH_TIMEOUT && code != SpeechRecognizer.ERROR_CLIENT) {
-                    error = if (code == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) "Domovoi may not use the microphone." else "Dictation stopped (error $code)."
+                    if (code == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) refused() else error = worded(code)
                 }
                 stop()
             }
@@ -93,6 +104,18 @@ class Dictation(private val context: Context) {
     }
 
     private fun join(a: String, b: String) = if (a.isEmpty()) b else "$a $b"
+
+    /** What went wrong, in words (the recognizer gives a number). */
+    @SuppressLint("InlinedApi")
+    private fun worded(code: Int): String = when (code) {
+        SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Dictation needs a network connection here."
+        SpeechRecognizer.ERROR_AUDIO -> "The microphone couldn't be used."
+        SpeechRecognizer.ERROR_SERVER, SpeechRecognizer.ERROR_SERVER_DISCONNECTED -> "The speech service had a problem. Try again."
+        SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "The speech service is busy. Try again in a moment."
+        SpeechRecognizer.ERROR_TOO_MANY_REQUESTS -> "Too many dictation requests. Try again in a moment."
+        SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED, SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE -> "Dictation isn't available in this language."
+        else -> "Dictation stopped (error $code)."
+    }
 
     private companion object {
         /**

@@ -116,7 +116,7 @@ private struct OpenThreadKey: EnvironmentKey {
 }
 
 private struct SelectTextKey: EnvironmentKey {
-    static let defaultValue: (@MainActor (String) -> Void)? = nil
+    static let defaultValue: (@MainActor (SelectedText) -> Void)? = nil
 }
 
 private struct OpenDiffKey: EnvironmentKey {
@@ -128,6 +128,9 @@ private struct CoreKey: EnvironmentKey {
 }
 
 extension EnvironmentValues {
+    /// Rows shown in a side chat, which offer no side chat or fork of their own.
+    @Entry var inSideChat = false
+
     /// The core, for views deep in rows that hold no reference to it
     /// (`DiagramPreview` asks it for the server's drawing).
     var core: Core? {
@@ -145,7 +148,7 @@ extension EnvironmentValues {
     /// Shows a row's text to select from, in a sheet the transcript holds:
     /// a sheet on the row itself went when the row scrolled out of the lazy
     /// stack (or moved into a step group) while a reply streamed.
-    var selectText: (@MainActor (String) -> Void)? {
+    var selectText: (@MainActor (SelectedText) -> Void)? {
         get { self[SelectTextKey.self] }
         set { self[SelectTextKey.self] = newValue }
     }

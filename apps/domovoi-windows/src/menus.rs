@@ -34,6 +34,7 @@ pub fn event(what: &str, id: &str, now_ms: i64) -> Option<Event> {
         "perm" if id != "full-access" => Event::SetRuntimeMode { mode: id.to_owned() },
         "stash-restore" => Event::RestoreStash { index: id.parse().ok()? },
         "stash-drop" => Event::DropStash { index: id.parse().ok()? },
+        "side-chat" => Event::OpenSideChat { thread_id: id.to_owned() },
         "more" => Event::ShowAllInSection { section: id.to_owned() },
         "more-project" => Event::ShowAllThreads { project_id: id.to_owned() },
         "new" => Event::NewThread { project_id: Some(id.to_owned()) },

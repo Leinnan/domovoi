@@ -84,16 +84,45 @@ struct ProjectIconTile: View, @preconcurrency Equatable {
 struct ThreadAvatar: View {
     let icon: ProjectIconView
     let status: String
+    var unread: Bool = false
+    var selected: Bool = false
     let size: CGFloat
     let core: Core
+
     var body: some View {
         ProjectIconTile(icon: icon, size: size, core: core)
+            .overlay(alignment: .topLeading) {
+                if unread {
+                    let dot = ThreadListMetrics.unreadBadge
+                    Circle()
+                        .fill(selected ? Color.white : Color.accentColor)
+                        .frame(width: dot, height: dot)
+                        .overlay {
+                            Circle()
+                                .stroke(selected ? Color.accentColor : Color.clear, lineWidth: 1.5)
+                        }
+                        .background {
+                            if !selected {
+                                Circle()
+                                    .fill(.background)
+                                    .frame(width: dot + 3, height: dot + 3)
+                            }
+                        }
+                        .offset(x: -size * 0.12, y: -size * 0.12)
+                }
+            }
             .overlay(alignment: .bottomTrailing) {
                 if StatusStyle.symbol(status) != nil {
-                    StatusIcon(status: status)
-                        .frame(width: size * 0.6, height: size * 0.6)
-                        .background(.background, in: Circle())
-                        .offset(x: size * 0.15, y: size * 0.15)
+                    let badge = max(12, size * 0.52)
+                    StatusIcon(status: status, selected: selected, slotSize: badge)
+                        .background {
+                            if selected {
+                                Circle().fill(Color.accentColor)
+                            } else {
+                                Circle().fill(.background)
+                            }
+                        }
+                        .offset(x: size * 0.10, y: size * 0.10)
                 }
             }
             .accessibilityHidden(true)
@@ -129,19 +158,38 @@ struct SectionGlyph: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var body: some View {
         Group {
-            if kind == "running", count > 0, !reduceMotion { ProgressView().controlSize(.mini) }
-            else { Image(systemName: SectionStyle.symbol(kind)).foregroundStyle(SectionStyle.tint(kind)) }
-        }.accessibilityHidden(true)
+            if kind == "running", count > 0, !reduceMotion {
+                ProgressView().controlSize(.mini)
+            } else {
+                Image(systemName: SectionStyle.symbol(kind)).foregroundStyle(SectionStyle.tint(kind))
+            }
+        }
+        .iconColumn(ThreadListMetrics.sectionHeaderIcon)
+        .accessibilityHidden(true)
     }
 }
 
 struct CountCapsule: View {
     let count: UInt32
+    var muted: Bool = false
     var body: some View {
         Text("\(count)").monospacedDigit()
+            .foregroundStyle(muted ? .tertiary : .secondary)
             .badgeCapsule()
             .accessibilityHidden(true)
     }
+}
+
+extension SidebarProjectView {
+    /// Active (non-settled) threads in this project, including ones behind "Show more".
+    var activeCount: UInt32 { UInt32(threads.count) + hiddenCount }
+
+    /// Count shown in the project header: active threads when any exist, else earlier sessions.
+    var displayCount: UInt32 { activeCount > 0 ? activeCount : earlierCount }
+
+    var hasApproval: Bool { threads.contains { $0.status == "approval" } }
+    var hasWorking: Bool { threads.contains { $0.status == "working" } }
+    var hasUnread: Bool { threads.contains(where: \.unread) }
 }
 
 extension ThreadRowView {
@@ -150,5 +198,25 @@ extension ThreadRowView {
     }
     func subtitle(showsProject: Bool) -> String {
         [showsProject ? projectTitle : "", modelLabel, branch.map { "⑂ \($0)" } ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
+    /// Compact trailing time or status text: inside the `Running` section, the
+    /// header and avatar spinner already say "Working", so show just the elapsed
+    /// duration (`"7m"` instead of `"Working 7m"`), while keeping `"Planning 2m"`,
+    /// `"Plan ready"`, `"Needs you"`, `"Failed"`, and Project-grouped labels intact.
+    func displayStatusLabel(inSection sectionKind: String?) -> String {
+        if !statusLabel.isEmpty {
+            if sectionKind == "running", status == "working", !isPlanning {
+                if statusLabel.hasPrefix("Working ") {
+                    return String(statusLabel.dropFirst("Working ".count))
+                }
+                if statusLabel == "Working" {
+                    return ""
+                }
+            }
+            return statusLabel
+        }
+        if snoozedUntilMs > 0 { return SnoozeTimes.label(snoozedUntilMs) }
+        return age
     }
 }

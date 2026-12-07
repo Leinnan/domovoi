@@ -166,16 +166,18 @@ impl Config {
 }
 
 pub fn config(id: &str) -> Config {
-    config_from(crate::providers::instance(id).as_ref())
+    let mut config = config_from(crate::providers::instance(id).as_ref());
+    // Turned off for this run of the server, whatever the settings say.
+    if crate::provider_switch::of(id).off == Some(crate::provider_switch::Off::StartUp) {
+        config.enabled = false;
+    }
+    config
 }
 
 fn config_from(instance: Option<&ProviderInstanceConfig>) -> Config {
     let c = instance.and_then(|i| i.config.clone()).unwrap_or(Value::Null);
-    let enabled = match (instance.and_then(|i| i.enabled), c["enabled"].as_bool()) {
-        (Some(false), _) | (_, Some(false)) => false,
-        (Some(e), _) | (None, Some(e)) => e,
-        (None, None) => false,
-    };
+    // Off until settings turn it on, and either switch turns it off (`crate::provider_switch`).
+    let enabled = crate::provider_switch::cli_agent_enabled(instance.and_then(|i| i.enabled), c["enabled"].as_bool());
     let mut seen = std::collections::HashSet::new();
     let custom_models = c["customModels"]
         .as_array()
@@ -422,7 +424,7 @@ pub async fn probe(id: &str, kind: Kind, force: bool) -> ServerProvider {
     if !config.enabled {
         // t3code `buildServerProvider`: a disabled provider is `disabled`, its CLI not looked at.
         v.status = ServerProviderState::Disabled;
-        v.message = Some(format!("{} is disabled in Domovoi's settings.", kind.label()));
+        v.message = crate::provider_switch::of(id).message(kind.label()).or_else(|| Some(format!("{} is disabled in Domovoi's settings.", kind.label())));
     } else if let Some(exe) = version_check(kind, &config, &mut v).await {
         match kind {
             Kind::Grok => grok::probe(&exe, &config, &mut v).await,
@@ -497,6 +499,7 @@ mod tests {
             accent_color: None,
             environment: Some(vec![serde_json::from_value::<ProviderInstanceEnvironmentVariable>(json!({ "name": "XAI_API_KEY", "value": "k" })).unwrap()]),
             enabled,
+            import_sessions: None,
             config: Some(config),
         }
     }

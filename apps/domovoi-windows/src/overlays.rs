@@ -49,6 +49,8 @@ pub enum Overlay {
     RenameServer { id: String, label: String },
     ForgetServer { id: String, label: String },
     DeleteThread { thread_id: String, title: String },
+    /// The side chat open beside the thread.
+    DeleteSideChat { title: String },
     RenameThread { thread_id: String, title: String },
     /// A plan's text saved into the workspace, at `path` (empty: where the server puts plans).
     SavePlan { item_id: String, path: String },
@@ -249,6 +251,7 @@ impl Overlay {
             Overlay::RenameServer { id, label } => filled(label).map(|label| Event::RenameEnvironment { id: id.clone(), label }),
             Overlay::ForgetServer { id, .. } => Some(Event::ForgetEnvironment { id: id.clone() }),
             Overlay::DeleteThread { thread_id, .. } => Some(Event::DeleteThread { thread_id: thread_id.clone() }),
+            Overlay::DeleteSideChat { .. } => Some(Event::DeleteSideChat),
             Overlay::SavePlan { item_id, path } => Some(Event::SavePlan { item_id: item_id.clone(), path: path.trim().to_owned() }),
             Overlay::ConfirmRevert { checkpoint_id, .. } => Some(Event::Revert { checkpoint_id: checkpoint_id.clone() }),
             Overlay::ConfirmFullAccess => Some(Event::SetRuntimeMode { mode: "full-access".into() }),
@@ -423,6 +426,10 @@ pub fn dialog(overlay: &Overlay, core: &CoreLink, shown: &Shown<'_>, hooks: Hook
         Overlay::DeleteThread { title, .. } => (
             dialog.title("Delete this thread?").primary_button_text("Delete").close_button_text("Cancel").default_button(ContentDialogButton::Close),
             note(&format!("“{title}” is deleted from the server for good, with its messages.")),
+        ),
+        Overlay::DeleteSideChat { title } => (
+            dialog.title("Delete this side chat?").primary_button_text("Delete").close_button_text("Cancel").default_button(ContentDialogButton::Close),
+            note(&format!("“{title}” is deleted from the server for good, with its messages. The thread it asked about stays.")),
         ),
     };
     dialog.content(content)

@@ -32,19 +32,33 @@ enum StatusStyle {
 struct StatusIcon: View {
     let status: String
     var unread: Bool = false
+    var selected: Bool = false
+    var quietIdleDot: Bool = false
+    var slotSize: CGFloat = 14
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         Group {
             if status == "working", !reduceMotion {
-                ProgressView().controlSize(.mini)
+                ProgressView()
+                    .controlSize(.mini)
+                    .tint(selected ? .white : nil)
             } else if let symbol = StatusStyle.symbol(status) {
-                Image(systemName: symbol).foregroundStyle(StatusStyle.tint(status))
+                Image(systemName: symbol)
+                    .foregroundStyle(selected ? .white : StatusStyle.tint(status))
+            } else if unread {
+                Circle()
+                    .fill(selected ? Color.white : Color.accentColor)
+                    .frame(width: ThreadListMetrics.unreadBadge - 1, height: ThreadListMetrics.unreadBadge - 1)
+            } else if quietIdleDot {
+                Circle()
+                    .fill(selected ? Color.white.opacity(0.45) : Color.primary.opacity(0.22))
+                    .frame(width: ThreadListMetrics.quietDot, height: ThreadListMetrics.quietDot)
             } else {
-                Circle().fill(unread ? Color.accentColor : .clear).frame(width: Size.dot, height: Size.dot)
+                Color.clear.frame(width: 1, height: 1)
             }
         }
-        .frame(width: 14)
+        .frame(width: slotSize, height: slotSize)
         .font(.caption)
         .accessibilityElement()
         .accessibilityLabel(label)

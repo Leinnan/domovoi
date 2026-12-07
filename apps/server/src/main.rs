@@ -57,6 +57,7 @@ mod pr_watcher;
 mod project_icons;
 mod project_scripts;
 mod process;
+mod provider_switch;
 mod provider_update;
 mod providers;
 mod push;
@@ -146,11 +147,20 @@ struct Args {
     /// mint codes with `domovoi-server pair` or the status bar icon instead).
     #[arg(long)]
     no_startup_code: bool,
-    /// Don't add projects and sessions from Claude Code and Codex on their
-    /// own, and don't follow new terminal work (the app's import still works).
-    /// `DOMOVOI_NO_SESSION_IMPORT=1` does the same.
+    /// Don't add projects and sessions from Claude Code, Codex and Pi on
+    /// their own, and don't follow new terminal work (the app's import still
+    /// works). `DOMOVOI_NO_SESSION_IMPORT=1` does the same. For one provider,
+    /// see `domovoi-server providers import`.
     #[arg(long)]
     no_session_import: bool,
+    /// Turn a provider off for this run, whatever the settings say: its CLI
+    /// is not looked at, no turn runs on it and its sessions are not
+    /// imported. Takes an instance id (`codex`, `claudeAgent`, `opencode`,
+    /// `pi`, `antigravity`, `grok`, `kiro`, `fx`, or one settings add);
+    /// repeat it, or separate ids with commas.
+    /// `DOMOVOI_DISABLED_PROVIDERS=pi,opencode` does the same.
+    #[arg(long, value_name = "ID")]
+    disable_provider: Vec<String>,
     /// APNs auth key (`AuthKey_XXXX.p8`) for push to the iPhone app; also
     /// `keyPath` in `<home>/push.json`.
     #[arg(long, global = true)]
@@ -168,6 +178,11 @@ struct Args {
     /// and what happened, nothing else (`privateAlerts` in `push.json`).
     #[arg(long, global = true)]
     apns_private_alerts: bool,
+    /// When a Live Activity is started on an iPhone whose app is closed:
+    /// `approval` (a turn starts waiting on you; the default), `always` (a
+    /// turn starts) or `off` (`activityStart` in `push.json`).
+    #[arg(long, global = true, value_name = "WHEN")]
+    apns_activity_start: Option<String>,
     /// A self-hosted iroh relay (repeatable); without it n0's public relays are
     /// used. `disabled` keeps remote access on the local network; `relay-only`
     /// (for `connect`) sends everything through a relay.
@@ -213,6 +228,14 @@ enum Cmd {
     Remote {
         #[command(subcommand)]
         action: cli::RemoteCmd,
+    },
+    /// The providers (Codex, Claude, OpenCode, Pi and the others) of the
+    /// server using this home directory: list, enable, disable, import,
+    /// remove-imported. Goes through the running server; with none running,
+    /// reads and writes the settings file.
+    Providers {
+        #[command(subcommand)]
+        action: cli::ProvidersCmd,
     },
     /// Stop the running server using this home directory.
     Stop,
@@ -393,6 +416,7 @@ fn run() -> Fallible {
     }
     // iroh brings reqwest's rustls backend without a crypto provider.
     let _ = rustls::crypto::ring::default_provider().install_default();
+    provider_switch::set_start_up(provider_switch::start_up_ids(&args.disable_provider, std::env::var("DOMOVOI_DISABLED_PROVIDERS").ok().as_deref()));
     if matches!(args.command, Some(Cmd::AcpMcpBridge)) {
         return runtime()?.block_on(mcp::bridge::run()).map_err(Into::into);
     }
@@ -439,6 +463,12 @@ fn run() -> Fallible {
         }
         // Run before the home directory is touched (above).
         Some(Cmd::AcpMcpBridge | Cmd::AntigravityBrowserUrl { .. } | Cmd::Doctor { .. } | Cmd::DocumentText { .. } | Cmd::ReviewToolGuard { .. }) => Ok(()),
+        Some(Cmd::Providers { action }) => {
+            let _log = logging::init(None);
+            policy::install_from_system()?;
+            let base = base(&args, &paths)?;
+            runtime()?.block_on(cli::providers(&base, &paths.userdata, &args.host, args.port, action))
+        }
         Some(Cmd::Stop) => {
             let _log = logging::init(None);
             let base = base(&args, &paths)?;
@@ -580,6 +610,7 @@ async fn pair(base: &Base, ttl_minutes: u64, permissions: &[String], output: Pai
 async fn serve(args: &Args, paths: state::Paths, base: Base, shutdown: tokio_util::sync::CancellationToken, on_ready: Option<OnReady>) -> Fallible {
     let Base { remote, db, environment, auth, web } = base;
     let initial_settings = settings::load(&paths.userdata);
+    provider_switch::warn_of_unknown_start_up(&initial_settings);
     // The code printed at start lives a day, so it only works from this machine.
     let pairing = if args.no_startup_code { None } else { Some(auth.issue_local_pairing_code(auth::STARTUP_PAIRING_TTL)?) };
     let push_config = push::PushConfig::load(
@@ -590,6 +621,7 @@ async fn serve(args: &Args, paths: state::Paths, base: Base, shutdown: tokio_uti
             team_id: args.apns_team_id.clone(),
             topic: args.apns_topic.clone(),
             private_alerts: args.apns_private_alerts.then_some(true),
+            activity_start: args.apns_activity_start.clone(),
         },
     );
     let apns = push::Apns::new(&push_config)?;
@@ -896,5 +928,31 @@ mod tests {
         assert_eq!(super::short_host_name("fedora-4.home").as_deref(), Some("fedora-4"));
         assert_eq!(super::short_host_name("box").as_deref(), Some("box"));
         assert_eq!(super::short_host_name(" "), None);
+    }
+
+    #[test]
+    fn providers_are_named_on_the_command_line() {
+        use super::{Args, Cmd, cli::ProvidersCmd, provider_switch};
+        use clap::Parser;
+        let parsed = |args: &[&str]| Args::try_parse_from(["domovoi-server"].iter().chain(args)).map_err(|e| e.to_string());
+        // The flag repeats, and each use takes one id or a list.
+        let args = parsed(&["--disable-provider", "pi", "--disable-provider", "opencode,codex"]).unwrap();
+        assert_eq!(provider_switch::start_up_ids(&args.disable_provider, Some("grok")).into_iter().collect::<Vec<_>>(), ["codex", "grok", "opencode", "pi"]);
+        assert!(parsed(&[]).unwrap().disable_provider.is_empty());
+
+        let command = |args: &[&str]| match parsed(args).unwrap().command {
+            Some(Cmd::Providers { action }) => action,
+            _ => panic!("{args:?} is a providers command"),
+        };
+        assert!(matches!(command(&["providers", "list"]), ProvidersCmd::List { json: false }));
+        assert!(matches!(command(&["providers", "list", "--json"]), ProvidersCmd::List { json: true }));
+        assert!(matches!(command(&["providers", "enable", "pi"]), ProvidersCmd::Enable { id } if id == "pi"));
+        assert!(matches!(command(&["providers", "disable", "claudeAgent"]), ProvidersCmd::Disable { id } if id == "claudeAgent"));
+        assert!(matches!(command(&["providers", "import", "codex", "off"]), ProvidersCmd::Import { id, state } if id == "codex" && state == "off"));
+        assert!(matches!(command(&["providers", "remove-imported", "codex"]), ProvidersCmd::RemoveImported { id, include_continued: false, yes: false } if id == "codex"));
+        assert!(matches!(command(&["providers", "remove-imported", "codex", "--include-continued", "--yes"]), ProvidersCmd::RemoveImported { include_continued: true, yes: true, .. }));
+        // Import is on or off, and a switch names its provider.
+        assert!(parsed(&["providers", "import", "codex", "maybe"]).is_err());
+        assert!(parsed(&["providers", "disable"]).is_err());
     }
 }

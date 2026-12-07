@@ -208,10 +208,31 @@ fn opened(core: &CoreLink, artifact: &ActiveArtifactView, shown: &Shown<'_>) -> 
     } else {
         match artifact.kind.as_str() {
             "svg" => Image::new().source_svg(drawing(artifact)).stretch(Stretch::Uniform).margin(Thickness::uniform(16.0)).into(),
-            "mermaid" => match artifact.preview_url.as_deref().and_then(|url| shown.media.image(url)) {
-                Some(drawing) => scrolled(vec![Image::new().source_data(drawing).stretch(Stretch::Uniform).into()], false),
-                None => scrolled(vec![caption("The diagram's source (its drawing is on its way, or the server has none):").into(), source()], true),
-            },
+            "mermaid" => {
+                let url = artifact.preview_url.as_deref();
+                if let Some(drawing) = url.and_then(|url| shown.media.image(url)) {
+                    let zoom = shown.state.diagram_zoom.unwrap_or(1.0);
+                    let image = Image::new().source_svg(drawing).stretch(Stretch::Uniform)
+                        .width((shown.size.0 - 24.0).max(1.0) * zoom)
+                        .height((shown.size.1 - 200.0).max(1.0) * zoom);
+                    let controls = StackPanel::new().orientation(Orientation::Horizontal).spacing(6.0)
+                        .margin(Thickness::uniform(6.0)).children(vec![
+                            does(shown.on_act, "Zoom out", Act::DiagramZoom(-1)).is_enabled(zoom > 1.0).into(),
+                            does(shown.on_act, "Zoom in", Act::DiagramZoom(1)).is_enabled(zoom < 4.0).into(),
+                            does(shown.on_act, "Fit", Act::DiagramZoom(0)).into(),
+                        ]);
+                    Grid::new().rows([GridLength::Auto, GridLength::STAR]).children((
+                        controls,
+                        ScrollViewer::new().grid_row(1)
+                            .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
+                            .horizontal_scroll_bar_visibility(ScrollBarVisibility::Auto)
+                            .content(image),
+                    )).into()
+                } else {
+                    let status = if url.is_some_and(|url| !shown.media.gave_up(url)) { "Loading diagram…" } else { "Diagram preview unavailable" };
+                    scrolled(vec![caption(status).into(), source()], true)
+                }
+            }
             "markdown" => scrolled(vec![TextBlock::new().text(&artifact.source).text_wrapping(TextWrapping::WrapWholeWords).is_text_selection_enabled(true).into()], false),
             _ => {
                 // A page that runs: it opens in the browser, and its source is here.

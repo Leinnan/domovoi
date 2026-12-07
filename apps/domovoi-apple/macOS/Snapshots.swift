@@ -318,7 +318,7 @@ enum Snapshots {
         core.update(.addProject(path: fixture))
         await wait(10) { core.view.sidebar.projects.contains { $0.workspaceRoot == fixture } }
         guard let project = core.view.sidebar.projects.first(where: { $0.workspaceRoot == fixture }) else { return }
-        core.update(.filterPullRequests(projectId: project.id, state: "open", query: "", involvement: ""))
+        core.update(.filterPullRequests(projectId: project.id, state: "open", query: "", involvement: "", checks: "", review: "", draft: ""))
         core.update(.showRoute(route: "pull-requests"))
         await wait(10) { !core.view.pullRequests.items.isEmpty }
         if let row = core.view.pullRequests.items.first {

@@ -1,5 +1,11 @@
 package com.crayen.domovoi.ui.common
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
@@ -25,11 +31,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -151,6 +155,8 @@ fun MarkdownBlocks(
     streaming: Boolean = false,
     onOpenArtifact: ((artifactId: String, version: UInt?, codeMode: Boolean) -> Unit)? = null,
     onOpenWorkspaceArtifact: ((path: String) -> Unit)? = null,
+    /** Who wrote this ("Agent"): a screen reader says it before the first block. */
+    speaker: String? = null,
 ) {
     Column(modifier, verticalArrangement = Arrangement.spacedBy(Space.s + Space.xxs)) {
         var i = 0
@@ -168,6 +174,7 @@ fun MarkdownBlocks(
                 caret = streaming && i == blocks.lastIndex,
                 onOpenArtifact = onOpenArtifact,
                 onOpenWorkspaceArtifact = onOpenWorkspaceArtifact,
+                speaker = speaker.takeIf { i == 0 },
             )
             i++
         }
@@ -180,6 +187,7 @@ private fun MarkdownBlockView(
     caret: Boolean,
     onOpenArtifact: ((artifactId: String, version: UInt?, codeMode: Boolean) -> Unit)? = null,
     onOpenWorkspaceArtifact: ((path: String) -> Unit)? = null,
+    speaker: String? = null,
 ) {
     val body = MaterialTheme.typography.bodyLarge
     val text = styledMarkdown(block.runs, block.text, onOpenWorkspaceArtifact)
@@ -187,6 +195,9 @@ private fun MarkdownBlockView(
         append(text)
         withStyle(SpanStyle(color = MaterialTheme.colorScheme.primary)) { append(" ▍") }
     } else text
+    // What a screen reader says for the text: who is speaking before a reply's first block, and the words
+    // without the caret while it streams. Other blocks are read as drawn (their links stay links).
+    val spoken = if (speaker != null || caret) Modifier.semantics { contentDescription = if (speaker != null) "$speaker: ${text.text}" else text.text } else Modifier
     when (block.kind) {
         "heading" -> Text(
             shown,
@@ -196,12 +207,17 @@ private fun MarkdownBlockView(
                 else -> MaterialTheme.typography.titleSmall
             },
             fontWeight = FontWeight.SemiBold,
-            modifier = Modifier.widthIn(max = 680.dp).padding(top = Space.xs).semantics { heading() },
+            modifier = Modifier.widthIn(max = 680.dp).padding(top = Space.xs).semantics { heading() }.then(spoken),
         )
         "code", "html_source", "html_document", "svg_document" -> {
             val artifactId = block.artifactId
             when {
-                block.fenceClosed && block.language.equals("mermaid", ignoreCase = true) -> DiagramPreview(block.text)
+                block.fenceClosed && block.language.equals("mermaid", ignoreCase = true) -> {
+                    val openDiagram = if (artifactId?.startsWith("plan-diagram:") == true && onOpenArtifact != null) {
+                        { onOpenArtifact(artifactId, null, false) }
+                    } else null
+                    DiagramPreview(block.text, onOpenArtifact = openDiagram)
+                }
                 !caret && artifactId != null && onOpenArtifact != null -> ArtifactCard(
                     title = block.artifactTitle,
                     kind = block.artifactKind.ifEmpty { "html" },
@@ -224,21 +240,50 @@ private fun MarkdownBlockView(
                 false -> "☐"
                 null -> if (block.continuation) " " else if (block.ordered) "${block.number}." else "•"
             }
-            Text(marker, style = body, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.widthIn(min = Space.l))
-            Text(shown, style = body, modifier = Modifier.widthIn(max = 680.dp))
+            Text(
+                marker, style = body, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.widthIn(min = Space.l).then(
+                    // A task's box is read as what it says, not as a symbol.
+                    when (block.taskChecked) {
+                        true -> Modifier.semantics { contentDescription = "Completed" }
+                        false -> Modifier.semantics { contentDescription = "Incomplete" }
+                        null -> Modifier
+                    },
+                ),
+            )
+            Text(shown, style = body, modifier = Modifier.widthIn(max = 680.dp).then(spoken))
         }
         "quote" -> Row(Modifier.widthIn(max = 680.dp).padding(start = Space.s * (block.quoteDepth.toInt() - 1).coerceIn(0, 5)).height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(Space.s)) {
             Box(Modifier.width(3.dp).fillMaxHeight().background(MaterialTheme.colorScheme.outlineVariant, MaterialTheme.shapes.small))
-            Text(shown, style = body, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(shown, style = body, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = spoken)
         }
         "rule" -> HorizontalDivider(Modifier.padding(vertical = Space.xs))
-        else -> Text(shown, style = body, modifier = Modifier.widthIn(max = 680.dp))
+        else -> Text(shown, style = body, modifier = Modifier.widthIn(max = 680.dp).then(spoken))
     }
 }
 
 @Composable
 private fun MarkdownTable(rows: List<MarkdownBlock>, onWorkspaceArtifact: ((String) -> Unit)? = null) {
     val border = MaterialTheme.colorScheme.outlineVariant
+    val style = MaterialTheme.typography.bodyMedium
+    val columns = rows.maxOf { it.cells.size }
+    val texts = rows.map { row -> List(columns) { column -> styledMarkdown(row.cellRuns.getOrElse(column) { emptyList() }, row.cells.getOrElse(column) { "" }, onWorkspaceArtifact) } }
+    // Under a header row, a cell is read with its column's name ("Lines: 24 500"): away from the grid, the number alone says little.
+    val heads = if (rows.first().header) texts.first() else null
+    // Each column as wide as its widest cell, between a word and a short paragraph; a row short of cells is padded out.
+    val measurer = rememberTextMeasurer()
+    val density = LocalDensity.current
+    val widths = remember(texts, style, density) {
+        with(density) {
+            val most = CellMax.roundToPx()
+            List(columns) { column ->
+                val widest = texts.indices.maxOf { r ->
+                    measurer.measure(texts[r][column], style.copy(fontWeight = if (rows[r].header) FontWeight.SemiBold else FontWeight.Normal), constraints = Constraints(maxWidth = most)).size.width
+                }
+                widest.toDp().coerceAtLeast(CellMin) + (Space.s + Space.xxs) * 2 + 1.dp
+            }
+        }
+    }
     Box(
         Modifier.horizontalScroll(rememberScrollState())
             .border(0.5.dp, border, MaterialTheme.shapes.small),
@@ -251,17 +296,19 @@ private fun MarkdownTable(rows: List<MarkdownBlock>, onWorkspaceArtifact: ((Stri
                     else -> Color.Transparent
                 }
                 Row(Modifier.background(bg)) {
-                    row.cells.forEachIndexed { column, cell ->
+                    texts[index].forEachIndexed { column, cell ->
+                        val head = heads?.get(column)?.text?.takeIf { !row.header && it.isNotEmpty() && cell.isNotEmpty() }
                         Text(
-                            styledMarkdown(row.cellRuns.getOrElse(column) { emptyList() }, cell, onWorkspaceArtifact),
-                            style = MaterialTheme.typography.bodyMedium,
+                            cell,
+                            style = style,
                             fontWeight = if (row.header) FontWeight.SemiBold else FontWeight.Normal,
                             textAlign = when (row.alignments.getOrNull(column)) {
                                 "right" -> TextAlign.End
                                 "center" -> TextAlign.Center
                                 else -> TextAlign.Start
                             },
-                            modifier = Modifier.width(156.dp).padding(horizontal = Space.s + Space.xxs, vertical = Space.xs + Space.xxs),
+                            modifier = Modifier.width(widths[column]).padding(horizontal = Space.s + Space.xxs, vertical = Space.xs + Space.xxs)
+                                .then(if (head != null) Modifier.semantics { contentDescription = "$head: ${cell.text}" } else Modifier),
                         )
                     }
                 }
@@ -269,6 +316,10 @@ private fun MarkdownTable(rows: List<MarkdownBlock>, onWorkspaceArtifact: ((Stri
         }
     }
 }
+
+/** A table cell's text: no narrower than a short word, no wider than a short paragraph (it wraps past that). */
+private val CellMin = 36.dp
+private val CellMax = 280.dp
 
 /** A fenced code block: highlighted, folded when long, with a copy button. */
 @Composable
@@ -280,7 +331,11 @@ fun CodeBlock(code: String, language: String, spans: List<CodeSpan>) {
     Surface(color = MaterialTheme.colorScheme.surfaceContainerHigh, shape = MaterialTheme.shapes.small, modifier = Modifier.fillMaxWidth()) {
         Column {
             Row(Modifier.fillMaxWidth().padding(start = Space.m), verticalAlignment = Alignment.CenterVertically) {
-                Text(language.ifEmpty { "code" }, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
+                Text(
+                    language.ifEmpty { "code" }, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    // "Code, kotlin": the bare word of a language says little before the code is read.
+                    modifier = Modifier.weight(1f).semantics { contentDescription = if (language.isEmpty()) "Code" else "Code, $language" },
+                )
                 IconButton(onClick = { copyText(context, code) }) { Icon(Icons.Outlined.ContentCopy, "Copy code", modifier = Modifier.width(18.dp)) }
             }
             Text(

@@ -3,6 +3,12 @@ package com.crayen.domovoi.ui.common
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.os.Build
+import android.provider.Settings
+import android.view.HapticFeedbackConstants
+import android.view.View
+import androidx.compose.runtime.remember
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -22,12 +28,15 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -72,17 +81,23 @@ fun StatusIcon(status: String, unread: Boolean = false, modifier: Modifier = Mod
 /** Which agent a thread came from (Claude Code, Codex, Pi, …): the core's label, or a driver id. */
 @Composable
 fun SourceBadge(source: String) {
-    if (source.isEmpty() || source == "domovoi") return
-    val label = when (source) {
-        "Claude Code", "claude", "claudeAgent", "claude-code" -> "Claude"
-        "Codex", "codex" -> "Codex"
-        "Pi", "pi" -> "Pi"
-        "Antigravity", "antigravity" -> "Antigravity"
-        else -> source.replaceFirstChar { it.uppercase() }
-    }
-    val color = agentColor(source) ?: MaterialTheme.colorScheme.onSurfaceVariant
-    Surface(color = color.copy(alpha = 0.14f), shape = RoundedCornerShape(6.dp)) {
-        Text(label, color = color, style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp))
+    // A thread continued in another agent names both ("Claude Code · Codex"): a badge each.
+    val sources = source.split(" · ").filter { it.isNotEmpty() && it != "domovoi" }
+    if (sources.isEmpty()) return
+    androidx.compose.foundation.layout.Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+        sources.forEach { one ->
+            val label = when (one) {
+                "Claude Code", "claude", "claudeAgent", "claude-code" -> "Claude"
+                "Codex", "codex" -> "Codex"
+                "Pi", "pi" -> "Pi"
+                "Antigravity", "antigravity" -> "Antigravity"
+                else -> one.replaceFirstChar { it.uppercase() }
+            }
+            val color = agentColor(one) ?: MaterialTheme.colorScheme.onSurfaceVariant
+            Surface(color = color.copy(alpha = 0.14f), shape = RoundedCornerShape(6.dp)) {
+                Text(label, color = color, style = MaterialTheme.typography.labelSmall, maxLines = 1, modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp))
+            }
+        }
     }
 }
 
@@ -111,7 +126,9 @@ fun SectionHeader(text: String, modifier: Modifier = Modifier, icon: ImageVector
         val color = tint ?: MaterialTheme.colorScheme.primary
         leading?.invoke()
         icon?.let { Icon(it, null, tint = color, modifier = Modifier.size(16.dp)) }
-        Text(text, style = MaterialTheme.typography.titleSmall, color = color, fontWeight = FontWeight.SemiBold, maxLines = 1, modifier = Modifier.weight(1f))
+        // At the largest text sizes a title takes the lines it needs instead of being cut.
+        val large = isLargeText()
+        Text(text, style = MaterialTheme.typography.titleSmall, color = color, fontWeight = FontWeight.SemiBold, maxLines = if (large) 3 else 1, overflow = if (large) TextOverflow.Ellipsis else TextOverflow.Clip, modifier = Modifier.weight(1f))
         trailing?.invoke()
     }
 }
@@ -139,6 +156,52 @@ fun copyText(context: Context, text: String, label: String = "Domovoi") {
 
 fun clipboardText(context: Context): String? =
     context.getSystemService(ClipboardManager::class.java)?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context)?.toString()
+
+/**
+ * The system's text is set large (past 1.3 times the usual size): rows that
+ * keep to one line let their parts wrap or go under one another, and buttons
+ * that share a row stack, as the iPhone app does at its accessibility sizes.
+ * At or below that nothing moves.
+ */
+@Composable
+@ReadOnlyComposable
+fun isLargeText(): Boolean = LocalDensity.current.fontScale > 1.3f
+
+/**
+ * Animations are off in the system's settings ("Remove animations"): what
+ * pulses or blinks stands still (`accessibilityReduceMotion` on iOS). Read
+ * when the screen is composed; a change shows on the next one.
+ */
+@Composable
+fun rememberReduceMotion(): Boolean {
+    val resolver = LocalContext.current.contentResolver
+    return remember(resolver) { Settings.Global.getFloat(resolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f }
+}
+
+/** A moment the phone marks by touch (`Platform`'s haptics in the iPhone app). */
+enum class Haptic { TurnFinished, TurnFailed, Confirmed, Declined }
+
+/**
+ * Marks a moment by touch, once per call: call it from an event or an effect
+ * keyed on what happened, never from a composable's body.
+ *
+ * CONFIRM and REJECT are Android 11 (API 30) and do nothing before it, so on
+ * Android 10 the nearest older ones stand in.
+ */
+fun View.haptic(moment: Haptic) {
+    val modern = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+    performHapticFeedback(
+        when (moment) {
+            // A light tap, as on the iPhone.
+            Haptic.TurnFinished -> HapticFeedbackConstants.CONTEXT_CLICK
+            Haptic.Confirmed -> if (modern) HapticFeedbackConstants.CONFIRM else HapticFeedbackConstants.CONTEXT_CLICK
+            Haptic.TurnFailed, Haptic.Declined -> if (modern) HapticFeedbackConstants.REJECT else HapticFeedbackConstants.LONG_PRESS
+        },
+    )
+}
+
+/** The wall clock the screens count from. The screenshot tests pin it, so a running turn's timer reads the same on every run. */
+@Volatile var wallClock: () -> Long = System::currentTimeMillis
 
 /** "42 s", "3 min 5 s", "1 h 4 min". */
 fun duration(ms: Long): String {

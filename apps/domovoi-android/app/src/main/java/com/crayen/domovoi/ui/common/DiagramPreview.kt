@@ -28,7 +28,7 @@ import kotlinx.coroutines.withContext
 /** A completed Mermaid block, drawn by the server (the core asks for it with
  *  `LoadDiagram`); its source when it can't be drawn. */
 @Composable
-fun DiagramPreview(source: String) {
+fun DiagramPreview(source: String, onOpenArtifact: (() -> Unit)? = null) {
     val dark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
     val core = LocalCore.current
     // One per source and theme.
@@ -69,6 +69,7 @@ fun DiagramPreview(source: String) {
     val offline = drawn?.offline == true && image == null
     Surface(shape = MaterialTheme.shapes.small, color = MaterialTheme.colorScheme.surfaceContainerLow) {
         Column(Modifier.fillMaxWidth().padding(Space.s)) {
+            if (onOpenArtifact != null) TextButton(onClick = onOpenArtifact) { Text("Open in Artifacts") }
             Row {
                 if (image != null) TextButton(onClick = { expanded = true }) { Text("Open diagram") }
                 TextButton(onClick = { sourceVisible = !sourceVisible }) { Text(if (sourceVisible) "View diagram" else "View source") }
@@ -76,12 +77,15 @@ fun DiagramPreview(source: String) {
             }
             when {
                 sourceVisible || failed || offline -> {
-                    if (failed) Text("This diagram couldn’t be rendered.")
+                    if (failed) Text(if (loadFailed) "Couldn’t load the diagram image." else "The server couldn’t render this diagram.")
                     else if (offline) Text("The diagram is drawn once the server is connected.")
                     Text(source, fontFamily = Mono, softWrap = false, modifier = Modifier.horizontalScroll(rememberScrollState()))
                 }
                 image != null -> Image(requireNotNull(image), "Mermaid diagram", Modifier.fillMaxWidth().heightIn(max = 360.dp))
-                else -> CircularProgressIndicator(Modifier.size(24.dp))
+                else -> Row(horizontalArrangement = Arrangement.spacedBy(Space.s)) {
+                    CircularProgressIndicator(Modifier.size(24.dp))
+                    Text(if (url == null) "Rendering diagram…" else "Loading diagram…")
+                }
             }
         }
     }

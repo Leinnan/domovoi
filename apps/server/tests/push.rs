@@ -249,23 +249,35 @@ async fn a_failed_turn_pushes_to_closed_apps() {
 }
 
 const ACTIVITY: &str = "ff66ff66ff66ff66ff66ff66ff66ff66ff66ff66ff66ff66ff66ff66ff66ff66";
+const STARTER: &str = "ab77ab77ab77ab77ab77ab77ab77ab77ab77ab77ab77ab77ab77ab77ab77ab77";
+
+/// The first push to an activity fails on Apple's side; later ones arrive.
+fn the_first_activity_push_fails(token: &str, nth: usize) -> (u16, &'static str) {
+    if token == ACTIVITY && nth == 0 { (500, "InternalServerError") } else { (200, "") }
+}
+
+async fn register_activity(server: &Server, bearer: &str, body: Value) -> reqwest::Response {
+    http().post(format!("http://127.0.0.1:{}/api/domovoi/push/activities", server.port)).bearer_auth(bearer).json(&body).send().await.unwrap()
+}
 
 /// A thread's Live Activity follows its turn and ends with it, saying how:
-/// `liveactivity` pushes to the activity's own token, the end at once.
+/// `liveactivity` pushes to the activity's own token, the end at once, and
+/// again when Apple did not take it. Tokens belong to the session that
+/// registered them, and only a thread the server has gets one.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_live_activity_ends_with_its_turn() {
-    let (apns_port, received) = mock_apns().await;
+    let (apns_port, received) = mock_apns_that(the_first_activity_push_fails).await;
     let server = start_with("activity", &[("DOMOVOI_APNS_URL", format!("http://127.0.0.1:{apns_port}"))]);
     let open = phone(&server).await;
     let mut ws = socket(&server, &open).await;
-    let res = http()
-        .post(format!("http://127.0.0.1:{}/api/domovoi/push/activities", server.port))
-        .bearer_auth(&open)
-        .json(&json!({ "token": ACTIVITY, "threadId": "t1", "environment": "sandbox" }))
-        .send()
-        .await
-        .unwrap();
-    assert!(res.status().is_success(), "{}", res.text().await.unwrap());
+
+    let unknown = register_activity(&server, &open, json!({ "token": ACTIVITY, "threadId": "t1", "environment": "sandbox" })).await;
+    assert_eq!(unknown.status(), 400, "no such thread yet");
+    // The token that starts activities names no thread, and says what it is.
+    let unsaid = register_activity(&server, &open, json!({ "token": STARTER, "environment": "sandbox" })).await;
+    assert_eq!(unsaid.status(), 400);
+    let starter = register_activity(&server, &open, json!({ "token": STARTER, "environment": "sandbox", "start": true })).await;
+    assert!(starter.status().is_success(), "{}", starter.text().await.unwrap());
 
     let workspace = server.dir.join("w").canonicalize().unwrap();
     let r = call(&mut ws, "1", "projects.mutate", json!({ "type": "project.create", "commandId": "c1", "projectId": "p1", "title": "w",
@@ -276,14 +288,19 @@ async fn a_live_activity_ends_with_its_turn() {
         "runtimeMode": "approval-required", "interactionMode": "default", "workspaceStrategy": { "type": "root" },
         "initialMessage": { "messageId": "m1", "text": "hi", "attachments": [] } })).await;
     assert_eq!(r["exit"]["_tag"], "Success", "{r}");
+    let res = register_activity(&server, &open, json!({ "token": ACTIVITY, "threadId": "t1", "environment": "sandbox" })).await;
+    assert!(res.status().is_success(), "{}", res.text().await.unwrap());
 
-    let ended = || received.lock().unwrap().iter().any(|(t, _, b)| t == ACTIVITY && b["aps"]["event"] == "end");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    // The end is the last word: Apple refused the first push, whatever it said.
+    let pushes = || received.lock().unwrap().iter().filter(|(t, _, _)| t == ACTIVITY).cloned().collect::<Vec<_>>();
+    let ended = || pushes().len() >= 2 && pushes().last().is_some_and(|(_, _, b)| b["aps"]["event"] == "end");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     while !ended() && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let got = received.lock().unwrap().clone();
-    let (_, headers, body) = got.iter().rev().find(|(t, _, _)| t == ACTIVITY).expect("an activity push");
+    let got = pushes();
+    assert!(got.len() >= 2, "the push Apple refused is sent again: {got:?}");
+    let (_, headers, body) = got.last().unwrap();
     assert_eq!(headers["apns-push-type"], "liveactivity");
     assert_eq!(headers["apns-topic"], "com.crayen.domovoi.push-type.liveactivity");
     assert_eq!(headers["apns-priority"], "10", "the end is shown at once");
@@ -291,6 +308,19 @@ async fn a_live_activity_ends_with_its_turn() {
     assert_eq!((body["aps"]["event"].as_str(), state["status"].as_str(), state["detail"].as_str()), (Some("end"), Some("failed"), Some("Failed")), "{body}");
     assert!(state["startedAtMs"].as_f64().is_some() && state["endedAtMs"].as_f64().is_some(), "{state}");
     assert!(body["aps"]["dismissal-date"].as_i64().is_some());
+    let stamps: Vec<i64> = got.iter().map(|(_, _, b)| b["aps"]["timestamp"].as_i64().unwrap()).collect();
+    assert!(stamps.windows(2).all(|w| w[0] < w[1]), "each push is later than the one before: {stamps:?}");
+
+    // Another session cannot take a registration away; its own session can.
+    let other = phone(&server).await;
+    let remove = |bearer: String| {
+        let url = format!("http://127.0.0.1:{}/api/domovoi/push/activities", server.port);
+        async move { http().delete(url).bearer_auth(bearer).json(&json!({ "token": STARTER })).send().await.unwrap().status() }
+    };
+    assert!(remove(other).await.is_success());
+    let again = register_activity(&server, &open, json!({ "token": STARTER, "environment": "sandbox", "start": true })).await;
+    assert!(again.status().is_success());
+    assert!(remove(open).await.is_success());
 }
 
 const EXPIRED: &str = "dd44dd44dd44dd44dd44dd44dd44dd44dd44dd44dd44dd44dd44dd44dd44dd44";

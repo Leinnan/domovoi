@@ -1,4 +1,4 @@
-//! Keeps the server in step with Claude Code and Codex on this machine.
+//! Keeps the server in step with Claude Code, Codex and Pi on this machine.
 //!
 //! - **Automatic import** (at start, then every 10 minutes): every folder with
 //!   sessions from the last 14 days becomes a project with its recent sessions
@@ -9,6 +9,8 @@
 //!   messages of threads Domovoi has not run.
 //!
 //! `--no-session-import` turns both off; the app's import picker still works.
+//! `providerInstances.<id>.importSessions: false` leaves one of them out of
+//! all of it, the picker included (`crate::provider_switch`).
 
 use crate::agent_sessions::{self, Failure, ScanEnv};
 use crate::state::SharedState;
@@ -45,13 +47,13 @@ pub fn spawn(state: SharedState) {
                 Ok((s, report, synced)) => {
                     seen = s;
                     if report.projects > 0 || report.sessions > 0 {
-                        tracing::info!("imported {} project(s) and {} session(s) from Claude Code and Codex", report.projects, report.sessions);
+                        tracing::info!("imported {} project(s) and {} session(s) from Claude Code, Codex and Pi", report.projects, report.sessions);
                     }
                     if let Some(e) = report.error {
                         tracing::warn!("session import: {e}");
                     }
                     if synced > 0 {
-                        tracing::info!("synced {synced} folder(s) with new Claude Code or Codex activity");
+                        tracing::info!("synced {synced} folder(s) with new Claude Code, Codex or Pi activity");
                     }
                 }
                 Err(e) => tracing::warn!("session import stopped: {e}"),
@@ -239,7 +241,7 @@ fn jsonl_files(dir: &Path, out: &mut Vec<(PathBuf, u64, SystemTime)>) {
 
 /// Codex's dated session folders for today and yesterday (local time is not
 /// known here, so UTC ± a day covers it).
-fn codex_recent_dirs(home: &Path) -> Vec<PathBuf> {
+pub(crate) fn codex_recent_dirs(home: &Path) -> Vec<PathBuf> {
     let now = crate::time_fmt::now_millis();
     let day = 24 * 60 * 60 * 1000;
     let mut dirs = vec![];
@@ -283,7 +285,11 @@ pub fn sync(env: &ScanEnv, store: &Store, seen: &mut Seen) -> usize {
     }
     let mut files = vec![];
     let mut claude_by_dir: HashMap<PathBuf, usize> = HashMap::new();
-    for (source, _, home) in &env.homes {
+    for (source, instance, home) in &env.homes {
+        // `importSessions: false`: its files are not watched either.
+        if env.no_import.contains(instance) {
+            continue;
+        }
         match source {
             agent_sessions::Source::Claude => {
                 for (i, (_, root)) in roots.iter().enumerate() {

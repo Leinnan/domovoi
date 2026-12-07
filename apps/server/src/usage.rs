@@ -54,6 +54,8 @@ const MTIME_SLACK_MS: i64 = 3_600_000;
 #[derive(Clone)]
 struct Rec {
     ts_ms: i64,
+    /// The model as logged. Pi's is `<pi provider>\t<model>` ([`pi_model`]):
+    /// the provider says which of pi's accounts was used.
     model: Arc<str>,
     session: Arc<str>,
     uncached: u64,
@@ -251,6 +253,8 @@ struct PiLine<'a> {
     usage: Option<PiUsage>,
     #[serde(borrow)]
     model: Option<std::borrow::Cow<'a, str>>,
+    #[serde(borrow)]
+    provider: Option<std::borrow::Cow<'a, str>>,
 }
 
 #[derive(Deserialize)]
@@ -261,7 +265,28 @@ struct PiMessage<'a> {
     model: Option<std::borrow::Cow<'a, str>>,
     #[serde(rename = "responseModel", borrow)]
     response_model: Option<std::borrow::Cow<'a, str>>,
+    /// Which of pi's providers answered (`anthropic`, `openai-codex`, ...).
+    #[serde(borrow)]
+    provider: Option<std::borrow::Cow<'a, str>>,
     usage: Option<PiUsage>,
+}
+
+/// Between the pi provider and the model in a pi record's `model`: no
+/// provider or model name holds one.
+const PI_PROVIDER_END: char = '\t';
+
+/// A pi record's model with the pi provider that served it, as one name.
+fn pi_model(provider: Option<&str>, model: &str) -> String {
+    match provider.map(str::trim).filter(|p| !p.is_empty() && !p.contains(PI_PROVIDER_END)) {
+        Some(provider) => format!("{provider}{PI_PROVIDER_END}{model}"),
+        None => model.to_owned(),
+    }
+}
+
+/// The pi provider (empty for none, and for every other provider's records)
+/// and the model of a record's `model`.
+fn account_and_model(logged: &str) -> (&str, &str) {
+    logged.split_once(PI_PROVIDER_END).unwrap_or(("", logged))
 }
 
 #[derive(Deserialize, Default)]
@@ -355,9 +380,9 @@ fn parse_lines(source: Source, path: &Path, bytes: &[u8], entry: &mut FileEntry,
                     entry.malformed += 1;
                     continue;
                 };
-                let (usage, model) = match (l.ty.as_deref(), l.message) {
-                    (Some("message"), Some(m)) if m.role.as_deref() == Some("assistant") => (m.usage, m.response_model.or(m.model)),
-                    (Some("usage"), _) => (l.usage, l.model),
+                let (usage, model, provider) = match (l.ty.as_deref(), l.message) {
+                    (Some("message"), Some(m)) if m.role.as_deref() == Some("assistant") => (m.usage, m.response_model.or(m.model), m.provider),
+                    (Some("usage"), _) => (l.usage, l.model, l.provider),
                     _ => continue,
                 };
                 let Some(u) = usage else { continue };
@@ -367,7 +392,7 @@ fn parse_lines(source: Source, path: &Path, bytes: &[u8], entry: &mut FileEntry,
                 let key = format!("pi:{}:{}:{model}", l.id.as_deref().unwrap_or_default(), l.timestamp.as_deref().unwrap_or_default());
                 entry.records.push(Rec {
                     ts_ms: ts,
-                    model: intern(&model),
+                    model: intern(&pi_model(provider.as_deref(), &model)),
                     // `<timestamp>_<session id>.jsonl`.
                     session: intern(stem.rsplit('_').next().unwrap_or(&stem)),
                     uncached: u.input,
@@ -608,30 +633,37 @@ impl<'a> Pricer<'a> {
         }
     }
 
-    fn resolve(&mut self, provider: &'static str, model: &Arc<str>) -> Option<Resolved> {
-        if let Some(r) = self.resolved.get(&(provider, model.clone())) {
+    /// `logged` is a record's `model`. A pi record is named
+    /// `<pi provider>/<model>` in the summary, so each of pi's accounts has
+    /// its own rows; its rate, aliases and overrides go by the model alone.
+    fn resolve(&mut self, provider: &'static str, logged: &Arc<str>) -> Option<Resolved> {
+        if let Some(r) = self.resolved.get(&(provider, logged.clone())) {
             return r.clone();
         }
-        let kept = self.filter.is_none_or(|f| matches_filter(f, provider, model.trim()));
+        let (account, model) = account_and_model(logged);
+        let model: Arc<str> = if account.is_empty() { logged.clone() } else { model.into() };
+        let shown = |model: &Arc<str>| -> Arc<str> { if account.is_empty() { model.clone() } else { format!("{account}/{model}").into() } };
+        // A filter names a pi model as the summary shows it, or by the model alone.
+        let kept = self.filter.is_none_or(|f| matches_filter(f, provider, &[shown(&model).trim(), model.trim()]));
         let r = kept.then(|| {
-            let alias = self.aliases.get(&**model);
+            let alias = self.aliases.get(&*model);
             let mapped: Arc<str> = alias.map_or_else(|| model.clone(), |a| a.as_str().into());
             if let Some(rate) = self.overrides.get(mapped.trim()) {
-                return Resolved { model: mapped, rate: Some(rate.clone()), overridden: true };
+                return Resolved { model: shown(&mapped), rate: Some(rate.clone()), overridden: true };
             }
             // An alias takes the target's rate; only an unpriced target goes through the provider's naming.
             let rate_model = match alias {
                 Some(a) => crate::usage_pricing::lookup_rate(self.table, a).is_none().then(|| provider_rate_model(provider, a)).flatten(),
-                None => provider_rate_model(provider, model),
+                None => provider_rate_model(provider, &model),
             };
             self.rate_models.insert(match (alias, &rate_model) {
                 (None, Some(r)) => r.clone(),
                 _ => mapped.to_string(),
             });
             let rate = rate_model.and_then(|m| crate::usage_pricing::lookup_rate(self.table, &m)).or_else(|| crate::usage_pricing::lookup_rate(self.table, &mapped));
-            Resolved { model: mapped, rate, overridden: false }
+            Resolved { model: shown(&mapped), rate, overridden: false }
         });
-        self.resolved.insert((provider, model.clone()), r.clone());
+        self.resolved.insert((provider, logged.clone()), r.clone());
         r
     }
 }
@@ -696,8 +728,9 @@ fn aggregate(provider: &'static str, entries: &[Arc<FileEntry>], w: &Window, see
     sessions.len()
 }
 
-fn matches_filter(filter: &UsageModelFilter, provider: &str, model: &str) -> bool {
-    let hit = |list: &[UsageModelSelector]| list.iter().any(|e| e.model == model && e.provider.as_deref().is_none_or(|p| p == provider));
+/// Whether the filter keeps a model of `provider` known by `names`.
+fn matches_filter(filter: &UsageModelFilter, provider: &str, names: &[&str]) -> bool {
+    let hit = |list: &[UsageModelSelector]| list.iter().any(|e| names.contains(&e.model.as_str()) && e.provider.as_deref().is_none_or(|p| p == provider));
     filter.include.as_deref().is_none_or(hit) && !filter.exclude.as_deref().is_some_and(hit)
 }
 
@@ -1008,7 +1041,7 @@ mod tests {
         let env = ScanEnv {
             home: home.clone(),
             homes: vec![(Source::Claude, "claudeAgent".into(), home.join(".claude")), (Source::Codex, "codex".into(), home.join(".codex"))],
-            base_dir: home.join("domovoi"), worktrees_dir: home.join("wt"), temp_dir: std::env::temp_dir(),
+            base_dir: home.join("domovoi"), worktrees_dir: home.join("wt"), temp_dir: std::env::temp_dir(), no_import: Default::default(),
         };
         let s = summary(&env, &json!({ "sinceDay": "2026-11-13", "untilDay": "2026-11-13", "timeZone": "UTC" }));
         let b = s["buckets"].as_array().unwrap();
@@ -1017,6 +1050,9 @@ mod tests {
         assert_eq!(claude_row["totals"]["uncachedInputTokens"], 20);
         let codex_row = b.iter().find(|r| r["provider"] == "codex").unwrap();
         assert_eq!((codex_row["model"].as_str(), codex_row["totals"]["uncachedInputTokens"].as_i64()), (Some("gpt-6-luna"), Some(60)));
+        // A provider whose sessions are not imported (`importSessions: false`) is still counted.
+        let left_out = ScanEnv { no_import: ["codex".to_owned()].into(), ..env.clone() };
+        assert_eq!(summary(&left_out, &json!({ "sinceDay": "2026-11-13", "untilDay": "2026-11-13", "timeZone": "UTC" }))["buckets"], s["buckets"]);
         assert_eq!(s["sources"][0]["malformedRecords"], 1);
         // In Tokyo the 23:30 UTC record falls on the next day.
         let s = summary(&env, &json!({ "sinceDay": "2026-11-14", "untilDay": "2026-11-14", "timeZone": "Asia/Tokyo" }));
@@ -1076,7 +1112,7 @@ mod tests {
             json!({ "type": "message", "id": "u1", "parentId": null, "timestamp": "2026-11-13T10:00:01Z", "message": { "role": "user", "content": "hi" } }).to_string(),
             reply("a1", "2026-11-13T10:00:02Z"),
             "{\"usage\": bad".to_owned(),
-            json!({ "type": "usage", "id": "w1", "parentId": "a1", "timestamp": "2026-11-13T10:05:00Z", "kind": "cache-warm", "model": "glm-5.3", "usage": { "input": 0, "output": 0, "cacheWrite": 900 } }).to_string(),
+            json!({ "type": "usage", "id": "w1", "parentId": "a1", "timestamp": "2026-11-13T10:05:00Z", "kind": "cache-warm", "provider": "zai", "model": "glm-5.3", "usage": { "input": 0, "output": 0, "cacheWrite": 900 } }).to_string(),
         ];
         std::fs::write(dir.join("2026-11-13T10-00-00-000Z_s1.jsonl"), lines.join("\n")).unwrap();
         // A fork copies the history (same entries) and adds its own reply.
@@ -1084,14 +1120,84 @@ mod tests {
         let env = ScanEnv {
             home: home.clone(),
             homes: vec![(Source::Pi, "pi".into(), home.join("sessions"))],
-            base_dir: home.join("domovoi"), worktrees_dir: home.join("wt"), temp_dir: std::env::temp_dir(),
+            base_dir: home.join("domovoi"), worktrees_dir: home.join("wt"), temp_dir: std::env::temp_dir(), no_import: Default::default(),
         };
         let s = summary(&env, &json!({ "sinceDay": "2026-11-13", "untilDay": "2026-11-13", "timeZone": "UTC" }));
         let row = s["buckets"].as_array().unwrap().iter().find(|r| r["provider"] == "pi").unwrap_or_else(|| panic!("{s}"));
-        assert_eq!((row["model"].as_str(), row["records"].as_i64()), (Some("glm-5.3"), Some(3)), "a1 once, a2, and the cache warming");
+        assert_eq!((row["model"].as_str(), row["records"].as_i64()), (Some("zai/glm-5.3"), Some(3)), "a1 once, a2, and the cache warming");
         assert_eq!(row["totals"], json!({ "uncachedInputTokens": 200, "cachedInputTokens": 100, "cacheCreationTokens": 910, "outputTokens": 40, "reasoningTokens": 0 }));
         assert_eq!(row["sessions"], 2);
         assert_eq!((s["sources"][0]["fingerprint"]["provider"].as_str(), s["sources"][0]["malformedRecords"].as_i64()), (Some("pi"), Some(1)));
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn pi_usage_is_split_by_the_account_pi_used() {
+        let home = std::env::temp_dir().join(format!("domovoi-usage-pi-accounts-{}", crate::util::new_uuid()));
+        let dir = home.join("sessions/--w--");
+        std::fs::create_dir_all(&dir).unwrap();
+        let reply = |id: &str, provider: Option<&str>, model: &str, input: u64| {
+            let mut message = json!({ "role": "assistant", "model": model, "usage": { "input": input, "output": 10, "cacheRead": 0, "cacheWrite": 0 } });
+            if let Some(provider) = provider {
+                message["provider"] = json!(provider);
+            }
+            json!({ "type": "message", "id": id, "parentId": null, "timestamp": "2026-11-13T10:00:02Z", "message": message }).to_string()
+        };
+        // One session that changed model and login on the way, as `/model` does.
+        let lines = [
+            json!({ "type": "session", "version": 3, "id": "s1", "timestamp": "2026-11-13T10:00:00Z", "cwd": "/w" }).to_string(),
+            reply("a1", Some("openai-codex"), "gpt-6-luna", 100),
+            reply("a2", Some("openai-codex"), "gpt-6-luna", 100),
+            reply("a3", Some("openai"), "gpt-6-luna", 1000),
+            reply("a4", Some("anthropic"), "claude-haiku-5-5", 7),
+            reply("a5", Some("openrouter"), "anthropic/claude-haiku-5-5", 9),
+            reply("a6", None, "claude-haiku-5-5", 3),
+        ];
+        std::fs::write(dir.join("2026-11-13T10-00-00-000Z_s1.jsonl"), lines.join("\n")).unwrap();
+        let env = ScanEnv {
+            home: home.clone(),
+            homes: vec![(Source::Pi, "pi".into(), home.join("sessions"))],
+            base_dir: home.join("domovoi"), worktrees_dir: home.join("wt"), temp_dir: std::env::temp_dir(), no_import: Default::default(),
+        };
+        let ask = |filter: Value| {
+            let mut input = json!({ "sinceDay": "2026-11-13", "untilDay": "2026-11-13", "timeZone": "UTC" });
+            if !filter.is_null() {
+                input["modelFilter"] = filter;
+            }
+            let s = summary(&env, &input);
+            let mut rows: Vec<(String, u64, u64)> = s["buckets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| (r["model"].as_str().unwrap().to_owned(), r["records"].as_u64().unwrap(), r["totals"]["uncachedInputTokens"].as_u64().unwrap()))
+                .collect();
+            rows.sort();
+            (rows, s)
+        };
+        let row = |model: &str, records: u64, input: u64| (model.to_owned(), records, input);
+        let (rows, s) = ask(Value::Null);
+        assert_eq!(
+            rows,
+            [
+                row("anthropic/claude-haiku-5-5", 1, 7),
+                // A record that names no provider keeps the model's own name.
+                row("claude-haiku-5-5", 1, 3),
+                row("openai-codex/gpt-6-luna", 2, 200),
+                row("openai/gpt-6-luna", 1, 1000),
+                row("openrouter/anthropic/claude-haiku-5-5", 1, 9),
+            ],
+            "{s}"
+        );
+        assert!(s["buckets"].as_array().unwrap().iter().all(|r| r["provider"] == "pi"), "{s}");
+        // The same model is priced the same whichever account ran it.
+        let cost = |model: &str| s["buckets"].as_array().unwrap().iter().find(|r| r["model"] == model).map(|r| (r["costSource"].clone(), r["unpricedRecords"].clone())).unwrap();
+        assert_eq!(cost("anthropic/claude-haiku-5-5"), cost("claude-haiku-5-5"), "{s}");
+
+        // A filter names an account's row, or the model under every account.
+        let (rows, _) = ask(json!({ "include": [{ "provider": "pi", "model": "openai-codex/gpt-6-luna" }] }));
+        assert_eq!(rows, [row("openai-codex/gpt-6-luna", 2, 200)]);
+        let (rows, _) = ask(json!({ "exclude": [{ "model": "gpt-6-luna" }, { "model": "anthropic/claude-haiku-5-5" }] }));
+        assert_eq!(rows, [row("claude-haiku-5-5", 1, 3)], "the bare name leaves out both accounts' rows; the other name is both an account's row and OpenRouter's model");
         std::fs::remove_dir_all(home).unwrap();
     }
 
@@ -1099,7 +1205,7 @@ mod tests {
         ScanEnv {
             home: home.to_path_buf(),
             homes: vec![(Source::Claude, "claudeAgent".into(), home.join(".claude"))],
-            base_dir: home.join("domovoi"), worktrees_dir: home.join("wt"), temp_dir: std::env::temp_dir(),
+            base_dir: home.join("domovoi"), worktrees_dir: home.join("wt"), temp_dir: std::env::temp_dir(), no_import: Default::default(),
         }
     }
 

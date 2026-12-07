@@ -10,6 +10,7 @@ import com.crayen.domovoi.app.PanelView
 import com.crayen.domovoi.app.IssuesView
 import com.crayen.domovoi.app.PullRequestsView
 import com.crayen.domovoi.app.SettingsView
+import com.crayen.domovoi.app.SideChatView
 import com.crayen.domovoi.app.SidebarView
 import com.crayen.domovoi.app.ItemView
 import com.crayen.domovoi.app.ThreadChange
@@ -33,10 +34,13 @@ class LiveView(first: ViewDelta) {
 
     private val _connection = MutableStateFlow(requireNotNull(first.connection) { FIRST })
     private val _toast = MutableStateFlow(requireNotNull(first.toast) { FIRST }.toast)
+    private val _sideChat = MutableStateFlow(requireNotNull(first.sideChat) { FIRST }.sideChat)
     private val _sidebar = MutableStateFlow(requireNotNull(first.sidebar) { FIRST })
     private val _route = MutableStateFlow(requireNotNull(first.route) { FIRST })
     private val _thread = MutableStateFlow(first.thread?.let(rows::apply))
     private val _threadId = MutableStateFlow(_thread.value?.id)
+    private val _threadChrome = MutableStateFlow(rows.chrome)
+    private val _threadHasItems = MutableStateFlow(_thread.value?.items?.isNotEmpty() == true)
     private val _composer = MutableStateFlow(requireNotNull(first.composer) { FIRST })
     private val _retryBlocked = MutableStateFlow(_composer.value.blockedReason.isNotEmpty())
     private val _panel = MutableStateFlow(requireNotNull(first.panel) { FIRST })
@@ -51,6 +55,9 @@ class LiveView(first: ViewDelta) {
 
     val connection: StateFlow<ConnectionView> = _connection.asStateFlow()
     val toast: StateFlow<ToastView?> = _toast.asStateFlow()
+
+    /** The side chat beside the open thread, while one is open. */
+    val sideChat: StateFlow<SideChatView?> = _sideChat.asStateFlow()
     val sidebar: StateFlow<SidebarView> = _sidebar.asStateFlow()
     val route: StateFlow<String> = _route.asStateFlow()
     val thread: StateFlow<ThreadPageView?> = _thread.asStateFlow()
@@ -58,6 +65,18 @@ class LiveView(first: ViewDelta) {
     /** The open thread's id, apart from the thread: readers that only need
      *  which thread is open don't recompose on every streamed token. */
     val threadId: StateFlow<String?> = _threadId.asStateFlow()
+
+    /**
+     * The open thread without its rows (`items` is empty): its title, toolbar
+     * and menu state, what it waits for, its bars. The same object until the
+     * core sends the page's header again, so what reads it (the screen around
+     * the transcript) is not redrawn for a streamed token, which only changes
+     * a row. The iPhone app's `header`, `threadChrome` and `pendingRequests`.
+     */
+    val threadChrome: StateFlow<ThreadPageView?> = _threadChrome.asStateFlow()
+
+    /** Whether the open thread has any row, which [threadChrome] cannot say. */
+    val threadHasItems: StateFlow<Boolean> = _threadHasItems.asStateFlow()
     val composer: StateFlow<ComposerView> = _composer.asStateFlow()
 
     /** Retry is off (the provider can't run), apart from the composer: the
@@ -81,10 +100,14 @@ class LiveView(first: ViewDelta) {
     fun apply(delta: ViewDelta) {
         delta.connection?.let { _connection.value = it }
         delta.toast?.let { _toast.value = it.toast }
+        delta.sideChat?.let { _sideChat.value = it.sideChat }
         delta.sidebar?.let { _sidebar.value = it }
         delta.route?.let { _route.value = it }
         delta.thread?.let {
             val page = rows.apply(it)
+            // The chrome first: whoever reads both never sees rows under another thread's bars.
+            _threadChrome.value = rows.chrome
+            _threadHasItems.value = page?.items?.isNotEmpty() == true
             _thread.value = page
             _threadId.value = page?.id
         }
@@ -120,8 +143,16 @@ class ThreadPageState {
     private var page: ThreadPageView? = null
     private var index: Map<String, Int> = emptyMap()
 
+    /**
+     * The page without its rows, as the core last sent its header: replaced
+     * only then, so it stays the same object while rows change under it.
+     */
+    var chrome: ThreadPageView? = null
+        private set
+
     fun reset() {
         page = null
+        chrome = null
         index = emptyMap()
     }
 
@@ -130,6 +161,7 @@ class ThreadPageState {
         when (change) {
             ThreadChange.Closed -> {
                 page = null
+                chrome = null
                 index = emptyMap()
             }
             is ThreadChange.Page -> {
@@ -137,6 +169,8 @@ class ThreadPageState {
                 // The core sends a new page with its header; without one there
                 // is nothing to patch, and the page stays as it is.
                 val next = patch.header ?: page ?: return page
+                // The header comes without rows (`clone_without_items`); made so if it ever doesn't.
+                patch.header?.let { header -> chrome = if (header.items.isEmpty()) header else header.copy(items = emptyList()) }
                 val old = page?.items.orEmpty()
                 val order = patch.order
                 val items: List<ItemView> = if (order != null) {

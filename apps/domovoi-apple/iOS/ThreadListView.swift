@@ -11,18 +11,20 @@ struct ThreadListView: View {
     @State private var askingName = false
     /// Projects whose earlier sessions are shown.
     @State private var showingEarlier: Set<String> = []
+    @State private var needsYouExpanded = true
+    @State private var snoozedExpanded = true
     /// A thread whose snooze time is being picked (presets, then a date).
     @State private var snoozing: ThreadRowView?
     @Environment(\.dynamicTypeSize) private var typeSize
     @State private var pickingSnoozeDate: ThreadRowView?
     @State private var deleting: ThreadRowView?
     @State private var iconProject: SidebarProjectView?
-    @ScaledMetric(relativeTo: .body) private var avatarSize = Size.avatar
-    /// A section header's icon column and the project tile in it, growing
-    /// with the header's text.
-    @ScaledMetric(relativeTo: .subheadline) private var headerIconWidth = Size.rowIcon
-    @ScaledMetric(relativeTo: .subheadline) private var headerTile: CGFloat = 18
+    @ScaledMetric(relativeTo: .body) private var avatarSize = ThreadListMetrics.avatar
+    @ScaledMetric(relativeTo: .subheadline) private var projectSlotSize = ThreadListMetrics.projectStatusSlot
+    @ScaledMetric(relativeTo: .subheadline) private var headerTile = ThreadListMetrics.projectHeaderIcon
     @Environment(\.sidebarOpen) private var sidebarOpen
+
+    private var isSidebar: Bool { sidebarOpen != nil }
 
     private var actions: AddProjectActions {
         AddProjectActions(core: core, open: open, expectProject: expectProject, askName: { askingName = true })
@@ -70,11 +72,21 @@ struct ThreadListView: View {
 
     var body: some View {
         List(selection: selection) {
-            if sizeClass == .regular {
-                Section("Project Work") {
-                    Button("Issues", systemImage: "number") { open(.issues) }
-                    Button("Pull Requests", systemImage: "arrow.triangle.pull") { open(.pullRequests) }
-                }
+            if search.isEmpty {
+                SidebarQuickNavStrip(
+                    activeRoute: sizeClass == .regular ? core.view.route : nil,
+                    openIssues: { open(.issues) },
+                    openPullRequests: { open(.pullRequests) },
+                    openPalette: sizeClass == .regular ? nil : { core.update(.openPalette) }
+                )
+                .listRowInsets(EdgeInsets(
+                    top: Space.xs,
+                    leading: isSidebar ? Space.s : ThreadListMetrics.rowHorizontalInset,
+                    bottom: Space.xs,
+                    trailing: isSidebar ? Space.s : ThreadListMetrics.rowHorizontalInset
+                ))
+                .listRowSeparator(.hidden)
+                .listRowBackground(Color.clear)
             }
             // Nothing in titles (the list below filters) nor in messages.
             if !search.isEmpty, !sidebar.searching, sidebar.searchResults.isEmpty, nothingListed {
@@ -84,23 +96,26 @@ struct ThreadListView: View {
                 Section(sidebar.searching ? "Searching…" : "Results") {
                     let listed = Dictionary(sidebar.listedRows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
                     ForEach(sidebar.searchResults, id: \.threadId) { hit in
-                        // The same leading column as a thread row, so titles line up.
-                        let label = HStack(alignment: .top, spacing: Space.s) {
-                            leadingColumn(unread: false) { hitAvatar(listed[hit.threadId]) }
-                            VStack(alignment: .leading, spacing: Space.xs) {
-                                Text(hit.title).font(TypeRole.rowTitle).foregroundStyle(.primary)
+                        let label = HStack(alignment: .top, spacing: ThreadListMetrics.leadingGap) {
+                            hitAvatar(listed[hit.threadId])
+                                .padding(.top, 2)
+                            VStack(alignment: .leading, spacing: ThreadListMetrics.titleMetaGap) {
+                                Text(hit.title).font(TypeRole.rowTitle).foregroundStyle(.primary).lineLimit(2)
                                 Text("\(hit.projectTitle) · \(hit.snippet)").font(TypeRole.meta).foregroundStyle(.secondary).lineLimit(2)
                             }
                             .alignmentGuide(.listRowSeparatorLeading) { d in d[.leading] }
                         }
                         Group {
-                            if sidebarOpen != nil {
+                            if isSidebar {
                                 label.tag(Self.hitTag + hit.threadId)
                             } else {
-                                NavigationLink(value: Screen.thread(hit.threadId)) { label }
+                                Button { open(.thread(hit.threadId)) } label: {
+                                    label.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                                }
+                                .foregroundStyle(.primary)
                             }
                         }
-                        .modifier(ThreadListRowInsets())
+                        .modifier(ThreadListRowInsets(sidebar: isSidebar))
                     }
                 }
             }
@@ -119,26 +134,28 @@ struct ThreadListView: View {
                 }
             }
             ForEach(byStatus ? sidebar.sections : [], id: \.kind) { section in
-                // The core leaves a collapsed section's rows out; the header
-                // (a button: an inset list has no disclosure of its own) toggles it.
+                // The core leaves a collapsed section's rows out; the header toggles it.
                 Section {
-                    ForEach(section.rows, id: \.id) { row($0, showsProject: true) }
+                    ForEach(section.rows, id: \.id) { row($0, showsProject: true, sectionKind: section.kind) }
                     if section.hiddenCount > 0 {
-                        showMore("Show \(section.hiddenCount) more") { core.update(.showAllInSection(section: section.kind)) }
+                        utilityRow(
+                            title: "Show \(section.hiddenCount) more",
+                            slotWidth: rowAvatar,
+                            gap: ThreadListMetrics.leadingGap,
+                            icon: { Image(systemName: "ellipsis").font(.caption).foregroundStyle(.tertiary) }
+                        ) {
+                            core.update(.showAllInSection(section: section.kind))
+                        }
                     }
                 } header: {
-                    Button { core.update(.toggleSection(section: section.kind)) } label: {
-                        HStack(spacing: Space.tight) {
-                            DisclosureChevron(open: section.expanded)
-                            sectionTitle(section.title) { SectionGlyph(kind: section.kind, count: section.count) }
-                            if section.count > 0 { CountCapsule(count: section.count) }
-                        }
-                        .tapTarget()
+                    collapsibleHeader(
+                        title: section.title,
+                        kind: section.kind,
+                        count: section.count,
+                        expanded: section.expanded
+                    ) {
+                        core.update(.toggleSection(section: section.kind))
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("\(section.title), \(section.count) threads")
-                    .accessibilityValue(section.expanded ? "Expanded" : "Collapsed")
-                    .accessibilityHint(section.expanded ? "Collapses the section" : "Expands the section")
                 }
             }
             // What waits on the user (approvals, questions), wherever it is
@@ -146,48 +163,58 @@ struct ThreadListView: View {
             let waiting = byStatus ? [] : sidebar.projects.flatMap(\.threads).filter { $0.status == "approval" }
             if search.isEmpty, !waiting.isEmpty {
                 Section {
-                    ForEach(waiting, id: \.id) { row($0) }
+                    if needsYouExpanded {
+                        ForEach(waiting, id: \.id) { row($0, showsProject: true) }
+                    }
                 } header: {
-                    // Orange on the icon only: orange text is hard to read in light mode.
-                    sectionTitle("Needs You") { SectionGlyph(kind: "needs-you") }
+                    collapsibleHeader(
+                        title: "Needs You",
+                        kind: "needs-you",
+                        count: UInt32(waiting.count),
+                        expanded: needsYouExpanded
+                    ) {
+                        withAnimation(.snappy(duration: 0.2)) { needsYouExpanded.toggle() }
+                    }
                 }
             }
             ForEach(byStatus ? [] : sidebar.projects, id: \.id) { project in
                 Section {
-                    ForEach(project.threads, id: \.id) { thread in
-                        row(thread)
-                    }
-                    if project.hiddenCount > 0 {
-                        showMore("Show \(project.hiddenCount) more") { core.update(.showAllThreads(projectId: project.id)) }
-                    }
-                    if project.earlierCount > 0 {
-                        earlier(project)
+                    if project.expanded {
+                        ForEach(project.threads, id: \.id) { thread in
+                            row(thread)
+                        }
+                        if project.hiddenCount > 0 {
+                            utilityRow(
+                                title: "Show \(project.hiddenCount) more",
+                                slotWidth: projectSlot,
+                                gap: ThreadListMetrics.projectLeadingGap,
+                                icon: { Image(systemName: "ellipsis").font(.caption).foregroundStyle(.tertiary) }
+                            ) {
+                                core.update(.showAllThreads(projectId: project.id))
+                            }
+                        }
+                        if project.earlierCount > 0 {
+                            earlier(project)
+                        }
                     }
                 } header: {
-                    HStack(spacing: Space.tight) {
-                        Button { iconProject = project } label: {
-                            ProjectIconTile(icon: project.icon, size: headerTile, core: core)
-                                .iconColumn(headerIconWidth)
-                                .tapTarget()
-                        }.buttonStyle(.plain).accessibilityLabel("Change icon for \(project.title)")
-                        Text(project.title).lineLimit(1).truncationMode(.middle)
-                        Spacer(minLength: Space.s)
-                        Button { newThread(project.id) } label: {
-                            Image(systemName: "square.and.pencil").tapTarget(width: true)
-                        }
-                        .accessibilityLabel("New thread in \(project.title)")
-                    }
-                    .contextMenu {
-                        Button("Start from Issue…") { core.update(.openIssuePicker(projectId: project.id, fromDraft: false)) }
-                        Button("Change Icon…") { iconProject = project }
-                    }
+                    projectHeader(project)
                 }
             }
             if !byStatus, !sidebar.snoozed.isEmpty, search.isEmpty {
                 Section {
-                    ForEach(sidebar.snoozed, id: \.id) { row($0) }
+                    if snoozedExpanded {
+                        ForEach(sidebar.snoozed, id: \.id) { row($0, showsProject: true) }
+                    }
                 } header: {
-                    sectionTitle("Snoozed") { SectionGlyph(kind: "snoozed") }
+                    collapsibleHeader(
+                        title: "Snoozed",
+                        kind: "snoozed",
+                        count: UInt32(sidebar.snoozed.count),
+                        expanded: snoozedExpanded
+                    ) {
+                        withAnimation(.snappy(duration: 0.2)) { snoozedExpanded.toggle() }
+                    }
                 }
             }
             // Settled threads show under their project ("Earlier sessions").
@@ -274,13 +301,6 @@ struct ThreadListView: View {
                 ServerMenu(core: core, open: open)
             }
             ToolbarItemGroup(placement: .topBarTrailing) {
-                if sizeClass != .regular {
-                    Button("Project Work", systemImage: "arrow.triangle.pull") { open(.projectWork) }
-                        .labelStyle(.iconOnly)
-                }
-                // ⌘K is the Thread menu's (a hardware keyboard).
-                Button { core.update(.openPalette) } label: { Image(systemName: "command") }
-                    .accessibilityLabel("Command Palette")
                 Menu {
                     Toggle("Unread Only", isOn: Binding(get: { sidebar.unreadOnly }, set: { core.update(.setUnreadOnly(on: $0)) }))
                     Picker("Group By", selection: Binding(get: { sidebar.grouping }, set: { core.update(.setSidebarGrouping(grouping: $0)) })) {
@@ -305,55 +325,101 @@ struct ThreadListView: View {
 
     @ViewBuilder
     private func link(_ thread: ThreadRowView, @ViewBuilder label: () -> some View) -> some View {
-        if sidebarOpen != nil {
+        if isSidebar {
             // iPad: a selectable row; the list opens it in the detail column.
             label().tag(thread.id)
         } else {
-            NavigationLink(value: Screen.thread(thread.id), label: label)
+            // iPhone: native List Button preserves press highlight, swipe actions,
+            // and context menus while removing the trailing '>' disclosure chevron.
+            Button { open(.thread(thread.id)) } label: {
+                label()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+            .foregroundStyle(.primary)
         }
     }
 
-    /// A thread's row; `showsProject` under a status section, where no
-    /// header names the project.
-    private func row(_ thread: ThreadRowView, showsProject: Bool = false) -> some View {
+    /// A thread's row; `showsProject` under a status section, Needs You, or Snoozed,
+    /// where no project header names the project.
+    private func row(
+        _ thread: ThreadRowView,
+        showsProject: Bool = false,
+        sectionKind: String? = nil,
+        dimmed: Bool = false
+    ) -> some View {
         let subtitle = thread.subtitle(showsProject: showsProject)
         return link(thread) {
-            HStack(alignment: .top, spacing: Space.s) {
-                leadingColumn(unread: thread.unread) {
-                    if showsProject { ThreadAvatar(icon: thread.projectIcon, status: thread.status, size: rowAvatar, core: core) }
-                    else { StatusIcon(status: thread.status).frame(width: rowAvatar, height: rowAvatar) }
+            HStack(
+                alignment: .top,
+                spacing: showsProject ? ThreadListMetrics.leadingGap : ThreadListMetrics.projectLeadingGap
+            ) {
+                if showsProject {
+                    ThreadAvatar(
+                        icon: thread.projectIcon,
+                        status: thread.status,
+                        unread: thread.unread,
+                        size: rowAvatar,
+                        core: core
+                    )
+                    .padding(.top, 2)
+                } else {
+                    StatusIcon(
+                        status: thread.status,
+                        unread: thread.unread,
+                        quietIdleDot: true,
+                        slotSize: projectSlot
+                    )
+                    .padding(.top, 3)
                 }
-                VStack(alignment: .leading, spacing: Space.xs) {
-                    HStack(alignment: .firstTextBaseline, spacing: Space.s) {
-                        Text(thread.title.isEmpty ? "New thread" : thread.title).lineLimit(typeSize.isAccessibilitySize ? 4 : 2)
-                            .font(TypeRole.rowTitle).fontWeight(thread.unread ? .semibold : .regular)
-                        if !typeSize.isAccessibilitySize { Spacer(minLength: 0); rowTime(thread) }
+                VStack(alignment: .leading, spacing: ThreadListMetrics.titleMetaGap) {
+                    HStack(alignment: .firstTextBaseline, spacing: Space.tight) {
+                        Text(thread.title.isEmpty ? "New thread" : thread.title)
+                            .lineLimit(typeSize.isAccessibilitySize ? 4 : 2)
+                            .font(TypeRole.rowTitle)
+                            .foregroundStyle(.primary)
+                            .opacity(dimmed ? 0.78 : 1)
+                            .fontWeight(thread.unread ? .semibold : .regular)
+                        if !typeSize.isAccessibilitySize {
+                            Spacer(minLength: Space.xs)
+                            rowTime(thread, sectionKind: sectionKind)
+                        }
                     }
                     if typeSize.isAccessibilitySize {
                         Text(subtitle).font(TypeRole.meta).foregroundStyle(.secondary).lineLimit(2)
                         HStack(spacing: Space.xs) {
                             ThreadRowBadges(thread: thread)
-                            if thread.relation == "fork" { Image(systemName: "arrow.triangle.branch") }
+                            if thread.relation == "fork" { Image(systemName: "arrow.branch") }
                             if !thread.source.isEmpty { Text(thread.source).lineLimit(1).minimumScaleFactor(0.7) }
                             if thread.pinned { Image(systemName: "pin.fill") }
                         }.font(TypeRole.metaSmall).foregroundStyle(.secondary)
                     } else {
                         HStack(spacing: Space.xs) {
-                            Text(subtitle.isEmpty ? " " : subtitle).font(TypeRole.meta).foregroundStyle(.secondary).lineLimit(1)
-                            Spacer(minLength: 0)
+                            Text(subtitle.isEmpty ? " " : subtitle)
+                                .font(TypeRole.meta)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                            Spacer(minLength: Space.xs)
                             ThreadRowBadges(thread: thread).font(TypeRole.metaSmall)
-                            if thread.relation == "fork" { Image(systemName: "arrow.triangle.branch").font(TypeRole.metaSmall).foregroundStyle(.secondary) }
-                            if !thread.source.isEmpty { SourceBadge(source: thread.source) }
-                            if thread.pinned { Image(systemName: "pin.fill").font(TypeRole.metaSmall).foregroundStyle(.secondary) }
+                            if thread.relation == "fork" {
+                                Image(systemName: "arrow.branch").font(TypeRole.metaSmall).foregroundStyle(.secondary)
+                            }
+                            if !thread.source.isEmpty {
+                                ThreadSourceMark(source: thread.source)
+                            }
+                            if thread.pinned {
+                                Image(systemName: "pin.fill").font(TypeRole.metaSmall).foregroundStyle(.secondary)
+                            }
                         }
                     }
-                    if typeSize.isAccessibilitySize { rowTime(thread) }
+                    if typeSize.isAccessibilitySize { rowTime(thread, sectionKind: sectionKind) }
                 }
                 .alignmentGuide(.listRowSeparatorLeading) { d in d[.leading] }
             }
-            .accessibilityElement(children: .ignore).accessibilityLabel([thread.spokenLabel, thread.spokenBadges].filter { !$0.isEmpty }.joined(separator: ", "))
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel([thread.spokenLabel, thread.spokenBadges].filter { !$0.isEmpty }.joined(separator: ", "))
         }
-        .modifier(ThreadListRowInsets())
+        .modifier(ThreadListRowInsets(sidebar: isSidebar))
         .swipeActions(edge: .trailing) {
             Button(thread.archived ? "Unarchive" : "Archive") { core.update(.archiveThread(threadId: thread.id, archived: !thread.archived)) }
                 .tint(.gray)
@@ -378,46 +444,166 @@ struct ThreadListView: View {
     /// The avatar, no bigger than a tap target at the largest text sizes.
     private var rowAvatar: CGFloat { min(avatarSize, Size.tap) }
 
-    /// A row's leading column: the unread dot, centred on the avatar beside it.
-    private func leadingColumn(unread: Bool, @ViewBuilder avatar: () -> some View) -> some View {
-        HStack(spacing: Space.s) {
-            Circle().fill(unread ? Color.accentColor : .clear).frame(width: Size.dot, height: Size.dot).accessibilityHidden(true)
-            avatar()
-        }
-    }
+    /// Compact leading status slot in Project grouping, scaled gently for Dynamic Type.
+    private var projectSlot: CGFloat { min(projectSlotSize, 24) }
+
+    /// Project icon in a project section header, capped to stay balanced.
+    private var projectHeaderIconSize: CGFloat { min(headerTile, 28) }
 
     /// A search hit's avatar: its thread's when the list has it.
     @ViewBuilder
     private func hitAvatar(_ row: ThreadRowView?) -> some View {
         if let row {
-            ThreadAvatar(icon: row.projectIcon, status: row.status, size: rowAvatar, core: core)
+            ThreadAvatar(icon: row.projectIcon, status: row.status, unread: row.unread, size: rowAvatar, core: core)
         } else {
             Image(systemName: "text.magnifyingglass").foregroundStyle(.secondary).frame(width: rowAvatar, height: rowAvatar)
         }
     }
 
-    /// A section header's title: its glyph in a fixed column, so every
-    /// header's text starts at the same place.
-    private func sectionTitle(_ title: String, @ViewBuilder glyph: () -> some View) -> some View {
-        HStack(spacing: Space.tight) {
-            glyph().iconColumn(headerIconWidth)
-            Text(title)
-            Spacer(minLength: Space.s)
+    /// Compact, flush-aligned collapsible header for Status sections, Needs You, and Snoozed.
+    private func collapsibleHeader(
+        title: String,
+        kind: String,
+        count: UInt32,
+        expanded: Bool,
+        toggle: @escaping () -> Void
+    ) -> some View {
+        Button(action: toggle) {
+            HStack(spacing: ThreadListMetrics.headerGap) {
+                DisclosureChevron(open: expanded)
+                SectionGlyph(kind: kind, count: count)
+                Text(title)
+                    .font(TypeRole.sectionHeader)
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: Space.xs)
+                if count > 0 { CountCapsule(count: count) }
+            }
+            .padding(.vertical, Space.xs)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .textCase(nil)
+        .modifier(ThreadListHeaderInsets(sidebar: isSidebar))
+        .accessibilityLabel("\(title), \(count) threads")
+        .accessibilityValue(expanded ? "Expanded" : "Collapsed")
+        .accessibilityHint(expanded ? "Collapses the section" : "Expands the section")
+    }
+
+    /// Collapsible, first-class project header matching macOS hierarchy, counts, and live indicators.
+    private func projectHeader(_ project: SidebarProjectView) -> some View {
+        HStack(spacing: ThreadListMetrics.headerGap) {
+            Button { core.update(.toggleProject(projectId: project.id)) } label: {
+                DisclosureChevron(open: project.expanded)
+                    .padding(.vertical, Space.xs)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(project.expanded ? "Collapse \(project.title)" : "Expand \(project.title)")
+
+            Button { iconProject = project } label: {
+                ProjectIconTile(icon: project.icon, size: projectHeaderIconSize, core: core)
+                    .padding(.vertical, Space.xxs)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Change icon for \(project.title)")
+
+            Button { core.update(.toggleProject(projectId: project.id)) } label: {
+                HStack(spacing: Space.xs) {
+                    Text(project.title)
+                        .font(TypeRole.sectionHeader)
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if project.pinned {
+                        Image(systemName: "pin.fill")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
+                    Spacer(minLength: Space.xs)
+                }
+                .padding(.vertical, Space.xs)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("\(project.title), \(project.displayCount) threads")
+            .accessibilityValue(project.expanded ? "Expanded" : "Collapsed")
+
+            if !project.expanded {
+                if project.hasApproval {
+                    Image(systemName: "hand.raised.fill")
+                        .font(.caption2)
+                        .foregroundStyle(Tint.caution)
+                } else if project.hasWorking {
+                    ProgressView()
+                        .controlSize(.mini)
+                } else if project.hasUnread {
+                    Circle()
+                        .fill(Color.accentColor)
+                        .frame(width: 6, height: 6)
+                }
+            }
+
+            if project.displayCount > 0 {
+                CountCapsule(count: project.displayCount, muted: project.activeCount == 0)
+            }
+
+            Button { newThread(project.id) } label: {
+                Image(systemName: "square.and.pencil")
+                    .font(IconRole.compact)
+                    .foregroundStyle(.secondary)
+                    // A full tap target that reaches out of the header's line.
+                    .tapTarget(inPadding: Space.m, width: true)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("New thread in \(project.title)")
+        }
+        .textCase(nil)
+        .modifier(ThreadListHeaderInsets(sidebar: isSidebar))
+        .contextMenu {
+            Button("New Thread", systemImage: "square.and.pencil") { newThread(project.id) }
+            Button("Start from Issue…", systemImage: "number") { core.update(.openIssuePicker(projectId: project.id, fromDraft: false)) }
+            Button("Change Icon…", systemImage: "paintbrush") { iconProject = project }
         }
     }
 
-    /// "Show N more" under a section: one look for every such row.
-    private func showMore(_ title: String, action: @escaping () -> Void) -> some View {
-        Button(title, action: action)
-            .font(.footnote)
-            .modifier(ThreadListRowInsets())
+    /// Aligned utility row ("Show N more" / "Earlier sessions") matching the leading row rail.
+    private func utilityRow<Icon: View>(
+        title: String,
+        slotWidth: CGFloat,
+        gap: CGFloat,
+        count: UInt32? = nil,
+        @ViewBuilder icon: () -> Icon,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: gap) {
+                icon()
+                    .frame(width: slotWidth, alignment: .center)
+                Text(title)
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer(minLength: Space.xs)
+                if let count, count > 0 {
+                    CountCapsule(count: count, muted: true)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .foregroundStyle(.secondary)
+        .modifier(ThreadListRowInsets(sidebar: isSidebar))
     }
 
-    private func rowTime(_ thread: ThreadRowView) -> some View {
-        Text(thread.statusLabel.isEmpty ? (thread.snoozedUntilMs > 0 ? SnoozeTimes.label(thread.snoozedUntilMs) : thread.age) : thread.statusLabel)
-            .font(TypeRole.meta).monospacedDigit().lineLimit(1).fixedSize()
-            .foregroundStyle(thread.statusTint).fontWeight(thread.isPlanning ? .medium : nil)
-            .planningPill(thread)
+    @ViewBuilder
+    private func rowTime(_ thread: ThreadRowView, sectionKind: String?) -> some View {
+        let label = thread.displayStatusLabel(inSection: sectionKind)
+        if !label.isEmpty {
+            Text(label)
+                .font(TypeRole.meta).monospacedDigit().lineLimit(1).fixedSize()
+                .foregroundStyle(thread.statusTint).fontWeight(thread.isPlanning ? .medium : nil)
+                .planningPill(thread)
+        }
     }
 
     /// Everything a row can do, on a long press.
@@ -464,42 +650,41 @@ struct ThreadListView: View {
         }
     }
 
-    /// A project's settled threads (imported sessions among them), folded.
+    /// A project's settled threads (imported sessions among them), folded on the
+    /// exact same leading rail as active rows.
     @ViewBuilder
     private func earlier(_ project: SidebarProjectView) -> some View {
         let shown = showingEarlier.contains(project.id)
         // A project with no Domovoi threads shows its newest sessions right away.
         let inline = project.threads.isEmpty ? Array(project.earlier.prefix(3)) : []
-        ForEach(inline, id: \.id) { thread in row(thread) }
-        if Int(project.earlierCount) > inline.count {
-            earlierToggle(project, shown: shown, more: Int(project.earlierCount) - inline.count)
+        ForEach(inline, id: \.id) { thread in row(thread, dimmed: false) }
+        let remaining = Int(project.earlierCount) - inline.count
+        if remaining > 0 {
+            utilityRow(
+                title: project.threads.isEmpty ? "More sessions" : "Earlier sessions",
+                slotWidth: projectSlot,
+                gap: ThreadListMetrics.projectLeadingGap,
+                count: UInt32(remaining),
+                icon: { DisclosureChevron(open: shown) }
+            ) {
+                withAnimation {
+                    if shown { showingEarlier.remove(project.id) } else { showingEarlier.insert(project.id) }
+                }
+            }
         }
         if shown {
-            ForEach(project.earlier.dropFirst(inline.count), id: \.id) { thread in row(thread) }
+            ForEach(project.earlier.dropFirst(inline.count), id: \.id) { thread in row(thread, dimmed: true) }
             if project.earlier.count < Int(project.earlierCount) {
-                showMore("Show all \(project.earlierCount)") { core.update(.showAllThreads(projectId: project.id)) }
+                utilityRow(
+                    title: "Show all \(project.earlierCount)",
+                    slotWidth: projectSlot,
+                    gap: ThreadListMetrics.projectLeadingGap,
+                    icon: { Image(systemName: "ellipsis").font(.caption).foregroundStyle(.tertiary) }
+                ) {
+                    core.update(.showAllThreads(projectId: project.id))
+                }
             }
         }
-    }
-
-    private func earlierToggle(_ project: SidebarProjectView, shown: Bool, more: Int) -> some View {
-        Button {
-            withAnimation {
-                if shown { showingEarlier.remove(project.id) } else { showingEarlier.insert(project.id) }
-            }
-        } label: {
-            HStack {
-                Text(project.threads.isEmpty ? "\(more) more session\(more == 1 ? "" : "s")" : "Earlier sessions (\(more))")
-                Spacer()
-                Image(systemName: "chevron.right")
-                    .rotationEffect(.degrees(shown ? 90 : 0))
-                    .font(.caption)
-                    .foregroundStyle(.tertiary)
-            }
-        }
-        .font(.footnote)
-        .foregroundStyle(.secondary)
-        .modifier(ThreadListRowInsets())
     }
 
     private var emptyState: some View {
@@ -612,18 +797,53 @@ private struct SnoozeDatePicker: View {
     }
 }
 
-/// Every row of the thread list (threads, search hits, "Show more"): one
-/// vertical inset, and the system's side margins, which the section headers
-/// use too, so rows and headers start at the same edge on every device.
+/// Consistent row insets: tight symmetric 14 pt side margins on iPhone (reclaiming
+/// horizontal room from UIKit's default 20 pt margins) and native sidebar margins on iPad.
 private struct ThreadListRowInsets: ViewModifier {
+    let sidebar: Bool
+
     func body(content: Content) -> some View {
-        content.listRowInsets(.vertical, Space.s)
+        if sidebar {
+            content.listRowInsets(.vertical, Space.tight)
+        } else {
+            content.listRowInsets(EdgeInsets(
+                top: ThreadListMetrics.rowVerticalInset,
+                leading: ThreadListMetrics.rowHorizontalInset,
+                bottom: ThreadListMetrics.rowVerticalInset,
+                trailing: ThreadListMetrics.rowHorizontalInset
+            ))
+        }
+    }
+}
+
+/// Consistent section header insets aligned flush with thread rows on every device.
+private struct ThreadListHeaderInsets: ViewModifier {
+    let sidebar: Bool
+
+    func body(content: Content) -> some View {
+        if sidebar {
+            content
+        } else {
+            content.listRowInsets(EdgeInsets(
+                top: Space.xs,
+                leading: ThreadListMetrics.rowHorizontalInset,
+                bottom: Space.xs,
+                trailing: ThreadListMetrics.rowHorizontalInset
+            ))
+        }
     }
 }
 
 private struct ThreadListStyle: ViewModifier {
     let sidebar: Bool
     @ViewBuilder func body(content: Content) -> some View {
-        if sidebar { content.listStyle(.sidebar) } else { content.listStyle(.plain) }
+        if sidebar {
+            content.listStyle(.sidebar)
+        } else {
+            content
+                .listStyle(.plain)
+                .listSectionSpacing(ThreadListMetrics.sectionSpacing)
+                .environment(\.defaultMinListHeaderHeight, 24)
+        }
     }
 }

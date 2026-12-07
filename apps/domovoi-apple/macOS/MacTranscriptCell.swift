@@ -279,6 +279,44 @@ enum MacTranscriptTypography {
 /// to the enclosing transcript `NSScrollView` and handles workspace artifact links.
 final class TranscriptNSTextView: NSTextView {
     var onOpenWorkspacePath: ((String) -> Void)?
+    /// Asks about the selected text in a side chat; `nil` where that can't be done.
+    var onAsk: ((String) -> Void)?
+
+    /// The selection, unless it is only whitespace.
+    var selectedText: String? {
+        let range = selectedRange()
+        guard range.length > 0, let text = textStorage?.attributedSubstring(from: range).string,
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return text
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let menu = super.menu(for: event) ?? NSMenu()
+        if onAsk != nil, selectedText != nil {
+            let ask = NSMenuItem(title: "Ask in Side Chat", action: #selector(askAboutSelection), keyEquivalent: "l")
+            ask.keyEquivalentModifierMask = [.command, .shift]
+            ask.target = self
+            ask.image = NSImage(systemSymbolName: MacMessageAction.ask.symbol, accessibilityDescription: nil)
+            menu.insertItem(ask, at: 0)
+            menu.insertItem(.separator(), at: 1)
+        }
+        return menu
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == [.command, .shift],
+           event.charactersIgnoringModifiers?.lowercased() == "l", window?.firstResponder === self,
+           onAsk != nil, selectedText != nil {
+            askAboutSelection()
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    @objc private func askAboutSelection() {
+        guard let text = selectedText else { return }
+        onAsk?(text)
+    }
 
     override func scrollWheel(with event: NSEvent) {
         nextResponder?.scrollWheel(with: event)
@@ -295,71 +333,173 @@ final class TranscriptNSTextView: NSTextView {
     }
 }
 
-/// Lightweight AppKit hover pill (Copy / Edit / Fork) shown on mouseover without
-/// touching SwiftUI state or triggering row relayout.
-final class HoverPillView: NSVisualEffectView {
-    private let stack = NSStackView()
-    private let copyButton = NSButton()
-    private let editButton = NSButton()
-    private let forkButton = NSButton()
+enum MacMessageAction {
+    case copy, copyMarkdown, edit, fork, ask
 
-    var onCopy: (() -> Void)?
-    var onEdit: (() -> Void)?
-    var onFork: (() -> Void)?
+    static func reply(canFork: Bool, canAsk: Bool = false) -> [Self] {
+        [.copyMarkdown] + (canAsk ? [.ask] : []) + (canFork ? [.fork] : [])
+    }
 
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        material = .hudWindow
-        blendingMode = .withinWindow
-        state = .active
-        wantsLayer = true
-        layer?.cornerRadius = 11
-        layer?.borderWidth = 0.5
-        layer?.borderColor = NSColor.separatorColor.cgColor
+    var title: String {
+        switch self {
+        case .copy: return "Copy"
+        case .copyMarkdown: return "Copy Markdown"
+        case .edit: return "Edit and Send Again"
+        case .fork: return "Fork from Here"
+        case .ask: return "Ask in Side Chat"
+        }
+    }
 
-        stack.orientation = .horizontal
-        stack.spacing = 4
-        stack.edgeInsets = NSEdgeInsets(top: 3, left: 7, bottom: 3, right: 7)
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(stack)
-        NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: trailingAnchor),
-            stack.topAnchor.constraint(equalTo: topAnchor),
-            stack.bottomAnchor.constraint(equalTo: bottomAnchor),
-        ])
+    var symbol: String {
+        switch self {
+        case .copy, .copyMarkdown: return "doc.on.doc"
+        case .edit: return "pencil"
+        case .fork: return "arrow.branch"
+        case .ask: return "text.bubble"
+        }
+    }
+}
 
-        configure(copyButton, symbol: "doc.on.doc", tooltip: "Copy", action: #selector(didTapCopy))
-        configure(editButton, symbol: "pencil", tooltip: "Edit and Send Again", action: #selector(didTapEdit))
-        configure(forkButton, symbol: "arrow.triangle.branch", tooltip: "Fork from Here", action: #selector(didTapFork))
-        stack.addArrangedSubview(copyButton)
-        stack.addArrangedSubview(editButton)
-        stack.addArrangedSubview(forkButton)
-        isHidden = true
+/// Shared by the native cells and the hosted SwiftUI message rows.
+final class MacMessageActionsView: NSView {
+    static let buttonSize = Size.iconButton
+    /// The buttons' own inset (the fill under the pointer is drawn inside
+    /// it) is the gap to the message above.
+    static let rowHeight = buttonSize
+
+    var onAction: ((MacMessageAction) -> Void)?
+    var hovering = false {
+        didSet { updateVisibility() }
+    }
+
+    private var buttons: [MacMessageActionButton] = []
+    private var revealed: Bool { hovering || buttons.contains(where: \.hasKeyboardFocus) }
+
+    static func width(actionCount: Int) -> CGFloat {
+        CGFloat(actionCount) * buttonSize
+    }
+
+    func setActions(_ actions: [MacMessageAction]) {
+        guard actions != buttons.map(\.messageAction) else { return }
+        let previous = buttons
+        buttons = actions.map { action in
+            if let existing = previous.first(where: { $0.messageAction == action }) { return existing }
+            let button = MacMessageActionButton(action)
+            button.target = self
+            button.action = #selector(performAction(_:))
+            button.onFocusChange = { [weak self] in self?.updateVisibility() }
+            addSubview(button)
+            return button
+        }
+        for button in previous where !actions.contains(button.messageAction) {
+            button.removeFromSuperview()
+        }
+        updateVisibility()
+        needsLayout = true
+    }
+
+    override func layout() {
+        super.layout()
+        for (index, button) in buttons.enumerated() {
+            let x = CGFloat(index) * Self.buttonSize
+            button.frame = NSRect(x: x, y: 0, width: Self.buttonSize, height: Self.buttonSize)
+        }
+    }
+
+    func place(trailingX: CGFloat, bottomY: CGFloat = 0) {
+        let width = Self.width(actionCount: buttons.count)
+        frame = NSRect(x: trailingX - Space.xs - width, y: bottomY, width: width, height: Self.buttonSize)
+    }
+
+    func resetInteraction() {
+        if buttons.contains(where: \.hasKeyboardFocus) { window?.makeFirstResponder(nil) }
+        hovering = false
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard revealed, let hit = super.hitTest(point), hit !== self else { return nil }
+        return hit
+    }
+
+    private func updateVisibility() {
+        let visible = revealed
+        for button in buttons { button.revealed = visible }
+    }
+
+    @objc private func performAction(_ sender: MacMessageActionButton) {
+        onAction?(sender.messageAction)
+    }
+}
+
+private final class MacMessageActionButton: NSButton {
+    let messageAction: MacMessageAction
+    var onFocusChange: (() -> Void)?
+    private(set) var hasKeyboardFocus = false
+    private var pointerInside = false
+    var revealed = false {
+        didSet { if oldValue != revealed { needsDisplay = true } }
+    }
+
+    init(_ action: MacMessageAction) {
+        messageAction = action
+        super.init(frame: .zero)
+        isBordered = false
+        image = NSImage(systemSymbolName: action.symbol, accessibilityDescription: action.title)?
+            .withSymbolConfiguration(.init(pointSize: action == .edit ? IconRole.pencilPointSize : IconRole.actionPointSize, weight: .medium))
+        imagePosition = .imageOnly
+        contentTintColor = .secondaryLabelColor
+        toolTip = action.title
+        setAccessibilityLabel(action.title)
+        setButtonType(.momentaryChange)
+        focusRingType = .exterior
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self))
     }
 
     required init?(coder: NSCoder) { fatalError("built in code") }
 
-    private func configure(_ button: NSButton, symbol: String, tooltip: String, action: Selector) {
-        button.isBordered = false
-        button.bezelStyle = .inline
-        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: tooltip)
-        button.imagePosition = .imageOnly
-        button.contentTintColor = .secondaryLabelColor
-        button.toolTip = tooltip
-        button.target = self
-        button.action = action
-        button.setButtonType(.momentaryChange)
+    override func becomeFirstResponder() -> Bool {
+        guard super.becomeFirstResponder() else { return false }
+        hasKeyboardFocus = true
+        onFocusChange?()
+        return true
     }
 
-    func update(showEdit: Bool, showFork: Bool) {
-        editButton.isHidden = !showEdit
-        forkButton.isHidden = !showFork
+    override func resignFirstResponder() -> Bool {
+        guard super.resignFirstResponder() else { return false }
+        hasKeyboardFocus = false
+        onFocusChange?()
+        return true
     }
 
-    @objc private func didTapCopy() { onCopy?() }
-    @objc private func didTapEdit() { onEdit?() }
-    @objc private func didTapFork() { onFork?() }
+    override func mouseEntered(with event: NSEvent) {
+        pointerInside = true
+        needsDisplay = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        pointerInside = false
+        needsDisplay = true
+    }
+
+    // Keep the button in the keyboard and accessibility order when its icon is quiet.
+    override func draw(_ dirtyRect: NSRect) {
+        guard revealed else { return }
+        if pointerInside || isHighlighted {
+            NSColor.labelColor.withAlphaComponent(isHighlighted ? 0.14 : 0.08).setFill()
+            outline.fill()
+        }
+        super.draw(dirtyRect)
+    }
+
+    override var focusRingMaskBounds: NSRect {
+        bounds.insetBy(dx: Space.xxs, dy: Space.xxs)
+    }
+
+    override func drawFocusRingMask() { outline.fill() }
+
+    private var outline: NSBezierPath {
+        NSBezierPath(roundedRect: focusRingMaskBounds, xRadius: Space.tight, yRadius: Space.tight)
+    }
 }
 
 /// Fast native AppKit cell for pure-prose assistant messages.
@@ -368,7 +508,7 @@ final class NativeProseCellView: NSTableCellView {
 
     private let textView: TranscriptNSTextView
     private let footerLabel = NSTextField(labelWithString: "")
-    private let hoverPill = HoverPillView()
+    private let messageActions = MacMessageActionsView()
     private var trackingAreaRef: NSTrackingArea?
 
     private var boundItemId: String = ""
@@ -377,6 +517,8 @@ final class NativeProseCellView: NSTableCellView {
     private var copyText: String = ""
     private var canFork = false
     private var onFork: ((String) -> Void)?
+    /// Asks about this reply (an empty quote) or text selected in it.
+    private var onAsk: ((String, String) -> Void)?
 
     override init(frame frameRect: NSRect) {
         let storage = NSTextStorage()
@@ -403,14 +545,15 @@ final class NativeProseCellView: NSTableCellView {
         footerLabel.textColor = .tertiaryLabelColor
         footerLabel.isHidden = true
         addSubview(footerLabel)
-        addSubview(hoverPill)
+        addSubview(messageActions)
 
-        hoverPill.onCopy = { [weak self] in
-            if let text = self?.copyText { Platform.copy(text) }
-        }
-        hoverPill.onFork = { [weak self] in
-            guard let self, self.canFork else { return }
-            self.onFork?(self.boundItemId)
+        messageActions.onAction = { [weak self] action in
+            switch action {
+            case .copyMarkdown: self?.contextCopy()
+            case .fork: self?.contextFork()
+            case .ask: self?.contextAsk()
+            default: break
+            }
         }
     }
 
@@ -420,13 +563,17 @@ final class NativeProseCellView: NSTableCellView {
         prepared: PreparedItem,
         scale: CGFloat,
         onOpenWorkspacePath: @escaping (String) -> Void,
-        onFork: @escaping (String) -> Void
+        onFork: @escaping (String) -> Void,
+        onAsk: ((String, String) -> Void)?
     ) {
         self.onFork = onFork
+        self.onAsk = onAsk
         textView.onOpenWorkspacePath = onOpenWorkspacePath
+        let itemId = prepared.id
+        textView.onAsk = onAsk.map { ask in { quote in ask(itemId, quote) } }
         copyText = prepared.item.text
         canFork = prepared.item.canForkHere
-        hoverPill.update(showEdit: false, showFork: canFork)
+        messageActions.setActions(MacMessageAction.reply(canFork: canFork, canAsk: onAsk != nil))
 
         let needsTextUpdate = boundItemId != prepared.id || boundVersion != prepared.renderVersion || boundScale != scale
         if needsTextUpdate {
@@ -448,7 +595,7 @@ final class NativeProseCellView: NSTableCellView {
 
     override func prepareForReuse() {
         super.prepareForReuse()
-        hoverPill.isHidden = true
+        messageActions.resetInteraction()
         textView.setSelectedRange(NSRange(location: 0, length: 0))
     }
 
@@ -461,11 +608,11 @@ final class NativeProseCellView: NSTableCellView {
     }
 
     override func mouseEntered(with event: NSEvent) {
-        hoverPill.isHidden = false
+        messageActions.hovering = true
     }
 
     override func mouseExited(with event: NSEvent) {
-        hoverPill.isHidden = true
+        messageActions.hovering = false
     }
 
     override func layout() {
@@ -483,18 +630,14 @@ final class NativeProseCellView: NSTableCellView {
             textHeight = 20
         }
 
-        if footerLabel.isHidden {
-            textView.frame = NSRect(x: contentX, y: 0, width: proseWidth, height: textHeight)
-        } else {
+        var actionsY: CGFloat = 0
+        if !footerLabel.isHidden {
             let footerHeight = ceil(footerLabel.intrinsicContentSize.height)
             footerLabel.frame = NSRect(x: contentX, y: 0, width: contentWidth, height: footerHeight)
-            textView.frame = NSRect(x: contentX, y: footerHeight + Space.xs, width: proseWidth, height: textHeight)
+            actionsY = footerHeight + Space.xs
         }
-
-        let pillSize = hoverPill.fittingSize
-        let pillX = contentX + contentWidth - pillSize.width
-        let pillY = max(0, bounds.height - pillSize.height)
-        hoverPill.frame = NSRect(x: pillX, y: pillY, width: pillSize.width, height: pillSize.height)
+        messageActions.place(trailingX: contentX + contentWidth, bottomY: actionsY)
+        textView.frame = NSRect(x: contentX, y: actionsY + MacMessageActionsView.rowHeight, width: proseWidth, height: textHeight)
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
@@ -502,6 +645,11 @@ final class NativeProseCellView: NSTableCellView {
         let copyItem = NSMenuItem(title: "Copy Markdown", action: #selector(contextCopy), keyEquivalent: "")
         copyItem.target = self
         menu.addItem(copyItem)
+        if onAsk != nil {
+            let askItem = NSMenuItem(title: "Ask about This Message", action: #selector(contextAsk), keyEquivalent: "")
+            askItem.target = self
+            menu.addItem(askItem)
+        }
         if canFork {
             let forkItem = NSMenuItem(title: "Fork from Here", action: #selector(contextFork), keyEquivalent: "")
             forkItem.target = self
@@ -512,6 +660,8 @@ final class NativeProseCellView: NSTableCellView {
 
     @objc private func contextCopy() { Platform.copy(copyText) }
     @objc private func contextFork() { onFork?(boundItemId) }
+    /// About the text selected in the reply, or the whole reply.
+    @objc private func contextAsk() { onAsk?(boundItemId, textView.selectedText ?? "") }
 
     /// Exact synchronous height measurement for `NSTableViewDelegate.heightOfRow`,
     /// at a content width from `MacTranscriptColumn.contentWidth`.
@@ -523,7 +673,7 @@ final class NativeProseCellView: NSTableCellView {
             let footerFont = MacTranscriptTypography.metaSmallFont(scale: scale)
             height += Space.xs + ceil(footerFont.ascender - footerFont.descender + footerFont.leading + 2)
         }
-        return max(20, height)
+        return max(20, height) + MacMessageActionsView.rowHeight
     }
 }
 
@@ -533,7 +683,7 @@ final class NativeUserBubbleCellView: NSTableCellView {
 
     private let bubbleView = NSView()
     private let textView: TranscriptNSTextView
-    private let hoverPill = HoverPillView()
+    private let messageActions = MacMessageActionsView()
     private var trackingAreaRef: NSTrackingArea?
 
     private var boundItemId: String = ""
@@ -565,13 +715,14 @@ final class NativeUserBubbleCellView: NSTableCellView {
         textView.isHorizontallyResizable = false
         bubbleView.addSubview(textView)
 
-        addSubview(hoverPill)
-        hoverPill.update(showEdit: true, showFork: false)
-        hoverPill.onCopy = { [weak self] in
-            if let text = self?.copyText { Platform.copy(text) }
-        }
-        hoverPill.onEdit = { [weak self] in
-            if let text = self?.copyText { self?.onEdit?(text) }
+        addSubview(messageActions)
+        messageActions.setActions([.copy, .edit])
+        messageActions.onAction = { [weak self] action in
+            switch action {
+            case .copy: self?.contextCopy()
+            case .edit: self?.contextEdit()
+            default: break
+            }
         }
     }
 
@@ -593,7 +744,7 @@ final class NativeUserBubbleCellView: NSTableCellView {
 
     override func prepareForReuse() {
         super.prepareForReuse()
-        hoverPill.isHidden = true
+        messageActions.resetInteraction()
         textView.setSelectedRange(NSRange(location: 0, length: 0))
     }
 
@@ -610,8 +761,8 @@ final class NativeUserBubbleCellView: NSTableCellView {
         trackingAreaRef = area
     }
 
-    override func mouseEntered(with event: NSEvent) { hoverPill.isHidden = false }
-    override func mouseExited(with event: NSEvent) { hoverPill.isHidden = true }
+    override func mouseEntered(with event: NSEvent) { messageActions.hovering = true }
+    override func mouseExited(with event: NSEvent) { messageActions.hovering = false }
 
     override func layout() {
         super.layout()
@@ -637,13 +788,9 @@ final class NativeUserBubbleCellView: NSTableCellView {
         let bubbleWidth = min(maxBubbleWidth, textWidth + Space.l * 2)
         let bubbleHeight = textHeight + Space.m * 2
         let bubbleX = contentX + contentWidth - bubbleWidth
-        bubbleView.frame = NSRect(x: bubbleX, y: 0, width: bubbleWidth, height: bubbleHeight)
+        bubbleView.frame = NSRect(x: bubbleX, y: MacMessageActionsView.rowHeight, width: bubbleWidth, height: bubbleHeight)
         textView.frame = NSRect(x: Space.l, y: Space.m, width: textWidth, height: textHeight)
-
-        let pillSize = hoverPill.fittingSize
-        let pillX = max(contentX, bubbleX - Space.s - pillSize.width)
-        let pillY = floor((bubbleHeight - pillSize.height) / 2)
-        hoverPill.frame = NSRect(x: pillX, y: pillY, width: pillSize.width, height: pillSize.height)
+        messageActions.place(trailingX: contentX + contentWidth)
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
@@ -666,7 +813,7 @@ final class NativeUserBubbleCellView: NSTableCellView {
         let attr = MacTranscriptTypography.userAttributedString(for: prepared.item.text, scale: scale)
         let textHeight = MacTranscriptMeasure.height(for: attr, width: maxTextWidth)
         // Includes top turn gap `Space.m` + bubble vertical padding `Space.m * 2`.
-        return max(36, textHeight + Space.m * 3)
+        return max(36, textHeight + Space.m * 3) + MacMessageActionsView.rowHeight
     }
 }
 

@@ -140,7 +140,6 @@ struct ScheduledStatusPill: View {
     var body: some View {
         HStack(spacing: Space.xs) {
             Image(systemName: icon)
-                .imageScale(.small)
                 .modifier(OptionalPulse(active: pulsing))
             Text(text)
         }

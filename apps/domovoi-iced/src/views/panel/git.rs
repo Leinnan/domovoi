@@ -67,16 +67,28 @@ pub fn view(app: &App) -> Element<'_, Message> {
 
     // Active Pull Request badge if present
     if let Some(pr) = &git.pull_request {
+        let sub = [if pr.draft { "Draft" } else { pr.state.as_str() }, pr.checks.as_str()]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let open_msg = if !pr.key.is_empty() {
+            Some(core(Event::InspectPullRequest { key: pr.key.clone() }))
+        } else if !pr.url.is_empty() {
+            Some(Message::OpenUrl(pr.url.clone()))
+        } else {
+            None
+        };
         col = col.push(
             w::card(
                 row![
-                    w::themed_icon(Icon::GitPullRequest, ICON, |c| c.info),
+                    w::themed_icon(if pr.state == "merged" { Icon::GitMerge } else { Icon::GitPullRequest }, ICON, |c| c.info),
                     column![
-                        text(format!("#{} {}", pr.number, pr.title)).size(TEXT_SMALL).font(fonts::SEMIBOLD),
-                        w::muted(format!("{} · {}", pr.state, pr.checks), TEXT_CAPTION),
+                        text(format!("#{} {}", pr.number, pr.title)).size(TEXT_SMALL).font(fonts::semibold()),
+                        w::muted(sub, TEXT_CAPTION),
                     ]
                     .width(Length::Fill),
-                    w::small_button("Open", w::secondary_style, Some(Message::OpenUrl(pr.url.clone()))),
+                    w::small_button(if !pr.key.is_empty() { "Inspect" } else { "Open" }, w::secondary_style, open_msg),
                 ]
                 .spacing(S)
                 .align_y(Alignment::Center),
@@ -141,25 +153,27 @@ pub fn view(app: &App) -> Element<'_, Message> {
                         })),
                     ),
                 ]
-                .spacing(XS),
+                .spacing(XS)
+                .wrap(),
             );
     }
-    if git.has_remote && git.ahead > 0 {
-        commit_col = commit_col.push(
-            row![
-                w::small_button(
-                    "Push",
-                    w::secondary_style,
-                    (!git.busy).then(|| core(Event::GitAction { action: "push".into(), message: String::new() })),
-                ),
-                w::small_button(
-                    "Create PR",
-                    w::secondary_style,
-                    (!git.busy).then(|| core(Event::GitAction { action: "create_pr".into(), message: String::new() })),
-                ),
-            ]
-            .spacing(XS),
-        );
+    if git.has_remote && (git.ahead > 0 || git.pull_request.is_none()) {
+        let mut remote_row = row![].spacing(XS);
+        if git.ahead > 0 {
+            remote_row = remote_row.push(w::small_button(
+                "Push",
+                w::secondary_style,
+                (!git.busy).then(|| core(Event::GitAction { action: "push".into(), message: String::new() })),
+            ));
+        }
+        if git.pull_request.is_none() {
+            remote_row = remote_row.push(w::small_button(
+                "Create PR…",
+                w::secondary_style,
+                (!git.busy && git.branch.is_some()).then(|| core(Event::PreparePullRequest)),
+            ));
+        }
+        commit_col = commit_col.push(remote_row);
     }
     col = col.push(w::card(commit_col).width(Length::Fill));
 
@@ -261,7 +275,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
                     row![
                         w::themed_icon(Icon::Play, ICON_SMALL, |c| c.accent),
                         column![
-                            text(&sc.name).size(TEXT_SMALL).font(fonts::MEDIUM),
+                            text(&sc.name).size(TEXT_SMALL).font(fonts::medium()),
                             w::faint(&sc.command, TEXT_CAPTION).font(fonts::MONO),
                         ]
                         .width(Length::Fill),

@@ -2,9 +2,10 @@ use std::collections::HashSet;
 
 use crux_core::{Command, render::render};
 use domovoi_model::typed::{
-    Actor, CreationSource, PullRequestLink, PullRequestLinkSource, PullRequestPrepareInput,
-    PullRequestPrepareResult, PullRequestState, StackedPullRequest, ThreadShell,
-    command::{MessageDispatch, ThreadPullRequestWatch},
+    Actor, CreationSource, GitResolvePullRequestResult, PullRequestLink, PullRequestLinkSource,
+    PullRequestPrepareInput, PullRequestPrepareResult, PullRequestState, PullRequestWatchPolicy,
+    PullRequestWatchUntil, StackedPullRequest, ThreadShell,
+    command::{MessageDispatch, ThreadPullRequestLink, ThreadPullRequestUnlink, ThreadPullRequestWatch},
 };
 
 use crate::{
@@ -49,7 +50,44 @@ impl Sheet {
     }
 }
 
-fn active_link(shell: &ThreadShell) -> Option<&PullRequestLink> {
+/// Parses `(host, repository)` from a GitHub or GitLab pull/merge request URL.
+pub fn parse_pr_url(url: &str) -> Option<(String, String)> {
+    let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"))?;
+    let (host, path) = rest.split_once('/')?;
+    let path = path.split(['?', '#']).next().unwrap_or(path);
+    if let Some((repo, _)) = path.split_once("/-/merge_requests/") {
+        let repo = repo.trim_matches('/');
+        if !host.is_empty() && !repo.is_empty() {
+            return Some((host.to_owned(), repo.to_owned()));
+        }
+    }
+    if let Some((repo, _)) = path.split_once("/pull/") {
+        let repo = repo.trim_matches('/');
+        if !host.is_empty() && !repo.is_empty() {
+            return Some((host.to_owned(), repo.to_owned()));
+        }
+    }
+    None
+}
+
+pub fn link_key(shell: &ThreadShell, link: &PullRequestLink) -> String {
+    format!("{}#{}#{}", shell.project_id, link.repository, link.number)
+}
+
+pub fn link_state(link: &PullRequestLink) -> &str {
+    link.snapshot
+        .as_ref()
+        .map(|s| {
+            if s.is_draft && s.state == PullRequestState::Open {
+                "draft"
+            } else {
+                s.state.as_str()
+            }
+        })
+        .unwrap_or_default()
+}
+
+pub fn active_link(shell: &ThreadShell) -> Option<&PullRequestLink> {
     let links = || {
         shell
             .pull_requests
@@ -72,10 +110,28 @@ fn active_link(shell: &ThreadShell) -> Option<&PullRequestLink> {
 pub fn available(model: &Model) -> bool {
     model.connection == Connection::Connected
         && model.selected_thread.as_deref().is_some_and(|id| {
-            model
-                .thread_shell(id)
-                .is_some_and(|shell| shell.archived_at.is_none())
-                && model.thread_cwd(id).is_some()
+            let Some(shell) = model.thread_shell(id) else {
+                return false;
+            };
+            if shell.archived_at.is_some() {
+                return false;
+            }
+            let Some(cwd) = model.thread_cwd(id) else {
+                return false;
+            };
+            // When git status for this folder is known, require a git repo with a remote.
+            if model.panel.git.cwd == cwd
+                && let Some(local) = &model.panel.git.local
+                && (!local.is_repo || !local.has_primary_remote)
+            {
+                return false;
+            }
+            // Don't offer "Create PR" if this thread already has an open PR on its branch.
+            let has_open_pr = shell.pull_requests.iter().flatten().any(|link| {
+                link.source != PullRequestLinkSource::StackDismissed
+                    && link.snapshot.as_ref().is_some_and(|s| s.state == PullRequestState::Open)
+            });
+            !has_open_pr
         })
 }
 
@@ -148,13 +204,25 @@ pub fn update(model: &mut Model, event: Event) -> Cmd {
             }
             render()
         }
-        Event::StopFollowingPullRequest => {
-            let Some(link) = model
-                .thread_shell(&thread)
-                .and_then(active_link)
-                .filter(|link| link.watch.is_some())
-            else {
+        Event::WatchPullRequest { key, until } => {
+            let Some(shell) = model.thread_shell(&thread) else {
                 return Command::done();
+            };
+            let link = shell
+                .pull_requests
+                .iter()
+                .flatten()
+                .filter(|link| link.source != PullRequestLinkSource::StackDismissed)
+                .find(|link| key.is_empty() || link_key(shell, link) == key)
+                .or_else(|| active_link(shell));
+            let Some(link) = link else {
+                return Command::done();
+            };
+            let watching = !until.is_empty();
+            let watch_until = match until.as_str() {
+                "checks" => Some(PullRequestWatchUntil::Checks),
+                "merged" => Some(PullRequestWatchUntil::Merged),
+                _ => None,
             };
             let command = ThreadPullRequestWatch {
                 command_id: uuid().into(),
@@ -162,13 +230,58 @@ pub fn update(model: &mut Model, event: Event) -> Cmd {
                 host: link.host.clone(),
                 repository: link.repository.clone(),
                 number: link.number,
-                watching: false,
-                until: None,
-                checks_pending: None,
+                watching,
+                until: watch_until,
+                checks_pending: watching.then_some(true),
                 link: None,
-                policy: None,
+                policy: watching.then_some(PullRequestWatchPolicy {
+                    wake_on_failed_checks: true,
+                    wake_on_passed: true,
+                    wake_on_merged: false,
+                    max_fix_attempts: 3,
+                }),
             };
-            dispatch(model, command, "Stop following pull request")
+            let label = if watching { "Watch pull request" } else { "Stop following pull request" };
+            dispatch(model, command, label)
+        }
+        Event::UnlinkPullRequest { key } => {
+            let Some(shell) = model.thread_shell(&thread) else {
+                return Command::done();
+            };
+            let Some(link) = shell
+                .pull_requests
+                .iter()
+                .flatten()
+                .filter(|link| link.source != PullRequestLinkSource::StackDismissed)
+                .find(|link| link_key(shell, link) == key)
+                .or_else(|| active_link(shell))
+            else {
+                return Command::done();
+            };
+            let command = ThreadPullRequestUnlink {
+                command_id: uuid().into(),
+                thread_id: thread.into(),
+                host: link.host.clone(),
+                repository: link.repository.clone(),
+                number: link.number,
+            };
+            dispatch(model, command, "Unlink pull request")
+        }
+        Event::LinkPullRequest { reference } => {
+            let trimmed = reference.trim();
+            if trimmed.is_empty() {
+                return Command::done();
+            }
+            let Some(cwd) = model.thread_cwd(&thread) else {
+                model.toast("error", "This thread has no working folder to resolve a pull request.");
+                return render();
+            };
+            call(
+                model,
+                requests::git_resolve_pull_request(&cwd, trimmed),
+                Route::PullRequestResolveLink(thread),
+            )
+            .and(render())
         }
         Event::HandReviewCommentsToAgent => {
             let Some(link) = model.thread_shell(&thread).and_then(active_link) else {
@@ -479,25 +592,56 @@ pub fn view(model: &Model, thread: &str) -> Option<PullRequestSheetView> {
     Some(view)
 }
 
+pub fn resolve_link_reply(model: &mut Model, thread_id: &str, resolved: Result<GitResolvePullRequestResult, String>) -> Cmd {
+    let pr = match resolved {
+        Ok(res) => res.pull_request,
+        Err(err) => {
+            model.toast("error", format!("Link pull request: {err}"));
+            return render();
+        }
+    };
+    let Some((host, repository)) = parse_pr_url(&pr.url) else {
+        model.toast("error", "Could not determine the repository from the pull request URL.");
+        return render();
+    };
+    let command = ThreadPullRequestLink {
+        command_id: uuid().into(),
+        thread_id: thread_id.into(),
+        host,
+        repository,
+        number: pr.number,
+        url: pr.url,
+        source: PullRequestLinkSource::Manual,
+        repository_web_url: None,
+    };
+    dispatch(model, command, "Link pull request")
+}
+
 pub fn status(shell: &ThreadShell) -> Option<PullRequestStatusView> {
     let link = active_link(shell)?;
     let snapshot = link.snapshot.as_ref();
-    Some(PullRequestStatusView {
-        pr_status_label: snapshot.map_or_else(
-            || format!("#{}", link.number),
-            |s| format!("#{} · {} · {}", link.number, s.state.as_str(), s.title),
-        ),
-        pr_status_url: link.url.clone(),
-        pr_status_checks: snapshot
-            .and_then(|s| s.checks_state.as_ref()?.as_ref())
-            .map(|s| s.as_str().into()),
-        pr_status_review: snapshot
-            .and_then(|s| s.review_decision.as_ref()?.as_ref())
-            .map(|s| s.as_str().into()),
-        pr_status_following: link.watch.is_some(),
-        pr_status_has_comments: snapshot
+    let is_open = snapshot.is_some_and(|s| s.state == PullRequestState::Open);
+    let unresolved = if is_open {
+        snapshot
             .and_then(|s| s.unresolved_review_threads)
-            .is_some_and(|n| n > 0),
+            .map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX))
+    } else {
+        0
+    };
+    Some(PullRequestStatusView {
+        pr_status_key: link_key(shell, link),
+        pr_status_number: u32::try_from(link.number).unwrap_or(u32::MAX),
+        pr_status_title: snapshot.map(|s| s.title.clone()).unwrap_or_default(),
+        pr_status_state: link_state(link).to_owned(),
+        pr_status_url: link.url.clone(),
+        pr_status_checks: is_open
+            .then(|| snapshot.and_then(|s| s.checks_state.as_ref()?.as_ref()).map(|s| s.as_str().into()))
+            .flatten(),
+        pr_status_review: is_open
+            .then(|| snapshot.and_then(|s| s.review_decision.as_ref()?.as_ref()).map(|s| s.as_str().into()))
+            .flatten(),
+        pr_status_following: is_open && link.watch.is_some(),
+        pr_status_unresolved_count: unresolved,
     })
 }
 

@@ -261,13 +261,40 @@ pub struct PullRequestDetail {
     pub viewer_permissions: PullRequestViewerPermissions,
     pub merge_capabilities: PullRequestMergeCapabilities,
     pub merge_blocker: Option<String>,
+    #[serde(default)]
+    pub reviewers: Vec<PullRequestActor>,
+    #[serde(default)]
+    pub labels: Vec<PullRequestLabel>,
+    #[serde(default)]
+    pub base_comparison: Option<String>,
+    #[serde(default)]
+    pub behind_by: Option<u64>,
+    #[serde(default)]
+    pub rebase_required: Option<bool>,
+    #[serde(default)]
+    pub auto_merge_enabled: bool,
+    #[serde(default)]
+    pub auto_merge_method: Option<PullRequestMergeMethod>,
+    #[serde(default)]
+    pub maintainer_can_modify: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PullRequestViewerPermissions {
     pub actions: Vec<PullRequestAction>,
     pub verdicts: Vec<String>,
     pub comment: bool,
+    #[serde(default)]
+    pub resolve: bool,
+    #[serde(default)]
+    pub request_reviewers: bool,
+    #[serde(default)]
+    pub labels: bool,
+    #[serde(default)]
+    pub update_methods: Option<Vec<String>>,
+    #[serde(default)]
+    pub maintainer_edits: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -289,17 +316,38 @@ pub struct PullRequestConversation {
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PullRequestConversationThread {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub line: Option<u64>,
+    #[serde(default)]
+    pub side: Option<String>,
+    #[serde(default)]
+    pub is_resolved: bool,
+    #[serde(default)]
+    pub is_outdated: bool,
+    #[serde(default)]
+    pub can_resolve: bool,
     pub comments: Vec<PullRequestComment>,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PullRequestComment {
+    #[serde(default)]
+    pub id: String,
     pub author: Option<PullRequestActor>,
     pub body: String,
     pub created_at: Timestamp,
+    #[serde(default)]
+    pub edited_at: Option<Timestamp>,
     pub url: Option<String>,
+    #[serde(default)]
+    pub review_state: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -313,6 +361,151 @@ pub struct PullRequestLinkedThread {
     pub id: String,
     pub title: String,
     pub archived_at: Option<Timestamp>,
+    #[serde(default)]
+    pub settled: bool,
+}
+
+/// One file's viewed state from `pullRequests.filesViewed`.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PullRequestFileViewed {
+    pub path: String,
+    pub state: String,
+}
+
+/// The result of `pullRequests.filesViewed`.
+#[derive(Clone, Debug, PartialEq, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PullRequestFilesViewed {
+    #[serde(default)]
+    pub files: Vec<PullRequestFileViewed>,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// Lines added and removed in one change-breakdown bucket.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct PullRequestLineCount {
+    #[serde(default)]
+    pub additions: u64,
+    #[serde(default)]
+    pub deletions: u64,
+}
+
+/// The result of `pullRequests.changeBreakdown`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct PullRequestChangeBreakdown {
+    #[serde(default)]
+    pub code: PullRequestLineCount,
+    #[serde(default)]
+    pub tests: PullRequestLineCount,
+    #[serde(default)]
+    pub mocks: PullRequestLineCount,
+    #[serde(default)]
+    pub generated: PullRequestLineCount,
+    #[serde(default)]
+    pub docs: PullRequestLineCount,
+}
+
+/// One PR's line counts from `pullRequests.listStats`.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PullRequestDiffStat {
+    pub project_id: ProjectId,
+    pub repository: String,
+    pub number: u64,
+    pub additions: u64,
+    pub deletions: u64,
+}
+
+/// The result of `pullRequests.listStats`.
+#[derive(Clone, Debug, PartialEq, Default, Deserialize)]
+pub struct PullRequestListStats {
+    #[serde(default)]
+    pub stats: Vec<PullRequestDiffStat>,
+}
+
+/// What a reviewer should check at one review-guide stop.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct PullRequestGuideAttention {
+    pub kind: String,
+    pub note: String,
+}
+
+/// A diff excerpt highlighted by a review-guide stop.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct PullRequestGuideExcerpt {
+    pub path: String,
+    pub side: String,
+    pub start: u64,
+    pub end: u64,
+    pub caption: String,
+}
+
+/// A file owned by a review-guide stop.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct PullRequestGuideFile {
+    pub path: String,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// An inline explanation inside a review-guide stop.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct PullRequestGuideNote {
+    pub path: String,
+    pub line: u64,
+    pub title: String,
+    pub body: String,
+}
+
+/// One stop of a pull request review guide.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct PullRequestGuideStop {
+    pub title: String,
+    pub summary: String,
+    #[serde(default)]
+    pub attention: Option<PullRequestGuideAttention>,
+    #[serde(default)]
+    pub excerpts: Vec<PullRequestGuideExcerpt>,
+    #[serde(default)]
+    pub files: Vec<PullRequestGuideFile>,
+    #[serde(default)]
+    pub notes: Vec<PullRequestGuideNote>,
+    #[serde(default)]
+    pub questions: Vec<String>,
+}
+
+/// A generated review guide.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PullRequestReviewGuide {
+    pub head_sha: String,
+    pub generated_at: Timestamp,
+    #[serde(default)]
+    pub stops: Vec<PullRequestGuideStop>,
+}
+
+/// A review guide generation run in progress or failed.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(tag = "_tag")]
+pub enum PullRequestGuideRun {
+    #[serde(rename_all = "camelCase")]
+    Running { head_sha: String, started_at: Timestamp },
+    #[serde(rename_all = "camelCase")]
+    Failed { head_sha: String, failed_at: Timestamp, detail: String },
+}
+
+/// The result of `pullRequests.reviewGuide` and `pullRequests.generateReviewGuide`.
+#[derive(Clone, Debug, PartialEq, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PullRequestReviewGuideResult {
+    #[serde(default)]
+    pub guide: Option<PullRequestReviewGuide>,
+    #[serde(default)]
+    pub run: Option<PullRequestGuideRun>,
+    #[serde(default)]
+    pub current_head_sha: Option<String>,
 }
 
 /// One check that ran, or runs, on a pull request's head (`PullRequestCheck`).

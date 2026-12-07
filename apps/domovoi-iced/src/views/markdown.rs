@@ -1,15 +1,15 @@
 //! Native Iced Markdown block renderer for `domovoi_core::view::MarkdownBlock`
 //! (used in assistant messages, plans, pull request descriptions, and Markdown artifacts).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use domovoi_core::view::{DiagramView, MarkdownBlock, MarkdownRun};
-use iced::widget::{Column, Space, button, column, container, image, rich_text, row, span, text};
+use iced::widget::{Column, Space, button, column, container, image, rich_text, row, sensor, span, text};
 use iced::{Alignment, Background, Border, Element, Length, Padding, Theme};
 
 use crate::ui::fonts;
 use crate::ui::icons::Icon;
-use crate::ui::theme::{alpha, colors};
+use crate::ui::theme::{Hearth, alpha, colors};
 use crate::ui::tokens::*;
 use crate::ui::widgets as w;
 
@@ -26,9 +26,10 @@ pub enum MdAction {
 pub fn render_blocks<'a, M: Clone + 'a>(
     blocks: &'a [MarkdownBlock],
     body_size: f32,
-    dark: bool,
+    h: Hearth,
     diagrams: &'a [DiagramView],
     images: &'a HashMap<String, image::Handle>,
+    failed_images: &'a HashSet<String>,
     map: impl Fn(MdAction) -> M + Copy + 'a,
 ) -> Element<'a, M> {
     let mut col = Column::new().spacing(S);
@@ -40,10 +41,10 @@ pub fn render_blocks<'a, M: Clone + 'a>(
             while i < blocks.len() && blocks[i].kind == "table_row" {
                 i += 1;
             }
-            col = col.push(render_table(&blocks[start..i], body_size, dark, map));
+            col = col.push(render_table(&blocks[start..i], body_size, h, map));
             continue;
         }
-        col = col.push(render_block(block, body_size, dark, diagrams, images, map));
+        col = col.push(render_block(block, body_size, h, diagrams, images, failed_images, map));
         i += 1;
     }
     col.width(Length::Fill).into()
@@ -52,9 +53,10 @@ pub fn render_blocks<'a, M: Clone + 'a>(
 fn render_block<'a, M: Clone + 'a>(
     block: &'a MarkdownBlock,
     body_size: f32,
-    dark: bool,
+    h: Hearth,
     diagrams: &'a [DiagramView],
     images: &'a HashMap<String, image::Handle>,
+    failed_images: &'a HashSet<String>,
     map: impl Fn(MdAction) -> M + Copy + 'a,
 ) -> Element<'a, M> {
     match block.kind.as_str() {
@@ -68,9 +70,9 @@ fn render_block<'a, M: Clone + 'a>(
             };
             let size = (body_size * scale).round();
             let heading_el: Element<'a, M> = if block.runs.is_empty() {
-                text(block.text.clone()).size(size).font(fonts::SEMIBOLD).into()
+                text(block.text.clone()).size(size).font(fonts::semibold()).into()
             } else {
-                render_runs(&block.runs, size, true, dark, map)
+                render_runs(&block.runs, size, true, h, map)
             };
             let mut c = Column::new().spacing(XS).push(heading_el);
             if block.level <= 2 {
@@ -78,7 +80,7 @@ fn render_block<'a, M: Clone + 'a>(
             }
             container(c).padding(Padding { top: S, ..Padding::ZERO }).into()
         }
-        "code" => render_code_block(block, body_size, dark, diagrams, images, map),
+        "code" => render_code_block(block, body_size, h, diagrams, images, failed_images, map),
         "list_item" => {
             let indent = (block.level as f32) * INDENT;
             // A continuation is a further paragraph of the item above: no marker of its own, aligned with that item's text.
@@ -91,18 +93,18 @@ fn render_block<'a, M: Clone + 'a>(
                     move |c| if checked { c.success } else { c.muted },
                 )
             } else if block.ordered {
-                w::muted(format!("{}.", block.number.max(1)), body_size).font(fonts::MEDIUM).into()
+                w::muted(format!("{}.", block.number.max(1)), body_size).font(fonts::medium()).into()
             } else {
                 w::muted("•", body_size).into()
             };
-            let content = render_runs_or_text(&block.runs, &block.text, body_size, dark, map);
+            let content = render_runs_or_text(&block.runs, &block.text, body_size, h, map);
             let marker = container(marker).width(Length::Fixed((body_size * 1.4).round()));
             container(row![marker, container(content).width(Length::Fill)].spacing(XS).align_y(Alignment::Start))
                 .padding(Padding { left: indent, ..Padding::ZERO })
                 .into()
         }
         "quote" => {
-            let content = render_runs_or_text(&block.runs, &block.text, body_size, dark, map);
+            let content = render_runs_or_text(&block.runs, &block.text, body_size, h, map);
             let depth = block.quote_depth.clamp(1, 4) as f32;
             container(
                 row![
@@ -124,18 +126,66 @@ fn render_block<'a, M: Clone + 'a>(
             .into()
         }
         "rule" => container(w::divider()).padding([XS, 0.0]).into(),
-        _ => render_runs_or_text(&block.runs, &block.text, body_size, dark, map),
+        _ => render_runs_or_text(&block.runs, &block.text, body_size, h, map),
     }
 }
 
 fn render_code_block<'a, M: Clone + 'a>(
     block: &'a MarkdownBlock,
     body_size: f32,
-    dark: bool,
+    h: Hearth,
     diagrams: &'a [DiagramView],
     images: &'a HashMap<String, image::Handle>,
+    failed_images: &'a HashSet<String>,
     map: impl Fn(MdAction) -> M + Copy + 'a,
 ) -> Element<'a, M> {
+    let is_plan_diagram = block.artifact_id.as_deref().is_some_and(|id| id.starts_with("plan-diagram:"));
+    if block.fence_closed && block.language.eq_ignore_ascii_case("mermaid")
+        && (is_plan_diagram || block.artifact_id.is_none())
+    {
+        let key = diagram_key(&block.text, h.dark);
+        let diagram = diagrams.iter().find(|diagram| diagram.key == key);
+        let url = diagram.and_then(|diagram| diagram.url.as_deref());
+        let picture = url.and_then(|url| images.get(url));
+        let copy = map(MdAction::CopyCode(block.text.clone()));
+        let mut header = row![
+            w::muted("Mermaid diagram", TEXT_CAPTION).font(fonts::semibold()).width(Length::Fill),
+            w::small_button("Copy source", w::ghost_style, Some(copy)),
+        ].spacing(XS).align_y(Alignment::Center);
+        if is_plan_diagram && let Some(artifact_id) = &block.artifact_id {
+            let open = map(MdAction::OpenArtifact { artifact_id: artifact_id.clone(), code: false });
+            header = header.push(w::small_button("Open in Artifacts", w::secondary_style, Some(open)));
+        }
+        let status = if diagram.is_some_and(|diagram| diagram.offline) {
+            Some("The diagram will render when the server reconnects.")
+        } else if diagram.is_some_and(|diagram| diagram.failed) {
+            Some("The server couldn’t render this diagram.")
+        } else if url.is_some_and(|url| failed_images.contains(url)) {
+            Some("Couldn’t load the diagram image.")
+        } else {
+            None
+        };
+        let mut body = column![header].spacing(XS);
+        if let Some(picture) = picture {
+            body = body.push(container(image(picture.clone()).width(Length::Fill).height(Length::Shrink))
+                .max_height(360).center_x(Length::Fill));
+        } else if let Some(status) = status {
+            body = body.push(w::muted(status, TEXT_SMALL))
+                .push(w::scroll_both(w::code_spans_view(&block.spans, &block.text, &h, body_size)));
+        } else {
+            body = body.push(w::muted(if url.is_some() { "Loading diagram…" } else { "Rendering diagram…" }, TEXT_SMALL));
+        }
+        let card = container(body).padding(M).width(Length::Fill).style(w::card_style);
+        let generation = diagram.and_then(|diagram| diagram.load_key.clone());
+        let needs_load = diagram.is_none() || generation.is_some();
+        let card = sensor(card).key((key.clone(), generation, needs_load));
+        return if needs_load {
+            card.on_show(move |_| map(MdAction::LoadDiagram { key: key.clone(), source: block.text.clone() })).into()
+        } else {
+            card.into()
+        };
+    }
+
     if let Some(artifact_id) = block.artifact_id.as_ref() {
         let title = if block.artifact_title.is_empty() {
             artifact_kind_label(&block.artifact_kind).to_owned()
@@ -164,7 +214,7 @@ fn render_code_block<'a, M: Clone + 'a>(
                         ..Default::default()
                     }),
                 column![
-                    text(title).size(TEXT_UI).font(fonts::SEMIBOLD),
+                    text(title).size(TEXT_UI).font(fonts::semibold()),
                     w::muted(subtitle, TEXT_SMALL),
                 ]
                 .spacing(XXS)
@@ -179,57 +229,6 @@ fn render_code_block<'a, M: Clone + 'a>(
         .width(Length::Fill)
         .style(w::card_style)
         .into();
-    }
-
-    // Mermaid diagram blocks: render server-drawn PNG if cached, otherwise offer/show source.
-    if block.language.eq_ignore_ascii_case("mermaid") && block.fence_closed {
-        let key = diagram_key(&block.text, dark);
-        if let Some(diag) = diagrams.iter().find(|d| d.key == key) {
-            if let Some(url) = diag.url.as_deref() {
-                if let Some(handle) = images.get(url) {
-                    return container(
-                        column![
-                            row![
-                                w::muted("Mermaid diagram", TEXT_CAPTION).font(fonts::SEMIBOLD).width(Length::Fill),
-                                w::small_button("Copy source", w::ghost_style, Some(map(MdAction::CopyCode(block.text.clone())))),
-                            ]
-                            .align_y(Alignment::Center),
-                            container(image(handle.clone()).width(Length::Shrink)).center_x(Length::Fill).padding(S),
-                        ]
-                        .spacing(XS),
-                    )
-                    .padding(M)
-                    .width(Length::Fill)
-                    .style(w::card_style)
-                    .into();
-                }
-            } else if diag.pending {
-                return container(w::muted("Rendering Mermaid diagram…", TEXT_SMALL))
-                    .padding(M)
-                    .width(Length::Fill)
-                    .style(w::card_style)
-                    .into();
-            }
-        } else {
-            let load_msg = map(MdAction::LoadDiagram { key, source: block.text.clone() });
-            return container(
-                column![
-                    row![
-                        w::muted("mermaid", TEXT_CAPTION).font(fonts::MONO_BOLD).width(Length::Fill),
-                        w::small_button("Render diagram", w::secondary_style, Some(load_msg)),
-                        w::small_button("Copy", w::ghost_style, Some(map(MdAction::CopyCode(block.text.clone())))),
-                    ]
-                    .spacing(XS)
-                    .align_y(Alignment::Center),
-                    w::code_spans_view(&block.spans, &block.text, dark, (body_size - 1.5).max(11.0)),
-                ]
-                .spacing(S),
-            )
-            .padding(M)
-            .width(Length::Fill)
-            .style(w::card_style)
-            .into();
-        }
     }
 
     let lang = if block.language.is_empty() { "code" } else { block.language.as_str() };
@@ -247,7 +246,7 @@ fn render_code_block<'a, M: Clone + 'a>(
     ]
     .align_y(Alignment::Center);
 
-    let body = w::code_spans_view(&block.spans, &block.text, dark, code_size);
+    let body = w::code_spans_view(&block.spans, &block.text, &h, code_size);
     container(column![container(header).padding([TIGHT, M]), w::divider(), container(body).padding([S, M])].spacing(0.0))
         .width(Length::Fill)
         .style(|t: &Theme| {
@@ -265,7 +264,7 @@ fn render_code_block<'a, M: Clone + 'a>(
 fn render_table<'a, M: Clone + 'a>(
     rows: &'a [MarkdownBlock],
     body_size: f32,
-    dark: bool,
+    h: Hearth,
     map: impl Fn(MdAction) -> M + Copy + 'a,
 ) -> Element<'a, M> {
     let mut col = Column::new().spacing(0.0);
@@ -274,12 +273,12 @@ fn render_table<'a, M: Clone + 'a>(
         let cell_count = r.cell_runs.len().max(r.cells.len()).max(1);
         for c_idx in 0..cell_count {
             let cell_el: Element<'a, M> = if let Some(runs) = r.cell_runs.get(c_idx).filter(|v| !v.is_empty()) {
-                render_runs(runs, body_size - 1.0, r.header, dark, map)
+                render_runs(runs, body_size - 1.0, r.header, h, map)
             } else {
                 let txt = r.cells.get(c_idx).cloned().unwrap_or_default();
                 text(txt)
                     .size(body_size - 1.0)
-                    .font(if r.header { fonts::SEMIBOLD } else { fonts::INTER })
+                    .font(if r.header { fonts::semibold() } else { fonts::ui() })
                     .into()
             };
             let align = match r.alignments.get(c_idx).map(String::as_str) {
@@ -324,13 +323,13 @@ fn render_runs_or_text<'a, M: Clone + 'a>(
     runs: &'a [MarkdownRun],
     fallback: &'a str,
     size: f32,
-    dark: bool,
+    h: Hearth,
     map: impl Fn(MdAction) -> M + Copy + 'a,
 ) -> Element<'a, M> {
     if runs.is_empty() {
         text(fallback.to_owned()).size(size).into()
     } else {
-        render_runs(runs, size, false, dark, map)
+        render_runs(runs, size, false, h, map)
     }
 }
 
@@ -338,10 +337,9 @@ fn render_runs<'a, M: Clone + 'a>(
     runs: &'a [MarkdownRun],
     size: f32,
     force_bold: bool,
-    dark: bool,
+    h: Hearth,
     map: impl Fn(MdAction) -> M + Copy + 'a,
 ) -> Element<'a, M> {
-    let h = if dark { &crate::ui::theme::DARK } else { &crate::ui::theme::LIGHT };
     let mut spans = Vec::with_capacity(runs.len());
     for r in runs {
         let action = if let Some(ws) = &r.workspace_link {

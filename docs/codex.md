@@ -67,6 +67,10 @@ Every method Domovoi calls is in the stable protocol of `codex` 0.170: `initiali
 
 `<home>/userdata/logs/provider/codex-app-server.ndjson` has what the turns' app-server sent, and of what Domovoi sent it each request's method. Only the handshake is logged with its parameters; prompts are not.
 
+## Turning it off
+
+**Settings > Providers > Codex > Enabled**, `domovoi-server providers disable codex`, or `--disable-provider codex` for one run. Off, the server does not run `codex` at all (no version check, no `codex login status`, no app-server), so nothing reaches your account from Domovoi, and it does not read `~/.codex/sessions`. To keep Codex for turns and only stop the import of your terminal sessions, turn off **Import Terminal Sessions** (`domovoi-server providers import codex off`). See [Configuring the server](configuration.md#providers-turning-one-off-and-what-is-imported).
+
 ## Checking it
 
 ```sh

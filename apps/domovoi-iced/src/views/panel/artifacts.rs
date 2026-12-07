@@ -9,7 +9,7 @@
 
 use domovoi_core::Event;
 use domovoi_core::view::{ActiveArtifactView, FilePreviewView};
-use iced::widget::{Column, Space, button, column, container, image, row, svg, text};
+use iced::widget::{Column, Space, button, column, container, row, sensor, svg, text};
 use iced::{Alignment, Element, Length};
 
 use crate::app::{App, Message};
@@ -61,7 +61,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
         );
         let mut line = row![
             w::themed_icon(markdown::artifact_kind_icon(&item.kind), ICON, |c| c.accent),
-            column![text(title).size(TEXT_UI).font(fonts::MEDIUM), w::muted(sub, TEXT_CAPTION)]
+            column![text(title).size(TEXT_UI).font(fonts::medium()), w::muted(sub, TEXT_CAPTION)]
                 .spacing(XXS)
                 .width(Length::Fill),
         ]
@@ -142,7 +142,7 @@ fn active_artifact_view<'a>(app: &'a App, art: &'a ActiveArtifactView) -> Elemen
         column![
             text(if art.title.is_empty() { markdown::artifact_kind_label(&art.kind) } else { art.title.as_str() })
                 .size(TEXT_UI)
-                .font(fonts::SEMIBOLD),
+                .font(fonts::semibold()),
             subtitle,
         ]
         .spacing(1.0)
@@ -198,7 +198,7 @@ fn active_artifact_view<'a>(app: &'a App, art: &'a ActiveArtifactView) -> Elemen
     } else if let Some(err) = &art.error {
         w::empty_state(Icon::CircleAlert, "Could not load artifact", err, None)
     } else if is_code || art.kind == "code" {
-        w::scroll_both(container(w::code_spans_view(&art.spans, &art.source, app.is_dark(), TEXT_CODE)).padding(M))
+        w::scroll_both(container(w::code_spans_view(&art.spans, &art.source, &app.colors(), TEXT_CODE)).padding(M))
             .height(Length::Fill)
             .into()
     } else {
@@ -246,15 +246,33 @@ fn native_preview<'a>(app: &'a App, art: &'a ActiveArtifactView) -> Element<'a, 
         }
         "mermaid" => {
             if let Some(url) = art.preview_url.as_deref()
-                && let Some(handle) = app.images.get(url) {
-                    return w::scroll(container(image(handle.clone()).width(Length::Shrink)).center_x(Length::Fill).padding(L))
-                        .height(Length::Fill)
-                        .into();
-                }
-            w::scroll(
+                && let Some((_, handle)) = app.artifact_diagram.as_ref().filter(|(loaded, _)| loaded == url)
+            {
+                let zoom = app.artifact_diagram_zoom;
+                let viewport = app.artifact_diagram_viewport;
+                let drawing = svg(handle.clone())
+                    .width((viewport.width * zoom).max(1.0))
+                    .height((viewport.height * zoom).max(1.0))
+                    .content_fit(iced::ContentFit::Contain);
+                let canvas = sensor(w::scroll_both(drawing).width(Length::Fill).height(Length::Fill))
+                    .on_show(Message::ArtifactDiagramViewport)
+                    .on_resize(Message::ArtifactDiagramViewport);
+                let controls = row![
+                    w::small_button("Zoom out", w::ghost_style, (zoom > 1.0).then_some(Message::ArtifactDiagramZoom(-1))),
+                    w::small_button("Zoom in", w::ghost_style, (zoom < 4.0).then_some(Message::ArtifactDiagramZoom(1))),
+                    w::small_button("Fit", w::ghost_style, Some(Message::ArtifactDiagramZoom(0))),
+                ].spacing(S);
+                return column![controls, canvas].spacing(S).height(Length::Fill).into();
+            }
+            let status = if art.preview_url.as_deref().is_some_and(|url| !app.failed_images.contains(url)) {
+                "Loading diagram…"
+            } else {
+                "Diagram preview unavailable"
+            };
+            w::scroll_both(
                 column![
-                    w::muted("Mermaid source (server diagram preview loading or unavailable):", TEXT_SMALL),
-                    w::code_spans_view(&art.spans, &art.source, app.is_dark(), TEXT_CODE),
+                    w::muted(status, TEXT_SMALL),
+                    w::code_spans_view(&art.spans, &art.source, &app.colors(), TEXT_CODE),
                 ]
                 .spacing(S)
                 .padding(M),
@@ -272,7 +290,7 @@ fn native_preview<'a>(app: &'a App, art: &'a ActiveArtifactView) -> Element<'a, 
                 row![
                     w::themed_icon(markdown::artifact_kind_icon(&art.kind), ICON_LARGE, |c| c.accent),
                     column![
-                        text(format!("{} preview", markdown::artifact_kind_label(&art.kind))).size(TEXT_UI).font(fonts::SEMIBOLD),
+                        text(format!("{} preview", markdown::artifact_kind_label(&art.kind))).size(TEXT_UI).font(fonts::semibold()),
                         w::muted(
                             if cfg!(feature = "webview") {
                                 "Interactive HTML/React artifacts open in a preview window; source is shown below."
@@ -299,7 +317,7 @@ fn native_preview<'a>(app: &'a App, art: &'a ActiveArtifactView) -> Element<'a, 
             w::scroll(
                 column![
                     w::card(top).width(Length::Fill),
-                    container(w::code_spans_view(&art.spans, &art.source, app.is_dark(), TEXT_CODE))
+                    container(w::code_spans_view(&art.spans, &art.source, &app.colors(), TEXT_CODE))
                         .padding(M)
                         .width(Length::Fill)
                         .style(w::inset_sunken),

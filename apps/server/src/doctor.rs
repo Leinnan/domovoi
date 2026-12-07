@@ -190,14 +190,19 @@ async fn checks(home: &Path, host: &str, port: u16, relays: &[String]) -> Vec<Ch
         (crate::providers::PI, crate::pi_rpc::PI_TOOL),
         (crate::antigravity::DRIVER, crate::antigravity::TOOL),
     ];
+    // A provider that is switched off is not looked at (`crate::provider_switch`); reading the settings writes nothing.
+    let switches = crate::provider_switch::Switches::from_settings(&crate::settings::load(&home.join("userdata")));
+    let off: Vec<Check> = tools.iter().filter_map(|(name, tool)| Some(Check::new(format!("provider:{name}"), Status::Ok, switches.of(name).message(tool.label)?))).collect();
+    let tools = tools.into_iter().filter(|(name, _)| switches.of(name).on());
     // Through its adapter, Claude is the runtime Domovoi installs, not a `claude` on the PATH.
-    let claude_runtime = crate::claude_acp::active().then(|| check_claude_runtime(home));
-    let providers = futures::future::join_all(tools.into_iter().filter(|(name, _)| !(*name == crate::providers::CLAUDE && crate::claude_acp::active())).map(|(name, tool)| check_provider(name, tool)));
+    let claude_runtime = (crate::claude_acp::active() && switches.of(crate::providers::CLAUDE).on()).then(|| check_claude_runtime(home));
+    let providers = futures::future::join_all(tools.filter(|(name, _)| !(*name == crate::providers::CLAUDE && crate::claude_acp::active())).map(|(name, tool)| check_provider(name, tool)));
     let (providers, git, lfs, gh, listening) = tokio::join!(providers, check_git(), check_lfs(), check_gh(), check_port(host, port, environment_id.as_deref()));
     if let Some(claude_runtime) = claude_runtime {
         out.push(claude_runtime.await);
     }
     out.extend(providers);
+    out.extend(off);
     out.extend([git, lfs, gh]);
     out.push(check_remote(home, relays));
     out.push(check_secrets(home));

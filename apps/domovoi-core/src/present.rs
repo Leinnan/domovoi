@@ -543,25 +543,36 @@ fn secret_requests(model: &Model, thread: &domovoi_model::typed::Thread) -> Vec<
         .collect()
 }
 
-/// The pull requests (without the stack's dismissed ones) and issues linked to a thread.
+/// The secondary pull requests (excluding the primary active PR already shown
+/// in `pull_request_status` and stack-dismissed tombstones) and issues linked to a thread.
 fn work_links(shell: &ThreadShell) -> Vec<WorkLinkView> {
     use domovoi_model::typed::PullRequestLinkSource;
-    let pull_requests = shell.pull_requests.iter().flatten().filter(|link| link.source != PullRequestLinkSource::StackDismissed).map(|link| {
-        let snapshot = link.snapshot.as_ref();
-        WorkLinkView {
-            kind: "pull_request".into(),
-            label: format!("#{}", link.number),
-            title: snapshot.map(|s| s.title.clone()).unwrap_or_default(),
-            url: link.url.clone(),
-            state: snapshot.map(|s| if s.is_draft && s.state.as_str() == "open" { "draft" } else { s.state.as_str() }).unwrap_or_default().to_owned(),
-        }
-    });
+    let active_key = crate::pull_request_sheet::active_link(shell)
+        .map(|link| crate::pull_request_sheet::link_key(shell, link));
+    let pull_requests = shell
+        .pull_requests
+        .iter()
+        .flatten()
+        .filter(|link| link.source != PullRequestLinkSource::StackDismissed)
+        .filter(|link| active_key.as_deref() != Some(crate::pull_request_sheet::link_key(shell, link).as_str()))
+        .map(|link| {
+            let snapshot = link.snapshot.as_ref();
+            WorkLinkView {
+                kind: "pull_request".into(),
+                label: format!("#{}", link.number),
+                title: snapshot.map(|s| s.title.clone()).unwrap_or_default(),
+                url: link.url.clone(),
+                state: crate::pull_request_sheet::link_state(link).to_owned(),
+                pr_key: crate::pull_request_sheet::link_key(shell, link),
+            }
+        });
     let issues = shell.issues.iter().flatten().map(|issue| WorkLinkView {
         kind: "issue".into(),
         label: if issue.display_key.is_empty() { issue.key.key.clone() } else { issue.display_key.clone() },
         title: issue.title.clone(),
         url: issue.url.clone(),
         state: String::new(),
+        pr_key: String::new(),
     });
     pull_requests.chain(issues).collect()
 }
@@ -820,6 +831,247 @@ fn working_activity<'a>(
     (kind.is_some() || step_item_id.is_some()).then_some(WorkingActivityView { kind, step_item_id })
 }
 
+/// The thread's items that get a row, in order: readable ones, without
+/// those another row already shows.
+fn shown_rows(thread: &Thread) -> Vec<&Arc<TurnItem>> {
+    let visible: Vec<_> = shown_items(thread).into_iter().filter(|item| has_readable_content(item)).collect();
+    let runs_with = |wanted: fn(&TurnItem) -> bool| -> FxHashSet<&RunId> { visible.iter().filter(|i| wanted(i)).filter_map(|i| i.run_id()).collect() };
+    // A run that failed and changed nothing gets no "No file changes" card.
+    let failed_runs = runs_with(|i| matches!(i, TurnItem::Error(_)));
+    // A turn whose to-dos came as a list doesn't show the tool call too.
+    let todo_runs = runs_with(|i| matches!(i, TurnItem::TodoList(_)));
+    // A question asked as a tool call is shown by its question's card.
+    let question_runs = runs_with(|i| matches!(i, TurnItem::UserInputRequest(_)));
+    let message_question_calls: FxHashSet<_> = visible.iter().filter_map(|item| {
+        let TurnItem::UserInputRequest(question) = &***item else { return None };
+        question.response_mode.as_ref()?;
+        Some((question.run_id.as_ref()?, question.native_item_ref.as_ref()?.native_id.as_deref()?))
+    }).collect();
+    let in_runs = |item: &TurnItem, runs: &FxHashSet<&RunId>| item.run_id().is_some_and(|r| runs.contains(r));
+    visible
+        .into_iter()
+        .filter(|item| match &***item {
+            TurnItem::Checkpoint(c) => !(c.files.is_empty() && in_runs(item, &failed_runs)),
+            TurnItem::DynamicTool(tool) => match tool.tool_name.as_deref() {
+                Some("TodoWrite") => !in_runs(item, &todo_runs),
+                Some("AskUserQuestion") => !in_runs(item, &question_runs),
+                Some("ask_question") => !tool.run_id.as_ref().zip(tool.native_item_ref.as_ref().and_then(|native| native.native_id.as_deref()))
+                    .is_some_and(|call| message_question_calls.contains(&call)),
+                // The plan it proposed is its own row.
+                Some("ExitPlanMode") => false,
+                _ => true,
+            },
+            _ => true,
+        })
+        .collect()
+}
+
+/// The approvals and questions the thread waits on you for.
+fn request_views(model: &Model, thread: &Thread) -> Vec<RequestView> {
+    thread
+        .runtime_requests
+        .iter()
+        .filter(|r| r.status == RuntimeRequestStatus::Pending)
+        .map(|r| {
+            let items = thread.turn_items.as_slice();
+            let item = items.iter().find(|i| request_of(i) == Some(&r.id));
+            // An edit waiting for approval: the change it would make, from
+            // the provider's item the request belongs to (same native item).
+            let files = item
+                .filter(|it| it.native_item_ref().is_some())
+                .map(|it| {
+                    let edits: Vec<&Arc<TurnItem>> = items.iter().filter(|other| matches!(&***other, TurnItem::FileChange(_)) && other.native_item_ref() == it.native_item_ref()).collect();
+                    let mut cache = model.approval_diffs.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    match cache.get(r.id.as_str()) {
+                        // Worked out from these very edits: none has changed since.
+                        Some((from, files)) if from.len() == edits.len() && from.iter().zip(&edits).all(|(a, b)| Arc::ptr_eq(a, b)) => files.clone(),
+                        _ => {
+                            let files: Vec<DiffFileView> = edits
+                                .iter()
+                                .flat_map(|edit| match &***edit {
+                                    TurnItem::FileChange(change) => file_change_diffs(change),
+                                    _ => vec![],
+                                })
+                                .collect();
+                            if cache.len() >= 16 {
+                                cache.clear(); // answered requests' diffs, now and then
+                            }
+                            cache.insert(r.id.as_str().to_owned(), (edits.into_iter().cloned().collect(), files.clone()));
+                            files
+                        }
+                    }
+                })
+                .unwrap_or_default();
+            let (prompt, asks) = match item.map(|i| &**i) {
+                Some(TurnItem::ApprovalRequest(approval)) => (approval.prompt.as_deref(), vec![]),
+                Some(TurnItem::UserInputRequest(question)) => (None, questions(question)),
+                _ => (None, vec![]),
+            };
+            let asked = if r.kind == RuntimeRequestKind::UserInput { "The agent has a question" } else { "Approval required" };
+            let for_thread = r.native_request_ref.as_ref().is_some_and(|native| matches!(native.driver.as_str(), "claudeAgent" | "antigravity"));
+            let session_label = if for_thread { "Allow for Thread" } else { "Allow for Session" }.to_owned();
+            RequestView { id: r.id.as_str().to_owned(), kind: r.kind.as_str().to_owned(), prompt: prompt.unwrap_or(asked).to_owned(), detail: None, questions: asks, files, session_label }
+        })
+        .collect()
+}
+
+/// Whether a side chat can start beside the thread `tid`: one of the
+/// user's own (not a subagent, a delegated task or a side chat), on a server
+/// that makes side chats, with a finished turn to start from.
+pub(crate) fn can_ask_side_chat(model: &Model, tid: &str) -> bool {
+    let Some(shell) = model.thread_shell(tid) else { return false };
+    let finished = model.held_thread(tid).is_some_and(|thread| {
+        thread.runs.iter().any(|r| matches!(r.status, RunStatus::Completed | RunStatus::Failed | RunStatus::Interrupted))
+    });
+    finished
+        && model.environment.as_ref().is_some_and(|env| env.capabilities.side_chats == Some(true))
+        && (shell.lineage.parent_thread_id.is_none() || relation(shell) == "fork")
+        && shell.delegated_from.clone().flatten().is_none()
+}
+
+/// Whether `t` is a side chat (kept out of the thread lists).
+pub(crate) fn is_side_chat(t: &ThreadShell) -> bool {
+    t.lineage.side_chat == Some(true)
+}
+
+/// The side chats beside `parent` that were asked something, newest first.
+pub(crate) fn side_chats_of(model: &Model, parent: &str) -> Vec<ThreadLinkView> {
+    let mut found: Vec<&ThreadShell> = model
+        .threads
+        .iter()
+        .filter(|t| is_side_chat(t) && t.lineage.parent_thread_id.as_ref().is_some_and(|p| p.as_str() == parent))
+        .filter(|t| t.deleted_at.is_none() && t.archived_at.is_none() && t.latest_user_message_at.is_some())
+        .collect();
+    found.sort_by(|a, b| b.created_at.as_str().cmp(a.created_at.as_str()));
+    found
+        .into_iter()
+        .map(|t| ThreadLinkView {
+            thread_id: t.id.as_str().to_owned(),
+            title: if t.title == SIDE_CHAT_TITLE { side_chat_title(t) } else { t.title.clone() },
+            relation: "side_chat".into(),
+        })
+        .collect()
+}
+
+/// What a new side chat is called until it is renamed.
+pub const SIDE_CHAT_TITLE: &str = "Side chat";
+
+/// A side chat's name in a list: its title, or the time it was asked when
+/// all of them are called "Side chat".
+fn side_chat_title(t: &ThreadShell) -> String {
+    let at = t.latest_user_message_at.as_ref().map(|at| at.as_str()).unwrap_or_else(|| t.created_at.as_str());
+    match at.get(11..16) {
+        Some(time) => format!("{SIDE_CHAT_TITLE} · {time}"),
+        None => t.title.clone(),
+    }
+}
+
+/// What a model selection is called in the model list.
+fn model_label_of(model: &Model, selection: &domovoi_model::typed::ModelSelection) -> Option<String> {
+    Some(update::model_record(model, selection.instance_id.as_str(), &selection.model).map_or_else(|| selection.model.clone(), |(_, o)| o.label))
+}
+
+/// A quote's first line, shortened, for a chip.
+fn quote_preview(text: &str) -> String {
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
+    let mut preview: String = line.chars().take(80).collect();
+    if line.chars().count() > 80 || text.trim().lines().count() > 1 {
+        preview.push('…');
+    }
+    preview
+}
+
+/// The side chat open beside the thread.
+pub fn side_chat(model: &Model) -> Option<SideChatView> {
+    let side = model.side_chat.as_ref()?;
+    let parent = model.thread_shell(&side.parent_id);
+    let shell = side.thread_id.as_deref().and_then(|id| model.thread_shell(id));
+    let thread = side.thread.as_ref().filter(|t| side.thread_id.as_deref() == Some(t.record.id.as_str()));
+    let forking = side.thread_id.as_ref().is_some_and(|id| model.side_forks.values().any(|f| &f.target == id));
+    let status = shell.map_or(ShellStatus::Idle, shell_status);
+    let connected = model.connection == Connection::Connected;
+    let draft = model.composer.drafts.get(&side.draft_key()).cloned().unwrap_or_default();
+    let mut view = SideChatView {
+        thread_id: side.thread_id.clone(),
+        parent_thread_id: side.parent_id.clone(),
+        parent_title: parent.map(|p| p.title.clone()).unwrap_or_default(),
+        title: shell.map_or_else(|| SIDE_CHAT_TITLE.to_owned(), |t| t.title.clone()),
+        status: status.as_str().into(),
+        working: forking || matches!(status, ShellStatus::Working | ShellStatus::Approval),
+        loading: side.thread_id.is_some() && !forking && (thread.is_none() || side.loading),
+        quote: side.quote.as_ref().map(|q| SideChatQuoteView { item_id: q.item_id.clone(), text: q.text.clone(), preview: quote_preview(&q.text) }),
+        can_send: connected && !forking && !draft.trim().is_empty(),
+        draft,
+        draft_revision: model.composer.draft_revision,
+        focus_revision: model.side_chat_focus,
+        can_stop: status == ShellStatus::Working,
+        can_add_to_chat: side.thread_id.is_some() && !forking && parent.is_some(),
+        can_delete: side.thread_id.is_some() && !forking,
+        interaction_mode: shell.map_or_else(|| side.interaction_mode.clone(), |t| t.interaction_mode.as_str().to_owned()),
+        interaction_modes: [("default", "Default"), ("plan", "Plan")].into_iter().map(|(value, label)| ChoiceView { value: value.into(), label: label.into() }).collect(),
+        model_label: parent.and_then(|p| model_label_of(model, &p.model_selection)).unwrap_or_default(),
+        others: side_chats_of(model, &side.parent_id).into_iter().filter(|o| side.thread_id.as_deref() != Some(o.thread_id.as_str())).collect(),
+        ..Default::default()
+    };
+    let state = if connected { "sending" } else { "waiting" };
+    view.pending_sends = model
+        .side_forks
+        .iter()
+        .filter(|(_, f)| side.thread_id.as_deref() == Some(f.target.as_str()))
+        .map(|(id, f)| PendingSendView { id: id.clone(), text: f.text.clone(), state: state.into() })
+        .chain(
+            model
+                .composer
+                .outbox
+                .iter()
+                .filter(|o| side.thread_id.as_deref() == Some(o.draft_key.as_str()) && !o.text.is_empty())
+                .filter(|o| !o.message_id.as_deref().is_some_and(|m| thread.is_some_and(|t| t.messages.contains(m))))
+                .map(|o| PendingSendView {
+                    id: match &o.route {
+                        crate::rpc::Route::Send(id) => id.clone(),
+                        _ => o.message_id.clone().unwrap_or_default(),
+                    },
+                    text: o.text.clone(),
+                    state: state.into(),
+                }),
+        )
+        .collect();
+    if forking {
+        view.working_activity = Some(WorkingActivityView { kind: Some("starting".into()), step_item_id: None });
+    }
+    let Some(thread) = thread else { return Some(view) };
+    let cwd = model.thread_cwd(&side.parent_id).unwrap_or_default();
+    // A side chat is short: its rows are built whole each time, from nothing kept.
+    let mut prefixes = FxHashMap::default();
+    // The handoff it began with is the parent's conversation, which the parent shows.
+    let shown: Vec<&Arc<TurnItem>> = shown_rows(thread).into_iter().filter(|item| !matches!(&***item, TurnItem::Handoff(_))).collect();
+    view.items = shown
+        .iter()
+        .map(|item| {
+            let message = item.message_id().and_then(|m| thread.messages.get(m));
+            let mut row = item_view(item, message, None, model.expanded.contains(item.id().as_str()), &cwd, &mut prefixes);
+            if let (TurnItem::UserMessage(_), Some(message)) = (&***item, message) {
+                row.images = images(model, message);
+            }
+            row
+        })
+        .collect();
+    group_steps(&mut view.items);
+    let ms = |at: Option<&Timestamp>| at.map_or(0, |at| crate::app::millis_from_iso(at.as_str()));
+    if view.working && status != ShellStatus::Approval
+        && let Some(run) = shell.and_then(|t| t.active_run_id.as_ref()).and_then(|id| thread.runs.get(id))
+    {
+        view.working_since_ms = ms(run.started_at.as_ref());
+        view.working_activity = if matches!(run.status, RunStatus::Preparing | RunStatus::Starting) {
+            Some(WorkingActivityView { kind: Some("starting".into()), step_item_id: None })
+        } else {
+            working_activity(&run.id, shown.iter().map(|item| item.run_id()).zip(&view.items))
+        };
+    }
+    view.pending_requests = request_views(model, thread);
+    Some(view)
+}
+
 fn thread_page(model: &Model) -> Option<(ThreadPageView, Vec<crate::artifacts::CollectedArtifact>)> {
     let (mut page, collected) = thread_page_body(model)?;
     let shell = model.thread_shell(&page.id);
@@ -919,36 +1171,7 @@ fn thread_page_body(model: &Model) -> Option<(ThreadPageView, Vec<crate::artifac
     let counts: HashMap<&str, u32> = find.and_then(|found| found.navigation.as_ref()).into_iter().flatten().map(|n| (n.entry_id.as_str(), narrow(n.count))).collect();
     let active_entry = find.and_then(|found| found.active_match.as_ref()).map(|active| active.entry_id.as_str());
     let mut active_item = None;
-    let visible: Vec<_> = shown_items(thread).into_iter().filter(|item| has_readable_content(item)).collect();
-    let runs_with = |wanted: fn(&TurnItem) -> bool| -> FxHashSet<&RunId> { visible.iter().filter(|i| wanted(i)).filter_map(|i| i.run_id()).collect() };
-    // A run that failed and changed nothing gets no "No file changes" card.
-    let failed_runs = runs_with(|i| matches!(i, TurnItem::Error(_)));
-    // A turn whose to-dos came as a list doesn't show the tool call too.
-    let todo_runs = runs_with(|i| matches!(i, TurnItem::TodoList(_)));
-    // A question asked as a tool call is shown by its question's card.
-    let question_runs = runs_with(|i| matches!(i, TurnItem::UserInputRequest(_)));
-    let message_question_calls: FxHashSet<_> = visible.iter().filter_map(|item| {
-        let TurnItem::UserInputRequest(question) = &***item else { return None };
-        question.response_mode.as_ref()?;
-        Some((question.run_id.as_ref()?, question.native_item_ref.as_ref()?.native_id.as_deref()?))
-    }).collect();
-    let in_runs = |item: &TurnItem, runs: &FxHashSet<&RunId>| item.run_id().is_some_and(|r| runs.contains(r));
-    let shown: Vec<&Arc<TurnItem>> = visible
-        .into_iter()
-        .filter(|item| match &***item {
-            TurnItem::Checkpoint(c) => !(c.files.is_empty() && in_runs(item, &failed_runs)),
-            TurnItem::DynamicTool(tool) => match tool.tool_name.as_deref() {
-                Some("TodoWrite") => !in_runs(item, &todo_runs),
-                Some("AskUserQuestion") => !in_runs(item, &question_runs),
-                Some("ask_question") => !tool.run_id.as_ref().zip(tool.native_item_ref.as_ref().and_then(|native| native.native_id.as_deref()))
-                    .is_some_and(|call| message_question_calls.contains(&call)),
-                // The plan it proposed is its own row.
-                Some("ExitPlanMode") => false,
-                _ => true,
-            },
-            _ => true,
-        })
-        .collect();
+    let shown = shown_rows(thread);
     let last_error = shown.last().filter(|i| matches!(&****i, TurnItem::Error(_))).map(|i| i.id());
     let mut cache = model.item_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut prefixes = model.markdown_prefixes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1081,51 +1304,7 @@ fn thread_page_body(model: &Model) -> Option<(ThreadPageView, Vec<crate::artifac
             _ => {}
         }
     }
-    page.pending_requests = thread
-        .runtime_requests
-        .iter()
-        .filter(|r| r.status == RuntimeRequestStatus::Pending)
-        .map(|r| {
-            let items = thread.turn_items.as_slice();
-            let item = items.iter().find(|i| request_of(i) == Some(&r.id));
-            // An edit waiting for approval: the change it would make, from
-            // the provider's item the request belongs to (same native item).
-            let files = item
-                .filter(|it| it.native_item_ref().is_some())
-                .map(|it| {
-                    let edits: Vec<&Arc<TurnItem>> = items.iter().filter(|other| matches!(&***other, TurnItem::FileChange(_)) && other.native_item_ref() == it.native_item_ref()).collect();
-                    let mut cache = model.approval_diffs.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    match cache.get(r.id.as_str()) {
-                        // Worked out from these very edits: none has changed since.
-                        Some((from, files)) if from.len() == edits.len() && from.iter().zip(&edits).all(|(a, b)| Arc::ptr_eq(a, b)) => files.clone(),
-                        _ => {
-                            let files: Vec<DiffFileView> = edits
-                                .iter()
-                                .flat_map(|edit| match &***edit {
-                                    TurnItem::FileChange(change) => file_change_diffs(change),
-                                    _ => vec![],
-                                })
-                                .collect();
-                            if cache.len() >= 16 {
-                                cache.clear(); // answered requests' diffs, now and then
-                            }
-                            cache.insert(r.id.as_str().to_owned(), (edits.into_iter().cloned().collect(), files.clone()));
-                            files
-                        }
-                    }
-                })
-                .unwrap_or_default();
-            let (prompt, asks) = match item.map(|i| &**i) {
-                Some(TurnItem::ApprovalRequest(approval)) => (approval.prompt.as_deref(), vec![]),
-                Some(TurnItem::UserInputRequest(question)) => (None, questions(question)),
-                _ => (None, vec![]),
-            };
-            let asked = if r.kind == RuntimeRequestKind::UserInput { "The agent has a question" } else { "Approval required" };
-            let for_thread = r.native_request_ref.as_ref().is_some_and(|native| matches!(native.driver.as_str(), "claudeAgent" | "antigravity"));
-            let session_label = if for_thread { "Allow for Thread" } else { "Allow for Session" }.to_owned();
-            RequestView { id: r.id.as_str().to_owned(), kind: r.kind.as_str().to_owned(), prompt: prompt.unwrap_or(asked).to_owned(), detail: None, questions: asks, files, session_label }
-        })
-        .collect();
+    page.pending_requests = request_views(model, thread);
     page.secret_requests = secret_requests(model, thread);
     let finished = thread.runs.iter().any(|r| match r.status {
         RunStatus::Completed | RunStatus::Failed | RunStatus::Interrupted => true,
@@ -1133,6 +1312,8 @@ fn thread_page_body(model: &Model) -> Option<(ThreadPageView, Vec<crate::artifac
         _ => false,
     });
     page.can_fork = finished;
+    page.can_ask_side_chat = can_ask_side_chat(model, tid);
+    page.side_chats = side_chats_of(model, tid);
     page.can_merge_back = finished && !page.working && page.parent.as_ref().is_some_and(|p| p.relation == "fork" && model.thread_shell(&p.thread_id).is_some());
     page.waiting_children = model
         .threads
@@ -1177,7 +1358,7 @@ fn thread_page_body(model: &Model) -> Option<(ThreadPageView, Vec<crate::artifac
             active_item_id: active_item,
         });
     }
-    let collected = collect_and_stamp_artifacts(thread, &mut page.items, &page.cwd);
+    let collected = collect_and_stamp_artifacts(thread, &mut page.items, page.plan.as_mut(), &page.cwd);
     page.artifact_count = collected.len() as u32;
     Some((page, collected))
 }
@@ -1232,12 +1413,39 @@ fn dynamic_tool_artifact_meta(i: &domovoi_model::typed::DynamicToolItem) -> Tool
 /// Collects all artifacts from the thread (explicit MCP/Claude tools, inline
 /// HTML/SVG/React/Mermaid blocks, and previewable workspace files), grouping
 /// versions and stamping artifact metadata onto `items` and their blocks.
-fn collect_and_stamp_artifacts(thread: &Thread, items: &mut [ItemView], cwd: &str) -> Vec<crate::artifacts::CollectedArtifact> {
+fn collect_and_stamp_artifacts(
+    thread: &Thread,
+    items: &mut [ItemView],
+    mut progress: Option<&mut PlanProgressView>,
+    cwd: &str,
+) -> Vec<crate::artifacts::CollectedArtifact> {
     let raw_by_id: FxHashMap<&str, &TurnItem> = thread.turn_items.iter().map(|i| (i.id().as_str(), i)).collect();
     let mut collector = crate::artifacts::Collector::default();
+    let mut plans_with_rows = FxHashSet::default();
+    let streaming_plans: FxHashSet<String> = items.iter().filter(|row| row.kind == "plan" && row.streaming)
+        .map(|row| row.plan_id.clone()).collect();
 
     for row in items.iter_mut() {
         let raw = raw_by_id.get(row.id.as_str()).copied();
+        if row.kind == "plan" && !row.plan_id.is_empty() {
+            let saved = match thread.plans.get(row.plan_id.as_str()) {
+                Some(PlanArtifact::ProposedPlan(plan)) => Some(plan),
+                _ => None,
+            };
+            let run = raw.and_then(TurnItem::run_id).or_else(|| saved.and_then(|plan| plan.run_id.as_ref()));
+            let rolled_back = run.and_then(|id| thread.runs.get(id)).is_some_and(|run| run.status == RunStatus::RolledBack);
+            if !streaming_plans.contains(&row.plan_id) && !rolled_back
+                && saved.is_none_or(|plan| plan.status != PlanStatus::Draft
+                    && (plan.markdown.trim().is_empty() || plan.markdown == row.text))
+                && plans_with_rows.insert(row.plan_id.clone())
+            {
+                let mirror = progress.as_deref_mut().filter(|plan| plan.plan_id == row.plan_id && plan.blocks == row.blocks);
+                stamp_plan_diagrams(&mut collector, &row.plan_id, &row.id, &mut row.blocks);
+                if let Some(plan) = mirror {
+                    plan.blocks = row.blocks.clone();
+                }
+            }
+        }
         if row.kind == "artifact"
             && let Some(TurnItem::DynamicTool(tool)) = raw
         {
@@ -1367,7 +1575,68 @@ fn collect_and_stamp_artifacts(thread: &Thread, items: &mut [ItemView], cwd: &st
         }
     }
 
+    // Older plans, or plans outside the loaded transcript, can have only the saved Markdown.
+    for saved in thread.plans.iter() {
+        let PlanArtifact::ProposedPlan(plan) = saved else { continue };
+        let id = plan.id.as_str();
+        if plans_with_rows.contains(id) || streaming_plans.contains(id) || plan.status == PlanStatus::Draft
+            || plan.run_id.as_ref().and_then(|id| thread.runs.get(id)).is_some_and(|run| run.status == RunStatus::RolledBack)
+            || !plan.markdown.as_bytes().windows(7).any(|word| word.eq_ignore_ascii_case(b"mermaid"))
+        {
+            continue;
+        }
+        let mirror = progress.as_deref_mut().filter(|progress| progress.plan_id == id);
+        let mut blocks = mirror.as_ref().map_or_else(|| markdown::parse(&plan.markdown).into(), |progress| progress.blocks.clone());
+        stamp_plan_diagrams(&mut collector, id, "", &mut blocks);
+        if let Some(progress) = mirror {
+            progress.blocks = blocks;
+        }
+    }
+
     collector.finish()
+}
+
+fn stamp_plan_diagrams(
+    collector: &mut crate::artifacts::Collector,
+    plan_id: &str,
+    item_id: &str,
+    blocks: &mut Arc<Vec<MarkdownBlock>>,
+) {
+    let mut heading = "";
+    let mut stamps = vec![];
+    for (index, block) in blocks.iter().enumerate() {
+        if block.kind == "heading" {
+            heading = block.text.trim();
+        }
+        if block.kind != "code" || !block.fence_closed || !block.language.eq_ignore_ascii_case("mermaid") || block.text.trim().is_empty() {
+            continue;
+        }
+        let number = stamps.len() + 1;
+        let title = if heading.is_empty() { format!("Plan diagram {number}") } else { format!("{heading} · Diagram {number}") };
+        let (id, version) = collector.push(crate::artifacts::EntryInput {
+            explicit_id: Some(format!("plan-diagram:{plan_id}:{number}")),
+            item_id: item_id.to_owned(),
+            title: title.clone(),
+            kind: "mermaid".into(),
+            language: "mermaid".into(),
+            source: Some(block.text.clone()),
+            path: None,
+            hosted_url: None,
+            summary: String::new(),
+            streaming: false,
+        });
+        stamps.push((index, id, title, version));
+    }
+    if !stamps.is_empty() {
+        let blocks = Arc::make_mut(blocks);
+        for (index, id, title, version) in stamps {
+            let block = &mut blocks[index];
+            block.artifact_id = Some(id);
+            block.artifact_title = title;
+            block.artifact_kind = "mermaid".into();
+            block.artifact_version = version;
+        }
+    }
 }
 
 /// Collects the active thread's artifacts for update-time actions (`OpenArtifact`,
@@ -1704,7 +1973,25 @@ fn limits_notice(limits: &domovoi_model::typed::ServerProviderUsageLimits) -> St
 /// A provider's account windows, when it reports any (or where to see them,
 /// or a failed probe to tell the user about).
 fn limits_of(now_ms: i64, p: &domovoi_model::typed::ServerProvider) -> Option<ProviderLimitsView> {
-    let limits = p.usage_limits.as_ref()?;
+    limits_view(now_ms, p, p.usage_limits.as_ref()?)
+}
+
+/// The windows that count for a thread's model. A provider signed in to
+/// several accounts (pi, OpenCode) names the account of a window in
+/// `provider_ids`, and a model is `<account>/<id>`: such a window counts only
+/// for that account's models. A model that names no account (pi's default)
+/// keeps them all.
+fn limits_for_model(limits: &domovoi_model::typed::ServerProviderUsageLimits, model: &str) -> domovoi_model::typed::ServerProviderUsageLimits {
+    let mut limits = limits.clone();
+    if model.contains('/') {
+        let of_the_account = |id: &String| model.strip_prefix(id.as_str()).is_some_and(|rest| rest.starts_with('/'));
+        let kept: Vec<_> = limits.windows.iter().filter(|w| w.provider_ids.as_ref().is_none_or(|ids| ids.iter().any(of_the_account))).cloned().collect();
+        limits.windows = kept.into();
+    }
+    limits
+}
+
+fn limits_view(now_ms: i64, p: &domovoi_model::typed::ServerProvider, limits: &domovoi_model::typed::ServerProviderUsageLimits) -> Option<ProviderLimitsView> {
     let windows = limit_windows(now_ms, Some(limits));
     let external = limits.external_usage.as_ref();
     let probe_failed = limits.unavailable.as_ref().is_some_and(|u| u.reason == ServerProviderUsageUnavailableReason::ProbeFailed);
@@ -1732,8 +2019,9 @@ fn provider_limits(model: &Model) -> Vec<ProviderLimitsView> {
 /// on, for the meter in its header; `None` when neither is known.
 fn session_usage(model: &Model, page: &ThreadPageView) -> Option<SessionUsageView> {
     let provider = model.providers.iter().find(|p| !page.provider_instance_id.is_empty() && p.instance_id.as_str() == page.provider_instance_id);
-    let reported = provider.and_then(|p| p.usage_limits.as_ref());
-    let mut limits = provider.and_then(|p| limits_of(model.shown_ms, p));
+    let reported = provider.and_then(|p| p.usage_limits.as_ref()).map(|l| limits_for_model(l, &page.model));
+    let reported = reported.as_ref();
+    let mut limits = provider.zip(reported).and_then(|(p, l)| limits_view(model.shown_ms, p, l));
     let limits_notice = reported.map(limits_notice).unwrap_or_default();
     if limits.is_none() && !limits_notice.is_empty() && reported.is_some_and(|l| l.unavailable.is_some()) {
         // Unreadable: say so under the provider's name.
@@ -1797,6 +2085,7 @@ fn slash_commands(model: &Model, instance_id: &str, draft: &str) -> Vec<SlashCom
         .iter()
         .filter(|(name, _, _)| match *name {
             "fork" | "clear" => in_thread,
+            "side" | "btw" => model.selected_thread.as_deref().is_some_and(|tid| can_ask_side_chat(model, tid)),
             "plan" => plan_mode,
             _ => true,
         })
@@ -2315,17 +2604,34 @@ fn panel(model: &Model, collected_artifacts: &[crate::artifacts::CollectedArtifa
             changed_files: tree.into_iter().flat_map(|tree| &tree.files).map(|f| ChangedFileView { path: f.path.clone(), insertions: narrow(f.insertions), deletions: narrow(f.deletions) }).collect(),
             insertions: tree.map_or(0, |tree| narrow(tree.insertions)),
             deletions: tree.map_or(0, |tree| narrow(tree.deletions)),
-            pull_request: remote.and_then(|remote| remote.pr.as_ref()).map(|pr| PullRequestRowView {
-                key: String::new(),
-                repository: String::new(),
-                number: narrow(pr.number),
-                title: pr.title.clone(),
-                state: pr.state.as_str().to_owned(),
-                draft: pr.is_draft == Some(true),
-                url: pr.url.clone(),
-                head: pr.head_ref.clone(),
-                base: pr.base_ref.clone(),
-                ..Default::default()
+            pull_request: remote.and_then(|remote| remote.pr.as_ref()).map(|pr| {
+                let project_id = model
+                    .selected_thread
+                    .as_deref()
+                    .and_then(|id| model.thread_shell(id))
+                    .map(|s| s.project_id.as_str())
+                    .or(model.selected_project.as_deref())
+                    .unwrap_or_default();
+                let repository = crate::pull_request_sheet::parse_pr_url(&pr.url)
+                    .map(|(_, repo)| repo)
+                    .unwrap_or_default();
+                let key = if !project_id.is_empty() && !repository.is_empty() {
+                    format!("{project_id}#{repository}#{}", pr.number)
+                } else {
+                    String::new()
+                };
+                PullRequestRowView {
+                    key,
+                    repository,
+                    number: narrow(pr.number),
+                    title: pr.title.clone(),
+                    state: pr.state.as_str().to_owned(),
+                    draft: pr.is_draft == Some(true),
+                    url: pr.url.clone(),
+                    head: pr.head_ref.clone(),
+                    base: pr.base_ref.clone(),
+                    ..Default::default()
+                }
             }),
             branches: model.composer.branches.clone(),
             worktrees: model
@@ -2337,7 +2643,7 @@ fn panel(model: &Model, collected_artifacts: &[crate::artifacts::CollectedArtifa
                     path: path.clone(),
                     branch: branch.clone(),
                     current: *path == p.git.cwd,
-                    threads: model.threads.iter().filter(|t| t.deleted_at.is_none() && t.worktree_path.as_deref() == Some(path.as_str())).map(|t| t.title.clone()).collect(),
+                    threads: model.threads.iter().filter(|t| t.deleted_at.is_none() && !is_side_chat(t) && t.worktree_path.as_deref() == Some(path.as_str())).map(|t| t.title.clone()).collect(),
                 })
                 .collect(),
             scripts: model
@@ -2394,7 +2700,7 @@ fn artifacts_panel(model: &Model, collected: &[crate::artifacts::CollectedArtifa
             let preview_url = url_state
                 .and_then(|u| u.url.as_deref())
                 .map(|rel| format!("{}{rel}", model.server_url));
-            let loading_url = url_state.is_some_and(|u| u.loading) && matches!(art.kind.as_str(), "react");
+            let loading_url = url_state.is_some_and(|u| u.loading) && (art.kind == "react" || (art.kind == "mermaid" && mode == "preview"));
             let error = file_error.or_else(|| {
                 if art.kind == "react" {
                     url_state.and_then(|u| u.error.clone())
@@ -2443,7 +2749,8 @@ fn artifacts_panel(model: &Model, collected: &[crate::artifacts::CollectedArtifa
                 hosted_url: None,
                 path: Some(path.to_owned()),
                 item_id: String::new(),
-                loading: file_read.is_none_or(|r| r.preview.loading),
+                loading: file_read.is_none_or(|r| r.preview.loading)
+                    || (kind == "mermaid" && mode == "preview" && url_state.is_some_and(|u| u.loading)),
                 truncated: file_read.is_some_and(|r| r.preview.truncated),
                 streaming: false,
                 error: file_read.and_then(|r| r.preview.error.clone()),
@@ -2490,7 +2797,7 @@ pub fn palette_items(model: &Model) -> Vec<PaletteItemView> {
             items.push(PaletteItemView { id: format!("action:{id}"), kind: "action".into(), title: title.into(), subtitle: String::new(), shortcut: shortcut.into() });
         }
     }
-    let mut threads: Vec<&ThreadShell> = model.threads.iter().filter(|t| t.deleted_at.is_none() && hit(&t.title)).collect();
+    let mut threads: Vec<&ThreadShell> = model.threads.iter().filter(|t| t.deleted_at.is_none() && !is_side_chat(t) && hit(&t.title)).collect();
     threads.sort_by_key(|t| std::cmp::Reverse(t.updated_at.as_str()));
     for t in threads.into_iter().take(20) {
         let project = model.project(t.project_id.as_str()).map(|p| p.title.clone()).unwrap_or_default();
@@ -2665,7 +2972,7 @@ fn settings(model: &Model) -> SettingsView {
         busy: pages.remote_busy,
         error: pages.remote_error.clone().or_else(|| remote.and_then(|remote| remote.error.clone())),
         state: remote.map(|remote| remote.state.as_str().to_owned()).unwrap_or_default(),
-        push_configured: remote.is_some_and(|remote| remote.push.configured),
+        push_configured: remote.is_some_and(|remote| remote.push.configured) || model.push_configured == Some(true),
     };
     SettingsView {
         linear_settings: crate::issues::linear_settings(model),
@@ -2690,6 +2997,17 @@ fn settings(model: &Model) -> SettingsView {
                 sign_in: sign_in_view(pages.provider_auth.get(p.instance_id.as_str())),
                 install: install_view(pages.provider_install.get(p.instance_id.as_str())),
                 config: provider_config_view(model, p),
+                can_switch: p.availability != Some(domovoi_model::typed::ServerProviderAvailability::Unavailable),
+                has_session_import: matches!(p.instance_id.as_str(), "claudeAgent" | "codex" | "pi"),
+                imports_sessions: p.enabled
+                    && model.settings.as_ref().and_then(|s| s.provider_instances.as_ref()).and_then(|i| i.get(&p.instance_id)).and_then(|c| c.import_sessions).unwrap_or(true),
+                imported: pages.provider_imported.get(p.instance_id.as_str()).map(|i| ImportedSessionsView {
+                    busy: i.busy,
+                    counted: i.counted.is_some(),
+                    removable: i.counted.map_or(0, |(removable, _)| narrow(removable)),
+                    continued: i.counted.map_or(0, |(_, continued)| narrow(continued)),
+                    notice: i.notice.clone(),
+                }).unwrap_or_default(),
             })
             .collect(),
         can_add_antigravity: model.providers.iter().any(|p| p.driver.as_str() == "antigravity"),
@@ -2836,7 +3154,7 @@ fn settings(model: &Model) -> SettingsView {
                     workspace_root: p.workspace_root.clone(),
                     icon: crate::project_icons::view(model, p, false),
                     automatic_icon: crate::project_icons::view(model, p, true),
-                    thread_count: model.threads.iter().filter(|t| t.project_id == p.id && t.deleted_at.is_none()).count() as u32,
+                    thread_count: model.threads.iter().filter(|t| t.project_id == p.id && t.deleted_at.is_none() && !is_side_chat(t)).count() as u32,
                     is_scratch: p.workspace_root.ends_with("/scratch"),
                     index: ProjectIndexView {
                         status: idx.map(|s| s.status.clone()).unwrap_or_else(|| "idle".into()),
@@ -3168,11 +3486,102 @@ fn schedule_label(s: &ScheduledTaskSchedule) -> String {
     }
 }
 
+fn format_breakdown(b: &domovoi_model::typed::PullRequestChangeBreakdown) -> String {
+    let buckets = [
+        ("Code", b.code),
+        ("Tests", b.tests),
+        ("Mocks", b.mocks),
+        ("Generated", b.generated),
+        ("Docs", b.docs),
+    ];
+    let parts: Vec<String> = buckets
+        .into_iter()
+        .filter(|(_, c)| c.additions > 0 || c.deletions > 0)
+        .map(|(label, c)| format!("{label} +{} −{}", c.additions, c.deletions))
+        .collect();
+    parts.join(" · ")
+}
+
+fn pr_guide_view(p: &crate::model::Pages) -> Option<PullRequestGuideView> {
+    if p.pr_guide_loading {
+        return Some(PullRequestGuideView {
+            status: "running".into(),
+            ..Default::default()
+        });
+    }
+    if let Some(err) = &p.pr_guide_error {
+        return Some(PullRequestGuideView {
+            status: "failed".into(),
+            error: Some(err.clone()),
+            ..Default::default()
+        });
+    }
+    let res = p.pr_guide.as_ref()?;
+    match &res.run {
+        Some(domovoi_model::typed::PullRequestGuideRun::Running { .. }) => {
+            return Some(PullRequestGuideView {
+                status: "running".into(),
+                ..Default::default()
+            });
+        }
+        Some(domovoi_model::typed::PullRequestGuideRun::Failed { detail, .. }) if res.guide.is_none() => {
+            return Some(PullRequestGuideView {
+                status: "failed".into(),
+                error: Some(detail.clone()),
+                ..Default::default()
+            });
+        }
+        _ => {}
+    }
+    let Some(guide) = &res.guide else {
+        return Some(PullRequestGuideView {
+            status: "idle".into(),
+            ..Default::default()
+        });
+    };
+    let is_stale = res
+        .current_head_sha
+        .as_deref()
+        .is_some_and(|head| !head.is_empty() && head != guide.head_sha);
+    let error = match &res.run {
+        Some(domovoi_model::typed::PullRequestGuideRun::Failed { detail, .. }) => Some(detail.clone()),
+        _ => None,
+    };
+    Some(PullRequestGuideView {
+        status: "ready".into(),
+        is_stale,
+        error,
+        stops: guide
+            .stops
+            .iter()
+            .map(|stop| PullRequestGuideStopView {
+                title: stop.title.clone(),
+                summary: stop.summary.clone(),
+                attention_kind: stop.attention.as_ref().map(|a| a.kind.clone()).unwrap_or_default(),
+                attention_note: stop.attention.as_ref().map(|a| a.note.clone()).unwrap_or_default(),
+                files: stop
+                    .files
+                    .iter()
+                    .map(|f| f.path.clone())
+                    .chain(stop.excerpts.iter().map(|e| format!("{}:{}-{}", e.path, e.start, e.end)))
+                    .collect(),
+                questions: stop.questions.clone(),
+            })
+            .collect(),
+    })
+}
+
 fn pull_requests(model: &Model) -> PullRequestsView {
     let p = &model.pages;
     let detail = p.pr_detail.as_ref();
     let summary = p.pr_summary.as_ref().or_else(|| detail.map(|d| &d.summary));
     let text = |value: Option<&str>| value.unwrap_or_default().to_owned();
+    let to_comment = |comment: &domovoi_model::typed::PullRequestComment| WorkCommentView {
+        author: text(comment.author.as_ref().map(|a| a.login.as_str())),
+        time: comment.created_at.as_str().to_owned(),
+        body: markdown::parse(&comment.body),
+        url: comment.url.clone().unwrap_or_default(),
+    };
     PullRequestsView {
         loading: p.prs_loading,
         error: p.prs_error.clone(),
@@ -3181,6 +3590,9 @@ fn pull_requests(model: &Model) -> PullRequestsView {
         state_filter: if p.prs_state.is_empty() { "open".into() } else { p.prs_state.clone() },
         query: p.prs_query.clone(),
         involvement: p.prs_involvement.clone(),
+        checks_filter: p.prs_checks.clone(),
+        review_filter: p.prs_review.clone(),
+        draft_filter: p.prs_draft.clone(),
         truncated: p.prs_truncated,
         project_errors: p.prs_project_errors.clone(),
         viewers: p.prs_viewers.clone(),
@@ -3198,30 +3610,93 @@ fn pull_requests(model: &Model) -> PullRequestsView {
             head: e.head_branch.clone(),
             base: e.base_branch.clone(),
             age: age_label(model.shown_ms, e.updated_at.as_str()),
-            checks: text(e.checks_state.as_ref().map(|checks| checks.as_str())),
-            review_status: if e.viewer_review_requested { "Review requested".into() } else { text(e.review_decision.as_ref().map(|review| review.as_str())) },
+            checks: if e.state == domovoi_model::typed::PullRequestState::Open {
+                text(e.checks_state.as_ref().map(|checks| checks.as_str()))
+            } else {
+                String::new()
+            },
+            review_status: if e.state == domovoi_model::typed::PullRequestState::Open {
+                text(e.review_decision.as_ref().map(|review| review.as_str()))
+            } else {
+                String::new()
+            },
+            review_requested: e.state == domovoi_model::typed::PullRequestState::Open && e.viewer_review_requested,
+            additions: narrow(e.additions),
+            deletions: narrow(e.deletions),
         }).collect(),
         selected: p.pr_entry.as_ref().map(|entry| {
             let key = pr_key(entry);
             let activity = p.pr_conversation.as_ref();
             let permission = detail.map(|d| &d.viewer_permissions);
-            let conversation = activity.into_iter().flat_map(|activity| {
-                activity.comments.iter().chain(activity.review_threads.iter().chain(&activity.overview_threads).flat_map(|thread| &thread.comments))
-            }).map(|comment| WorkCommentView {
-                author: text(comment.author.as_ref().map(|a| a.login.as_str())),
-                time: comment.created_at.as_str().to_owned(),
-                body: markdown::parse(&comment.body),
-                url: comment.url.clone().unwrap_or_default(),
-            }).collect();
+            let mut conversation: Vec<WorkCommentView> = activity
+                .into_iter()
+                .flat_map(|a| &a.comments)
+                .map(to_comment)
+                .collect();
+            conversation.sort_by(|a, b| a.time.cmp(&b.time));
+            let review_threads: Vec<PullRequestReviewThreadView> = activity
+                .into_iter()
+                .flat_map(|a| a.review_threads.iter().chain(&a.overview_threads))
+                .map(|thread| PullRequestReviewThreadView {
+                    id: thread.id.clone(),
+                    path: thread.path.clone().unwrap_or_default(),
+                    line: thread.line.map_or(0, narrow),
+                    side: thread.side.clone().unwrap_or_default(),
+                    resolved: thread.is_resolved,
+                    outdated: thread.is_outdated,
+                    can_resolve: thread.can_resolve || permission.is_some_and(|perm| perm.resolve),
+                    comments: thread.comments.iter().map(to_comment).collect(),
+                })
+                .collect();
+            let author = summary
+                .and_then(|s| s.author.as_ref().and_then(|a| a.as_ref()))
+                .or(entry.author.as_ref())
+                .map(|a| a.login.clone())
+                .unwrap_or_default();
+            let state_enum = summary.map_or(&entry.state, |d| &d.state);
+            let is_open = *state_enum == domovoi_model::typed::PullRequestState::Open;
+            let review_status = if is_open {
+                summary
+                    .and_then(|s| s.review_decision.as_ref().and_then(|r| r.as_ref()))
+                    .or(entry.review_decision.as_ref())
+                    .map(|r| r.as_str().to_owned())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let files = p
+                .pr_files
+                .as_ref()
+                .map(|(files, _)| {
+                    files
+                        .iter()
+                        .map(|f| {
+                            let mut f = f.clone();
+                            f.viewed = p.pr_files_viewed.contains(&f.path);
+                            f
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             PullRequestDetailView {
                 title: summary.map(|d| d.title.clone()).unwrap_or_else(|| entry.title.clone()),
                 body: markdown::parse(detail.map(|d| d.body.as_str()).unwrap_or_default()),
                 url: summary.map(|d| d.url.clone()).unwrap_or_else(|| entry.url.clone()),
-                state: summary.map_or(&entry.state, |d| &d.state).as_str().to_owned(),
+                state: state_enum.as_str().to_owned(),
                 additions: summary.and_then(|d| d.additions).map_or(0, narrow),
                 deletions: summary.and_then(|d| d.deletions).map_or(0, narrow),
                 changed_files: summary.and_then(|d| d.changed_files).map_or(0, narrow),
-                checks: detail.into_iter().flat_map(|d| &d.checks).map(|c| CheckView { name: c.name.clone(), status: c.status.as_str().to_owned(), url: c.url.clone().unwrap_or_default() }).collect(),
+                checks: detail
+                    .into_iter()
+                    .flat_map(|d| &d.checks)
+                    .map(|c| CheckView {
+                        name: c.name.clone(),
+                        status: c.status.as_str().to_owned(),
+                        description: c.description.clone().unwrap_or_default(),
+                        required: c.required == Some(true),
+                        url: c.url.clone().unwrap_or_default(),
+                    })
+                    .collect(),
                 loading: detail.is_none() && p.pr_detail_error.is_none(),
                 draft: summary.and_then(|d| d.is_draft).unwrap_or(entry.is_draft),
                 number: narrow(entry.number),
@@ -3231,10 +3706,17 @@ fn pull_requests(model: &Model) -> PullRequestsView {
                 error: p.pr_detail_error.clone(),
                 repository: entry.repository.clone(),
                 provider: entry.provider.clone(),
-                author: text(entry.author.as_ref().map(|a| a.login.as_str())),
-                review_status: text(entry.review_decision.as_ref().map(|r| r.as_str())),
+                author,
+                review_status,
                 merge_status: text(detail.and_then(|d| d.merge_blocker.as_deref())
                     .or_else(|| summary.and_then(|s| s.mergeability.as_ref()).map(|m| m.as_str()))),
+                reviewers: detail.map(|d| d.reviewers.iter().map(|r| r.login.clone()).collect()).unwrap_or_default(),
+                labels: detail
+                    .map(|d| d.labels.iter().map(|l| l.name.clone()).collect())
+                    .unwrap_or_else(|| entry.labels.iter().map(|l| l.name.clone()).collect()),
+                behind_by: detail.and_then(|d| d.behind_by).map_or(0, narrow),
+                update_methods: permission.and_then(|p| p.update_methods.clone()).unwrap_or_default(),
+                auto_merge_enabled: summary.and_then(|s| s.auto_merge_enabled).or_else(|| detail.map(|d| d.auto_merge_enabled)).unwrap_or(false),
                 allowed_actions: permission.into_iter().flat_map(|p| &p.actions).map(|a| a.as_str().to_owned()).collect(),
                 merge_methods: detail.map(|d| {
                     let m = &d.merge_capabilities;
@@ -3243,18 +3725,29 @@ fn pull_requests(model: &Model) -> PullRequestsView {
                 }).unwrap_or_default(),
                 review_verdicts: permission.map(|p| p.verdicts.clone()).unwrap_or_default(),
                 can_comment: permission.is_some_and(|p| p.comment),
-                linked_thread_id: p.pr_linked_thread.as_ref().map(|t| t.id.clone()),
-                linked_thread_title: p.pr_linked_thread.as_ref().map(|t| t.title.clone()),
+                linked_threads: p
+                    .pr_linked_threads
+                    .iter()
+                    .filter(|t| t.archived_at.is_none())
+                    .map(|t| PullRequestLinkedThreadView {
+                        id: t.id.clone(),
+                        title: t.title.clone(),
+                        settled: t.settled,
+                    })
+                    .collect(),
                 conversation,
+                review_threads,
                 conversation_loading: activity.is_none() && p.pr_conversation_error.is_none(),
                 conversation_error: p.pr_conversation_error.clone(),
                 conversation_truncated: activity.is_some_and(|a| a.comments_truncated || a.review_threads_truncated),
-                files: p.pr_files.as_ref().map(|(files, _)| files.clone()).unwrap_or_default(),
+                files,
                 files_loading: p.pr_files_loading,
                 files_loaded: p.pr_files.is_some(),
                 files_truncated: p.pr_files.as_ref().is_some_and(|(_, truncated)| *truncated),
                 files_error: p.pr_files_error.clone(),
                 submission_result: p.pr_submission.as_ref().filter(|(target, _)| target == &key).map(|(_, error)| error.clone().unwrap_or_default()),
+                review_guide: pr_guide_view(p),
+                breakdown_summary: p.pr_breakdown.as_ref().map(format_breakdown).unwrap_or_default(),
                 key,
             }
         }),
@@ -3290,6 +3783,12 @@ fn pr_review_view(p: &crate::model::Pages) -> Option<PrReviewView> {
             line: f.line.map_or(0, narrow),
             side: f.side.clone().unwrap_or_default(),
             evidence_quotes: f.evidence.iter().map(|e| format!("{}:{} — {}", e.path, e.line, e.quote)).collect(),
+            counter_evidence: f
+                .counter_evidence
+                .iter()
+                .map(|e| format!("{}:{} — {}", e.path, e.line, e.quote))
+                .collect::<Vec<_>>()
+                .join("\n"),
             selected: f.selected,
             source_stage: f.source_stage.clone(),
         })
@@ -3298,6 +3797,23 @@ fn pr_review_view(p: &crate::model::Pages) -> Option<PrReviewView> {
     let current_head = res.and_then(|r| r.current_head_sha.as_deref());
     let is_stale = current_head.is_some_and(|h| !h.is_empty() && h != run.head_sha);
     let busy = p.pr_review_busy || matches!(run.status.as_str(), "queued" | "running");
+    let usage_summary = {
+        let mut parts = Vec::new();
+        if let Some(model) = run.model_selection.as_ref() && !model.model.is_empty() {
+            parts.push(model.model.clone());
+        }
+        if let Some(u) = run.usage.as_ref() {
+            let tokens = u.input_tokens + u.output_tokens;
+            let secs = u.duration_ms / 1000;
+            if tokens > 0 {
+                parts.push(format!("{tokens} tokens"));
+            }
+            if secs > 0 {
+                parts.push(format!("{secs}s"));
+            }
+        }
+        parts.join(" · ")
+    };
     Some(PrReviewView {
         run_id: run.id.clone(),
         status: run.status.clone(),
@@ -3319,6 +3835,7 @@ fn pr_review_view(p: &crate::model::Pages) -> Option<PrReviewView> {
         error: run.error_detail.clone(),
         can_publish: run.status == "validated" && !is_stale && !busy,
         busy,
+        usage_summary,
     })
 }
 
@@ -3774,6 +4291,7 @@ pub fn view(model: &Model) -> ViewModel {
         thread,
         composer: composer(model),
         panel: panel(model, &collected_artifacts),
+        side_chat: side_chat(model),
         palette: model.palette.as_ref().map(|p| PaletteView {
             query: p.query.clone(),
             items: palette_items(model),

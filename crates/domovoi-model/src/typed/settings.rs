@@ -1128,6 +1128,10 @@ pub struct ProviderInstanceConfig {
     /// Absent follows the driver's own default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
+    /// Whether sessions made in the provider's terminal CLI are imported as
+    /// threads. Absent means yes; an instance that is off imports none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub import_sessions: Option<bool>,
     /// The driver's own settings, which only the driver reads (`Schema.Unknown`):
     /// the config of a driver this build does not know passes through whole.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]

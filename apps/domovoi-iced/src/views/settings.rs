@@ -5,19 +5,24 @@
 //! and Companion mascot customizer.
 
 use domovoi_core::Event;
-use domovoi_core::view::{EnvironmentView, ProjectSettingsView, ScheduledTaskView, ScheduledThreadChoiceView, WebhookDeliveryView};
+use domovoi_core::view::{EnvironmentView, ProjectSettingsView, ProviderView, ScheduledTaskView, ScheduledThreadChoiceView, WebhookDeliveryView};
 use iced::widget::{Column, Space, button, column, container, qr_code, row, slider, text};
 use iced::{Alignment, Background, Border, Color, Element, Length, Theme};
 
 use crate::app::{App, Message, Overlay, SettingsSection};
+use crate::ui::chrome::Chrome;
 use crate::ui::fonts;
+use crate::ui::prefs::{TitleBar, UiFont};
 use crate::ui::icons::Icon;
-use crate::ui::theme::{Appearance, PROJECT_KEYS, colors, project_color};
+use crate::ui::theme::{Appearance, PROJECT_KEYS, PaletteChoice, colors, project_color};
 use crate::ui::tokens::*;
 use crate::ui::widgets as w;
 use crate::views::companion;
 use crate::views::provider_editor::ProviderDraft;
 use crate::views::scheduled_editor::ScheduledDraft;
+
+/// Widget id of the settings dialog (layout tests read its bounds).
+pub const DIALOG_ID: &str = "settings-dialog";
 
 fn core(e: Event) -> Message {
     Message::Core(Box::new(e))
@@ -68,7 +73,7 @@ pub fn view(app: &App, active: SettingsSection) -> Element<'_, Message> {
             w::list_row(
                 row![
                     w::themed_icon(ic, ICON_SMALL, move |c| if selected { c.accent } else { c.muted }),
-                    text(label).size(TEXT_UI).font(if selected { fonts::SEMIBOLD } else { fonts::INTER }),
+                    text(label).size(TEXT_UI).font(if selected { fonts::semibold() } else { fonts::ui() }),
                 ]
                 .spacing(S)
                 .align_y(Alignment::Center),
@@ -92,7 +97,7 @@ pub fn view(app: &App, active: SettingsSection) -> Element<'_, Message> {
             let selected = effective == sec;
             let mut r = row![
                 w::themed_icon(ic, ICON_SMALL, move |c| if selected { c.accent } else { c.muted }),
-                text(label).size(TEXT_UI).font(if selected { fonts::SEMIBOLD } else { fonts::INTER }).width(Length::Fill),
+                text(label).size(TEXT_UI).font(if selected { fonts::semibold() } else { fonts::ui() }).width(Length::Fill),
             ]
             .spacing(S)
             .align_y(Alignment::Center);
@@ -128,7 +133,7 @@ pub fn view(app: &App, active: SettingsSection) -> Element<'_, Message> {
             SettingsSection::Scheduled => scheduled_tab(app),
             SettingsSection::Archived => archived_tab(app),
             SettingsSection::Projects => projects_tab(app),
-            SettingsSection::Integrations => super::issues::integrations(app),
+            SettingsSection::Integrations => w::card(super::issues::integrations(app)).width(Length::Fill).into(),
             SettingsSection::Maintenance => maintenance_tab(app),
             SettingsSection::Access => access_tab(app),
             SettingsSection::Companion => companion_tab(app),
@@ -158,10 +163,25 @@ pub fn view(app: &App, active: SettingsSection) -> Element<'_, Message> {
             .height(Length::Fill),
         ],
     )
-    .width(920)
-    .height(660)
+    // Full size where the window allows; smaller windows get a smaller dialog
+    // (the modal layer keeps XL clear around it).
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .max_width(SETTINGS_W)
+    .max_height(SETTINGS_H)
+    .id(DIALOG_ID)
     .style(w::popover_style)
     .into()
+}
+
+/// The icon a section shows in the navigation, reused in its header.
+fn section_icon(sec: SettingsSection) -> Icon {
+    CLIENT_SECTIONS
+        .iter()
+        .map(|(s, i, _)| (*s, *i))
+        .chain(SERVER_SECTIONS.iter().map(|(s, i, _, _)| (*s, *i)))
+        .find(|(s, _)| *s == sec)
+        .map_or(Icon::Settings, |(_, i)| i)
 }
 
 fn server_status_tone(state: &str) -> w::Tone {
@@ -196,7 +216,7 @@ fn server_switcher<'a>(app: &'a App, srv: &'a EnvironmentView) -> Element<'a, Me
     let body = row![
         companion::view(srv.companion.look.clone(), mood, 22.0, app.tick_phase, false),
         column![
-            text(&srv.label).size(TEXT_SMALL).font(fonts::SEMIBOLD),
+            text(&srv.label).size(TEXT_SMALL).font(fonts::semibold()),
             row![w::dot(tone, 6.0), w::faint(server_status_short(app), TEXT_CAPTION)]
                 .spacing(XS)
                 .align_y(Alignment::Center),
@@ -230,7 +250,7 @@ fn server_switcher_list<'a>(app: &'a App, current_id: &str) -> Element<'a, Messa
                     companion::view(env.companion.look.clone(), companion::Mood::Idle, 18.0, 0.0, false),
                     text(&env.label)
                         .size(TEXT_SMALL)
-                        .font(if is_current { fonts::SEMIBOLD } else { fonts::INTER })
+                        .font(if is_current { fonts::semibold() } else { fonts::ui() })
                         .width(Length::Fill),
                     if is_current {
                         w::themed_icon(Icon::Check, ICON_XS, |c| c.accent)
@@ -294,14 +314,14 @@ fn detail_header<'a>(app: &'a App, sec: SettingsSection, srv: Option<&'a Environ
             w::themed_icon(Icon::Server, ICON_LARGE, |c| c.muted)
         }
     } else {
-        w::themed_icon(if sec == SettingsSection::Appearance { Icon::Sun } else { Icon::Server }, ICON_LARGE, |c| c.muted)
+        w::themed_icon(section_icon(sec), ICON_LARGE, |c| c.muted)
     };
 
     let mut header = row![
         leading,
         column![
             row![
-                text(sec.title()).size(TEXT_BODY).font(fonts::SEMIBOLD),
+                text(sec.title()).size(TEXT_BODY).font(fonts::semibold()),
                 w::badge_capsule(badge_label, badge_tone),
             ]
             .spacing(S)
@@ -338,7 +358,7 @@ fn server_connection_placeholder<'a>(app: &'a App, srv: Option<&'a EnvironmentVi
         .push(
             text(if connecting { format!("Connecting to {name}…") } else { format!("{name} is offline") })
                 .size(TEXT_BODY)
-                .font(fonts::SEMIBOLD),
+                .font(fonts::semibold()),
         )
         .push(w::muted(
             if connecting {
@@ -366,28 +386,62 @@ fn server_connection_placeholder<'a>(app: &'a App, srv: Option<&'a EnvironmentVi
 }
 
 fn appearance_tab(app: &App) -> Element<'_, Message> {
+    let system_note = match (app.system.accent.is_some(), app.system.high_contrast) {
+        (true, false) => "System accent follows the accent colour in your system settings and tints surfaces with it.",
+        (true, true) => "System accent follows your accent colour; Increase Contrast is on, so borders and text are stronger.",
+        (false, _) => "This system reports no accent colour, so System accent starts from Hearth's ember.",
+    };
     column![
         w::card(
             column![
-                w::heading("Theme"),
+                w::heading("Mode"),
                 w::segmented(
                     &[
-                        (Appearance::System, Some(Icon::Monitor), "System"),
-                        (Appearance::Light, Some(Icon::Sun), "Hearth Light"),
-                        (Appearance::Dark, Some(Icon::Moon), "Hearth Dark"),
+                        (Appearance::System, Some(Icon::Monitor), "Match system"),
+                        (Appearance::Light, Some(Icon::Sun), "Light"),
+                        (Appearance::Dark, Some(Icon::Moon), "Dark"),
                     ],
                     app.prefs.appearance,
                     Message::Appearance,
                 ),
                 Space::new().height(S),
+                w::heading("Palette"),
+                row![
+                    palette_option(app, PaletteChoice::Hearth, "Hearth", "Night indigo and ember"),
+                    palette_option(app, PaletteChoice::SystemAccent, "System accent", "Your accent colour"),
+                ]
+                .spacing(M),
+                w::muted(system_note, TEXT_SMALL),
+            ]
+            .spacing(S),
+        )
+        .width(Length::Fill),
+        w::card(
+            column![
+                w::heading("Title bar"),
+                w::segmented(
+                    &[(TitleBar::Custom, None, "Integrated"), (TitleBar::Native, None, "System")],
+                    app.prefs.titlebar,
+                    Message::TitleBar,
+                ),
+                w::muted(titlebar_note(app), TEXT_SMALL),
+                Space::new().height(S),
+                w::heading("Interface font"),
+                w::segmented(&[(UiFont::Bundled, None, "Inter"), (UiFont::System, None, "System")], app.prefs.ui_font, Message::UiFont),
+                w::muted(font_note(app), TEXT_SMALL),
+            ]
+            .spacing(S),
+        )
+        .width(Length::Fill),
+        w::card(
+            column![
                 w::heading("Transcript text size"),
                 row![
-                    slider(TEXT_MIN..=TEXT_MAX, app.prefs.text_size, Message::TextSize).step(1.0_f32).width(Length::Fixed(240.0)),
+                    slider(TEXT_MIN..=TEXT_MAX, app.prefs.text_size, Message::TextSize).step(1.0_f32).style(w::slider_style).width(Length::Fixed(240.0)),
                     text(format!("{} px", app.prefs.text_size.round())).size(TEXT_UI).font(fonts::MONO),
                 ]
                 .spacing(M)
                 .align_y(Alignment::Center),
-                w::muted("Uses Domovoi's Hearth palette with bundled Inter and JetBrains Mono fonts.", TEXT_SMALL),
             ]
             .spacing(S),
         )
@@ -395,6 +449,60 @@ fn appearance_tab(app: &App) -> Element<'_, Message> {
     ]
     .spacing(L)
     .into()
+}
+
+fn font_note(app: &App) -> &'static str {
+    let running_system = fonts::using_system();
+    match (app.prefs.ui_font, running_system) {
+        (UiFont::Bundled, false) => "Inter, bundled with Domovoi, looks the same on every computer. Code stays in JetBrains Mono.",
+        (UiFont::System, true) => "Your system's interface font. Code stays in JetBrains Mono.",
+        (UiFont::System, false) => "Your system's interface font. Applies the next time Domovoi starts (Inter is used if none is found).",
+        (UiFont::Bundled, true) => "Inter, bundled with Domovoi. Applies the next time Domovoi starts.",
+    }
+}
+
+fn titlebar_note(app: &App) -> String {
+    let what = match app.prefs.titlebar {
+        TitleBar::Custom if cfg!(target_os = "macos") => "The top bar runs under the window's close, minimize and zoom buttons.",
+        TitleBar::Custom => "The top bar is the title bar, with its own minimize, maximize and close buttons.",
+        TitleBar::Native => "The system's title bar sits above the top bar.",
+    };
+    if Chrome::for_pref(app.prefs.titlebar) == app.chrome { what.to_owned() } else { format!("{what} Applies the next time Domovoi starts.") }
+}
+
+/// A selectable palette card: name, hint, and swatches of its colours in the
+/// current mode.
+fn palette_option<'a>(app: &App, choice: PaletteChoice, name: &'a str, hint: &'a str) -> Element<'a, Message> {
+    let h = app.colors_for(choice);
+    let active = app.prefs.palette == choice;
+    let swatch = |c: iced::Color| {
+        container(Space::new().width(18.0).height(18.0)).style(move |t: &Theme| container::Style {
+            background: Some(Background::Color(c)),
+            border: Border { radius: RADIUS_SMALL.into(), width: 1.0, color: colors(t).border },
+            ..Default::default()
+        })
+    };
+    let swatches = row![swatch(h.bg), swatch(h.raised), swatch(h.muted), swatch(h.accent)].spacing(XS);
+    let body = column![
+        row![text(name).size(TEXT_UI).font(fonts::semibold()), Space::new().width(Length::Fill), swatches].align_y(Alignment::Center),
+        w::muted(hint, TEXT_SMALL),
+    ]
+    .spacing(XS);
+    button(body)
+        .padding(CARD_PAD_COMPACT)
+        .width(Length::Fill)
+        .style(move |t: &Theme, status| {
+            let c = colors(t);
+            let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            button::Style {
+                background: Some(Background::Color(if active { c.accent_soft } else if hovered { c.raised } else { c.surface })),
+                text_color: c.text,
+                border: Border { radius: RADIUS_CHIP.into(), width: if active { 1.5 } else { 1.0 }, color: if active { c.accent } else { c.border } },
+                ..Default::default()
+            }
+        })
+        .on_press(Message::Palette(choice))
+        .into()
 }
 
 fn servers_tab(app: &App) -> Element<'_, Message> {
@@ -407,7 +515,7 @@ fn servers_tab(app: &App) -> Element<'_, Message> {
                 row![
                     w::themed_icon(Icon::Monitor, ICON_LARGE, |c| c.accent),
                     column![
-                        text(&local.label).size(TEXT_UI).font(fonts::SEMIBOLD),
+                        text(&local.label).size(TEXT_UI).font(fonts::semibold()),
                         w::muted(format!("{} · Server on this machine (no pairing code needed)", local.url), TEXT_CAPTION),
                     ]
                     .spacing(XXS)
@@ -442,7 +550,7 @@ fn servers_tab(app: &App) -> Element<'_, Message> {
     for (idx, env) in conn.environments.iter().enumerate() {
         let is_connected = env.active && conn.state == "connected";
         let mood = if is_connected { companion::Mood::Idle } else { companion::Mood::Offline };
-        let mut title_row = row![text(&env.label).size(TEXT_UI).font(if env.active { fonts::SEMIBOLD } else { fonts::MEDIUM })]
+        let mut title_row = row![text(&env.label).size(TEXT_UI).font(if env.active { fonts::semibold() } else { fonts::medium() })]
             .spacing(S)
             .align_y(Alignment::Center);
         if env.active {
@@ -571,7 +679,7 @@ fn general_tab(app: &App) -> Element<'_, Message> {
             let mut label_col = Column::new()
                 .spacing(XXS)
                 .width(Length::Fill)
-                .push(text(&field.label).size(TEXT_UI).font(fonts::MEDIUM));
+                .push(text(&field.label).size(TEXT_UI).font(fonts::medium()));
             if !field.help.is_empty() {
                 label_col = label_col.push(w::muted(&field.help, TEXT_CAPTION));
             }
@@ -607,10 +715,18 @@ fn providers_tab(app: &App) -> Element<'_, Message> {
             row![
                 text(if p.name.is_empty() { &p.instance_id } else { &p.name })
                     .size(TEXT_BODY)
-                    .font(fonts::SEMIBOLD)
+                    .font(fonts::semibold())
                     .width(Length::Fill),
                 w::badge_capsule(&p.status, Some(if ready { |c| c.success } else { |c| c.warning })),
+                // Off, the server leaves the provider's CLI alone. Not pressable
+                // when the server was started without it (the message says so).
+                w::small_button(
+                    if p.enabled { "Enabled" } else { "Disabled" },
+                    if p.enabled { w::primary_style } else { w::secondary_style },
+                    p.can_switch.then(|| core(Event::SetProviderEnabled { instance_id: p.instance_id.clone(), enabled: !p.enabled })),
+                ),
             ]
+            .spacing(S)
             .align_y(Alignment::Center),
         );
         if !p.version.is_empty() {
@@ -694,6 +810,9 @@ fn providers_tab(app: &App) -> Element<'_, Message> {
             ));
         }
         p_col = p_col.push(acts);
+        if p.has_session_import {
+            p_col = p_col.push(session_import_rows(p));
+        }
 
         // Active sign-in URL + redirect paste box
         if !p.sign_in.url.is_empty() || p.sign_in.takes_redirect {
@@ -782,7 +901,7 @@ fn providers_tab(app: &App) -> Element<'_, Message> {
             fo_col = fo_col.push(
                 row![
                     w::dot(tone, 7.0),
-                    text(title).size(TEXT_SMALL).font(fonts::MEDIUM),
+                    text(title).size(TEXT_SMALL).font(fonts::medium()),
                     w::muted(detail, TEXT_CAPTION).width(Length::Fill),
                 ]
                 .spacing(S)
@@ -799,7 +918,7 @@ fn providers_tab(app: &App) -> Element<'_, Message> {
             container(
                 column![
                     row![
-                        text(format!("{} ({})", pool.name, pool.id)).size(TEXT_SMALL).font(fonts::SEMIBOLD).width(Length::Fill),
+                        text(format!("{} ({})", pool.name, pool.id)).size(TEXT_SMALL).font(fonts::semibold()).width(Length::Fill),
                         w::small_button(
                             if pool.same_driver_first { "Same driver first: On" } else { "Same driver first: Off" },
                             if pool.same_driver_first { w::primary_style } else { w::secondary_style },
@@ -910,7 +1029,7 @@ fn scheduled_tab(app: &App) -> Element<'_, Message> {
         } else {
             None
         };
-        let mut hdr = row![text(&task.name).size(TEXT_UI).font(fonts::SEMIBOLD)].spacing(XS).align_y(Alignment::Center);
+        let mut hdr = row![text(&task.name).size(TEXT_UI).font(fonts::semibold())].spacing(XS).align_y(Alignment::Center);
         if let Some((lbl, tone)) = status_label {
             hdr = hdr.push(w::badge_capsule(lbl, Some(tone)));
         }
@@ -1040,7 +1159,7 @@ fn archived_tab(app: &App) -> Element<'_, Message> {
             w::card(
                 row![
                     column![
-                        text(&t.title).size(TEXT_UI).font(fonts::MEDIUM),
+                        text(&t.title).size(TEXT_UI).font(fonts::medium()),
                         w::muted(format!("{} · {}", t.project_title, t.age), TEXT_CAPTION),
                     ]
                     .width(Length::Fill),
@@ -1088,7 +1207,7 @@ fn projects_tab(app: &App) -> Element<'_, Message> {
                 let values = options.clone();
                 section = section.push(row![
                     w::muted(&project.title, TEXT_SMALL),
-                    iced::widget::pick_list(options.clone(), Some(options[selected].clone()), move |choice| {
+                    w::pick_list(options.clone(), Some(options[selected].clone()), move |choice| {
                         let scope = values.iter().position(|value| value == &choice)
                             .and_then(|i| i.checked_sub(1)).map(|i| linear.linear_teams[i].linear_team_key.clone());
                         core(Event::BindProjectIssueTracker { project_id: project.id.clone(), scope })
@@ -1100,7 +1219,7 @@ fn projects_tab(app: &App) -> Element<'_, Message> {
     }
     for p in &app.vm.settings.projects {
         let picking = files.project_id == p.id;
-        let mut title = row![text(&p.title).size(TEXT_UI).font(fonts::SEMIBOLD)].spacing(XS).align_y(Alignment::Center);
+        let mut title = row![text(&p.title).size(TEXT_UI).font(fonts::semibold())].spacing(XS).align_y(Alignment::Center);
         if p.icon.saving {
             title = title.push(w::badge_capsule("Saving icon…", Some(|c| c.info)));
         }
@@ -1346,7 +1465,7 @@ fn access_tab(app: &App) -> Element<'_, Message> {
         let mut r_col = Column::new().spacing(S).push(
             row![
                 column![
-                    text("Remote Access (iroh)").size(TEXT_UI).font(fonts::SEMIBOLD),
+                    text("Remote Access (iroh)").size(TEXT_UI).font(fonts::semibold()),
                     w::muted("Reach this server from anywhere over encrypted QUIC without port forwarding.", TEXT_SMALL),
                 ]
                 .width(Length::Fill),
@@ -1398,7 +1517,7 @@ fn access_tab(app: &App) -> Element<'_, Message> {
             }
             qr_row = qr_row.push(
                 column![
-                    text("Scan with Domovoi on iOS/Android or copy link for Desktop").size(TEXT_SMALL).font(fonts::MEDIUM),
+                    text("Scan with Domovoi on iOS/Android or copy link for Desktop").size(TEXT_SMALL).font(fonts::medium()),
                     kv_row("Code", &rem.code),
                     kv_row("Expires", &rem.link_expires_at),
                     row![
@@ -1425,7 +1544,7 @@ fn access_tab(app: &App) -> Element<'_, Message> {
                 w::themed_icon(ic, ICON, |c| c.muted),
                 column![
                     row![
-                        text(&entry.label).size(TEXT_UI).font(fonts::MEDIUM),
+                        text(&entry.label).size(TEXT_UI).font(fonts::medium()),
                         if entry.current { w::badge_capsule("This device", Some(|c| c.accent)) } else { Space::new().into() },
                         if entry.connected { w::badge_capsule("Online", Some(|c| c.success)) } else { Space::new().into() },
                     ]
@@ -1575,17 +1694,61 @@ fn companion_tab(app: &App) -> Element<'_, Message> {
 }
 
 fn choice_row<'a>(label: &'a str, opts: &'a [&'a str], current: &str, mk: impl Fn(&'a str) -> Message) -> Element<'a, Message> {
-    let mut r = row![w::muted(label, TEXT_SMALL).width(Length::Fixed(90.0))].spacing(XS).align_y(Alignment::Center);
+    let mut r = row![w::muted(label, TEXT_SMALL).width(Length::Fixed(FORM_LABEL_W))].spacing(XS).align_y(Alignment::Center);
     for &o in opts {
         r = r.push(w::small_button(o, if o == current { w::primary_style } else { w::secondary_style }, Some(mk(o))));
     }
     r.into()
 }
 
+/// Whether the provider's terminal sessions are imported as threads, and the
+/// removal of those already imported: counted first, then asked about here.
+fn session_import_rows(p: &ProviderView) -> Element<'_, Message> {
+    let id = || p.instance_id.clone();
+    let mut col = Column::new().spacing(XS).push(
+        row![
+            w::muted("Terminal sessions", TEXT_SMALL).width(Length::Fixed(FORM_LABEL_W)),
+            w::small_button(
+                if p.imports_sessions { "Imported" } else { "Not imported" },
+                if p.imports_sessions { w::primary_style } else { w::secondary_style },
+                p.enabled.then(|| core(Event::SetProviderSessionImport { instance_id: id(), enabled: !p.imports_sessions })),
+            ),
+            w::small_button(
+                "Remove Imported Sessions…",
+                w::ghost_style,
+                (!p.imported.busy && !p.imported.counted).then(|| core(Event::CountImportedSessions { instance_id: id() })),
+            ),
+        ]
+        .spacing(S)
+        .align_y(Alignment::Center),
+    );
+    let imported = &p.imported;
+    if imported.counted {
+        let sessions = |n: u32| if n == 1 { "1 imported session".to_owned() } else { format!("{n} imported sessions") };
+        let question = match (imported.removable, imported.continued) {
+            (0, 0) => "There are no imported sessions to remove.".to_owned(),
+            (removable, 0) => format!("Remove {}? They can't be brought back.", sessions(removable)),
+            (removable, continued) => format!("Remove {}? {continued} more that you continued here can be kept. Removed sessions can't be brought back.", sessions(removable)),
+        };
+        let mut asks = row![].spacing(XS);
+        if imported.removable > 0 {
+            asks = asks.push(w::small_button("Remove", w::danger_style, Some(core(Event::RemoveImportedSessions { instance_id: id(), include_continued: false }))));
+        }
+        if imported.continued > 0 {
+            asks = asks.push(w::small_button("Remove All, Continued Too", w::danger_style, Some(core(Event::RemoveImportedSessions { instance_id: id(), include_continued: true }))));
+        }
+        asks = asks.push(w::small_button("Cancel", w::secondary_style, Some(core(Event::DismissImportedSessions { instance_id: id() }))));
+        col = col.push(w::muted(question, TEXT_SMALL)).push(asks);
+    } else if !imported.notice.is_empty() {
+        col = col.push(w::muted(&imported.notice, TEXT_SMALL));
+    }
+    col.into()
+}
+
 fn kv_row<'a>(k: &'a str, v: impl Into<String>) -> Element<'a, Message> {
     let v: String = v.into();
     row![
-        w::muted(k, TEXT_SMALL).width(Length::Fixed(120.0)),
+        w::muted(k, TEXT_SMALL).width(Length::Fixed(FORM_LABEL_W)),
         text(if v.is_empty() { "—".to_owned() } else { v }).size(TEXT_SMALL).font(fonts::MONO),
     ]
     .spacing(S)
@@ -1624,7 +1787,7 @@ fn webhook_deliveries(deliveries: &[WebhookDeliveryView]) -> Element<'_, Message
         };
         col = col.push(
             row![
-                w::colored(&d.outcome, TEXT_CAPTION, tone).font(fonts::MEDIUM),
+                w::colored(&d.outcome, TEXT_CAPTION, tone).font(fonts::medium()),
                 w::muted(&d.method, TEXT_CAPTION).font(fonts::MONO),
                 w::muted(&d.detail, TEXT_CAPTION).width(Length::Fill),
                 w::faint(&d.received, TEXT_CAPTION),

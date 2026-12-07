@@ -1,5 +1,20 @@
 package com.crayen.domovoi.ui.thread
 
+import android.content.Intent
+import android.content.res.Configuration
+import android.provider.Settings
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
+import kotlinx.coroutines.Job
 import android.Manifest
 import android.content.ClipboardManager
 import android.content.pm.PackageManager
@@ -14,6 +29,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -101,6 +117,14 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
@@ -119,6 +143,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import com.crayen.domovoi.ui.common.isLargeText
 
 object ModeInfo {
     fun permissionIcon(mode: String) = when (mode) {
@@ -164,14 +189,34 @@ fun Composer(core: Core, modifier: Modifier = Modifier) {
     var limitsList by remember { mutableStateOf(false) }
     val dictation = remember { Dictation(context) }
     var dictationBase by remember { mutableStateOf("") }
+    val fieldFocus = remember { FocusRequester() }
+    // With keys attached the field stays ready for the next message; a phone's keyboard goes down to show the reply.
+    val hardwareKeyboard = LocalConfiguration.current.let { it.keyboard == Configuration.KEYBOARD_QWERTY && it.hardKeyboardHidden != Configuration.HARDKEYBOARDHIDDEN_YES }
+    // Small pictures of what was attached here, by attachment name (the core keeps names and sizes only).
+    val thumbs = remember { mutableStateMapOf<String, ImageBitmap>() }
+    // The core hears the draft once typing pauses: every key otherwise crosses to it and back.
+    val draftSync = remember { DraftSync() }
     val planning = composer.interactionMode == "plan"
     val uploadPolicy = UploadPolicy.of(composer.uploadPolicy)
     val tints = LocalTints.current
+    val large = isLargeText()
 
     // The core's draft comes back on a new revision or another thread.
     LaunchedEffect(composer.draftRevision, threadId) {
+        draftSync.cancel()
         if (field.text != composer.draft) field = TextFieldValue(composer.draft, TextRange(composer.draft.length))
     }
+    // A new thread starts with the keyboard up (after the screen has slid in, or it is refused).
+    // Keyed on the composer: it may still be the last thread's when this screen first draws.
+    LaunchedEffect(composer.isNewThread) {
+        if (composer.isNewThread) {
+            delay(450)
+            val now = core.view.composer.value
+            if (now.issuePicker == null && now.issueChip == null) runCatching { fieldFocus.requestFocus() }
+        }
+    }
+    val names = composer.attachments.map { it.name }
+    LaunchedEffect(names) { thumbs.keys.retainAll(names.toSet()) }
     // `/model` asks for the model picker: open it when the count goes up (not at first sight).
     var pickerSeen by remember { mutableStateOf(composer.modelPickerRequested) }
     LaunchedEffect(composer.modelPickerRequested) {
@@ -179,43 +224,75 @@ fun Composer(core: Core, modifier: Modifier = Modifier) {
         pickerSeen = composer.modelPickerRequested
     }
     LaunchedEffect(attachError) { if (attachError != null) { delay(4000); attachError = null } }
-    DisposableEffect(Unit) { onDispose { dictation.stop() } }
+    val shownThread by rememberUpdatedState(threadId)
+    val typed by rememberUpdatedState(field.text)
+    DisposableEffect(Unit) {
+        onDispose {
+            dictation.stop()
+            // Leaving with typing the core hasn't heard: it gets it now, unless another thread is already shown.
+            draftSync.cancel()
+            if (core.view.threadId.value == shownThread && typed != core.view.composer.value.draft) core.update(Event.SetDraft(typed))
+        }
+    }
 
+    /** The core's draft made what the field says, now (before anything that reads it). */
+    fun flushDraft() {
+        draftSync.cancel()
+        if (field.text != composer.draft) core.update(Event.SetDraft(field.text))
+    }
     fun setText(text: String) {
+        draftSync.cancel()
         field = TextFieldValue(text, TextRange(text.length))
         if (text != composer.draft) core.update(Event.SetDraft(text))
     }
-    fun attach(images: List<PreparedImage?>) {
-        val failed = images.count { it == null }
-        images.filterNotNull().forEach { core.update(it.attachEvent()) }
-        if (failed > 0) attachError = if (failed == 1) "A photo couldn't be attached." else "$failed photos couldn't be attached."
+    fun attach(images: List<Result<PreparedImage>>, what: String = "photo") {
+        val taken = composer.attachments.mapTo(mutableSetOf()) { it.name }
+        images.mapNotNull { it.getOrNull() }.forEach { image ->
+            // Two photos named alike would be one attachment to the reader (and one chip to remove).
+            val named = image.named(Images.uniqueName(image.name, taken))
+            taken += named.name
+            named.thumbnail()?.let { thumbs[named.name] = it.asImageBitmap() }
+            core.update(named.attachEvent())
+        }
+        val failures = images.mapNotNull { it.exceptionOrNull() }
+        if (failures.isNotEmpty()) {
+            val why = failures.first().message ?: "it couldn't be read."
+            attachError = if (failures.size == 1) "A $what couldn't be attached: $why" else "${failures.size} ${what}s couldn't be attached. The first: $why"
+        }
     }
     fun finishSend(event: Event) {
         dictation.stop()
+        draftSync.cancel()
         core.update(Event.SetDraft(field.text))
         core.update(event)
         justSent = field.text
         field = TextFieldValue("")
-        focus.clearFocus()
+        if (!hardwareKeyboard) focus.clearFocus()
         haptics.performHapticFeedback(HapticFeedbackType.Confirm)
         scope.launch { delay(1500); justSent = null }
     }
 
     val pickPhotos = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(4)) { uris ->
         if (uris.isNotEmpty()) scope.launch {
-            attach(withContext(Dispatchers.IO) { uris.map { Images.prepare(context, it, uploadPolicy) } })
+            attach(withContext(Dispatchers.IO) { uris.map { Images.prepareOrWhy(context, it, uploadPolicy) } })
+        }
+    }
+    // Images kept as files (Downloads, a cloud drive), which the photo picker doesn't show.
+    val pickFiles = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isNotEmpty()) scope.launch {
+            attach(withContext(Dispatchers.IO) { uris.map { Images.prepareOrWhy(context, it, uploadPolicy) } }, what = "file")
         }
     }
     var cameraUri by remember { mutableStateOf<Uri?>(null) }
     val takePhoto = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
         val uri = cameraUri
-        if (ok && uri != null) scope.launch { attach(withContext(Dispatchers.IO) { listOf(Images.prepare(context, uri, uploadPolicy)) }) }
+        if (ok && uri != null) scope.launch { attach(withContext(Dispatchers.IO) { listOf(Images.prepareOrWhy(context, uri, uploadPolicy)) }) }
     }
     val askMic = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) {
             dictationBase = field.text
             dictation.toggle { t -> setText(dictationBase + (if (dictationBase.isEmpty() || dictationBase.endsWith(" ") || dictationBase.endsWith("\n")) "" else " ") + t) }
-        } else attachError = "Domovoi may not use the microphone."
+        } else dictation.refused()
     }
 
     Column(modifier.fillMaxWidth().padding(horizontal = Space.s, vertical = Space.xs), verticalArrangement = Arrangement.spacedBy(Space.s)) {
@@ -241,7 +318,7 @@ fun Composer(core: Core, modifier: Modifier = Modifier) {
         } else if (composer.slashCommands.isNotEmpty()) {
             ChipRow {
                 composer.slashCommands.forEach { command ->
-                    SuggestionChip(onClick = { core.update(Event.PickSlashCommand(command.name)) }, label = { CommandLabel("/", command) })
+                    SuggestionChip(onClick = { core.update(Event.PickSlashCommand(command.name)) }, label = { CommandLabel("/", command) }, modifier = Modifier.spokenCommand("Command", command))
                 }
             }
         } else if (composer.skills.isNotEmpty()) {
@@ -251,6 +328,7 @@ fun Composer(core: Core, modifier: Modifier = Modifier) {
                         onClick = { core.update(Event.PickSkill(skill.name)) },
                         label = { CommandLabel("$", skill) },
                         icon = { Icon(Icons.Outlined.AutoAwesome, null, modifier = Modifier.size(16.dp)) },
+                        modifier = Modifier.spokenCommand("Skill", skill),
                     )
                 }
             }
@@ -269,8 +347,18 @@ fun Composer(core: Core, modifier: Modifier = Modifier) {
                             InputChip(
                                 selected = false,
                                 onClick = {},
+                                // Read as the file's name, with Remove among its actions (the small × is easy to miss).
+                                modifier = Modifier.semantics {
+                                    contentDescription = a.name
+                                    if (a.uploading) stateDescription = "Uploading"
+                                    else customActions = listOf(CustomAccessibilityAction("Remove") { core.update(Event.RemoveAttachment(a.id)); true })
+                                },
                                 label = { Text(a.name, maxLines = 1) },
-                                leadingIcon = { Icon(Icons.Outlined.Photo, null, modifier = Modifier.size(16.dp)) },
+                                leadingIcon = {
+                                    val thumb = thumbs[a.name]
+                                    if (thumb != null) Image(thumb, null, contentScale = ContentScale.Crop, modifier = Modifier.size(24.dp).clip(RoundedCornerShape(6.dp)))
+                                    else Icon(Icons.Outlined.Photo, null, modifier = Modifier.size(16.dp))
+                                },
                                 trailingIcon = {
                                     if (a.uploading) CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 1.5.dp)
                                     else IconButton(onClick = { core.update(Event.RemoveAttachment(a.id)) }, modifier = Modifier.size(20.dp)) { Icon(Icons.Outlined.Close, "Remove ${a.name}", modifier = Modifier.size(16.dp)) }
@@ -296,12 +384,19 @@ fun Composer(core: Core, modifier: Modifier = Modifier) {
                                     return@BasicTextField
                                 }
                                 field = value
-                                if (value.text != composer.draft) core.update(Event.SetDraft(value.text))
+                                val text = value.text
+                                draftSync.cancel()
+                                if (text != composer.draft) {
+                                    // Right away while a list follows what's typed (@, /, $) or the field empties; otherwise once typing pauses.
+                                    val listing = composer.mention != null || composer.slashCommands.isNotEmpty() || composer.skills.isNotEmpty()
+                                    if (listing || text.isEmpty() || text.endsWith('@') || text.endsWith('$') || text.startsWith('/')) core.update(Event.SetDraft(text))
+                                    else draftSync.job = scope.launch { delay(250); core.update(Event.SetDraft(text)) }
+                                }
                             },
                             textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
                             cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
                             maxLines = 8,
-                            modifier = Modifier.fillMaxWidth().heightIn(min = 24.dp).onPreviewKeyEvent { e ->
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 24.dp).focusRequester(fieldFocus).onPreviewKeyEvent { e ->
                                 // A hardware keyboard: arrows move through the @ suggestions,
                                 // Enter or Tab takes one, Escape closes them; Tab or Enter
                                 // takes the first slash command or skill; with no list open,
@@ -311,7 +406,16 @@ fun Composer(core: Core, modifier: Modifier = Modifier) {
                                 val accept = e.key == Key.Enter || e.key == Key.NumPadEnter || e.key == Key.Tab
                                 val listing = picking || composer.slashCommands.isNotEmpty() || composer.skills.isNotEmpty()
                                 val caret = field.selection
+                                val enter = e.key == Key.Enter || e.key == Key.NumPadEnter
                                 when {
+                                    // Ctrl+Enter sends (steers a running turn, as the button beside Stop does); Ctrl+. stops.
+                                    e.isCtrlPressed && enter -> {
+                                        if (field.text.isNotBlank() || composer.attachments.isNotEmpty()) {
+                                            if (composer.canSteer && composer.canStop) finishSend(Event.Steer) else if (composer.canSend) finishSend(Event.Send)
+                                        }
+                                        true
+                                    }
+                                    e.isCtrlPressed && e.key == Key.Period -> { if (composer.canStop) core.update(Event.Interrupt); composer.canStop }
                                     // Earlier prompts: Up on the draft's first line, Down on its last.
                                     !listing && caret.collapsed && !e.isShiftPressed && e.key == Key.DirectionUp && '\n' !in field.text.take(caret.start) -> {
                                         core.update(Event.RecallPrompt(-1)); true
@@ -359,9 +463,23 @@ fun Composer(core: Core, modifier: Modifier = Modifier) {
                 (attachError ?: dictation.error)?.let {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.xs)) {
                         Icon(Icons.Outlined.Warning, null, tint = tints.caution, modifier = Modifier.size(14.dp))
-                        Text(it, style = MaterialTheme.typography.labelMedium, color = tints.caution)
+                        // Said when it appears: it shows for a few seconds and may be gone before a reader finds it.
+                        Text(it, style = MaterialTheme.typography.labelMedium, color = tints.caution, modifier = Modifier.weight(1f, fill = false).semantics { liveRegion = LiveRegionMode.Polite })
+                        // A refused microphone is allowed again only in the app's settings.
+                        if (attachError == null && dictation.needsSettings) {
+                            TextButton(
+                                onClick = { context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", context.packageName, null)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) },
+                                contentPadding = PaddingValues(horizontal = Space.s, vertical = 0.dp),
+                            ) { Text("Open Settings", style = MaterialTheme.typography.labelMedium) }
+                        }
                     }
                 }
+                val togglePlan: () -> Unit = {
+                    haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
+                    core.update(Event.SetInteractionMode(if (planning) "default" else "plan"))
+                }
+                // Large text: the chips wrap over as many lines as they need, rather than scroll out of sight between the two buttons.
+                if (large) ModeChips(composer, wrap = true, open = { options = it }, showLimits = { limitsList = true }, togglePlan = togglePlan)
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.xs)) {
                     Box {
                         FilledTonalIconButton(onClick = { addMenu = true }, modifier = Modifier.size(36.dp)) { Icon(Icons.Outlined.Add, "Attach") }
@@ -380,20 +498,28 @@ fun Composer(core: Core, modifier: Modifier = Modifier) {
                                     takePhoto.launch(uri)
                                 })
                             }
-                            DropdownMenuItem(text = { Text("Paste image") }, leadingIcon = { Icon(Icons.Outlined.ContentPaste, null) }, onClick = {
+                            DropdownMenuItem(text = { Text("Files") }, leadingIcon = { Icon(Icons.Outlined.Folder, null) }, onClick = {
                                 addMenu = false
-                                val clip = context.getSystemService(ClipboardManager::class.java)?.primaryClip
-                                val uri = clip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
-                                if (uri == null) attachError = "The clipboard has no image."
-                                else scope.launch { attach(withContext(Dispatchers.IO) { listOf(Images.prepare(context, uri, uploadPolicy)) }) }
+                                pickFiles.launch(arrayOf("image/*"))
                             })
+                            // Offered only when the clipboard holds an image (its description says, without reading it).
+                            val clipboard = context.getSystemService(ClipboardManager::class.java)
+                            if (clipboard?.primaryClipDescription?.hasMimeType("image/*") == true) {
+                                DropdownMenuItem(text = { Text("Paste image") }, leadingIcon = { Icon(Icons.Outlined.ContentPaste, null) }, onClick = {
+                                    addMenu = false
+                                    val clip = clipboard.primaryClip
+                                    val uri = clip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
+                                    if (uri == null) attachError = "The clipboard has no image."
+                                    else scope.launch { attach(withContext(Dispatchers.IO) { listOf(Images.prepareOrWhy(context, uri, uploadPolicy)) }) }
+                                })
+                            }
                             HorizontalDivider()
                             DropdownMenuItem(
                                 text = { Text("Stash draft") }, leadingIcon = { Icon(Icons.Outlined.Inventory2, null) },
                                 enabled = field.text.isNotBlank(),
                                 onClick = {
                                     addMenu = false
-                                    if (field.text != composer.draft) core.update(Event.SetDraft(field.text))
+                                    flushDraft()
                                     core.update(Event.StashDraft)
                                 },
                             )
@@ -405,10 +531,9 @@ fun Composer(core: Core, modifier: Modifier = Modifier) {
                             }
                         }
                     }
-                    Box(Modifier.weight(1f)) { ModeChips(composer, open = { options = it }, showLimits = { limitsList = true }, togglePlan = {
-                        haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
-                        core.update(Event.SetInteractionMode(if (planning) "default" else "plan"))
-                    }) }
+                    // Large text: the chips have their own lines above (they wrap there); here a gap keeps the buttons at the end.
+                    if (large) Spacer(Modifier.weight(1f))
+                    else Box(Modifier.weight(1f)) { ModeChips(composer, wrap = false, open = { options = it }, showLimits = { limitsList = true }, togglePlan = togglePlan) }
                     ActionButtons(
                         composer = composer,
                         typed = field.text.isNotBlank(),
@@ -430,6 +555,12 @@ fun Composer(core: Core, modifier: Modifier = Modifier) {
     if (limitsList) LimitsSheet(composer.limits) { limitsList = false }
 }
 
+/** The draft on its way to the core, once typing pauses. */
+private class DraftSync {
+    var job: Job? = null
+    fun cancel() { job?.cancel(); job = null }
+}
+
 /** A command or skill in the suggestions: its name, what it takes, and a badge for the app's own. */
 @Composable
 private fun CommandLabel(prefix: String, command: SlashCommandView) {
@@ -444,12 +575,16 @@ private fun CommandLabel(prefix: String, command: SlashCommandView) {
     }
 }
 
+/** "Command review, built in" for a suggestion chip, as the iPhone app says it (the chip draws "/review" and a badge). */
+private fun Modifier.spokenCommand(what: String, command: SlashCommandView): Modifier =
+    semantics { contentDescription = "$what ${command.name}" + if (command.kind == "builtin") ", built in" else "" }
+
 /** Drafts put aside: restore one into the composer, or delete it. */
 @Composable
 private fun StashSheet(stash: List<String>, restore: (Int) -> Unit, drop: (Int) -> Unit, onDismiss: () -> Unit) {
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(Modifier.fillMaxWidth().padding(bottom = Space.xl)) {
-            Text("Stashed drafts", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(horizontal = Space.xl, vertical = Space.s))
+            Text("Stashed drafts", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(horizontal = Space.xl, vertical = Space.s).semantics { heading() })
             stash.forEachIndexed { index, line ->
                 ListItem(
                     headlineContent = { Text(line, maxLines = 2, overflow = TextOverflow.Ellipsis) },
@@ -471,7 +606,7 @@ private fun StashSheet(stash: List<String>, restore: (Int) -> Unit, drop: (Int) 
 private fun LimitsSheet(limits: List<LimitWindowView>, onDismiss: () -> Unit) {
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(Modifier.fillMaxWidth().padding(horizontal = Space.xl).padding(bottom = Space.xl), verticalArrangement = Arrangement.spacedBy(Space.l)) {
-            Text("Usage limits", style = MaterialTheme.typography.titleMedium)
+            Text("Usage limits", style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { heading() })
             if (limits.isEmpty()) Text("No limits reported.", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             limits.forEach { LimitWindowRow(it) }
         }
@@ -506,23 +641,32 @@ private fun ProviderNotice(composer: ComposerView, checkAgain: () -> Unit) {
     }
 }
 
-/** Plan toggles in place; effort, permissions and model open the options sheet. */
+/**
+ * Plan toggles in place; effort, permissions and model open the options sheet.
+ * A screen reader hears each as what it sets and what it is set to ("Model,
+ * Sonnet"), as on the iPhone: the chips draw only the value.
+ */
 @Composable
-private fun ModeChips(composer: ComposerView, open: (ComposerOption) -> Unit, showLimits: () -> Unit, togglePlan: () -> Unit) {
+private fun ModeChips(composer: ComposerView, wrap: Boolean, open: (ComposerOption) -> Unit, showLimits: () -> Unit, togglePlan: () -> Unit) {
     val tints = LocalTints.current
     val planning = composer.interactionMode == "plan"
-    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(Space.xs)) {
+    val chips: @Composable () -> Unit = {
         if (composer.showsInteractionMode || planning) {
             FilterChip(
                 selected = planning, onClick = togglePlan,
                 label = { Text("Plan") },
                 leadingIcon = { Icon(Icons.Outlined.Checklist, null, modifier = Modifier.size(16.dp)) },
                 colors = FilterChipDefaults.filterChipColors(selectedContainerColor = tints.planContainer, selectedLabelColor = tints.plan, selectedLeadingIconColor = tints.plan),
+                modifier = Modifier.semantics { contentDescription = "Plan first"; stateDescription = if (planning) "On" else "Off" },
             )
         }
         if (composer.efforts.isNotEmpty()) {
             val label = composer.efforts.firstOrNull { it.value == composer.selectedEffort }?.label
-            AssistChip(onClick = { open(ComposerOption.Effort) }, label = { Text(label ?: "Effort") }, leadingIcon = { Icon(Icons.Outlined.Speed, null, modifier = Modifier.size(16.dp)) })
+            val name = composer.effortLabel.ifEmpty { "Effort" }
+            AssistChip(
+                onClick = { open(ComposerOption.Effort) }, label = { Text(label ?: "Effort") }, leadingIcon = { Icon(Icons.Outlined.Speed, null, modifier = Modifier.size(16.dp)) },
+                modifier = Modifier.semantics { contentDescription = name; stateDescription = label ?: "Default" },
+            )
         }
         val mode = composer.runtimeMode
         val modeLabel = composer.runtimeModes.firstOrNull { it.value == mode }?.label ?: mode
@@ -531,23 +675,32 @@ private fun ModeChips(composer: ComposerView, open: (ComposerOption) -> Unit, sh
             label = { Text(ModeInfo.permissionShort(mode, modeLabel)) },
             leadingIcon = { Icon(ModeInfo.permissionIcon(mode), null, modifier = Modifier.size(16.dp)) },
             colors = FilterChipDefaults.filterChipColors(selectedContainerColor = tints.caution.copy(alpha = 0.18f), selectedLabelColor = tints.caution, selectedLeadingIconColor = tints.caution),
+            // The mode in full ("Ask before running"), where the chip abbreviates; said in place of "selected", which here only means full access.
+            modifier = Modifier.semantics { contentDescription = "Permissions"; stateDescription = modeLabel },
         )
+        val model = composer.selectedModel?.label
         AssistChip(
             onClick = { open(ComposerOption.Model) },
-            label = { Text(composer.selectedModel?.label ?: "Model", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+            label = { Text(model ?: "Model", maxLines = 1, overflow = TextOverflow.Ellipsis) },
             leadingIcon = { Icon(Icons.Outlined.Memory, null, modifier = Modifier.size(16.dp)) },
+            modifier = Modifier.semantics { contentDescription = "Model"; stateDescription = model ?: "None" },
         )
         // An account window nearly used up.
         if (composer.limitsChip.isNotEmpty()) {
+            val limits = composer.limitsChip
             AssistChip(
                 onClick = showLimits,
-                label = { Text(composer.limitsChip, maxLines = 1) },
+                label = { Text(limits, maxLines = 1) },
                 leadingIcon = { Icon(Icons.Outlined.Warning, null, tint = tints.caution, modifier = Modifier.size(16.dp)) },
                 colors = AssistChipDefaults.assistChipColors(containerColor = tints.caution.copy(alpha = 0.12f), labelColor = tints.caution),
                 border = null,
+                modifier = Modifier.semantics { contentDescription = "Usage limits"; stateDescription = limits },
             )
         }
     }
+    // Large text (`wrap`): over as many lines as they need; otherwise one line that scrolls.
+    if (wrap) FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Space.xs)) { chips() }
+    else Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(Space.xs)) { chips() }
 }
 
 /** Send, a spinner while it goes out, or Stop while a turn runs; typed during a turn, Steer and Send (queues) beside a small Stop. */
@@ -568,7 +721,7 @@ private fun ActionButtons(composer: ComposerView, typed: Boolean, planning: Bool
         }
         if (composer.canSteer && typed) {
             FilledTonalIconButton(onClick = onSteer, modifier = Modifier.size(40.dp)) {
-                Icon(Icons.Outlined.SubdirectoryArrowRight, "Steer: send into this turn")
+                Icon(Icons.Outlined.SubdirectoryArrowRight, "Send now, into the turn under way")
             }
         }
         if (!composer.canStop || typed) {
@@ -576,7 +729,8 @@ private fun ActionButtons(composer: ComposerView, typed: Boolean, planning: Bool
                 onClick = onSend,
                 enabled = composer.canSend,
                 colors = if (planning) IconButtonDefaults.filledIconButtonColors(containerColor = tints.plan, contentColor = tints.onPlan) else IconButtonDefaults.filledIconButtonColors(),
-                modifier = Modifier.size(40.dp),
+                // While it goes out the arrow gives way to a spinner, which has no name of its own.
+                modifier = Modifier.size(40.dp).then(if (composer.sending) Modifier.semantics { contentDescription = "Sending" } else Modifier),
             ) {
                 if (composer.sending) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.onPrimary)
                 else Icon(Icons.Filled.ArrowUpward, if (composer.canStop || composer.queuesOffline) "Queue message" else if (composer.issueChip != null) "Start thread" else "Send")

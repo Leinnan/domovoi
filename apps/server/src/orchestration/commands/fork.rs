@@ -8,7 +8,7 @@ use crate::orchestration::events::enc;
 use domovoi_model::typed::command::{ThreadFork, ThreadMergeBack};
 use domovoi_model::typed::{
     Actor, AppThread, CommandId, ContextTransfer, ContextTransferStatus, ContextTransferType, CreationSource, EventBody, ForkSource, ForkSourcePoint,
-    NativeRefStrength, ParentRelationship, ThreadChange, ThreadId, ThreadLineage, Timestamp,
+    InteractionMode, NativeRefStrength, ParentRelationship, ThreadChange, ThreadId, ThreadLineage, Timestamp,
 };
 
 /// A fork, or the reverse: a fork's work going back into its parent.
@@ -27,6 +27,7 @@ pub(super) struct Fork<'a> {
 struct NewThread<'a> {
     title: Option<&'a str>,
     side_chat: bool,
+    interaction_mode: Option<&'a InteractionMode>,
 }
 
 impl<'a> Fork<'a> {
@@ -39,7 +40,7 @@ impl<'a> Fork<'a> {
             created_by: &c.created_by,
             creation_source: &c.creation_source,
             created_at: c.created_at.as_ref(),
-            new_thread: Some(NewThread { title: c.title.as_deref(), side_chat: c.side_chat == Some(true) }),
+            new_thread: Some(NewThread { title: c.title.as_deref(), side_chat: c.side_chat == Some(true), interaction_mode: c.interaction_mode.as_ref() }),
         }
     }
 
@@ -65,6 +66,14 @@ impl Orchestrator {
     pub(super) fn fork(&self, fork: Fork<'_>) -> Result<DispatchResult, Refusal> {
         let (source_id, target_id) = (fork.source_thread_id, fork.target_thread_id);
         let source = self.thread(source_id)?;
+        if fork.new_thread.as_ref().is_some_and(|new| new.side_chat) {
+            if source.lineage.side_chat == Some(true) {
+                return Err(Refusal::SideChatNotAllowed("A side chat cannot start another side chat."));
+            }
+            if source.lineage.relationship_to_parent == Some(ParentRelationship::Subagent) || source.delegated_from.clone().flatten().is_some() {
+                return Err(Refusal::SideChatNotAllowed("A subagent cannot start a side chat."));
+            }
+        }
         let outline = self.store.thread_outline(source_id.as_str())?;
         let run = context::source_run(&outline.runs, fork.source_point)?;
         let point = context::source_point(source_id, &outline.provider_threads, &outline.attempts, &outline.provider_turns, run);
@@ -81,6 +90,14 @@ impl Orchestrator {
                 if self.store.app_thread(target_id.as_str())?.is_some() {
                     return Err(Refusal::ThreadExists(target_id.clone()));
                 }
+                // A side chat answers beside its parent: the parent's pull
+                // requests (and their watches, which would wake it), shares
+                // and limit recovery stay the parent's.
+                let side = new.side_chat;
+                let interaction_mode = new.interaction_mode.cloned().unwrap_or_else(|| source.interaction_mode.clone());
+                let pull_requests = if side { None } else { source.pull_requests.clone() };
+                let guest_share = if side { Some(None) } else { source.guest_share.clone() };
+                let limit_recovery = if side { Some(None) } else { source.limit_recovery.clone() };
                 let created = AppThread {
                     id: target_id.clone(),
                     title: new.title.map_or_else(|| format!("{} fork", source.title), str::to_owned),
@@ -113,6 +130,10 @@ impl Orchestrator {
                     opens: Some(None),
                     deleted_at: None,
                     active_provider_thread_id: None,
+                    interaction_mode,
+                    pull_requests,
+                    guest_share,
+                    limit_recovery,
                     // Its settings and workspace are.
                     ..source
                 };

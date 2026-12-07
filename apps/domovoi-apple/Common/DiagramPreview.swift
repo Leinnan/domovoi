@@ -12,6 +12,7 @@ import UIKit
 struct DiagramPreview: View {
     let source: String
     var expanded = false
+    var openArtifact: (() -> Void)? = nil
     @Environment(\.colorScheme) private var appearance
     @Environment(\.core) private var core
     @State private var picture: Image?
@@ -38,6 +39,10 @@ struct DiagramPreview: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Space.s) {
+            if let openArtifact {
+                Button("Open in Artifacts", systemImage: "square.on.square", action: openArtifact)
+                    .font(.callout)
+            }
             HStack {
                 if !expanded && picture != nil {
                     Button("Open diagram", systemImage: "arrow.up.left.and.arrow.down.right") { showExpanded = true }
@@ -51,7 +56,10 @@ struct DiagramPreview: View {
             }
             .font(.callout)
             if showSource || failed || offline {
-                if failed { Text("This diagram couldn’t be rendered.").foregroundStyle(.secondary) }
+                if failed {
+                    Text(loadFailed ? "Couldn’t load the diagram image." : "The server couldn’t render this diagram.")
+                        .foregroundStyle(.secondary)
+                }
                 if offline && !failed { Text("The diagram is drawn once the server is connected.").foregroundStyle(.secondary) }
                 ScrollView(.horizontal) {
                     Text(source).font(.system(.body, design: .monospaced)).textSelection(.enabled).fixedSize()
@@ -76,7 +84,7 @@ struct DiagramPreview: View {
                 }
             } else {
                 // Drawn on the server, then fetched.
-                ProgressView(rendering || diagram == nil ? "Rendering diagram" : "Loading diagram")
+                ProgressView(diagram?.url == nil ? "Rendering diagram" : "Loading diagram")
                     .frame(maxWidth: .infinity, minHeight: 120)
             }
         }

@@ -55,6 +55,32 @@ pub struct PushConfig {
     /// Send no thread titles to Apple: alerts are titled with this server's
     /// name and say only what happened.
     pub private_alerts: Option<bool>,
+    /// When the server starts a Live Activity on a phone whose app is closed:
+    /// `approval` (a turn starts waiting on you; the default), `always` (a
+    /// turn starts) or `off`.
+    pub activity_start: Option<String>,
+}
+
+/// When a Live Activity is started by a push (`activityStart`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StartPolicy {
+    Off,
+    /// A turn starts waiting on the user.
+    #[default]
+    Approval,
+    /// A turn starts.
+    Always,
+}
+
+impl StartPolicy {
+    pub fn parse(text: &str) -> Result<StartPolicy, String> {
+        match text {
+            "off" => Ok(StartPolicy::Off),
+            "approval" => Ok(StartPolicy::Approval),
+            "always" => Ok(StartPolicy::Always),
+            other => Err(format!("activityStart is `off`, `approval` or `always`, not `{other}`")),
+        }
+    }
 }
 
 impl PushConfig {
@@ -67,6 +93,7 @@ impl PushConfig {
             team_id: cli.team_id.or(file.team_id),
             topic: cli.topic.or(file.topic),
             private_alerts: cli.private_alerts.or(file.private_alerts),
+            activity_start: cli.activity_start.or(file.activity_start),
         }
     }
 }
@@ -108,6 +135,7 @@ pub struct Apns {
     sandbox_base: String,
     production_base: String,
     pub private_alerts: bool,
+    pub activity_start: StartPolicy,
     /// The provider token and when it was signed (wall-clock ms).
     jwt: Mutex<Option<(String, i64)>>,
     /// No sends before this (wall-clock ms), after Apple throttled us.
@@ -122,6 +150,7 @@ impl Apns {
         let pem = std::fs::read_to_string(path).map_err(|e| format!("APNs key {}: {e}", path.display()))?;
         let mut apns = Apns::from_pem(&pem, key_id, team_id, config.topic.as_deref().unwrap_or("com.crayen.domovoi"))?;
         apns.private_alerts = config.private_alerts.unwrap_or(false);
+        apns.activity_start = config.activity_start.as_deref().map(StartPolicy::parse).transpose()?.unwrap_or_default();
         // Tests point the hosts at a mock: both at once, or each by itself.
         let both = std::env::var("DOMOVOI_APNS_URL").ok();
         if let Some(url) = std::env::var("DOMOVOI_APNS_SANDBOX_URL").ok().or_else(|| both.clone()) {
@@ -155,6 +184,7 @@ impl Apns {
             sandbox_base: SANDBOX.into(),
             production_base: PRODUCTION.into(),
             private_alerts: false,
+            activity_start: StartPolicy::default(),
             jwt: Mutex::new(None),
             paused_until: Mutex::new(0),
         })
@@ -187,20 +217,22 @@ impl Apns {
         self.post(device, sandbox, payload, "alert", &self.topic, Some(collapse_id), 10).await
     }
 
-    /// An update to a Live Activity (`liveactivity` pushes go to the app's
-    /// topic plus `.push-type.liveactivity`). `priority` is APNs': 10 shows at
-    /// once and counts against the activity's budget, 5 is sent when the
-    /// phone sees fit and does not.
+    /// An update to a Live Activity, or its start (`liveactivity` pushes go
+    /// to the app's topic plus `.push-type.liveactivity`). `priority` is
+    /// APNs': 10 shows at once and counts against the activity's budget, 5 is
+    /// sent when the phone sees fit and does not. A refused provider token is
+    /// signed again once. Being told to slow down for one activity's token
+    /// (`Throttled`) is the caller's to wait out: it holds up no other push.
     pub async fn send_live(&self, token: &str, sandbox: bool, payload: &Value, priority: u8) -> Result<(), SendError> {
         if now_millis() < *locked(&self.paused_until) {
             return Err(SendError::Other("paused after APNs asked to slow down".into()));
         }
         let topic = format!("{}.push-type.liveactivity", self.topic);
-        let result = self.post(token, sandbox, payload, "liveactivity", &topic, None, priority).await;
-        if let Err(SendError::Throttled(_)) = &result {
-            *locked(&self.paused_until) = now_millis() + THROTTLE_PAUSE.as_millis() as i64;
-        }
-        result
+        let first = self.post(token, sandbox, payload, "liveactivity", &topic, None, priority).await;
+        let Err(SendError::ProviderToken(reason)) = &first else { return first };
+        tracing::warn!("APNs refused the provider token ({reason}); signing a new one");
+        *locked(&self.jwt) = None;
+        self.post(token, sandbox, payload, "liveactivity", &topic, None, priority).await
     }
 
     #[expect(clippy::too_many_arguments, reason = "one APNs request's headers")]
@@ -318,19 +350,38 @@ fn set_environment(db: &Db, token: &str, sandbox: bool) -> rusqlite::Result<()> 
     db.with(|c| c.execute("UPDATE push_devices SET environment = ?2 WHERE token = ?1", params![token, if sandbox { "sandbox" } else { "production" }]).map(drop))
 }
 
-/// Drops the devices of revoked sessions.
+/// Drops the devices and the Live Activities of revoked sessions.
 pub fn forget_sessions(db: &Db, session_hashes: &[String]) -> rusqlite::Result<()> {
+    {
+        let mut all = locked(&LIVE);
+        for entry in all.values_mut() {
+            entry.tokens.retain(|t| !session_hashes.contains(&t.session));
+        }
+        all.retain(|_, entry| !entry.tokens.is_empty() || entry.sending);
+    }
     db.with(|c| {
         for h in session_hashes {
             c.execute("DELETE FROM push_devices WHERE session_hash = ?1", params![h])?;
+            c.execute("DELETE FROM push_activities WHERE session_hash = ?1", params![h])?;
         }
         Ok(())
     })
 }
 
-/// Drops devices whose session no longer exists (expired or revoked).
+/// Drops devices and Live Activities whose session no longer exists (expired
+/// or revoked). The answer is how many devices went.
 pub fn forget_orphans(db: &Db) -> rusqlite::Result<usize> {
-    db.with(|c| c.execute("DELETE FROM push_devices WHERE session_hash NOT IN (SELECT token_hash FROM auth_sessions)", []))
+    const ORPHAN: &str = "session_hash NOT IN (SELECT token_hash FROM auth_sessions)";
+    let (devices, activities): (usize, Vec<String>) = db.with(|c| {
+        let devices = c.execute(&format!("DELETE FROM push_devices WHERE {ORPHAN}"), [])?;
+        let mut st = c.prepare(&format!("DELETE FROM push_activities WHERE {ORPHAN} RETURNING token"))?;
+        let tokens = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+        Ok((devices, tokens))
+    })?;
+    for token in activities {
+        forget_activity(&token);
+    }
+    Ok(devices)
 }
 
 /// A device to push to: its token, the sessions that registered it, and its
@@ -374,10 +425,11 @@ pub fn valid_token(token: &str) -> bool {
 // ---- the notifier ----
 
 /// The alert for a thread that needs the user. `badge` is how many threads
-/// wait for an approval.
+/// wait for an approval. `content-available` gives the app a moment in the
+/// background, in which it brings its widgets up to date.
 pub fn payload(environment_id: &str, thread_id: &str, title: &str, body: &str, badge: usize) -> Value {
     json!({
-        "aps": { "alert": { "title": clip_title(title), "body": body }, "sound": "default", "thread-id": collapse(thread_id), "badge": badge },
+        "aps": { "alert": { "title": clip_title(title), "body": body }, "sound": "default", "thread-id": collapse(thread_id), "badge": badge, "content-available": 1 },
         "environmentId": environment_id,
         "threadId": thread_id,
     })
@@ -385,49 +437,180 @@ pub fn payload(environment_id: &str, thread_id: &str, title: &str, body: &str, b
 
 // ---- Live Activities ----
 
-/// A Live Activity the app started for a thread, and where its updates go.
-#[derive(Clone, Debug, PartialEq)]
+/// Where a thread's Live Activity gets its updates, and whose it is.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActivityToken {
     pub token: String,
     pub sandbox: bool,
+    /// The session that registered it (its hash).
+    pub session: String,
 }
 
-/// Activity push tokens by thread. Kept in memory: an app re-registers its
-/// activities when it comes back.
-static ACTIVITIES: std::sync::LazyLock<Mutex<HashMap<String, Vec<ActivityToken>>>> = std::sync::LazyLock::new(Default::default);
+/// What a thread's activities are to be sent, decided at `at` (wall-clock ms).
+#[derive(Clone, Debug, PartialEq)]
+struct Pending {
+    live: LiveState,
+    priority: u8,
+    alert: bool,
+    at: i64,
+}
 
-/// What each thread's activities were last sent, and when (wall-clock ms).
-static LAST_PUSHED: std::sync::LazyLock<Mutex<HashMap<String, (LiveState, i64)>>> = std::sync::LazyLock::new(Default::default);
+/// A thread's Live Activities: their tokens, what they show and what they
+/// are about to. One task at a time sends to them ([`send_pending`]), so
+/// updates reach Apple in order and what failed is sent again.
+#[derive(Default)]
+struct ThreadLive {
+    tokens: Vec<ActivityToken>,
+    desired: Option<Pending>,
+    /// What they were last sent, and when.
+    sent: Option<(LiveState, i64)>,
+    sending: bool,
+    /// The last push's `timestamp` (s). Each is later than the one before:
+    /// a phone keeps the older of two that say the same second.
+    stamp: i64,
+}
 
-pub fn register_activity(thread_id: &str, token: &str, sandbox: bool) {
-    let mut all = locked(&ACTIVITIES);
-    let list = all.entry(thread_id.to_owned()).or_default();
-    list.retain(|t| t.token != token);
-    list.push(ActivityToken { token: token.to_owned(), sandbox });
+/// Every thread's activities. The tokens are also in the database
+/// (`push_activities`), so a restart of the server does not lose them.
+static LIVE: std::sync::LazyLock<Mutex<HashMap<String, ThreadLive>>> = std::sync::LazyLock::new(Default::default);
+
+/// The push-to-start tokens a thread's turn under way was already started on.
+static STARTED: std::sync::LazyLock<Mutex<HashMap<String, HashSet<String>>>> = std::sync::LazyLock::new(Default::default);
+
+/// Threads whose activities changed outside the event stream (a token was
+/// registered), for the notifier to look at.
+static NUDGED: std::sync::LazyLock<Mutex<HashSet<String>>> = std::sync::LazyLock::new(Default::default);
+static NUDGE: std::sync::LazyLock<tokio::sync::Notify> = std::sync::LazyLock::new(tokio::sync::Notify::new);
+
+/// The most activities one thread is pushed to (the oldest go first).
+const TOKENS_PER_THREAD: usize = 8;
+/// An activity lives eight hours and lingers four on the Lock Screen: tokens
+/// older than this are no one's.
+const ACTIVITY_TOKEN_LIFE_MS: i64 = 12 * 60 * 60 * 1000;
+
+/// Registers a Live Activity's token for a session: a thread's activity, or
+/// (with an empty `thread_id`) the token that starts activities on that
+/// device, of which a session has one.
+pub fn register_activity(db: &Db, thread_id: &str, token: &str, sandbox: bool, session_hash: &str) -> rusqlite::Result<()> {
+    let environment = if sandbox { "sandbox" } else { "production" };
+    db.with(|c| {
+        if thread_id.is_empty() {
+            c.execute("DELETE FROM push_activities WHERE thread_id = '' AND session_hash = ?1 AND token != ?2", params![session_hash, token])?;
+        }
+        c.execute(
+            "INSERT INTO push_activities (token, thread_id, session_hash, environment, created_at) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(token) DO UPDATE SET thread_id = excluded.thread_id, session_hash = excluded.session_hash, environment = excluded.environment",
+            params![token, thread_id, session_hash, environment, iso_from_millis(now_millis())],
+        )
+        .map(drop)
+    })?;
+    if !thread_id.is_empty() {
+        for dropped in remember_activity(thread_id, ActivityToken { token: token.to_owned(), sandbox, session: session_hash.to_owned() }) {
+            let _ = db.with(|c| c.execute("DELETE FROM push_activities WHERE token = ?1", params![dropped]));
+        }
+        locked(&NUDGED).insert(thread_id.to_owned());
+        NUDGE.notify_one();
+    }
+    Ok(())
+}
+
+/// Keeps a thread's activity token in memory. The answer is the tokens it
+/// took the place of (more than [`TOKENS_PER_THREAD`]).
+fn remember_activity(thread_id: &str, token: ActivityToken) -> Vec<String> {
+    let mut all = locked(&LIVE);
+    let entry = all.entry(thread_id.to_owned()).or_default();
+    entry.tokens.retain(|t| t.token != token.token);
+    entry.tokens.push(token);
+    let over = entry.tokens.len().saturating_sub(TOKENS_PER_THREAD);
     // A new activity has seen only what the app put in it: the next look at
     // the thread sends it everything.
-    locked(&LAST_PUSHED).remove(thread_id);
+    entry.sent = None;
+    entry.tokens.drain(..over).map(|t| t.token).collect()
 }
 
-pub fn unregister_activity(token: &str) {
-    let mut all = locked(&ACTIVITIES);
-    for list in all.values_mut() {
-        list.retain(|t| t.token != token);
+/// Removes a session's own registration of an activity's token.
+pub fn unregister_activity(db: &Db, token: &str, session_hash: &str) -> rusqlite::Result<()> {
+    let removed = db.with(|c| c.execute("DELETE FROM push_activities WHERE token = ?1 AND session_hash = ?2", params![token, session_hash]))?;
+    if removed > 0 {
+        forget_activity(token);
     }
-    all.retain(|_, l| !l.is_empty());
+    Ok(())
+}
+
+/// Forgets an activity's token Apple no longer knows, whoever registered it.
+fn drop_activity(db: &Db, token: &str) {
+    let _ = db.with(|c| c.execute("DELETE FROM push_activities WHERE token = ?1", params![token]));
+    forget_activity(token);
+}
+
+fn forget_activity(token: &str) {
+    let mut all = locked(&LIVE);
+    for entry in all.values_mut() {
+        entry.tokens.retain(|t| t.token != token);
+    }
+    all.retain(|_, entry| !entry.tokens.is_empty() || entry.sending);
 }
 
 fn activity_tokens(thread_id: &str) -> Vec<ActivityToken> {
-    locked(&ACTIVITIES).get(thread_id).cloned().unwrap_or_default()
+    locked(&LIVE).get(thread_id).map(|entry| entry.tokens.clone()).unwrap_or_default()
+}
+
+/// Reads the activities' tokens kept from before a restart (those of live
+/// sessions; old ones are dropped). The answer is their threads.
+pub fn load_activities(db: &Db) -> rusqlite::Result<Vec<String>> {
+    let now = now_millis();
+    let rows: Vec<(String, String, String, bool)> = db.with(|c| {
+        c.execute("DELETE FROM push_activities WHERE thread_id != '' AND created_at < ?1", params![iso_from_millis(now - ACTIVITY_TOKEN_LIFE_MS)])?;
+        let mut st = c.prepare(
+            "SELECT a.thread_id, a.token, a.session_hash, a.environment FROM push_activities a
+             JOIN auth_sessions s ON s.token_hash = a.session_hash WHERE a.thread_id != '' AND s.expires_at_ms > ?1 ORDER BY a.created_at",
+        )?;
+        let rows = st.query_map(params![now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, String>(3)? == "sandbox")))?;
+        rows.collect()
+    })?;
+    let mut threads = Vec::new();
+    for (thread_id, token, session, sandbox) in rows {
+        remember_activity(&thread_id, ActivityToken { token, sandbox, session });
+        if !threads.contains(&thread_id) {
+            threads.push(thread_id);
+        }
+    }
+    Ok(threads)
+}
+
+/// The tokens that start a Live Activity, of live sessions.
+pub fn start_tokens(db: &Db) -> rusqlite::Result<Vec<ActivityToken>> {
+    db.with(|c| {
+        let mut st = c.prepare(
+            "SELECT a.token, a.session_hash, a.environment FROM push_activities a
+             JOIN auth_sessions s ON s.token_hash = a.session_hash WHERE a.thread_id = '' AND s.expires_at_ms > ?1 ORDER BY a.token",
+        )?;
+        let rows = st.query_map(params![now_millis()], |r| Ok(ActivityToken { token: r.get(0)?, session: r.get(1)?, sandbox: r.get::<_, String>(2)? == "sandbox" }))?;
+        rows.collect()
+    })
 }
 
 /// How long a finished activity stays on the Lock Screen.
 const ACTIVITY_LINGER_S: i64 = 15 * 60;
 /// When an activity no one has updated for this long says it may be out of date.
-const ACTIVITY_STALE_S: i64 = 30 * 60;
+const ACTIVITY_STALE_S: i64 = 15 * 60;
+/// An activity with nothing new to show is sent what it shows again this
+/// often, which moves its stale date on: a long step is not out of date.
+const HEARTBEAT_MS: i64 = 5 * 60 * 1000;
 /// Progress alone (a new step, a task done) is pushed at most this often per
 /// thread; a change of status goes at once.
 const PROGRESS_INTERVAL_MS: i64 = 15_000;
+/// Waits between tries of a push that failed (the last one repeats).
+const RETRY_AFTER_S: [u64; 5] = [2, 5, 15, 30, 60];
+/// An update that still fails after this long is given up: the next change
+/// is sent in its place.
+const UPDATE_GIVEN_UP_MS: i64 = 10 * 60 * 1000;
+/// Answers a question's activity offers as buttons, at most.
+const OPTIONS_SHOWN: usize = 3;
+/// The most of an answer's label shown on its button.
+const OPTION_CHARS: usize = 28;
+/// An answer longer than this is not sent to the phone (and so not offered).
+const OPTION_VALUE_CHARS: usize = 120;
 
 /// What a thread's Live Activity shows: the app's
 /// `AgentActivityAttributes.ContentState`, key for key.
@@ -441,6 +624,12 @@ pub struct LiveState {
     pub ended_ms: Option<i64>,
     /// While waiting on the user: `approval` (answerable from the activity) or `question`.
     pub request: Option<&'static str>,
+    /// The request waited on, which an answer from the activity names.
+    pub request_id: Option<String>,
+    /// A question with a few answers to pick from: its id.
+    pub question_id: Option<String>,
+    /// Those answers: what each button says, and the value it answers with.
+    pub options: Vec<(String, String)>,
     pub progress: LiveProgress,
     /// Why the turn failed.
     pub error: Option<String>,
@@ -460,7 +649,20 @@ impl LiveState {
             tasks.current.clear();
         }
         self.error = None;
+        // What a question offers says what it is about.
+        self.question_id = None;
+        self.options.clear();
         self
+    }
+
+    /// How much this state matters among a phone's activities (the Dynamic
+    /// Island shows the highest): waiting on the user first.
+    fn relevance(&self) -> u8 {
+        match self.status {
+            "approval" => 100,
+            "working" => 50,
+            _ => 25,
+        }
     }
 }
 
@@ -475,6 +677,14 @@ pub fn activity_payload(live: &LiveState, now_ms: i64, alert: bool) -> Value {
     }
     if let Some(request) = live.request {
         put("request", json!(request));
+    }
+    if let Some(id) = &live.request_id {
+        put("requestId", json!(id));
+    }
+    if let Some(id) = live.question_id.as_ref().filter(|_| !live.options.is_empty()) {
+        put("questionId", json!(id));
+        put("options", live.options.iter().map(|(label, _)| json!(label)).collect());
+        put("optionValues", live.options.iter().map(|(_, value)| json!(value)).collect());
     }
     if let Some(kind) = live.progress.action_kind {
         put("actionKind", json!(kind));
@@ -499,6 +709,7 @@ pub fn activity_payload(live: &LiveState, now_ms: i64, alert: bool) -> Value {
         "timestamp": now_ms / 1000,
         "event": if ended { "end" } else { "update" },
         "content-state": state,
+        "relevance-score": live.relevance(),
     });
     if ended {
         aps["dismissal-date"] = json!(now_ms / 1000 + ACTIVITY_LINGER_S);
@@ -510,6 +721,25 @@ pub fn activity_payload(live: &LiveState, now_ms: i64, alert: bool) -> Value {
         aps["alert"] = json!({ "title": title, "body": live.detail });
     }
     json!({ "aps": aps })
+}
+
+/// The push that starts a Live Activity on a phone whose app is closed: the
+/// thread (the app's `AgentActivityAttributes`, key for key), what it shows
+/// first, and the alert a start must carry (with a sound only when the turn
+/// waits on the user). `input-push-token` asks the phone for the token the
+/// activity's updates go to, which the app then registers.
+pub fn start_payload(live: &LiveState, attributes: Value, now_ms: i64, title: &str, body: &str) -> Value {
+    let mut payload = activity_payload(live, now_ms, false);
+    let aps = &mut payload["aps"];
+    aps["event"] = json!("start");
+    aps["attributes-type"] = json!("AgentActivityAttributes");
+    aps["attributes"] = attributes;
+    aps["input-push-token"] = json!(1);
+    aps["alert"] = json!({ "title": title, "body": body });
+    if live.status == "approval" {
+        aps["alert"]["sound"] = json!("default");
+    }
+    payload
 }
 
 /// Whether an activity gets `next` now (and at which APNs priority), later
@@ -582,6 +812,16 @@ pub fn spawn(state: SharedState, apns: Apns) {
         let mut dirty: HashSet<String> = HashSet::new();
         // When the current burst of events is looked at; `None` when idle.
         let mut due: Option<tokio::time::Instant> = None;
+        // Activities kept from before a restart: their threads are looked at
+        // now, so one whose turn ended meanwhile says so.
+        match load_activities(&state.store.db()) {
+            Ok(threads) if !threads.is_empty() => {
+                dirty.extend(threads);
+                due = Some(tokio::time::Instant::now() + DEBOUNCE);
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!("reading the Live Activities kept: {e}"),
+        }
         // Threads whose activity progress was held back, and when to send it.
         let mut held: HashMap<String, tokio::time::Instant> = HashMap::new();
         loop {
@@ -609,6 +849,11 @@ pub fn spawn(state: SharedState, apns: Apns) {
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                 },
+                // An activity was registered: it is sent what its thread does.
+                () = NUDGE.notified() => {
+                    dirty.extend(std::mem::take(&mut *locked(&NUDGED)));
+                    due.get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_millis(50));
+                }
                 () = wait => {
                     let now = tokio::time::Instant::now();
                     let mut look = HashSet::new();
@@ -636,57 +881,222 @@ pub fn spawn(state: SharedState, apns: Apns) {
 }
 
 /// Brings the thread's Live Activities up to date, ending them when its turn
-/// is over. Progress is held back to one push per [`PROGRESS_INTERVAL_MS`];
-/// the answer is when to look again for what was held back.
+/// is over. Progress is held back to one push per [`PROGRESS_INTERVAL_MS`],
+/// and an activity with nothing new is sent again every [`HEARTBEAT_MS`];
+/// the answer is when to look again.
 fn update_activities(state: &SharedState, apns: &Arc<Apns>, shell: &ThreadShell, thread_id: &str, status: ShellStatus) -> Option<Duration> {
-    let tokens = activity_tokens(thread_id);
-    if tokens.is_empty() {
-        return None;
-    }
     let now = now_millis();
-    let last = locked(&LAST_PUSHED).get(thread_id).cloned();
+    // What the activities show, or are about to.
+    let shown = {
+        let all = locked(&LIVE);
+        let entry = all.get(thread_id).filter(|entry| !entry.tokens.is_empty())?;
+        entry.desired.as_ref().map(|p| (p.live.clone(), p.at)).or_else(|| entry.sent.clone())
+    };
     // Within the interval with the same status, nothing new can go yet: the
     // thread's items are not even read.
-    if let Some((prev, at)) = &last
+    if let Some((prev, at)) = &shown
         && prev.status == status.as_str()
         && now - at < PROGRESS_INTERVAL_MS
     {
         return Some(Duration::from_millis((at + PROGRESS_INTERVAL_MS - now) as u64));
     }
-    let live = live_state(state, shell, thread_id, status, last.as_ref().map(|(l, _)| l), now, apns.private_alerts);
-    let priority = match next_push(last.as_ref(), &live, now) {
+    let live = live_state(state, shell, thread_id, status, shown.as_ref().map(|(l, _)| l), now, apns.private_alerts);
+    let priority = match next_push(shown.as_ref(), &live, now) {
         NextPush::Now(priority) => priority,
         NextPush::Later(ms) => return Some(Duration::from_millis(ms as u64)),
-        NextPush::Skip => return None,
+        NextPush::Skip if live.ended() => return None,
+        NextPush::Skip => {
+            let wait = shown.as_ref().map_or(0, |(_, at)| at + HEARTBEAT_MS - now);
+            if wait > 0 {
+                return Some(Duration::from_millis(wait as u64));
+            }
+            5
+        }
     };
     // Only a move into waiting lights the phone up: an activity registered
     // while the app was open has nothing to tell it.
-    let alert = last.as_ref().is_some_and(|(prev, _)| prev.status != live.status);
-    let payload = activity_payload(&live, now, alert);
-    if live.ended() {
-        locked(&LAST_PUSHED).remove(thread_id);
-        for t in &tokens {
-            unregister_activity(&t.token);
-        }
-    } else {
-        locked(&LAST_PUSHED).insert(thread_id.to_owned(), (live, now));
+    let alert = shown.as_ref().is_some_and(|(prev, _)| prev.status != live.status);
+    let ended = live.ended();
+    queue_live(apns, &state.store.db(), thread_id, live, priority, alert, now);
+    (!ended).then_some(Duration::from_millis(HEARTBEAT_MS as u64))
+}
+
+/// The thread is gone (deleted): its activities end, saying so.
+fn end_removed(state: &SharedState, apns: &Arc<Apns>, thread_id: &str) {
+    locked(&STARTED).remove(thread_id);
+    let now = now_millis();
+    let started = {
+        let all = locked(&LIVE);
+        let Some(entry) = all.get(thread_id).filter(|entry| !entry.tokens.is_empty()) else { return };
+        entry.sent.as_ref().map_or(now, |(live, _)| live.started_ms)
+    };
+    let live = LiveState { status: "idle", detail: "No longer in the list".into(), started_ms: started, ended_ms: Some(now), ..LiveState::default() };
+    queue_live(apns, &state.store.db(), thread_id, live, 10, false, now);
+}
+
+/// Sets what the thread's activities are to show, and starts the task that
+/// sends it unless one is at work (which then sends this instead of what it
+/// had: only the newest state matters).
+fn queue_live(apns: &Arc<Apns>, db: &Db, thread_id: &str, live: LiveState, priority: u8, alert: bool, now: i64) {
+    let mut all = locked(&LIVE);
+    let Some(entry) = all.get_mut(thread_id) else { return };
+    entry.desired = Some(Pending { live, priority, alert, at: now });
+    if !std::mem::replace(&mut entry.sending, true) {
+        tokio::spawn(send_pending(apns.clone(), db.clone(), thread_id.to_owned()));
     }
-    for t in tokens {
-        let (apns, payload, thread_id) = (apns.clone(), payload.clone(), thread_id.to_owned());
-        tokio::spawn(async move {
-            match apns.send_live(&t.token, t.sandbox, &payload, priority).await {
-                Ok(()) => tracing::info!(thread = %thread_id, priority, "live activity updated"),
+}
+
+/// Sends a thread's activities what they are to show until they show it: one
+/// push at a time, so they arrive in order; a push that failed is tried
+/// again (what the activities show is only recorded once Apple took it), and
+/// an end keeps being tried for as long as the activity would linger.
+async fn send_pending(apns: Arc<Apns>, db: Db, thread_id: String) {
+    // What is being tried, since when, and how often it failed.
+    let mut trying: Option<(Pending, i64, usize)> = None;
+    loop {
+        let (tokens, pending, stamp) = {
+            let mut all = locked(&LIVE);
+            let Some(entry) = all.get_mut(&thread_id) else { return };
+            let (Some(pending), false) = (entry.desired.clone(), entry.tokens.is_empty()) else {
+                entry.desired = None;
+                entry.sending = false;
+                if entry.tokens.is_empty() {
+                    all.remove(&thread_id);
+                }
+                return;
+            };
+            entry.stamp = (now_millis() / 1000).max(entry.stamp + 1);
+            (entry.tokens.clone(), pending, entry.stamp)
+        };
+        let now = now_millis();
+        if trying.as_ref().is_none_or(|(tried, _, _)| *tried != pending) {
+            trying = Some((pending.clone(), now, 0));
+        }
+        let mut payload = activity_payload(&pending.live, now, pending.alert);
+        payload["aps"]["timestamp"] = json!(stamp);
+        // Whether a token is still owed this push, and Apple asked to slow down.
+        let (mut owed, mut throttled) = (false, false);
+        for t in &tokens {
+            match apns.send_live(&t.token, t.sandbox, &payload, pending.priority).await {
+                Ok(()) => tracing::info!(thread = %thread_id, priority = pending.priority, status = pending.live.status, "live activity updated"),
                 // The activity is over (or its token was never this host's).
                 Err(e @ (SendError::Gone(_) | SendError::WrongHost)) => {
                     tracing::info!(thread = %thread_id, "live activity token dropped ({})", describe(e));
-                    unregister_activity(&t.token);
+                    drop_activity(&db, &t.token);
                 }
-                // Kept: the next change is sent again.
-                Err(e) => tracing::warn!(thread = %thread_id, "live activity update failed: {}", describe(e)),
+                Err(e) => {
+                    throttled |= matches!(e, SendError::Throttled(_));
+                    owed = true;
+                    tracing::warn!(thread = %thread_id, "live activity update failed: {}", describe(e));
+                }
+            }
+        }
+        let ended = pending.live.ended();
+        let (since, failures) = trying.as_mut().map_or((now, 0), |(_, since, failures)| {
+            *failures += 1;
+            (*since, *failures)
+        });
+        let given_up = owed && now_millis() - since > if ended { ACTIVITY_LINGER_S * 1000 } else { UPDATE_GIVEN_UP_MS };
+        if owed && !given_up {
+            let wait = if throttled { THROTTLE_PAUSE } else { Duration::from_secs(RETRY_AFTER_S[(failures - 1).min(RETRY_AFTER_S.len() - 1)]) };
+            tokio::time::sleep(wait).await;
+            continue;
+        }
+        let over = {
+            let mut all = locked(&LIVE);
+            let Some(entry) = all.get_mut(&thread_id) else { return };
+            if !owed {
+                entry.sent = Some((pending.live.clone(), now));
+            }
+            let newest = entry.desired.as_ref() == Some(&pending);
+            if newest {
+                entry.desired = None;
+            }
+            // The activities are over, and their tokens with them.
+            if ended && newest {
+                all.remove(&thread_id).map(|entry| entry.tokens)
+            } else {
+                None
+            }
+        };
+        if let Some(tokens) = over {
+            if given_up {
+                tracing::warn!(thread = %thread_id, "the end of a live activity could not be sent");
+            }
+            for t in tokens {
+                let _ = db.with(|c| c.execute("DELETE FROM push_activities WHERE token = ?1", params![t.token]));
+            }
+            return;
+        }
+    }
+}
+
+/// Starts a Live Activity for the thread on the phones that have none for it
+/// and whose app is closed, when the turn starts waiting on the user (or
+/// starts at all: [`StartPolicy`]); at most once per phone and turn, so an
+/// activity swiped away stays away. The answer is the sessions it went to:
+/// their start carries the alert.
+fn start_activities(state: &SharedState, apns: &Arc<Apns>, shell: &ThreadShell, thread_id: &str, previous: ShellStatus, status: ShellStatus) -> HashSet<String> {
+    let under_way = |s: ShellStatus| matches!(s, ShellStatus::Working | ShellStatus::Approval);
+    if !under_way(status) {
+        locked(&STARTED).remove(thread_id);
+        return HashSet::new();
+    }
+    let asks = status == ShellStatus::Approval && previous != ShellStatus::Approval;
+    let wanted = match apns.activity_start {
+        StartPolicy::Off => false,
+        StartPolicy::Approval => asks,
+        StartPolicy::Always => asks || !under_way(previous),
+    };
+    if !wanted {
+        return HashSet::new();
+    }
+    let db = state.store.db();
+    let have: HashSet<String> = activity_tokens(thread_id).into_iter().map(|t| t.session).collect();
+    let targets: Vec<ActivityToken> = {
+        let starts = start_tokens(&db).unwrap_or_default();
+        let mut started = locked(&STARTED);
+        let done = started.entry(thread_id.to_owned()).or_default();
+        starts.into_iter().filter(|t| !have.contains(&t.session) && !state.connections.is_live(&t.session) && done.insert(t.token.clone())).collect()
+    };
+    if targets.is_empty() {
+        return HashSet::new();
+    }
+    let now = now_millis();
+    let private = apns.private_alerts;
+    let live = live_state(state, shell, thread_id, status, None, now, private);
+    // What goes through Apple says no more than an alert would.
+    let title = if private { state.environment.label.clone() } else { clip_title(&shell.title) };
+    let mut attributes = json!({ "threadId": thread_id, "title": title, "project": "", "serverId": state.environment.environment_id });
+    if !private {
+        attributes["project"] = json!(state.store.get_project(shell.project_id.as_str()).ok().flatten().map(|p| clip_title(&p.title)).unwrap_or_default());
+        if let Some(branch) = shell.branch.as_deref().filter(|b| !b.is_empty()) {
+            attributes["branch"] = json!(clip_title(branch));
+        }
+    }
+    let body = if status == ShellStatus::Approval { live.detail.clone() } else { "Working".to_owned() };
+    let payload = Arc::new(start_payload(&live, attributes, now, &title, &body));
+    let sessions = targets.iter().map(|t| t.session.clone()).collect();
+    for t in targets {
+        let (apns, db, payload, thread_id) = (apns.clone(), db.clone(), payload.clone(), thread_id.to_owned());
+        tokio::spawn(async move {
+            match apns.send_live(&t.token, t.sandbox, &payload, 10).await {
+                Ok(()) => tracing::info!(thread = %thread_id, "live activity started"),
+                Err(e @ (SendError::Gone(_) | SendError::WrongHost)) => {
+                    tracing::info!("live activity start token dropped ({})", describe(e));
+                    drop_activity(&db, &t.token);
+                }
+                Err(e) => {
+                    tracing::warn!(thread = %thread_id, "live activity start failed: {}", describe(e));
+                    // The turn's next reason to start one tries this phone again.
+                    if let Some(done) = locked(&STARTED).get_mut(&thread_id) {
+                        done.remove(&t.token);
+                    }
+                }
             }
         });
     }
-    None
+    sessions
 }
 
 /// What the thread's activity should show now. `last` is what it was last
@@ -723,16 +1133,37 @@ fn live_state(state: &SharedState, shell: &ThreadShell, thread_id: &str, status:
     let error = (status == ShellStatus::Failed)
         .then(|| shell.last_error.as_ref().and_then(Option::as_deref).and_then(|e| first_line_clipped(e, SUMMARY_CHARS)))
         .flatten();
+    // A question with a few answers to pick one from is answered with buttons.
+    let (question_id, options) = asked
+        .and_then(|item| match &**item {
+            TurnItem::UserInputRequest(q) => offered(&q.questions),
+            _ => None,
+        })
+        .map_or((None, Vec::new()), |(id, options)| (Some(id), options));
     let live = LiveState {
         status: status.as_str(),
         detail,
         started_ms: started,
         ended_ms: ended.then(|| at(&shell.latest_run_completed_at).unwrap_or(now)),
         request: pending.map(|_| if question { "question" } else { "approval" }),
+        request_id: pending.map(|p| p.id.as_str().to_owned()),
+        question_id,
+        options,
         progress,
         error,
     };
     if private { live.private() } else { live }
+}
+
+/// The one question's id and its answers (label, value), when it is a pick of
+/// one among a few short ones: what an activity can offer as buttons.
+fn offered(questions: &[UserInputQuestion]) -> Option<(String, Vec<(String, String)>)> {
+    let [q] = questions else { return None };
+    if q.multi_select == Some(true) || !(2..=OPTIONS_SHOWN).contains(&q.options.len()) {
+        return None;
+    }
+    let options: Vec<(String, String)> = q.options.iter().map(|o| (domovoi_model::typed::clip_chars(&o.label, OPTION_CHARS), o.value.clone().unwrap_or_else(|| o.label.clone()))).collect();
+    options.iter().all(|(label, value)| !label.is_empty() && value.chars().count() <= OPTION_VALUE_CHARS).then(|| (q.id.clone(), options))
 }
 
 /// The request a turn item asks the user to answer.
@@ -760,7 +1191,7 @@ fn request_item(state: &SharedState, thread_id: &str, request_id: &str) -> Optio
 
 /// A pending question answered by typing: exactly one question, without
 /// options. Its id and text.
-fn free_text_question(state: &SharedState, thread_id: &str, request_id: &str) -> Option<(String, String)> {
+pub(crate) fn free_text_question(state: &SharedState, thread_id: &str, request_id: &str) -> Option<(String, String)> {
     match &*request_item(state, thread_id, request_id)? {
         TurnItem::UserInputRequest(asked) => only_free_text(&asked.questions),
         _ => None,
@@ -809,16 +1240,17 @@ fn check_pull_requests(
     let waiting = statuses.values().filter(|s| **s == ShellStatus::Approval).count();
     for body in pull_request_notices(&before, &now) {
         let alert = Arc::new(payload(&state.environment.environment_id, thread_id, &title, &body, waiting));
-        deliver(state, apns, sends, alert, thread_id, body);
+        deliver(state, apns, sends, alert, thread_id, body, &HashSet::new());
     }
 }
 
-/// Sends an alert to every device whose app is closed, each on a task of its own.
-fn deliver(state: &SharedState, apns: &Arc<Apns>, sends: &Arc<tokio::sync::Semaphore>, payload: Arc<Value>, thread_id: &str, body: String) {
+/// Sends an alert to every device whose app is closed, each on a task of its
+/// own. `skip` names sessions told another way (a Live Activity's start).
+fn deliver(state: &SharedState, apns: &Arc<Apns>, sends: &Arc<tokio::sync::Semaphore>, payload: Arc<Value>, thread_id: &str, body: String, skip: &HashSet<String>) {
     let db = state.store.db();
     for device in devices(&db).unwrap_or_default() {
         // An open app (any of the device's sessions has a socket) notifies itself.
-        if device.sessions.iter().any(|s| state.connections.is_live(s)) {
+        if device.sessions.iter().any(|s| state.connections.is_live(s) || skip.contains(s)) {
             continue;
         }
         let (apns, sends, payload, db, thread_id, body) = (apns.clone(), sends.clone(), payload.clone(), db.clone(), thread_id.to_owned(), body.clone());
@@ -846,12 +1278,22 @@ fn deliver(state: &SharedState, apns: &Arc<Apns>, sends: &Arc<tokio::sync::Semap
 /// a slow APNs never holds up the event stream. The answer is when to look
 /// again, for activity progress held back.
 fn check(state: &SharedState, apns: &Arc<Apns>, sends: &Arc<tokio::sync::Semaphore>, statuses: &mut HashMap<String, ShellStatus>, thread_id: &str) -> Option<Duration> {
-    let Ok(Some(shell)) = crate::orchestration::projection::thread_shell(&state.store, thread_id) else { return None };
+    let shell = match crate::orchestration::projection::thread_shell(&state.store, thread_id) {
+        Ok(Some(shell)) => shell,
+        // Deleted: nothing more will be said about it.
+        Ok(None) => {
+            statuses.remove(thread_id);
+            end_removed(state, apns, thread_id);
+            return None;
+        }
+        Err(_) => return None,
+    };
     let status = shell_status(&shell);
     let previous = statuses.insert(thread_id.to_owned(), status);
     // A thread created after startup starts as `idle`, so its first run counts.
     let previous = previous.unwrap_or(ShellStatus::Idle);
     let later = update_activities(state, apns, &shell, thread_id, status);
+    let started = start_activities(state, apns, &shell, thread_id, previous, status);
     let Some(body) = notice(Some(previous), status) else { return later };
     let title = if apns.private_alerts { state.environment.label.clone() } else { shell.title.clone() };
     let waiting = statuses.values().filter(|s| **s == ShellStatus::Approval).count();
@@ -869,7 +1311,7 @@ fn check(state: &SharedState, apns: &Arc<Apns>, sends: &Arc<tokio::sync::Semapho
         let shown = (!apns.private_alerts).then_some(question.as_str());
         alert = question_payload(alert, pending.id.as_str(), &question_id, shown);
     }
-    deliver(state, apns, sends, Arc::new(alert), thread_id, body.to_owned());
+    deliver(state, apns, sends, Arc::new(alert), thread_id, body.to_owned(), &started);
     later
 }
 
@@ -929,11 +1371,16 @@ mod tests {
         let done = activity_payload(&done, 5_000, false);
         assert_eq!((done["aps"]["event"].as_str(), done["aps"]["dismissal-date"].as_i64()), (Some("end"), Some(5 + ACTIVITY_LINGER_S)));
         assert_eq!(done["aps"]["content-state"]["endedAtMs"], 4000.0);
-        register_activity("tA", "tok1", true);
-        register_activity("tA", "tok1", true);
+        let token = |name: &str| ActivityToken { token: name.into(), sandbox: true, session: "s".into() };
+        remember_activity("tA", token("tok1"));
+        remember_activity("tA", token("tok1"));
         assert_eq!(activity_tokens("tA").len(), 1, "registering twice keeps one");
-        unregister_activity("tok1");
+        forget_activity("tok1");
         assert!(activity_tokens("tA").is_empty());
+        // More than a thread's share: the oldest make room.
+        let dropped: Vec<String> = (0..=TOKENS_PER_THREAD).flat_map(|i| remember_activity("tB", token(&format!("b{i}")))).collect();
+        assert_eq!(dropped, vec!["b0".to_owned()]);
+        (1..=TOKENS_PER_THREAD).for_each(|i| forget_activity(&format!("b{i}")));
         let approval = approval_payload(payload("env", "t1", "Fix tests", "Needs your approval", 1), "rq", Some(&format!("cargo test {}", "x".repeat(300))));
         assert_eq!(approval["aps"]["category"], "APPROVAL");
         assert_eq!(approval["requestId"], "rq");
@@ -976,6 +1423,50 @@ mod tests {
 
         let summary = LiveState { status: "completed", progress: LiveProgress { summary: Some(domovoi_model::typed::clip_chars(&"ż".repeat(4000), SUMMARY_CHARS)), ..progressing().progress }, ..progressing() };
         assert!(activity_payload(&summary, 5_000, false).to_string().len() < 4096, "clipped text stays inside APNs' limit");
+    }
+
+    #[test]
+    fn an_activity_names_its_request_and_offers_a_questions_answers() {
+        let approval = LiveState { status: "approval", request: Some("approval"), request_id: Some("rq1".into()), ..progressing() };
+        let p = activity_payload(&approval, 5_000, false);
+        assert_eq!(p["aps"]["content-state"]["requestId"], "rq1");
+        assert_eq!(p["aps"]["relevance-score"], 100, "waiting on the user comes first");
+        assert_eq!(activity_payload(&progressing(), 5_000, false)["aps"]["relevance-score"], 50);
+
+        let option = |label: &str, value: Option<&str>| domovoi_model::typed::QuestionOption { label: label.into(), description: String::new(), value: value.map(str::to_owned), preview: None };
+        let question = |options: Vec<domovoi_model::typed::QuestionOption>, multi: bool| UserInputQuestion {
+            id: "q1".into(), header: String::new(), question: "Which?".into(), options, multi_select: multi.then_some(true), allow_custom_answer: None, initial_answer: None, required: None,
+        };
+        let two = vec![option("Keep it", Some("keep")), option("Remove it", None)];
+        assert_eq!(offered(&[question(two.clone(), false)]), Some(("q1".into(), vec![("Keep it".into(), "keep".into()), ("Remove it".into(), "Remove it".into())])));
+        assert_eq!(offered(&[question(two.clone(), true)]), None, "several answers at once need the app");
+        assert_eq!(offered(&[question(two.clone(), false), question(two.clone(), false)]), None, "so do several questions");
+        assert_eq!(offered(&[question(vec![], false)]), None, "and one answered by typing");
+        assert_eq!(offered(&[question(vec![option("A", Some(&"x".repeat(OPTION_VALUE_CHARS + 1))), option("B", None)], false)]), None);
+
+        let asked = LiveState { status: "approval", request: Some("question"), request_id: Some("rq2".into()), question_id: Some("q1".into()), options: vec![("Keep it".into(), "keep".into()), ("Remove it".into(), "Remove it".into())], ..progressing() };
+        let state = &activity_payload(&asked, 5_000, false)["aps"]["content-state"];
+        assert_eq!((&state["questionId"], &state["options"], &state["optionValues"]), (&json!("q1"), &json!(["Keep it", "Remove it"]), &json!(["keep", "Remove it"])));
+        let private = &activity_payload(&asked.private(), 5_000, false)["aps"]["content-state"];
+        assert!(private["options"].is_null() && private["questionId"].is_null(), "what a question offers stays private: {private}");
+        assert_eq!(private["requestId"], "rq2");
+    }
+
+    #[test]
+    fn a_start_carries_the_thread_and_an_alert() {
+        let approval = LiveState { status: "approval", detail: "git push".into(), request: Some("approval"), request_id: Some("rq1".into()), ..progressing() };
+        let attributes = json!({ "threadId": "t1", "title": "Fix tests", "project": "app", "serverId": "env" });
+        let p = start_payload(&approval, attributes.clone(), 5_000, "Fix tests", "git push");
+        let aps = &p["aps"];
+        assert_eq!((aps["event"].as_str(), aps["attributes-type"].as_str()), (Some("start"), Some("AgentActivityAttributes")));
+        assert_eq!(aps["attributes"], attributes);
+        assert_eq!(aps["alert"], json!({ "title": "Fix tests", "body": "git push", "sound": "default" }));
+        assert_eq!(aps["content-state"]["requestId"], "rq1");
+        assert!(aps["stale-date"].as_i64().is_some() && aps["input-push-token"] == 1);
+        let working = start_payload(&progressing(), attributes, 5_000, "Fix tests", "Working");
+        assert!(working["aps"]["alert"]["sound"].is_null(), "a turn that only started makes no sound");
+        assert_eq!(StartPolicy::parse("always"), Ok(StartPolicy::Always));
+        assert!(StartPolicy::parse("sometimes").is_err());
     }
 
     #[test]
@@ -1063,5 +1554,43 @@ mod tests {
         assert_eq!(device_count(&db), 0);
         register(&db, &token, "production", "gone").unwrap();
         assert_eq!(forget_orphans(&db).unwrap(), 1);
+    }
+
+    #[test]
+    fn activities_belong_to_the_sessions_that_registered_them() {
+        let db = Db::open_in_memory().unwrap();
+        let session = |hash: &str, expires: i64| {
+            db.with(|c| {
+                c.execute(
+                    "INSERT INTO auth_sessions (token_hash, subject, scopes, permissions, created_at, expires_at, expires_at_ms) VALUES (?1, 's', '[]', '[]', '', '', ?2)",
+                    params![hash, expires],
+                )
+            })
+            .unwrap();
+        };
+        session("sa", now_millis() + 60_000);
+        session("sb", now_millis() + 60_000);
+        let (thread, mine, theirs) = ("t-owned", "a1".repeat(32), "b2".repeat(32));
+        register_activity(&db, thread, &mine, true, "sa").unwrap();
+        register_activity(&db, thread, &theirs, false, "sb").unwrap();
+        assert_eq!(activity_tokens(thread).len(), 2);
+        // Another session cannot remove a registration that is not its own.
+        unregister_activity(&db, &mine, "sb").unwrap();
+        assert_eq!(activity_tokens(thread).len(), 2);
+        // A session has one token that starts activities: a new one replaces it.
+        register_activity(&db, "", &"c3".repeat(32), true, "sa").unwrap();
+        register_activity(&db, "", &"c4".repeat(32), true, "sa").unwrap();
+        assert_eq!(start_tokens(&db).unwrap(), vec![ActivityToken { token: "c4".repeat(32), sandbox: true, session: "sa".into() }]);
+        // After a restart the tokens are read back, each for its thread.
+        locked(&LIVE).remove(thread);
+        assert_eq!(load_activities(&db).unwrap(), vec![thread.to_owned()]);
+        assert_eq!(activity_tokens(thread).iter().map(|t| t.session.as_str()).collect::<Vec<_>>(), vec!["sa", "sb"]);
+        // Signing "sa" out drops its activity and its start token, not "sb"'s.
+        forget_sessions(&db, &["sa".into()]).unwrap();
+        assert_eq!(activity_tokens(thread), vec![ActivityToken { token: theirs.clone(), sandbox: false, session: "sb".into() }]);
+        assert!(start_tokens(&db).unwrap().is_empty());
+        db.with(|c| c.execute("DELETE FROM auth_sessions WHERE token_hash = 'sb'", [])).unwrap();
+        forget_orphans(&db).unwrap();
+        assert!(activity_tokens(thread).is_empty());
     }
 }

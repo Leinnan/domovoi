@@ -32,6 +32,7 @@ pub mod replies;
 pub mod requests;
 pub mod rpc;
 pub mod settings;
+pub mod side_chat;
 pub mod sidebar;
 pub mod socket;
 pub mod store;

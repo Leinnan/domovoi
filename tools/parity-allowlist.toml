@@ -10,6 +10,14 @@
 missing = ["macos", "android", "desktop", "windows"]
 reason = "Live Activities exist only on iOS."
 
+[events.ActivityStartToken]
+missing = ["macos", "android", "desktop", "windows"]
+reason = "Live Activities exist only on iOS."
+
+[events.StopThread]
+missing = ["android", "desktop", "windows"]
+reason = "Stop from a Live Activity; other clients stop the thread on screen (Interrupt), and Android's turn card has no Stop."
+
 [events.PushToken]
 missing = ["macos", "android", "desktop", "windows"]
 reason = "APNs device tokens: only the iPhone app registers for APNs pushes (Android uses PushEndpoint)."
@@ -25,10 +33,6 @@ reason = "Superseded by SaveScheduled (the full editor); kept for the core's rep
 [events.TogglePanel]
 missing = ["ios", "android"]
 reason = "Phones and tablets open the diff, files and terminal as their own screens, not a side panel."
-
-[events.ToggleProject]
-missing = ["ios", "android"]
-reason = "The mobile thread lists don't collapse project groups; they push a project's thread list instead."
 
 [events.ShowRoute]
 missing = ["ios", "android"]
@@ -65,7 +69,7 @@ missing = ["ios", "android"]
 reason = "Keyboard shortcuts are edited on the desktop clients only."
 
 [fields."ComposerView.is_new_thread"]
-missing = ["ios", "android", "desktop", "windows"]
+missing = ["ios", "desktop", "windows"]
 reason = "These clients show the new-thread composer from the route (`new-thread`) instead."
 
 [fields."EnvironmentView.server_id"]
@@ -100,115 +104,11 @@ reason = "The core words what delivery means into SecretRequestView.hint, which 
 missing = ["macos", "desktop", "windows"]
 reason = "Phones navigate to a separate new-thread screen on issue handoff. Desktop shells already render the core route."
 
-[events.CheckProjectIntegration]
-missing = ["windows"]
-reason = "WinUI is outside the Project Work rollout."
-
-[events.FilterPullRequests]
-missing = ["windows"]
-reason = "WinUI is outside the Project Work rollout."
-
 [events.LoadOlderIssueComments]
 missing = ["windows"]
 reason = "WinUI is outside the Project Work rollout."
 
-[events.LoadPullRequestFiles]
-missing = ["windows"]
-reason = "WinUI is outside the Project Work rollout."
-
 [events.SearchIssues]
-missing = ["windows"]
-reason = "WinUI is outside the Project Work rollout."
-
-[fields."PullRequestsView.state_filter"]
-missing = ["windows"]
-reason = "WinUI is outside the Project Work rollout."
-
-[fields."PullRequestsView.involvement"]
-missing = ["windows"]
-reason = "WinUI is outside the Project Work rollout."
-
-[fields."PullRequestsView.project_errors"]
-missing = ["windows"]
-reason = "WinUI is outside the Project Work rollout."
-
-[fields."PullRequestsView.viewers"]
-missing = ["windows"]
-reason = "WinUI is outside the Project Work rollout."
-
-[fields."PullRequestsView.integration"]
-missing = ["windows"]
-reason = "WinUI is outside the Project Work rollout."
-
-[fields."PullRequestRowView.review_status"]
-missing = ["windows"]
-reason = "WinUI is outside the Project Work rollout."
-
-[fields."PullRequestDetailView.review_status"]
-missing = ["windows"]
-reason = "WinUI is outside the Project Work rollout."
-
-[fields."PullRequestDetailView.merge_status"]
-missing = ["windows"]
-reason = "WinUI is outside the Project Work rollout."
-
-[fields."PullRequestDetailView.allowed_actions"]
-missing = ["windows"]
-reason = "WinUI is outside the Project Work rollout."
-
-[fields."PullRequestDetailView.merge_methods"]
-missing = ["windows"]
-reason = "WinUI is outside the Project Work rollout."
-
-[fields."PullRequestDetailView.review_verdicts"]
-missing = ["windows"]
-reason = "WinUI is outside the Project Work rollout."
-
-[fields."PullRequestDetailView.can_comment"]
-missing = ["windows"]
-reason = "WinUI is outside the Project Work rollout."
-
-[fields."PullRequestDetailView.conversation"]
-missing = ["windows"]
-reason = "WinUI is outside the Project Work rollout."
-
-[fields."PullRequestDetailView.conversation_loading"]
-missing = ["windows"]
-reason = "WinUI is outside the Project Work rollout."
-
-[fields."PullRequestDetailView.conversation_error"]
-missing = ["windows"]
-reason = "WinUI is outside the Project Work rollout."
-
-[fields."PullRequestDetailView.conversation_truncated"]
-missing = ["windows"]
-reason = "WinUI is outside the Project Work rollout."
-
-[fields."PullRequestDetailView.submission_result"]
-missing = ["windows"]
-reason = "WinUI is outside the Project Work rollout."
-
-[fields."PullRequestDetailView.files_loading"]
-missing = ["windows"]
-reason = "WinUI is outside the Project Work rollout."
-
-[fields."PullRequestDetailView.files_loaded"]
-missing = ["windows"]
-reason = "WinUI is outside the Project Work rollout."
-
-[fields."PullRequestDetailView.files_truncated"]
-missing = ["windows"]
-reason = "WinUI is outside the Project Work rollout."
-
-[fields."PullRequestDetailView.files_error"]
-missing = ["windows"]
-reason = "WinUI is outside the Project Work rollout."
-
-[fields."ProjectIntegrationView.account"]
-missing = ["windows"]
-reason = "WinUI is outside the Project Work rollout."
-
-[fields."WorkCommentView.time"]
 missing = ["windows"]
 reason = "WinUI is outside the Project Work rollout."
 
@@ -248,10 +148,6 @@ reason = "Kept for the legacy WinUI issue detail view. Other clients use the str
 missing = ["macos", "ios", "android", "desktop"]
 reason = "Kept for the legacy WinUI issue detail view. Other clients use the structured issue detail."
 
-[fields."IssueDetailView.comments"]
-missing = ["windows"]
-reason = "WinUI is outside the Project Work rollout."
-
 [fields."IssueDetailView.related"]
 missing = ["windows"]
 reason = "WinUI is outside the Project Work rollout."
@@ -265,13 +161,5 @@ missing = ["windows"]
 reason = "WinUI is outside the Project Work rollout."
 
 [fields."IssueDetailView.comments_error"]
-missing = ["windows"]
-reason = "WinUI is outside the Project Work rollout."
-
-[fields."PullRequestSheetView.pr_sheet_repository"]
-missing = ["windows"]
-reason = "WinUI is outside the Project Work rollout."
-
-[fields."PullRequestSheetView.pr_sheet_progress"]
 missing = ["windows"]
 reason = "WinUI is outside the Project Work rollout."

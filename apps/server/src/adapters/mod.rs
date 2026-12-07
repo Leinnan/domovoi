@@ -17,7 +17,7 @@ use crate::orchestration::events::{Kept, Outline};
 use std::collections::{HashMap, HashSet};
 use domovoi_model::ProviderDriver;
 use domovoi_model::typed::{
-    ChatAttachment, ContextHandoff, ContextTransferResolution, ConversationMessage, HandoffStatus, ModelSelection, NativeRefStrength, ProviderRef,
+    ChatAttachment, ContextHandoff, ContextTransferResolution, ContextTransferType, ConversationMessage, HandoffStatus, ModelSelection, NativeRefStrength, ProviderRef,
     ProviderThread, ProviderThreadStatus, Run, RunStatus, Timestamp,
 };
 use std::path::PathBuf;
@@ -170,6 +170,7 @@ impl Host {
                 let Some(host) = weak.upgrade() else { break };
                 if host.stopping.is_cancelled() { break; }
                 host.evict_idle().await;
+                host.close_switched_off().await;
             }
         });
         host
@@ -214,6 +215,51 @@ impl Host {
         drop(acp);
         drop(pi);
         drop(claude);
+        futures::future::join_all(cs.iter().map(|s| s.close())).await;
+        futures::future::join_all(ps.iter().map(|s| s.kill())).await;
+        futures::future::join_all(agents.iter().map(|s| s.kill())).await;
+    }
+
+    /// Stops the processes of instances that are switched off
+    /// (`crate::provider_switch`), where no turn runs on them: a turn in
+    /// flight finishes, and its process goes at the next look.
+    pub async fn close_switched_off(&self) {
+        let off = |instance: &str| !crate::provider_switch::of(instance).on();
+        let running: Vec<String> = self.active.lock().keys().cloned().collect();
+        // A thread whose records cannot be read counts as running on anything.
+        let runs = |driver: &str| {
+            running.iter().any(|id| self.orch.store().records::<ProviderThread>(id).map_or(true, |threads| threads.iter().any(|pt| pt.driver.as_str() == driver)))
+        };
+        let codex = if off(crate::providers::CODEX) && !runs(crate::providers::CODEX) { self.codex.lock().await.take() } else { None };
+        let opencode = if off(crate::providers::OPENCODE) && !runs(crate::providers::OPENCODE) { self.opencode.lock().await.take() } else { None };
+        let (mut cs, mut ps, mut agents) = (Vec::new(), Vec::new(), Vec::new());
+        {
+            let mut claude = self.claude.lock().await;
+            let mut pi = self.pi.lock().await;
+            let mut acp = self.acp.lock().await;
+            let idle = |id: &String| !running.contains(id);
+            if off(crate::providers::CLAUDE) {
+                let ids: Vec<String> = claude.keys().filter(|id| idle(id)).cloned().collect();
+                cs.extend(ids.iter().filter_map(|id| claude.remove(id)));
+            }
+            if off(crate::providers::PI) {
+                let ids: Vec<String> = pi.keys().filter(|id| idle(id)).cloned().collect();
+                ps.extend(ids.iter().filter_map(|id| pi.remove(id)));
+            }
+            let ids: Vec<String> = acp.iter().filter(|(id, s)| idle(id) && off(s.instance())).map(|(id, _)| id.clone()).collect();
+            agents.extend(ids.iter().filter_map(|id| acp.remove(id)));
+        }
+        let stopped = usize::from(codex.is_some()) + usize::from(opencode.is_some()) + cs.len() + ps.len() + agents.len();
+        if stopped == 0 {
+            return;
+        }
+        tracing::info!(stopped, "stopped the processes of providers that are switched off");
+        if let Some(c) = codex {
+            c.close().await;
+        }
+        if let Some(o) = opencode {
+            o.kill().await;
+        }
         futures::future::join_all(cs.iter().map(|s| s.close())).await;
         futures::future::join_all(ps.iter().map(|s| s.kill())).await;
         futures::future::join_all(agents.iter().map(|s| s.kill())).await;
@@ -437,6 +483,14 @@ impl Host {
         if let Some(issue) = message.as_ref().and_then(|message| message.issue.as_ref()) {
             text = format!("{}\n\n{text}", issue.agent_text);
         }
+        // A side chat's first run (the one its fork's context went to) is
+        // told where it is.
+        if thread.lineage.side_chat == Some(true)
+            && let Some(parent) = &thread.lineage.parent_thread_id
+            && outline.context_transfers.iter().any(|t| t.kind == ContextTransferType::Fork && t.target_run_id.as_ref() == Some(&run.id))
+        {
+            text = format!("{}{text}", crate::orchestration::context::side_chat_preamble(parent.as_str()));
+        }
         // A portable handoff (fork, merge-back, provider switch) goes first.
         if let Some(id) = &run.context_handoff_id
             && let Some(handoff) = store.record::<ContextHandoff>(thread_id, id.as_str()).map_err(|e| e.to_string())?
@@ -659,6 +713,11 @@ impl ProviderHost for Host {
             ensure_document_text(&file_attachments(&self.userdata, &message.attachments)).await;
         }
         let mut input = self.input_for(thread_id, &turn.run)?;
+        // An instance that is switched off runs nothing (`crate::provider_switch`).
+        let instance = input.model_selection.instance_id.as_str();
+        if let Some(reason) = crate::provider_switch::of(instance).message(&crate::provider_switch::label(instance)) {
+            return Err(reason.into());
+        }
         let driver = ProviderDriver::parse(&turn.driver);
         // Claude through its adapter (`crate::claude_acp`), not the stream-json driver.
         let claude_over_acp = driver == Some(ProviderDriver::ClaudeAgent) && crate::claude_acp::active();
@@ -1158,6 +1217,44 @@ for line in sys.stdin:
         let origin = crate::orchestration::events::Origin { command_id: Some("c2".into()), ..Default::default() };
         store.append_event("t1", domovoi_model::typed::EventBody::MessageUpdated(Box::new(message)), &origin).expect("write");
         assert_eq!(host.input_for("t1", &run).expect("input").text, "<issue-data-f00>#12 Login crashes</issue-data-f00>\n\nhello");
+    }
+
+    #[tokio::test]
+    async fn a_side_chats_first_turn_is_told_it_is_beside_the_main_thread() {
+        use domovoi_model::typed::{Run, command::Command};
+        use serde_json::json;
+        let (host, store, run) = host_with_a_running_turn().await;
+        let mut turn = super::turn::Turn::begin(store.clone(), "t1", &run).expect("the run");
+        turn.complete(super::turn::TurnEnd::Completed, None);
+        let command = |v: serde_json::Value| serde_json::from_value::<Command>(v).expect("a command");
+        let say = |thread: &str, id: &str| {
+            command(json!({ "type": "message.dispatch", "createdBy": "user", "creationSource": "web", "commandId": format!("say-{thread}-{id}"),
+                "threadId": thread, "messageId": format!("{thread}-{id}"), "text": "why?", "attachments": [], "dispatchMode": { "type": "queue_after_active" } }))
+        };
+        let first_text = |thread: &str| {
+            let runs = store.records::<Run>(thread).expect("runs");
+            let first = runs.iter().min_by_key(|r| r.ordinal).expect("a run");
+            host.input_for(thread, first).expect("input").text
+        };
+        for (id, side) in [("s1", true), ("f1", false)] {
+            host.orch
+                .dispatch(command(json!({ "type": "thread.fork", "createdBy": "user", "creationSource": "web", "commandId": format!("fork-{id}"),
+                    "sourceThreadId": "t1", "targetThreadId": id, "sourcePoint": { "type": "latest_stable" }, "sideChat": side })))
+                .await
+                .expect("fork");
+            host.orch.dispatch(say(id, "1")).await.expect("first message");
+        }
+        let side = first_text("s1");
+        // After the portable handoff when there is one (this provider forks no conversation itself).
+        assert!(side.contains("</context_handoff>\n\n<side_chat>\nYou are in a side chat beside the main thread."), "{side}");
+        assert!(side.contains("thread_read on thread t1") && side.ends_with("why?"), "{side}");
+        assert!(!first_text("f1").contains("<side_chat>"), "an ordinary fork is not framed");
+        // Its later runs are not framed again.
+        host.orch.dispatch(say("s1", "2")).await.expect("second message");
+        let runs = store.records::<Run>("s1").expect("runs");
+        let second = runs.iter().max_by_key(|r| r.ordinal).expect("a second run");
+        assert_eq!(host.input_for("s1", second).expect("input").text, "why?");
+        host.shutdown().await;
     }
 
     fn run_status(store: &crate::store::Store, run: &str) -> String {

@@ -1,6 +1,8 @@
 package com.crayen.domovoi.ui.common
 
 import android.annotation.SuppressLint
+import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.webkit.JavascriptInterface
 import android.webkit.RenderProcessGoneDetail
@@ -8,7 +10,8 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
@@ -26,7 +29,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -34,6 +39,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.core.content.FileProvider
 import com.crayen.domovoi.app.ActiveArtifactView
 import com.crayen.domovoi.app.ArtifactsPanelView
 import com.crayen.domovoi.app.Event
@@ -44,7 +50,9 @@ import com.crayen.domovoi.ffi.artifactPreviewDocument
 import com.crayen.domovoi.ui.theme.Mono
 import com.crayen.domovoi.ui.theme.Space
 import java.io.ByteArrayInputStream
+import java.io.File
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 internal fun artifactIcon(kind: String): ImageVector = when (kind.lowercase()) {
@@ -67,7 +75,42 @@ internal fun artifactLabel(kind: String): String = when (kind.lowercase()) {
     else -> "Interactive HTML"
 }
 
-/** Compact inline card in the transcript representing a previewable artifact. */
+/** The extension an artifact's source is saved or shared under. */
+internal fun artifactFileExtension(kind: String, language: String): String = when (kind.lowercase()) {
+    "html" -> "html"
+    "svg" -> "svg"
+    "react" -> if (language.lowercase() == "jsx") "jsx" else "tsx"
+    "mermaid" -> "mmd"
+    "markdown" -> "md"
+    else -> language.ifEmpty { "txt" }
+}
+
+/**
+ * Offers the artifact's source to other apps (the share sheet), as a file:
+ * a page's source can be larger than an intent may carry as text.
+ */
+private suspend fun shareArtifactSource(context: Context, active: ActiveArtifactView): Result<Unit> = runCatching {
+    val ext = artifactFileExtension(active.kind, active.language)
+    val name = active.title.replace(Regex("[^\\p{L}\\p{N}._ -]"), "-").trim().take(80).ifEmpty { "artifact" }
+    val file = withContext(Dispatchers.IO) {
+        File(context.cacheDir, "shared").apply { mkdirs() }.resolve("$name.$ext").apply { writeText(active.source) }
+    }
+    val uri = FileProvider.getUriForFile(context, context.packageName + ".files", file)
+    val mime = when (ext) {
+        "html" -> "text/html"
+        "svg" -> "image/svg+xml"
+        "md" -> "text/markdown"
+        else -> "text/plain"
+    }
+    val send = Intent(Intent.ACTION_SEND).setType(mime)
+        .putExtra(Intent.EXTRA_STREAM, uri)
+        .putExtra(Intent.EXTRA_SUBJECT, active.title)
+        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    context.startActivity(Intent.createChooser(send, null).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+}
+
+/** Compact inline card in the transcript representing a previewable artifact. A long press shows its actions. */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun ArtifactCard(
     title: String,
@@ -87,49 +130,80 @@ fun ArtifactCard(
         version > 1u -> "$label · v$version"
         else -> label
     }
-    OutlinedCard(
-        modifier = Modifier.fillMaxWidth().clickable(onClick = onOpen),
-        shape = MaterialTheme.shapes.medium,
-    ) {
-        Row(
-            Modifier.padding(horizontal = Space.m, vertical = Space.s + Space.xxs),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(Space.m),
+    val haptics = LocalHapticFeedback.current
+    val uriHandler = LocalUriHandler.current
+    var menu by remember { mutableStateOf(false) }
+    Box {
+        OutlinedCard(
+            modifier = Modifier.fillMaxWidth().combinedClickable(
+                onClickLabel = "Open artifact",
+                onLongClickLabel = "Artifact actions",
+                onLongClick = { haptics.performHapticFeedback(HapticFeedbackType.LongPress); menu = true },
+                onClick = onOpen,
+            ),
+            shape = MaterialTheme.shapes.medium,
         ) {
-            Surface(
-                color = MaterialTheme.colorScheme.primaryContainer,
-                shape = MaterialTheme.shapes.small,
-                modifier = Modifier.size(36.dp),
+            Row(
+                Modifier.padding(horizontal = Space.m, vertical = Space.s + Space.xxs),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(Space.m),
             ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(artifactIcon(kind), null, tint = MaterialTheme.colorScheme.onPrimaryContainer, modifier = Modifier.size(20.dp))
+                Surface(
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    shape = MaterialTheme.shapes.small,
+                    modifier = Modifier.size(36.dp),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(artifactIcon(kind), null, tint = MaterialTheme.colorScheme.onPrimaryContainer, modifier = Modifier.size(20.dp))
+                    }
                 }
-            }
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(
-                    title.ifEmpty { label },
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.xs)) {
-                    if (streaming) CircularProgressIndicator(Modifier.size(12.dp), strokeWidth = 1.5.dp)
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
-                        if (hostedUrl != null) "$subtitle · claude.ai" else subtitle,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        title.ifEmpty { label },
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.xs)) {
+                        if (streaming) CircularProgressIndicator(Modifier.size(12.dp), strokeWidth = 1.5.dp)
+                        Text(
+                            if (hostedUrl != null) "$subtitle · claude.ai" else subtitle,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
-            }
-            if (onViewCode != null && !streaming) {
-                IconButton(onClick = onViewCode) {
-                    Icon(Icons.Outlined.Code, "View source", modifier = Modifier.size(18.dp))
+                if (onViewCode != null && !streaming) {
+                    IconButton(onClick = onViewCode) {
+                        Icon(Icons.Outlined.Code, "View source", modifier = Modifier.size(18.dp))
+                    }
                 }
+                Icon(Icons.Outlined.ChevronRight, null, tint = MaterialTheme.colorScheme.outline, modifier = Modifier.size(18.dp))
             }
-            Icon(Icons.Outlined.ChevronRight, null, tint = MaterialTheme.colorScheme.outline, modifier = Modifier.size(18.dp))
+        }
+        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+            DropdownMenuItem(
+                text = { Text("Open artifact") },
+                leadingIcon = { Icon(artifactIcon(kind), null) },
+                onClick = { menu = false; onOpen() },
+            )
+            if (onViewCode != null) {
+                DropdownMenuItem(
+                    text = { Text("View code") },
+                    leadingIcon = { Icon(Icons.Outlined.Code, null) },
+                    onClick = { menu = false; onViewCode() },
+                )
+            }
+            if (hostedUrl != null) {
+                DropdownMenuItem(
+                    text = { Text("Open on claude.ai") },
+                    leadingIcon = { Icon(Icons.Outlined.OpenInBrowser, null) },
+                    onClick = { menu = false; runCatching { uriHandler.openUri(hostedUrl) } },
+                )
+            }
         }
     }
 }
@@ -189,14 +263,19 @@ fun ArtifactPane(
     var interactive by remember { mutableStateOf(true) }
     var runtimeError by remember { mutableStateOf<String?>(null) }
     var quickPrompt by remember { mutableStateOf("") }
+    // The path "Save to workspace…" proposes; null while its dialog is closed.
+    var savePath by remember { mutableStateOf<String?>(null) }
     val threadId by core.view.threadId.watch()
     val context = LocalContext.current
     val uriHandler = LocalUriHandler.current
+    val scope = rememberCoroutineScope()
 
     val active = artifacts.active
     val panel by core.view.panel.watch()
     val file = panel.files.artifactPreview
     LaunchedEffect(active?.id, active?.version) { runtimeError = null }
+    // A save dialog left open belongs to the artifact it was opened for.
+    LaunchedEffect(active?.id) { savePath = null }
     LaunchedEffect(previewDark) {
         if (active != null) core.update(Event.RefreshArtifactPreview(previewDark))
     }
@@ -317,6 +396,30 @@ fun ArtifactPane(
                             leadingIcon = { Icon(Icons.Outlined.ContentCopy, null) },
                             onClick = { actionMenu = false; copyText(context, active.source) },
                         )
+                        // The core writes under the files root, and drops the save when there is none.
+                        if (panel.files.root.isNotEmpty()) {
+                            DropdownMenuItem(
+                                text = { Text("Save to workspace…") },
+                                leadingIcon = { Icon(Icons.Outlined.Save, null) },
+                                onClick = {
+                                    actionMenu = false
+                                    val ext = artifactFileExtension(active.kind, active.language)
+                                    savePath = active.path ?: "${active.title.lowercase().replace(" ", "-")}.$ext"
+                                },
+                            )
+                        }
+                        DropdownMenuItem(
+                            text = { Text("Share…") },
+                            leadingIcon = { Icon(Icons.Outlined.Share, null) },
+                            onClick = {
+                                actionMenu = false
+                                scope.launch {
+                                    shareArtifactSource(context, active).onFailure {
+                                        core.update(Event.ShowNotice("error", it.message ?: "The source couldn't be shared."))
+                                    }
+                                }
+                            },
+                        )
                     }
                     if (active.kind in setOf("html", "svg")) {
                         DropdownMenuItem(
@@ -345,6 +448,13 @@ fun ArtifactPane(
                             onClick = { actionMenu = false; jumpToMessage(active.itemId.substringBefore(':')) },
                         )
                     }
+                    HorizontalDivider()
+                    // Starts a message about the artifact in the composer, and goes back to it.
+                    DropdownMenuItem(
+                        text = { Text("Ask Claude to edit…") },
+                        leadingIcon = { Icon(Icons.Outlined.AutoAwesome, null) },
+                        onClick = { actionMenu = false; core.update(Event.AskAboutArtifact(active.id, "")); close?.invoke() },
+                    )
                     DropdownMenuItem(
                         text = { Text("Reload preview") },
                         leadingIcon = { Icon(Icons.Outlined.Refresh, null) },
@@ -373,8 +483,10 @@ fun ArtifactPane(
                 active.loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator()
                 }
-                active.error != null -> Box(Modifier.fillMaxSize().padding(Space.l), contentAlignment = Alignment.Center) {
-                    Text(active.error!!, color = MaterialTheme.colorScheme.error)
+                active.error != null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    EmptyState(Icons.Outlined.Warning, "Preview unavailable", active.error) {
+                        Button(onClick = { runtimeError = null; core.update(Event.RefreshArtifactPreview(previewDark)) }) { Text("Try again") }
+                    }
                 }
                 active.truncated -> Box(Modifier.fillMaxSize().padding(Space.l), contentAlignment = Alignment.Center) {
                     Text("This artifact is too large to preview.")
@@ -412,6 +524,9 @@ fun ArtifactPane(
                             runtimeError = null
                             close?.invoke()
                         }) { Text("Fix with Claude") }
+                        IconButton(onClick = { runtimeError = null }) {
+                            Icon(Icons.Outlined.Close, "Dismiss error", tint = MaterialTheme.colorScheme.onErrorContainer, modifier = Modifier.size(18.dp))
+                        }
                     }
                 }
             }
@@ -444,7 +559,35 @@ fun ArtifactPane(
                 Icon(Icons.AutoMirrored.Outlined.Send, "Send update request")
             }
         }
+
+        savePath?.let { proposed ->
+            SaveArtifactDialog(proposed, onDismiss = { savePath = null }) { path ->
+                savePath = null
+                core.update(Event.SaveFile(path, active.source))
+            }
+        }
     }
+}
+
+/** Where in the workspace the artifact's source goes. */
+@Composable
+private fun SaveArtifactDialog(proposed: String, onDismiss: () -> Unit, save: (String) -> Unit) {
+    var path by remember { mutableStateOf(proposed) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Save artifact to workspace") },
+        text = {
+            OutlinedTextField(
+                value = path, onValueChange = { path = it },
+                label = { Text("Path in the workspace") },
+                placeholder = { Text("path/to/file.html") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        },
+        confirmButton = { TextButton(enabled = path.isNotBlank(), onClick = { save(path.trim()) }) { Text("Save") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
 }
 
 @Composable
@@ -459,7 +602,15 @@ private fun ArtifactPreviewBody(
         "mermaid" -> {
             val url = active.previewUrl
             if (url != null) {
-                key(url) { ServerArtifactWebView(url, onError) }
+                var zoom by remember(active.id, active.version) { mutableFloatStateOf(1f) }
+                Column(Modifier.fillMaxSize()) {
+                    Row {
+                        TextButton(onClick = { zoom = (zoom / 1.4f).coerceAtLeast(1f) }, enabled = zoom > 1f) { Text("Zoom out") }
+                        TextButton(onClick = { zoom = (zoom * 1.4f).coerceAtMost(4f) }, enabled = zoom < 4f) { Text("Zoom in") }
+                        TextButton(onClick = { zoom = 1f }) { Text("Fit") }
+                    }
+                    Box(Modifier.weight(1f)) { key(url) { ServerArtifactWebView(url, onError, diagramZoom = zoom) } }
+                }
             } else {
                 DiagramPreview(active.source)
             }
@@ -588,7 +739,7 @@ private fun OfflineHtmlWebView(document: String, interactive: Boolean, onError: 
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
-private fun ServerArtifactWebView(url: String, onError: (String) -> Unit) {
+private fun ServerArtifactWebView(url: String, onError: (String) -> Unit, diagramZoom: Float? = null) {
     val parsed = remember(url) { Uri.parse(url) }
     val latestError by rememberUpdatedState(onError)
     var failed by remember { mutableStateOf(false) }
@@ -602,13 +753,13 @@ private fun ServerArtifactWebView(url: String, onError: (String) -> Unit) {
     AndroidView(
         factory = { context ->
             WebView(context).apply {
-                settings.javaScriptEnabled = true
+                settings.javaScriptEnabled = diagramZoom == null
                 settings.javaScriptCanOpenWindowsAutomatically = false
                 settings.setSupportMultipleWindows(false)
                 settings.allowFileAccess = false
                 settings.allowContentAccess = false
                 settings.domStorageEnabled = false
-                addJavascriptInterface(ArtifactErrorBridge { msg -> post { latestError(msg) } }, "DomovoiArtifact")
+                if (diagramZoom == null) addJavascriptInterface(ArtifactErrorBridge { msg -> post { latestError(msg) } }, "DomovoiArtifact")
                 webViewClient = object : WebViewClient() {
                     override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
                         failed = true
@@ -626,10 +777,24 @@ private fun ServerArtifactWebView(url: String, onError: (String) -> Unit) {
                         return if (allowed(request.url)) null else WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(byteArrayOf()))
                     }
                 }
-                loadUrl(url)
+                if (diagramZoom == null) loadUrl(url)
             }
         },
         modifier = Modifier.fillMaxSize(),
+        update = { view ->
+            if (diagramZoom != null && view.tag != diagramZoom) {
+                view.tag = diagramZoom
+                val size = (diagramZoom * 100).toInt()
+                val image = android.text.TextUtils.htmlEncode(url)
+                val html = """
+                    <!doctype html><meta name="viewport" content="width=device-width, initial-scale=1">
+                    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src $image; style-src 'unsafe-inline'">
+                    <style>body{margin:0;color-scheme:light dark}img{display:block;width:${size}vw;height:${size}vh;object-fit:contain;object-position:top center}</style>
+                    <img src="$image" alt="Diagram preview unavailable">
+                """.trimIndent()
+                view.loadDataWithBaseURL(url, html, "text/html", "UTF-8", null)
+            }
+        },
         onRelease = { it.destroy() },
     )
 }
