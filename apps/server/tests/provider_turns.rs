@@ -583,6 +583,20 @@ def subagent(session, message, text):
         content=[{"type": "text", "text": "<subagent id=\"%s\">\nFound a.txt\n</subagent>" % child}], metadata={"sessionID": child})
 def script(session, message, text):
     part = lambda n: {"assistantMessageID": message, "ordinal": n}
+    if "PLAN_REGRESSION" in text:
+        emit(session, "session.text.ended", text="<proposed_plan>## Implementation\n- Profile frame rendering.</proposed_plan>", **part(0))
+        return emit(session, "session.execution.succeeded")
+    if "SHELL_REGRESSION" in text:
+        emit(session, "session.tool.input.started", id="tool_bg", name="shell", **part(0))
+        emit(session, "session.tool.called", id="tool_bg", input={"command": "build apk"}, **part(0))
+        emit(session, "session.tool.success", id="tool_bg", metadata={"shellID": "sh_apk"}, content=[], **part(0))
+        emit(session, "session.execution.succeeded")
+        time.sleep(0.7)
+        emit(session, "session.inbox.enqueued", item={"type": "synthetic", "payload": {
+            "text": "APK built.", "metadata": {"source": "shell", "shellID": "sh_apk", "exit": 0}}})
+        emit(session, "session.execution.started")
+        emit(session, "session.text.ended", text="APK follow-up captured.", **part(1))
+        return emit(session, "session.execution.succeeded")
     if "FAIL" in text:
         return emit(session, "session.execution.failed", error={"type": "provider.overloaded", "data": {"message": "The model is overloaded."}})
     if "LIMIT" in text:
@@ -686,8 +700,17 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 streams.remove(q)
             return
+        if self.path.startswith("/api/command?"):
+            return self.reply({"data": [{"name": "check", "description": "Check the workspace"}]})
+        if self.path.startswith("/api/skill?"):
+            return self.reply({"data": [{"id": "review", "name": "Review", "path": "/tmp/review/SKILL.md"}]})
+        if self.path.startswith("/api/agent?"):
+            return self.reply({"data": [{"id": "plan", "permissions": [
+                {"action": "edit", "effect": "allow", "resource": "/tmp/opencode/plans/*"}]}]})
+        if self.path.startswith("/api/shell/sh_apk/output"):
+            return self.reply({"data": {"output": "APK built.", "cursor": 10, "size": 10}})
         if self.path == "/api/model":
-            return self.reply({"data": [{"providerID": "fake", "id": "m1", "name": "Fake One", "enabled": True}, {"providerID": "fake", "id": "off", "enabled": False}]})
+            return self.reply({"data": [{"providerID": "fake", "id": "m1", "name": "Fake One", "enabled": True, "limit": {"context": 200000}, "variants": [{"id": "high"}]}, {"providerID": "fake", "id": "off", "enabled": False}]})
         if self.path == "/api/model/default":
             return self.reply({"data": {"providerID": "fake", "id": "m1"}})
         if self.path.startswith("/api/experimental/usage/limits"):
@@ -725,6 +748,12 @@ class Handler(BaseHTTPRequestHandler):
                     s["staged"] = None
                 save()
                 return self.reply({})
+        if len(parts) == 4 and parts[3] == "command":
+            counter["message"] += 1
+            message = "msg_native_%d" % counter["message"]
+            emit(parts[2], "session.inbox.enqueued", inboxID=message, item={"type": "user", "id": message})
+            threading.Thread(target=run, args=(parts[2], message, body["text"]), daemon=True).start()
+            return self.reply({})
         if len(parts) == 4 and parts[3] == "prompt":
             if not streams:
                 time.sleep(1.0)
@@ -1230,7 +1259,7 @@ for line in sys.stdin:
 /// loopback port named in `<acp>/log/acp-server-<time>-<pid>.log`, as
 /// `agy acp` 1.5.14 does, and logs each quota request to `out/agy-quota.log`.
 const FAKE_AGY: &str = r###"#!/usr/bin/python3
-import json, sys, os, uuid, shlex, subprocess, threading, http.server, urllib.parse, socket
+import json, sys, os, uuid, shlex, subprocess, threading, http.server, urllib.parse, socket, time
 if sys.argv[1:] == ["--version"]:
     print("1.5.14"); sys.exit(0)
 out = os.environ.get("FAKE_CLAUDE_OUT", "/tmp")
@@ -1245,6 +1274,61 @@ def send(m):
         sys.stdout.write(json.dumps(m) + "\n"); sys.stdout.flush()
 def update(sid, u):
     send({"method": "session/update", "params": {"sessionId": sid, "update": u}})
+def watchdog_step(sid, idx, call_id):
+    import sqlite3
+    def field(n, content):
+        assert len(content) < 128
+        return bytes([(n << 3) | 2, len(content)]) + content
+    acp = os.path.join(home, "antigravity-acp")
+    conv = os.path.join(acp, "conversations")
+    os.makedirs(conv, exist_ok=True)
+    with sqlite3.connect(os.path.join(conv, sid + ".db")) as db:
+        db.execute("CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_format INTEGER, step_payload BLOB)")
+        payload = field(5, field(4, field(1, call_id.encode()) + field(2, b"run_command")))
+        db.execute("INSERT INTO steps VALUES (?, 132, 0, ?)", (idx, payload))
+    tasks = os.path.join(acp, "brain", sid, ".system_generated", "tasks")
+    os.makedirs(tasks, exist_ok=True)
+    return os.path.join(tasks, "task-%d.log" % idx)
+def watchdog_reply(pid, sid, call):
+    update(sid, dict(call, sessionUpdate="tool_call_update", status="completed", rawOutput={"combinedOutput": "benchmark result", "exitCode": 0}))
+    send({"id": pid, "result": {"stopReason": "end_turn"}})
+def watchdog_command(pid, sid, scenario):
+    raw = {"CommandLine": "benchmark"}
+    if scenario in ("hint", "approval", "stop"):
+        raw["NotificationTimeoutSeconds"] = 4
+    call = {"toolCallId": "call_watchdog", "name": "run_command", "kind": "execute", "rawInput": raw}
+    update(sid, dict(call, sessionUpdate="tool_call", status="in_progress"))
+    if scenario == "approval":
+        update(sid, dict(call, sessionUpdate="tool_call_update", status="pending"))
+        pending["watchdog_approval"] = (pid, sid, call)
+        send({"id": 950, "method": "session/request_permission", "params": {"sessionId": sid, "toolCall": call,
+              "options": [{"optionId": "once", "name": "Allow", "kind": "allow_once"}]}})
+        return
+    if scenario == "stop":
+        pending["wait"] = (pid, sid)
+        return
+    def later():
+        if scenario == "progress":
+            path = watchdog_step(sid, 1, call["toolCallId"])
+            for n in range(12):
+                time.sleep(0.13)
+                with open(path, "a") as task: task.write("sample %d\n" % n)
+        elif scenario == "hint":
+            time.sleep(1.6)
+        elif scenario == "reply":
+            time.sleep(0.65)
+        else:
+            other = watchdog_step(sid, 2, "call_unrelated")
+            old = os.path.join(os.path.dirname(other), "task-1.log")
+            for n in range(14):
+                time.sleep(0.13)
+                for path in (old, other):
+                    with open(path, "a") as task: task.write("unrelated output %d\n" % n)
+                update(sid, dict(call, sessionUpdate="tool_call_update", status="in_progress"))
+                update("other-session", {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Unrelated traffic"}})
+            return
+        watchdog_reply(pid, sid, call)
+    threading.Thread(target=later, daemon=True).start()
 token = os.path.join(home, "antigravity-acp", "acp_token.json")
 if sys.argv[1:2] == ["acp"] and os.path.exists(os.path.join(out, "agy-language-server")):
     class Quota(http.server.BaseHTTPRequestHandler):
@@ -1343,6 +1427,11 @@ for line in sys.stdin:
         if "Return only the requested JSON object" in text:
             update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": json.dumps({"title": "Antigravity Title"})}})
             send({"id": mid, "result": {"stopReason": "end_turn"}})
+        elif text == "WATCHDOG_SEED":
+            watchdog_step(sid, 1, "call_watchdog")
+            send({"id": mid, "result": {"stopReason": "end_turn"}})
+        elif text.startswith("WATCHDOG_"):
+            watchdog_command(mid, sid, text.split("_", 1)[1].lower())
         elif text.startswith("GRAPH_QUESTIONS"):
             args = {"questions": [
                 {"question": "Which platforms?", "options": ["All platforms", "Apple first", "Desktop first"], "is_multi_select": False},
@@ -1507,6 +1596,13 @@ for line in sys.stdin:
         else:
             update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Hi there."}})
             send({"id": mid, "result": {"stopReason": "end_turn", "usage": {"inputTokens": 100, "outputTokens": 20, "cachedReadTokens": 50, "thoughtTokens": 5, "totalTokens": 175}}})
+    elif mid == 950:
+        pid, sid, cmd = pending.pop("watchdog_approval")
+        update(sid, dict(cmd, sessionUpdate="tool_call_update", status="in_progress"))
+        def finish_approved(pid=pid, sid=sid, cmd=cmd):
+            time.sleep(1.6)
+            watchdog_reply(pid, sid, cmd)
+        threading.Thread(target=finish_approved, daemon=True).start()
     elif mid == 900:
         pid, sid = pending["tools"]
         update(sid, {"sessionUpdate": "tool_call_update", "toolCallId": "call-1", "status": "completed", "rawOutput": {"combinedOutput": "a.txt\nb.txt"}})
@@ -3261,7 +3357,7 @@ async fn a_scripted_opencode_turn_records_every_kind_of_item() {
     let answers = [json!({ "decision": "accept" }), json!({ "decision": "acceptForSession" }), json!({ "decision": "decline" })];
     let all = answering(&mut ws, &answers, 1, "completed").await;
     let types = item_types(&all);
-    for wanted in ["assistant_message", "reasoning", "command_execution", "file_change", "dynamic_tool", "compaction", "approval_request", "checkpoint"] {
+    for wanted in ["assistant_message", "reasoning", "command_execution", "file_change", "web_search", "compaction", "approval_request", "checkpoint"] {
         assert!(types.contains(wanted), "no {wanted} item: {types:?}");
     }
     let failed = all.iter().filter(|e| e["type"] == "turn-item.updated" && e["payload"]["input"] == "false").last().expect("the failed command");
@@ -3273,7 +3369,10 @@ async fn a_scripted_opencode_turn_records_every_kind_of_item() {
     assert_eq!(declined["body"]["message"], "The user declined this request.", "a decline lets the agent go on");
     assert!(sent.iter().any(|r| r["path"] == "/api/session/ses_1/synthetic" && r["body"]["delivery"] == "steer"), "the agent hears why");
     let created = sent.iter().find(|r| r["method"] == "POST" && r["path"] == "/api/session").expect("the session");
-    assert_eq!(created["body"]["model"], json!({ "providerID": "fake", "id": "m1" }), "{created}");
+    assert_eq!(created["body"]["model"], json!({ "providerID": "fake", "id": "m1", "variant": "high" }), "{created}");
+    let usage = all.iter().filter(|e| e["type"] == "provider-turn.updated").filter_map(|e| e["payload"].get("tokenUsage")).last().expect("context usage");
+    assert_eq!(usage["usedTokens"], 1450);
+    assert_eq!(usage["maxTokens"], 200000);
 
     // Domovoi's MCP server, for this thread only, and what its tools are for.
     let added = sent.iter().find(|r| r["method"] == "PUT" && r["path"].as_str().is_some_and(|p| p.starts_with("/api/experimental/mcp/"))).expect("the MCP server");
@@ -3309,6 +3408,46 @@ async fn a_scripted_opencode_turn_records_every_kind_of_item() {
     assert!(sent.iter().any(|r| r["path"] == "/api/session/ses_1/revert/commit"));
     assert_eq!(opencode_prompts(&server, "ses_1"), ["ALL of it"]);
     assert!(stage["body"]["messageID"].as_str().unwrap().starts_with("msg_domovoi_turn_ses_1:"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn opencode_plan_and_background_shell_regressions() {
+    let server = start_scripted("opencode-plan-shell");
+    let workspace = workspace_repository(&server);
+    let token = signed_in(&server).await;
+    let mut ws = socket(&server, &token).await;
+    launched(&mut ws, &workspace, "opencode", "fake/m1", "Ready").await;
+    until(&mut ws, "t1", "initial turn", |all| run_status(all, 1).as_deref() == Some("completed")).await;
+
+    let r = call(&mut ws, "plan-mode", "orchestration.dispatchCommand", json!({
+        "type": "thread.interaction-mode.set", "commandId": "mode-plan", "threadId": "t1", "interactionMode": "plan"
+    })).await;
+    assert_eq!(r["exit"]["_tag"], "Success", "{r}");
+    say(&mut ws, 2, "PLAN_REGRESSION", json!({ "type": "queue_after_active" })).await;
+    let all = until(&mut ws, "t1", "completed plan turn", |all| run_status(all, 2).as_deref() == Some("completed")).await;
+    let plan = all.iter().find(|e| e["type"] == "plan.updated" && e["payload"]["kind"] == "proposed_plan").expect("proposed plan");
+    assert_eq!(plan["payload"]["status"], "active");
+    let r = call(&mut ws, "implement", "orchestration.dispatchCommand", json!({
+        "type": "message.dispatch", "commandId": "implementation", "threadId": "t1", "createdBy": "user", "creationSource": "web",
+        "dispatchMode": { "type": "queue_after_active" }, "messageId": "m3", "text": "SHELL_REGRESSION", "attachments": [],
+        "sourcePlanRef": { "threadId": "t1", "planId": plan["payload"]["id"] }
+    })).await;
+    assert_eq!(r["exit"]["_tag"], "Success", "{r}");
+    let all = until(&mut ws, "t1", "completed shell follow-up", |all| run_status(all, 3).as_deref() == Some("completed")).await;
+    assert!(all.iter().any(|e| e["type"] == "turn-item.updated" && e["payload"]["text"] == "APK follow-up captured."));
+    say(&mut ws, 4, "/check $review", json!({ "type": "queue_after_active" })).await;
+    until(&mut ws, "t1", "completed slash command", |all| run_status(all, 4).as_deref() == Some("completed")).await;
+    let requests = std::fs::read_to_string(server.dir.join("out/opencode-requests.log")).unwrap();
+    let requests: Vec<Value> = requests.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let command = requests.iter().find(|r| r["path"] == "/api/session/ses_1/command").expect("native command");
+    assert_eq!(command["body"], json!({ "name": "check", "text": "$review", "skills": [{ "id": "review" }] }));
+    let agents: Vec<_> = requests.iter().filter(|r| r["path"] == "/api/session/ses_1/agent")
+        .filter_map(|r| r["body"]["agent"].as_str()).collect();
+    assert_eq!(agents, ["plan", "build"]);
+    assert!(requests.iter().any(|r| r["method"] == "PATCH" && r["body"]["permissions"].as_array().is_some_and(|rules| {
+        rules.windows(2).any(|pair| pair[0] == json!({ "action": "edit", "resource": "*", "effect": "deny" })
+            && pair[1] == json!({ "action": "edit", "resource": "/tmp/opencode/plans/*", "effect": "allow" }))
+    })));
 }
 
 /// What the scripted `opencode serve` holds as a session's prompts.
@@ -5593,6 +5732,77 @@ async fn antigravity_async_subagents_stream_background_activity_and_child_transc
     // orchestration.getNativeChildWork also decodes step_type = 132 cleanly.
     let r = call(&mut ws, "cw", "orchestration.getNativeChildWork", json!({ "threadId": child_id })).await;
     assert_eq!(r["exit"]["value"]["children"][0]["conversationId"], "child-async-1", "{r}");
+}
+
+fn watchdog_server(name: &str) -> Server {
+    let server = start_with_env(name, false, &[
+        ("DOMOVOI_ANTIGRAVITY_INACTIVITY_MS", "900"),
+        ("DOMOVOI_ANTIGRAVITY_POLL_MS", "40"),
+        ("DOMOVOI_ANTIGRAVITY_CANCEL_GRACE_MS", "350"),
+    ]);
+    std::fs::write(server.dir.join("out/agy-signed-in"), "").unwrap();
+    server
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn antigravity_watchdog_keeps_work_alive_with_native_output_or_a_declared_wait() {
+    let server = watchdog_server("antigravity-watchdog-progress");
+    let workspace = workspace_repository(&server);
+    let token = signed_in(&server).await;
+    let mut ws = socket(&server, &token).await;
+    launched(&mut ws, &workspace, "antigravity", "gemini-4-neon", "WATCHDOG_PROGRESS").await;
+    say(&mut ws, 2, "WATCHDOG_HINT", json!({ "type": "queue_after_active" })).await;
+    say(&mut ws, 3, "WATCHDOG_REPLY", json!({ "type": "queue_after_active" })).await;
+    let all = until(&mut ws, "t1", "three successful benchmark prompts", |all| run_status(all, 3).as_deref() == Some("completed")).await;
+    for ordinal in 1..=3 {
+        assert_eq!(run_status(&all, ordinal).as_deref(), Some("completed"), "{}", runs_seen(&all));
+    }
+    assert!(all.iter().any(|e| e["type"] == "turn-item.updated" && e["payload"]["type"] == "command_execution" && e["payload"]["output"] == "benchmark result"));
+    assert!(agy_log(&server).iter().all(|m| m["method"] != "session/cancel"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn antigravity_watchdog_cancels_stalled_work_and_resumes_the_next_run() {
+    let server = watchdog_server("antigravity-watchdog-stall");
+    let workspace = workspace_repository(&server);
+    let token = signed_in(&server).await;
+    let mut ws = socket(&server, &token).await;
+    launched(&mut ws, &workspace, "antigravity", "gemini-4-neon", "WATCHDOG_SEED").await;
+    until(&mut ws, "t1", "the earlier task log's turn", |all| run_status(all, 1).as_deref() == Some("completed")).await;
+    say(&mut ws, 2, "WATCHDOG_STALL", json!({ "type": "queue_after_active" })).await;
+    say(&mut ws, 3, "Continue after the stalled work", json!({ "type": "queue_after_active" })).await;
+    let all = until(&mut ws, "t1", "the run queued after the stalled command", |all| run_status(all, 3).as_deref() == Some("completed")).await;
+    assert_eq!(run_status(&all, 2).as_deref(), Some("failed"));
+    assert!(all.iter().any(|e| e["type"] == "turn-item.updated" && e["payload"]["failure"]["message"].as_str().is_some_and(|s| s.contains("without progress"))));
+    assert!(all.iter().any(|e| e["type"] == "turn-item.updated" && e["payload"]["type"] == "command_execution" && e["payload"]["status"] == "interrupted"));
+    assert!(!all.iter().any(|e| says(e, "Unrelated traffic")));
+    let log = agy_log(&server);
+    let cancel = log.iter().position(|m| m["method"] == "session/cancel").expect("sent cancel to the stalled process");
+    let resume = log.iter().position(|m| m["method"] == "session/resume").expect("resumed on a new process");
+    assert!(cancel < resume);
+    assert_eq!(log.iter().filter(|m| m["method"] == "session/cancel").count(), 1);
+    assert_eq!(log[cancel]["params"]["sessionId"], log[resume]["params"]["sessionId"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn antigravity_watchdog_waits_for_approval_and_respects_manual_stop() {
+    let server = watchdog_server("antigravity-watchdog-approval");
+    let workspace = workspace_repository(&server);
+    let token = signed_in(&server).await;
+    let mut ws = socket(&server, &token).await;
+    launched(&mut ws, &workspace, "antigravity", "gemini-4-neon", "WATCHDOG_APPROVAL").await;
+    until(&mut ws, "t1", "pending approval", |all| all.iter().any(|e| e["type"] == "runtime-request.updated" && e["payload"]["status"] == "pending")).await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    answering(&mut ws, &[json!({ "decision": "accept" })], 1, "completed").await;
+
+    say(&mut ws, 2, "WATCHDOG_STOP", json!({ "type": "queue_after_active" })).await;
+    until(&mut ws, "t1", "the interruptible command", |all| all.iter().any(|e| {
+        e["type"] == "turn-item.updated" && e["payload"]["type"] == "command_execution" && e["payload"]["runId"] == "run:thread:t1:ordinal:2" && e["payload"]["status"] == "running"
+    })).await;
+    let stopped = call(&mut ws, "stop", "orchestration.dispatchCommand", json!({ "type": "thread.stop", "commandId": "watchdog-stop", "threadId": "t1" })).await;
+    assert_eq!(stopped["exit"]["_tag"], "Success", "{stopped}");
+    until(&mut ws, "t1", "the run to be interrupted", |all| run_status(all, 2).as_deref() == Some("interrupted")).await;
+    assert_eq!(agy_log(&server).iter().filter(|m| m["method"] == "session/cancel").count(), 1);
 }
 
 fn latest_question(all: &[Value]) -> Option<&Value> {

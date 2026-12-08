@@ -13,6 +13,7 @@
 
 use serde::Serialize;
 use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 // Field numbers of the runtime's trajectory protos (exa.cortex_pb).
@@ -667,6 +668,49 @@ fn open_session_db(profile_home: &Path, root_session: &str) -> Option<(PathBuf, 
     let db = rusqlite::Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX).ok()?;
     let _ = db.busy_timeout(std::time::Duration::from_millis(100));
     Some((root, db))
+}
+
+/// Finds this prompt's native command steps by their exact ACP tool-call ids.
+pub(super) fn command_steps(profile_home: &Path, session: &str, mark: i64, calls: &HashSet<&str>) -> HashMap<String, i64> {
+    let mut found = HashMap::new();
+    let Some((_, db)) = open_session_db(profile_home, session) else { return found };
+    let Ok(mut stmt) = db.prepare(
+        "SELECT idx, length(step_payload), CASE WHEN length(step_payload) <= ?1 THEN step_payload END
+         FROM steps WHERE idx > ?2 AND step_type = ?3 AND step_format = 0 ORDER BY idx DESC LIMIT ?4",
+    ) else { return found };
+    let Ok(rows) = stmt.query_map(rusqlite::params![MAX_STEP_BYTES, mark, GENERIC_TOOL_STEP_TYPE, MAX_INVOKE_ROWS], |row| {
+        Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?, row.get::<_, Option<Vec<u8>>>(2)?))
+    }) else { return found };
+    let mut bytes = 0;
+    for (idx, size, payload) in rows.map_while(Result::ok) {
+        bytes += size.unwrap_or_default();
+        if bytes > MAX_SCAN_BYTES {
+            break;
+        }
+        let call = message(message(payload.as_deref(), STEP_METADATA), METADATA_TOOL_CALL);
+        if message(call, 2) == Some(b"run_command")
+            && let Some(id) = message(call, 1).and_then(|id| std::str::from_utf8(id).ok())
+            && calls.contains(id)
+        {
+            found.entry(id.to_owned()).or_insert(idx);
+            if found.len() == calls.len() {
+                break;
+            }
+        }
+    }
+    found
+}
+
+/// Metadata only, from the command's own managed task log. The runtime's
+/// serialized arguments and output can contain paths outside this profile.
+pub(super) fn command_log_stamp(profile_home: &Path, session: &str, idx: i64) -> Option<(u64, std::time::SystemTime)> {
+    if !native_id(session) || idx < 0 {
+        return None;
+    }
+    let root = std::fs::canonicalize(profile_home).ok()?;
+    let path = managed(&root, &["antigravity-acp", "brain", session, ".system_generated", "tasks", &format!("task-{idx}.log")])?;
+    let info = std::fs::symlink_metadata(path).ok()?;
+    (info.is_file()).then_some((info.len(), info.modified().ok()?))
 }
 
 /// Whether the Antigravity session database exists on disk for `root_session`.

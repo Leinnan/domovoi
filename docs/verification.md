@@ -900,8 +900,12 @@ What they found:
   bounded, edits placed at their only match in the file (else marked as
   snippets), reads the client served shown done. A turn's real outcome
   comes from the agent's session log (a quota, an API error it reports as a
-  reply), a usage limit failing the turn with its reset. A stop waits 15
-  seconds for the agent before it is killed.
+  reply), a usage limit failing the turn with its reset. The 15-minute
+  inactivity watchdog counts output written to a running command's native
+  task log, honors the command's declared notification wait up to one hour,
+  and pauses for approvals and questions. On expiry, the watchdog gives the
+  agent up to 15 seconds to respond to cancellation, then retires the process
+  so the next run can resume the session on a fresh one.
 - Sign-in (`provider.auth.*`): a throwaway agent in a scratch folder; the
   Google link it opens is checked (`/o/oauth2/auth` with PKCE and a
   `localhost` `/auth/callback` redirect, as agy 1.5.14 sends it, or t3code's

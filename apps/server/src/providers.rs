@@ -558,8 +558,8 @@ pub async fn probe_opencode() -> Option<ServerProvider> {
     let exe = executable(crate::adapters::opencode::OPENCODE_TOOL).ok()?;
     let version = run(&exe, &["--version"]).await.and_then(|s| s.split_whitespace().find_map(|w| version_tuple(w).map(|_| w.trim_start_matches('v').to_owned())));
     let mut v = entry(OPENCODE, OPENCODE, "OpenCode");
-    v.show_interaction_mode_toggle = Some(false);
-    v.reports_context_window = Some(false);
+    v.show_interaction_mode_toggle = Some(true);
+    v.reports_context_window = Some(true);
     v.setup = Some(ServerProviderSetup { can_authenticate: false, can_install: false, documentation_url: None });
     v.installed = true;
     v.version = version.clone();
@@ -575,7 +575,15 @@ pub async fn probe_opencode() -> Option<ServerProvider> {
     }
     let host = crate::adapters::HOST.get()?;
     match host.opencode().await {
-        Ok(server) => match server.models().await {
+        Ok(server) => match {
+            let initial = server.models().await;
+            if matches!(&initial, Ok((models, _)) if !models.is_empty()) {
+                initial
+            } else {
+                tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                server.models().await
+            }
+        } {
             Ok((models, _)) if !models.is_empty() => {
                 v.models = models;
                 // The workspace's usage limits (t3code reads them with the provider's status).

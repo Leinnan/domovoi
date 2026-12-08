@@ -6,49 +6,47 @@
 //! (whose message id Domovoi picks, `msg_domovoi_turn_…`, so it marks where a fork
 //! or rollback cuts), ended by `session.execution.*`.
 //!
-//! Permissions follow the runtime mode as t3code sets them (full access
-//! allows everything; otherwise `shell` and `external_directory` ask, and
-//! `edit` asks unless edits are auto-accepted); asked permissions become
-//! approvals (declined with a note, so the agent goes on without it; cancel
-//! stops it). Forms (the `question` tool) become `user_input` requests;
-//! dismissing one cancels the form, and a form Domovoi can't show is
-//! cancelled with a note to ask in chat. Models are `providerID/modelID` slugs.
+//! Plan mode switches the session's OpenCode agent to `plan` (and back to
+//! `build` in default mode), denies workspace edits while retaining the `plan`
+//! agent's own path allow rules (e.g. `~/.opencode/plan/*`), and captures
+//! proposed plans via explicit `<proposed_plan>` blocks, plan-directory `.md`
+//! files, or clean final plan replies. `todowrite` tool completions project
+//! into `Plan::Todo`.
 //!
-//! Domovoi's MCP tools: each thread's MCP server (`t3-code-<thread>`, the
+//! Permissions follow the runtime mode and interaction mode; asked permissions
+//! become approvals (with `save`-aware `acceptForSession` options whose grants
+//! are preserved across subsequent rule updates; declined with a note so the
+//! agent continues; cancel stops it). Forms (the `question` tool) become
+//! `user_input` requests; dismissing one cancels the form, and a form Domovoi
+//! can't show is cancelled with a note to ask in chat. Models are
+//! `providerID/modelID` slugs with optional `variant` selection and cached
+//! context window limits.
+//!
+//! Domovoi's MCP tools: each thread's MCP server (`domovoi-<thread>`, the
 //! session's bearer token) is added to OpenCode's location for the thread's
 //! folder, and the session's rules allow only that thread's server; the
-//! `agent_instructions` sections are the session's `t3-code` instruction
-//! entry. A forked thread's first turn forks the source session before the
-//! source's next turn (`/fork`), and a rollback reverts the session to before
-//! the first undone turn (`/revert/stage`, then `/revert/commit`; files are
-//! left to checkpoints). A `subagent` tool call is child work
-//! (`subagents.rs`): its child session's text and tools go to the child
-//! thread, its questions and approvals to the parent's turn, and stopping it
-//! interrupts the child session. Workspace usage limits (OpenCode Console Go
-//! and spend limits) are read from `/api/experimental/usage/limits`.
-//!
-//! Limits: a background subagent keeps the turn open until its report comes
-//! back (or the turn is stopped); a report that arrives after the turn ended
-//! goes unrecorded. Sessions a subagent starts in turn show in the same
-//! child thread. The MCP server added to a location stays there until
-//! OpenCode restarts (a thread whose folder changes gets it added in the new
-//! one, and removed from the old). Steered prompts are not marked, so a fork
-//! or rollback cuts only at turn boundaries.
+//! `agent_instructions` sections are the session's `domovoi` instruction
+//! entry. Background subagents and background shells both keep the turn open
+//! (with `PendingBackgroundTask` reporting and incremental shell output
+//! polling) until their reports arrive or the turn is stopped.
 
 #![expect(clippy::disallowed_types, clippy::disallowed_macros, reason = "OpenCode's HTTP bodies and SSE events")]
 
 use super::subagents::Subagents;
-use super::turn::{Turn, TurnEnd, WindowUse, Work, approval_kind};
+use super::turn::{Plan, Turn, TurnEnd, WindowUse, Work, approval_kind};
 use super::{Control, TurnInput};
 use domovoi_model::typed::{
-    FileChangeDetail, ModelCapabilities, ProviderSessionStatus, ProviderThreadStatus, QuestionOption, ServerProviderExternalUsage, ServerProviderModel,
-    ServerProviderUsageLimits, ServerProviderUsageUnavailable, ServerProviderUsageUnavailableReason, ServerProviderUsageWindow, ServerProviderUsageWindowKind,
-    Timestamp, TurnItemStatus, UserInputQuestion,
+    ApprovalDecision, ApprovalOption, BackgroundTaskKind, FileChangeDetail, ModelCapabilities, ModelSelection, OptionValue, PendingBackgroundTask, PlanStep,
+    PlanStepStatus, ProviderInstanceId, ProviderSessionStatus, ProviderThreadStatus, QuestionOption, ServerProviderExternalUsage, ServerProviderModel,
+    ServerProviderSkill, ServerProviderSlashCommand, ServerProviderUsageLimits, ServerProviderUsageUnavailable, ServerProviderUsageUnavailableReason,
+    ServerProviderUsageWindow, ServerProviderUsageWindowKind, ThreadId, Timestamp, TurnItemStatus, UserInputQuestion, WebSearchResult,
 };
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::{Mutex, mpsc};
 
 pub const OPENCODE_TOOL: crate::providers::Tool = crate::providers::Tool { program: "opencode", label: "OpenCode", env: "DOMOVOI_OPENCODE_BINARY" };
@@ -64,15 +62,31 @@ const INSTRUCTIONS_KEY: &str = "domovoi";
 /// The key the entry had while the tools were a server `t3`'s: a session
 /// from then still holds it, with the tools' old names.
 const OLD_INSTRUCTIONS_KEY: &str = "t3-code";
+/// Extra guidance added on `plan` turns so OpenCode produces a structured proposal.
+const PLAN_INSTRUCTIONS: &str = "You are in Plan mode. Explore and analyze without editing workspace files. When your implementation plan is ready for review (and you are not asking clarifying questions), wrap the complete markdown plan in <proposed_plan>...</proposed_plan>.";
 /// OpenCode before 2.2.6 loads a new MCP server's tools 100 ms after it
 /// connects: a prompt sent sooner lacks them.
 const MCP_TOOL_SETTLE: Duration = Duration::from_millis(250);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long a turn whose background subagents all reported waits for
-/// OpenCode to wake the session with their reports.
-const WAKE_GRACE: Duration = Duration::from_secs(5);
+/// Provider names are optional decoration when listing models.
+const PROVIDER_LIST_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long a turn whose background work all reported waits for OpenCode to
+/// wake the session with its reports.
+const WAKE_GRACE: Duration = Duration::from_secs(15);
+/// Interval for polling running background shell output.
+const SHELL_POLL_INTERVAL: Duration = Duration::from_millis(1500);
+/// OpenCode sends SSE heartbeats every 10–15s; longer silence indicates a wedged stream.
+const SSE_SILENT_TIMEOUT: Duration = Duration::from_secs(45);
 /// Events of a child session kept until its subagent call names it.
 const STRAY_EVENTS_MAX: usize = 256;
+/// Largest plan markdown file read into a `ProposedPlan` (512 KiB).
+const MAX_PLAN_BYTES: u64 = 512 * 1024;
+/// Maximum preview characters kept for search tool results on the timeline.
+const MAX_SEARCH_PREVIEW: usize = 8 * 1024;
+/// Rolling stderr lines retained for startup/crash diagnostics.
+const MAX_STDERR_LINES: usize = 32;
+
+type ProtocolLog = Arc<dyn Fn(&str, &Value) + Send + Sync>;
 
 pub struct OpenCodeServer {
     base: String,
@@ -85,16 +99,32 @@ pub struct OpenCodeServer {
     tree: crate::process::Tree,
     /// Whether Ctrl+Break can ask it to stop (Windows: [`crate::process::interruptible`]).
     interruptible: bool,
+    /// Rotating protocol log (`opencode-server.ndjson`).
+    log: ProtocolLog,
+    /// Recent stderr lines from `opencode serve`.
+    stderr_tail: Arc<std::sync::Mutex<VecDeque<String>>>,
     /// The folder each thread's MCP server was added for, by thread.
     mcp: Mutex<HashMap<String, String>>,
     /// The instruction entry each session holds, by session.
     instructed: Mutex<HashMap<String, String>>,
+    /// Tracked active agent (`"plan"` | `"build"`) per OpenCode session.
+    agents: Mutex<HashMap<String, String>>,
+    /// Session-level approved permission rules (`acceptForSession`), by session.
+    grants: Mutex<HashMap<String, Vec<Value>>>,
+    /// Per-directory agent path allow rules from `/api/agent` (`dir -> agent_id -> rules`).
+    agent_rules: Mutex<HashMap<String, HashMap<String, Vec<Value>>>>,
+    /// Per-directory `edit` allow patterns on the `plan` agent (e.g. `~/.opencode/plan/*`).
+    plan_edit_patterns: Mutex<HashMap<String, Vec<String>>>,
+    /// Cached model context window sizes (`provider/model -> context_tokens`).
+    model_windows: Mutex<HashMap<String, u64>>,
+    /// Cached listed variant ids per model (`provider/model -> set of variant ids`).
+    model_variants: Mutex<HashMap<String, HashSet<String>>>,
 }
 
-/// The session's permission rules for a runtime mode; with `mcp` (the
-/// thread's MCP server), every thread's T3 tools denied but its own (the
-/// last rule that matches wins).
-pub fn rules(runtime_mode: &str, mcp: Option<&str>) -> Value {
+/// The session's permission rules for a runtime mode and interaction mode;
+/// with `mcp` (the thread's MCP server), every thread's Domovoi tools denied
+/// except its own (the last rule that matches wins).
+pub fn rules(runtime_mode: &str, interaction_mode: &str, agent_paths: &[Value], grants: &[Value], mcp: Option<&str>) -> Value {
     let mut rules = if runtime_mode == "full-access" {
         vec![json!({ "action": "*", "resource": "*", "effect": "allow" })]
     } else {
@@ -105,6 +135,12 @@ pub fn rules(runtime_mode: &str, mcp: Option<&str>) -> Value {
             json!({ "action": "external_directory", "resource": "*", "effect": "ask" }),
         ]
     };
+    rules.extend(grants.iter().cloned());
+    if interaction_mode == "plan" {
+        // Deny workspace edits even under full-access; agent path allows follow below.
+        rules.push(json!({ "action": "edit", "resource": "*", "effect": "deny" }));
+    }
+    rules.extend(agent_paths.iter().cloned());
     if let Some(name) = mcp {
         // Every thread's MCP server but this one's, under the name it has now and the one it had.
         rules.push(json!({ "action": "domovoi-*", "resource": "*", "effect": "deny" }));
@@ -112,6 +148,28 @@ pub fn rules(runtime_mode: &str, mcp: Option<&str>) -> Value {
         rules.push(json!({ "action": format!("{name}_*"), "resource": "*", "effect": "allow" }));
     }
     Value::Array(rules)
+}
+
+/// Agent-owned path allow rules (`edit` / `external_directory` on non-wildcard resources).
+fn extract_agent_paths(permissions: &[Value]) -> Vec<Value> {
+    permissions
+        .iter()
+        .filter(|entry| {
+            entry["effect"] == "allow"
+                && entry["resource"].as_str().is_some_and(|r| !r.is_empty() && r != "*")
+                && matches!(entry["action"].as_str(), Some("edit" | "external_directory"))
+        })
+        .cloned()
+        .collect()
+}
+
+/// `edit` allow patterns on the `plan` agent (e.g. `~/.opencode/plan/*`).
+fn extract_plan_edit_patterns(permissions: &[Value]) -> Vec<String> {
+    permissions
+        .iter()
+        .filter(|entry| entry["effect"] == "allow" && entry["action"] == "edit")
+        .filter_map(|entry| entry["resource"].as_str().filter(|r| !r.is_empty() && *r != "*").map(str::to_owned))
+        .collect()
 }
 
 /// The thread's MCP server name. OpenCode hides
@@ -130,26 +188,129 @@ pub fn mcp_server_name(thread_id: &str) -> String {
     format!("domovoi-{}", &digest[..16])
 }
 
-/// `providerID/modelID` as OpenCode's model ref.
-pub fn model_ref(slug: &str) -> Option<Value> {
-    let (provider, model) = slug.split_once('/')?;
-    (!provider.is_empty() && !model.is_empty()).then(|| json!({ "providerID": provider, "id": model }))
+/// Selected variant option on `ModelSelection` (`variant`, falling back to
+/// `reasoningEffort` / `effort` carried over from a provider switch).
+pub fn selected_variant(selection: &ModelSelection) -> Option<String> {
+    let options = selection.options.as_deref()?;
+    let selected = ["variant", "reasoningEffort", "effort"].into_iter().find_map(|key| {
+        let option = options.iter().find(|option| option.id == key)?;
+        match &option.value {
+            OptionValue::Choice(value) => Some(value.trim()),
+            OptionValue::Switch(_) => None,
+        }
+    })?;
+    (!selected.is_empty() && selected != "default").then(|| selected.to_owned())
+}
+
+/// `providerID/modelID` (+ validated `variant`) as OpenCode's `Model.Ref`.
+pub fn model_ref(selection: &ModelSelection, listed_variants: Option<&HashSet<String>>) -> Option<Value> {
+    let (provider, model) = selection.model.split_once('/')?;
+    if provider.is_empty() || model.is_empty() {
+        return None;
+    }
+    let variant = selected_variant(selection).filter(|v| listed_variants.is_none_or(|listed| listed.contains(v)));
+    let mut obj = json!({ "providerID": provider, "id": model });
+    if let Some(variant) = variant {
+        obj["variant"] = Value::String(variant);
+    }
+    Some(obj)
+}
+
+fn variant_label(id: &str) -> String {
+    match id {
+        "none" => "None".into(),
+        "minimal" => "Minimal".into(),
+        "low" => "Low".into(),
+        "medium" => "Medium".into(),
+        "high" => "High".into(),
+        "xhigh" => "Extra High".into(),
+        "max" => "Max".into(),
+        "thinking" => "Thinking".into(),
+        other => {
+            let mut chars = other.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        }
+    }
 }
 
 /// The approval kind of an asked permission.
-pub fn request_kind(action: &str) -> &'static str {
+pub fn request_kind(action: &str, tool_name: Option<&str>) -> &'static str {
     match action {
-        "shell" => "command",
+        "shell" | "bash" => "command",
         "edit" | "write" | "patch" => "file-change",
         "read" | "external_directory" => "file-read",
-        _ => "permission",
+        _ => match tool_name.map(str::to_ascii_lowercase).as_deref() {
+            Some("shell" | "bash") => "command",
+            Some("edit" | "write" | "patch") => "file-change",
+            Some("read") => "file-read",
+            _ => "permission",
+        },
     }
+}
+
+/// User-facing approval options for an OpenCode `permission.asked` request.
+pub fn approval_options(action: &str, save: &[String]) -> Vec<ApprovalOption> {
+    let mut options = vec![
+        ApprovalOption { decision: ApprovalDecision::Cancel, label: "Cancel".into(), warning: None },
+        ApprovalOption { decision: ApprovalDecision::Decline, label: "Decline".into(), warning: None },
+    ];
+    if !save.is_empty() {
+        let label = if save.iter().all(|p| p == "*") {
+            format!("Allow every {action} request this session")
+        } else {
+            format!("Allow {} this session", save.join(", "))
+        };
+        options.push(ApprovalOption { decision: ApprovalDecision::AcceptForSession, label, warning: None });
+    }
+    options.push(ApprovalOption { decision: ApprovalDecision::Accept, label: "Approve".into(), warning: None });
+    options
+}
+
+/// Proxied Claude plan limit text OpenCode surfaces as `provider.unknown`.
+pub fn claude_usage_limit_reset(message: &str) -> Option<Option<Timestamp>> {
+    if !message.starts_with("You've hit your ") || !message.contains("limit") {
+        return None;
+    }
+    let reset = message
+        .rsplit_once("Resets at ")
+        .map(|(_, rest)| rest.trim().trim_end_matches('.'))
+        .filter(|ts| ts.ends_with('Z') && ts.contains('T') && ts.len() >= 20)
+        .map(Timestamp::from);
+    Some(reset)
 }
 
 /// Whether an execution's error is a usage or rate limit (t3code `isUsageLimit`;
 /// a 402 quota is a billing problem, not a limit that resets).
 pub fn is_usage_limit(error: &Value) -> bool {
-    (error["type"] == "provider.quota" && error["status"].as_u64() != Some(402)) || error["type"] == "provider.rate-limit"
+    if (error["type"] == "provider.quota" && error["status"].as_u64() != Some(402)) || error["type"] == "provider.rate-limit" {
+        return true;
+    }
+    let msg = error["message"].as_str().or(error["data"]["message"].as_str()).unwrap_or_default();
+    claude_usage_limit_reset(msg).is_some()
+}
+
+/// Human-readable error text from an OpenCode `session.execution.failed` payload.
+fn readable_error(error: &Value) -> String {
+    let msg = error["message"]
+        .as_str()
+        .or(error["data"]["message"].as_str())
+        .or(error.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let body = error["response"]["body"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match (msg, error["status"].as_u64(), body) {
+        (Some(m), _, _) => m.to_owned(),
+        (None, Some(status), Some(b)) => format!("OpenCode provider error (HTTP {status}): {}", b.chars().take(300).collect::<String>()),
+        (None, Some(status), None) => format!("OpenCode provider error (HTTP {status})."),
+        (None, None, Some(b)) => b.chars().take(300).collect(),
+        (None, None, None) => "OpenCode failed.".to_owned(),
+    }
 }
 
 /// A subagent's answer without the `<subagent …>` envelope it comes in.
@@ -166,6 +327,178 @@ pub fn subagent_output(text: &str) -> String {
         }
         None => text.to_owned(),
     }
+}
+
+/// Strips OpenCode's native `read` XML envelope (`<path>…</path><type>…</type><content>…</content>`).
+pub fn native_read_output(output: &str) -> String {
+    let Some(rest) = output.strip_prefix("<path>") else { return output.to_owned() };
+    let Some((_, after_path)) = rest.split_once("</path>\n").or_else(|| rest.split_once("</path>\r\n")) else {
+        return output.to_owned();
+    };
+    let (kind, body) = if let Some(b) = after_path.strip_prefix("<type>directory</type>\n").or_else(|| after_path.strip_prefix("<type>directory</type>\r\n")) {
+        ("directory", b)
+    } else if let Some(b) = after_path.strip_prefix("<type>file</type>\n").or_else(|| after_path.strip_prefix("<type>file</type>\r\n")) {
+        ("file", b)
+    } else {
+        return output.to_owned();
+    };
+    let (open, close) = if kind == "directory" { ("<entries>", "</entries>") } else { ("<content>", "</content>") };
+    let Some(after_open) = body.strip_prefix(open) else { return output.to_owned() };
+    let after_open = after_open.strip_prefix("\r\n").or_else(|| after_open.strip_prefix('\n')).unwrap_or(after_open);
+    let close_needle = format!("\n{close}");
+    if let Some(pos) = after_open.find(&close_needle) {
+        let inner = after_open[..pos].trim_end_matches('\r');
+        let suffix = &after_open[pos + close_needle.len()..];
+        format!("{inner}{suffix}")
+    } else {
+        output.to_owned()
+    }
+}
+
+fn is_image_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg"].iter().any(|ext| lower.ends_with(ext))
+}
+
+/// Whether the markdown path lies within the agent's configured plan paths.
+pub fn matches_plan_pattern(path: &Path, pattern: &str) -> bool {
+    if !path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("md")) {
+        return false;
+    }
+    let pattern = pattern.trim();
+    if let Some(base) = pattern.strip_suffix("/**").or_else(|| pattern.strip_suffix("/*")) {
+        return !base.is_empty() && path.starts_with(base)
+            && !path.components().any(|component| component == std::path::Component::ParentDir);
+    }
+    path == Path::new(pattern)
+}
+
+/// Resolves aliases before reading, so a link in the plan directory cannot expose another file.
+async fn read_plan_file(path: &Path, patterns: &[String]) -> Option<String> {
+    use tokio::io::AsyncReadExt as _;
+
+    if !patterns.iter().any(|pattern| matches_plan_pattern(path, pattern)) {
+        return None;
+    }
+    let resolved = tokio::fs::canonicalize(path).await.ok()?;
+    if resolved != path && !patterns.iter().any(|pattern| matches_plan_pattern(&resolved, pattern)) {
+        return None;
+    }
+    if !tokio::fs::metadata(&resolved).await.ok()?.is_file() {
+        return None;
+    }
+    let mut text = String::new();
+    tokio::fs::File::open(resolved).await.ok()?.take(MAX_PLAN_BYTES + 1).read_to_string(&mut text).await.ok()?;
+    let trimmed = text.trim();
+    (text.len() as u64 <= MAX_PLAN_BYTES && !trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// Extracts `<proposed_plan>...</proposed_plan>` from assistant text, returning
+/// `(plan_markdown, surrounding_prose)`.
+pub fn extract_proposed_plan(text: &str) -> Option<(String, String)> {
+    const OPEN: &str = "<proposed_plan>";
+    const CLOSE: &str = "</proposed_plan>";
+    let start = text.find(OPEN)?;
+    let after = &text[start + OPEN.len()..];
+    let end_rel = after.find(CLOSE)?;
+    let markdown = after[..end_rel].trim().to_owned();
+    if markdown.is_empty() {
+        return None;
+    }
+    let before = text[..start].trim();
+    let tail = after[end_rel + CLOSE.len()..].trim();
+    let prose = match (before.is_empty(), tail.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => before.to_owned(),
+        (true, false) => tail.to_owned(),
+        (false, false) => format!("{before}\n\n{tail}"),
+    };
+    Some((markdown, prose))
+}
+
+/// Fallback heuristic for Tier 3 plan capture: whether a clean final `plan`-mode
+/// reply is a substantive plan rather than a short status note or clarifying question.
+pub fn looks_like_plan(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let has_heading = trimmed.lines().any(|l| {
+        let l = l.trim_start();
+        l.starts_with("# ") || l.starts_with("## ") || l.starts_with("### ")
+    });
+    let list_lines = trimmed.lines().filter(|l| {
+        let l = l.trim_start();
+        l.starts_with("- ") || l.starts_with("* ") || l.starts_with("1. ") || l.starts_with("2. ") || l.starts_with("3. ")
+    }).count();
+    let ends_with_question = trimmed.ends_with('?');
+    if ends_with_question {
+        return false;
+    }
+    has_heading || list_lines >= 3 || trimmed.len() >= 200
+}
+
+/// Parses a leading `/command [args]` invocation.
+pub fn parse_slash_command(text: &str) -> Option<(&str, &str)> {
+    let trimmed = text.trim();
+    let rest = trimmed.strip_prefix('/')?;
+    let mut parts = rest.splitn(2, char::is_whitespace);
+    let name = parts.next()?.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let args = parts.next().map(str::trim).unwrap_or("");
+    Some((name, args))
+}
+
+/// Extracts unique `$skill` mentions matching known OpenCode skill ids.
+pub fn extract_skill_mentions(text: &str, known: &HashSet<String>) -> Vec<String> {
+    if known.is_empty() {
+        return vec![];
+    }
+    let mut found = Vec::new();
+    let mut seen = HashSet::new();
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'$' && (i == 0 || bytes[i - 1].is_ascii_whitespace() || matches!(bytes[i - 1], b'(' | b'[' | b'"' | b'\'')) {
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'-' | b'_' | b':' | b'.')) {
+                end += 1;
+            }
+            let name = &text[start..end];
+            if !name.is_empty() && known.contains(name) && seen.insert(name.to_owned()) {
+                found.push(name.to_owned());
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    found
+}
+
+/// Converts OpenCode `todowrite` metadata entries into Domovoi `PlanStep`s.
+pub fn todo_steps(todos: &[Value], id_prefix: &str) -> Vec<PlanStep> {
+    todos
+        .iter()
+        .enumerate()
+        .filter_map(|(index, todo)| {
+            let status_str = todo["status"].as_str().unwrap_or("pending");
+            if status_str == "cancelled" {
+                return None;
+            }
+            let status = match status_str {
+                "completed" => PlanStepStatus::Completed,
+                "in_progress" => PlanStepStatus::Running,
+                _ => PlanStepStatus::Pending,
+            };
+            let content = todo["content"].as_str().map(str::trim).filter(|s| !s.is_empty());
+            let text = content.map_or_else(|| format!("Todo {}", index + 1), str::to_owned);
+            Some(PlanStep { id: format!("{id_prefix}:{}", index + 1), text, status, duration_anchor_at: None, duration_ms: None })
+        })
+        .collect()
 }
 
 /// `opencode serve` under a small watchdog shell (Unix): it stops the
@@ -299,6 +632,14 @@ fn located(directory: &str) -> [(&'static str, &str); 1] {
     [("location[directory]", directory)]
 }
 
+fn prompt_files(images: &[(String, PathBuf)]) -> Vec<Value> {
+    images.iter().filter_map(|(_, path)| {
+        let uri = url::Url::from_file_path(path).ok()?;
+        let name = path.file_name()?.to_string_lossy();
+        Some(json!({ "uri": uri.as_str(), "name": name }))
+    }).collect()
+}
+
 fn clamp_percent(value: f64) -> f64 {
     if value.is_finite() { value.clamp(0.0, 100.0) } else { 0.0 }
 }
@@ -409,13 +750,16 @@ pub fn usage_limits_from(body: &Value, console_providers: &[String], checked_at:
 }
 
 impl OpenCodeServer {
-    pub async fn start() -> Result<Arc<Self>, String> {
+    pub async fn start(log_dir: PathBuf) -> Result<Arc<Self>, String> {
         let exe = crate::providers::executable(OPENCODE_TOOL)?;
         let port = std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map_err(|e| e.to_string())?.port();
         let password = crate::util::new_uuid().replace('-', "");
         let mut command = serve_command(&exe, port);
-        command.env("OPENCODE_SERVER_PASSWORD", &password)
-            .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+        command
+            .env("OPENCODE_SERVER_PASSWORD", &password)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
         #[cfg(windows)]
         let interruptible = crate::process::interruptible(&mut command);
@@ -424,24 +768,66 @@ impl OpenCodeServer {
         let mut child = command.spawn().map_err(|e| format!("could not start opencode serve: {e}"))?;
         // At once: if it never comes up, what it started ends with it.
         let tree = crate::process::Tree::of(child.id());
+        let stderr_tail: Arc<std::sync::Mutex<VecDeque<String>>> = Arc::default();
+        if let Some(stderr) = child.stderr.take() {
+            let tail = stderr_tail.clone();
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    tracing::debug!(target: "opencode.stderr", "{trimmed}");
+                    let mut buf = crate::util::locked(&tail);
+                    if buf.len() >= MAX_STDERR_LINES {
+                        buf.pop_front();
+                    }
+                    buf.push_back(trimmed.to_owned());
+                }
+            });
+        }
+        let log: ProtocolLog = Arc::new(crate::logging::protocol_log(log_dir.join("opencode-server.ndjson")));
         let base = format!("http://127.0.0.1:{port}");
-        let http = reqwest::Client::builder().build().map_err(|e| e.to_string())?;
+        let http = reqwest::Client::builder().no_proxy().build().map_err(|e| e.to_string())?;
         let auth = basic(&password);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let format_tail = || {
+            let buf = crate::util::locked(&stderr_tail);
+            if buf.is_empty() { String::new() } else { format!(" ({})", buf.iter().rev().take(4).rev().cloned().collect::<Vec<_>>().join(" | ")) }
+        };
         loop {
             if let Ok(Some(status)) = child.try_wait() {
-                return Err(format!("opencode serve exited ({status})."));
+                return Err(format!("opencode serve exited ({status}).{}", format_tail()));
             }
-            if http.get(format!("{base}/global/health")).header("authorization", &auth).send().await.is_ok_and(|r| r.status().is_success()) {
+            if http.get(format!("{base}/global/health")).header("authorization", &auth).timeout(Duration::from_secs(2)).send().await.is_ok_and(|r| r.status().is_success()) {
                 break;
             }
             if tokio::time::Instant::now() > deadline {
-                return Err("opencode serve did not come up.".into());
+                return Err(format!("opencode serve did not come up.{}", format_tail()));
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
         let routes: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<Value>>>> = Arc::default();
-        let server = Arc::new(OpenCodeServer { base, auth, http, routes, child: Mutex::new(child), tree, interruptible, mcp: Mutex::default(), instructed: Mutex::default() });
+        let server = Arc::new(OpenCodeServer {
+            base,
+            auth,
+            http,
+            routes,
+            child: Mutex::new(child),
+            tree,
+            interruptible,
+            log,
+            stderr_tail,
+            mcp: Mutex::default(),
+            instructed: Mutex::default(),
+            agents: Mutex::default(),
+            grants: Mutex::default(),
+            agent_rules: Mutex::default(),
+            plan_edit_patterns: Mutex::default(),
+            model_windows: Mutex::default(),
+            model_variants: Mutex::default(),
+        });
         let s = server.clone();
         tokio::spawn(async move { s.pump_events().await });
         Ok(server)
@@ -451,27 +837,57 @@ impl OpenCodeServer {
     /// events to its turn (a child session's to its parent's); a lost
     /// server tells every turn.
     async fn pump_events(self: Arc<Self>) {
+        let mut connected_once = false;
         loop {
-            match self.http.get(format!("{}/api/event", self.base)).header("authorization", &self.auth).header("accept", "text/event-stream").send().await {
-                Ok(mut res) if res.status().is_success() => {
+            let request = self.http.get(format!("{}/api/event", self.base))
+                .header("authorization", &self.auth)
+                .header("accept", "text/event-stream");
+            match tokio::time::timeout(REQUEST_TIMEOUT, request.send()).await {
+                Ok(Ok(mut res)) if res.status().is_success() => {
+                    if connected_once {
+                        for tx in self.routes.lock().await.values() {
+                            let _ = tx.send(json!({ "type": "domovoi.stream.reconnected" }));
+                        }
+                    }
+                    connected_once = true;
                     let mut buf = String::new();
-                    while let Ok(Some(chunk)) = res.chunk().await {
-                        buf.push_str(&String::from_utf8_lossy(&chunk));
-                        for ev in take_events(&mut buf) {
-                            let sid = session_of_event(&ev).map(str::to_owned);
-                            let Some(sid) = sid else { continue };
-                            let tx = {
-                                let mut routes = self.routes.lock().await;
-                                // A subagent's session: its events go to the turn that started it.
-                                if ev["type"] == "session.created"
-                                    && let Some(parent) = ev["data"]["parentID"].as_str().and_then(|parent| routes.get(parent)).cloned()
-                                {
-                                    routes.entry(sid.clone()).or_insert(parent);
+                    loop {
+                        let next = tokio::time::timeout(SSE_SILENT_TIMEOUT, res.chunk()).await;
+                        match next {
+                            Ok(Ok(Some(chunk))) => {
+                                buf.push_str(&String::from_utf8_lossy(&chunk));
+                                for ev in take_events(&mut buf) {
+                                    if ev["type"] != "server.heartbeat" {
+                                        (self.log)("sse", &ev);
+                                    }
+                                    let sid = session_of_event(&ev).map(str::to_owned);
+                                    let Some(sid) = sid else { continue };
+                                    let tx = {
+                                        let mut routes = self.routes.lock().await;
+                                        // A subagent's session: its events go to the turn that started it.
+                                        if ev["type"] == "session.created"
+                                            && let Some(parent) = ev["data"]["parentID"].as_str().and_then(|parent| routes.get(parent)).cloned()
+                                        {
+                                            routes.entry(sid.clone()).or_insert(parent);
+                                        }
+                                        routes.get(&sid).cloned()
+                                    };
+                                    if let Some(tx) = tx {
+                                        let _ = tx.send(ev);
+                                    }
                                 }
-                                routes.get(&sid).cloned()
-                            };
-                            if let Some(tx) = tx {
-                                let _ = tx.send(ev);
+                            }
+                            Ok(Ok(None)) => break,
+                            Ok(Err(e)) => {
+                                tracing::debug!("OpenCode SSE stream read error: {e}");
+                                break;
+                            }
+                            Err(_) => {
+                                // Only reconnect on silence when turns are actively listening.
+                                if !self.routes.lock().await.is_empty() {
+                                    tracing::warn!("OpenCode SSE stream silent for {}s; reconnecting", SSE_SILENT_TIMEOUT.as_secs());
+                                    break;
+                                }
                             }
                         }
                     }
@@ -479,6 +895,11 @@ impl OpenCodeServer {
                 _ => {}
             }
             if self.child.lock().await.try_wait().ok().flatten().is_some() {
+                let tail = {
+                    let buf = crate::util::locked(&self.stderr_tail);
+                    buf.iter().cloned().collect::<Vec<_>>().join("\n")
+                };
+                (self.log)("server", &json!({ "event": "exited", "stderr": tail }));
                 for tx in self.routes.lock().await.values() {
                     let _ = tx.send(json!({ "type": "domovoi.server.exited" }));
                 }
@@ -502,7 +923,8 @@ impl OpenCodeServer {
         if !query.is_empty() {
             url.query_pairs_mut().extend_pairs(query);
         }
-        let mut req = self.http.request(method, url).header("authorization", &self.auth).timeout(REQUEST_TIMEOUT);
+        (self.log)("http.req", &json!({ "method": method.as_str(), "path": path, "hasBody": body.is_some() }));
+        let mut req = self.http.request(method.clone(), url).header("authorization", &self.auth).timeout(REQUEST_TIMEOUT);
         if let Some(b) = body {
             req = req.json(&b);
         }
@@ -510,8 +932,9 @@ impl OpenCodeServer {
         let status = res.status();
         let text = res.text().await.unwrap_or_default();
         if !status.is_success() {
+            (self.log)("http.err", &json!({ "method": method.as_str(), "path": path, "status": status.as_u16(), "body": text.chars().take(300).collect::<String>() }));
             let msg = serde_json::from_str::<Value>(&text).ok().and_then(|v| v["message"].as_str().or(v["error"]["message"].as_str()).map(str::to_owned));
-            return Err(msg.unwrap_or_else(|| format!("OpenCode answered {status}: {}", text.chars().take(300).collect::<String>())));
+            return Err(format!("OpenCode answered {status}: {}", msg.unwrap_or_else(|| text.chars().take(300).collect::<String>())));
         }
         Ok(serde_json::from_str(&text).unwrap_or(Value::Null))
     }
@@ -536,28 +959,196 @@ impl OpenCodeServer {
     }
 
     /// The models OpenCode can run now (its enabled, connected models) as
-    /// provider models, and its default slug.
+    /// provider models, and its default slug. Also caches model context limits
+    /// and variant lists for turn execution.
     pub async fn models(&self) -> Result<(Vec<ServerProviderModel>, Option<String>), String> {
         let list = self.call(reqwest::Method::GET, "/api/model", None).await?;
         let default = self.call(reqwest::Method::GET, "/api/model/default", None).await.ok()
             .and_then(|d| Some(format!("{}/{}", d["data"]["providerID"].as_str()?, d["data"]["id"].as_str()?)));
+        // Provider names are optional decoration; bound their read so models never stall.
+        let provider_names: HashMap<String, String> = tokio::time::timeout(
+            PROVIDER_LIST_TIMEOUT,
+            self.call(reqwest::Method::GET, "/api/provider", None),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .map(|page| {
+            page["data"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|p| Some((p["id"].as_str()?.to_owned(), p["name"].as_str()?.to_owned())))
+                .collect()
+        })
+        .unwrap_or_default();
+
+        let mut windows = HashMap::new();
+        let mut variants_by_slug = HashMap::new();
         let models = list["data"].as_array().into_iter().flatten().filter(|m| m["enabled"] != false).filter_map(|m| {
-            let slug = format!("{}/{}", m["providerID"].as_str()?, m["id"].as_str()?);
+            let provider_id = m["providerID"].as_str()?;
+            let model_id = m["id"].as_str()?;
+            let slug = format!("{provider_id}/{model_id}");
+            if let Some(ctx) = m["limit"]["context"].as_u64().filter(|c| *c > 0) {
+                windows.insert(slug.clone(), ctx);
+            }
+            let variant_ids: Vec<String> = m["variants"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v["id"].as_str().map(str::trim).filter(|id| !id.is_empty()).map(str::to_owned))
+                .collect();
+            let mut descriptors = Vec::new();
+            variants_by_slug.insert(slug.clone(), variant_ids.iter().cloned().collect());
+            if !variant_ids.is_empty() {
+                let mut choices = vec![crate::providers::choice("default", "Default", None, true)];
+                choices.extend(variant_ids.iter().map(|id| crate::providers::choice(id, &variant_label(id), None, false)));
+                descriptors.push(crate::providers::select("variant", "Effort", choices, Some("default".into())));
+            }
+            let sub_provider = provider_names.get(provider_id).cloned().or_else(|| Some(provider_id.to_owned()));
             Some(ServerProviderModel {
                 name: m["name"].as_str().unwrap_or(&slug).to_owned(),
                 short_name: None,
-                sub_provider: None,
+                sub_provider,
                 aliases: None,
                 badge: None,
                 is_custom: false,
                 is_default: (default.as_deref() == Some(slug.as_str())).then_some(true),
-                is_legacy: None,
+                is_legacy: (m["status"] == "deprecated").then_some(true),
                 supports_text_generation: None,
-                capabilities: Some(ModelCapabilities { option_descriptors: Some(vec![]) }),
+                capabilities: Some(ModelCapabilities { option_descriptors: Some(descriptors) }),
                 slug,
             })
         }).collect();
+
+        *self.model_windows.lock().await = windows;
+        *self.model_variants.lock().await = variants_by_slug;
         Ok((models, default))
+    }
+
+    async fn context_window_for(&self, slug: &str) -> Option<u64> {
+        let cached = self.model_windows.lock().await.get(slug).copied();
+        if cached.is_some() {
+            return cached;
+        }
+        if self.model_windows.lock().await.is_empty() {
+            let _ = self.models().await;
+            return self.model_windows.lock().await.get(slug).copied();
+        }
+        None
+    }
+
+    async fn listed_variants_for(&self, slug: &str) -> Option<HashSet<String>> {
+        let cached = self.model_variants.lock().await.get(slug).cloned();
+        if cached.is_some() {
+            return cached;
+        }
+        if self.model_variants.lock().await.is_empty() {
+            let _ = self.models().await;
+            return self.model_variants.lock().await.get(slug).cloned();
+        }
+        None
+    }
+
+    /// Slash commands registered on OpenCode for `directory` (`GET /api/command`).
+    pub async fn commands(&self, directory: &str) -> Vec<ServerProviderSlashCommand> {
+        let Ok(body) = self.call_at(reqwest::Method::GET, "/api/command", &located(directory), None).await else {
+            return vec![];
+        };
+        body["data"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| {
+                let name = c["name"].as_str().map(str::trim).filter(|n| !n.is_empty())?;
+                Some(ServerProviderSlashCommand {
+                    name: name.to_owned(),
+                    description: c["description"].as_str().map(str::trim).filter(|d| !d.is_empty()).map(str::to_owned),
+                    input: None,
+                })
+            })
+            .collect()
+    }
+
+    /// Skills registered on OpenCode for `directory` (`GET /api/skill`).
+    pub async fn skills(&self, directory: &str) -> Vec<ServerProviderSkill> {
+        let Ok(body) = self.call_at(reqwest::Method::GET, "/api/skill", &located(directory), None).await else {
+            return vec![];
+        };
+        body["data"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|s| {
+                let id = s["id"].as_str().or(s["name"].as_str()).map(str::trim).filter(|n| !n.is_empty())?;
+                let display_name = s["name"].as_str().map(str::trim).filter(|n| !n.is_empty() && *n != id).map(str::to_owned);
+                let description = s["description"].as_str().map(str::trim).filter(|d| !d.is_empty()).map(str::to_owned);
+                let path = s["path"].as_str().unwrap_or_default().to_owned();
+                Some(ServerProviderSkill {
+                    name: id.to_owned(),
+                    description,
+                    path,
+                    scope: Some("opencode".into()),
+                    enabled: true,
+                    display_name,
+                    short_description: None,
+                    user_invocation_only: None,
+                    user_invocable: None,
+                })
+            })
+            .collect()
+    }
+
+    /// Loads and caches agent path allow rules & plan edit globs for `directory`.
+    async fn load_agents(&self, directory: &str) {
+        if self.agent_rules.lock().await.contains_key(directory) {
+            return;
+        }
+        let Ok(body) = self.call_at(reqwest::Method::GET, "/api/agent", &located(directory), None).await else {
+            return;
+        };
+        let Some(agents) = body["data"].as_array() else { return };
+        if agents.is_empty() {
+            return;
+        }
+        let mut by_agent = HashMap::new();
+        let mut plan_globs = Vec::new();
+        for agent in agents {
+            let Some(id) = agent["id"].as_str() else { continue };
+            let perms = agent["permissions"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+            by_agent.insert(id.to_owned(), extract_agent_paths(perms));
+            if id == "plan" {
+                plan_globs = extract_plan_edit_patterns(perms);
+            }
+        }
+        self.agent_rules.lock().await.insert(directory.to_owned(), by_agent);
+        if !plan_globs.is_empty() {
+            self.plan_edit_patterns.lock().await.insert(directory.to_owned(), plan_globs);
+        }
+    }
+
+    async fn agent_paths_for(&self, directory: &str, runtime_mode: &str, interaction_mode: &str, agent: &str) -> Vec<Value> {
+        if runtime_mode == "full-access" && interaction_mode != "plan" {
+            return vec![];
+        }
+        self.load_agents(directory).await;
+        let cache = self.agent_rules.lock().await;
+        let Some(by_agent) = cache.get(directory) else { return vec![] };
+        let mut out = Vec::new();
+        if let Some(r) = by_agent.get(agent) {
+            out.extend(r.iter().cloned());
+        }
+        if interaction_mode == "plan" && agent != "plan"
+            && let Some(r) = by_agent.get("plan")
+        {
+            out.extend(r.iter().cloned());
+        }
+        out
+    }
+
+    async fn plan_patterns_for(&self, directory: &str) -> Vec<String> {
+        self.load_agents(directory).await;
+        self.plan_edit_patterns.lock().await.get(directory).cloned().unwrap_or_default()
     }
 
     /// Reads the workspace's usage limits for `instance` (in the location of
@@ -623,6 +1214,23 @@ impl OpenCodeServer {
         let _ = child.kill().await;
     }
 
+    /// Updates a live OpenCode session's agent and permission rules when the
+    /// thread's interaction or runtime mode changes (`Host::runtime_mode_changed`).
+    pub async fn set_session_mode(&self, session: &str, cwd: &str, thread_id: &str, interaction_mode: &str, runtime_mode: &str) {
+        let desired_agent = if interaction_mode == "plan" { "plan" } else { "build" };
+        if let Err(error) = self.switch_agent(session, desired_agent).await {
+            tracing::warn!(%session, agent = desired_agent, "could not switch OpenCode session agent: {error}");
+            return;
+        }
+        let paths = self.agent_paths_for(cwd, runtime_mode, interaction_mode, desired_agent).await;
+        let grants = self.grants.lock().await.get(session).cloned().unwrap_or_default();
+        let mcp = self.mcp.lock().await.contains_key(thread_id).then(|| mcp_server_name(thread_id));
+        let perms = rules(runtime_mode, interaction_mode, &paths, &grants, mcp.as_deref());
+        if let Err(e) = self.call(reqwest::Method::PATCH, &format!("/api/session/{session}"), Some(json!({ "permissions": perms }))).await {
+            tracing::warn!(%session, "could not update OpenCode session permissions: {e}");
+        }
+    }
+
     /// Adds the thread's MCP server to the location of `directory` (again
     /// each turn: OpenCode drops runtime servers of a location it evicts, and
     /// keeps the connection of an unchanged one). Its name, once OpenCode took
@@ -655,7 +1263,7 @@ impl OpenCodeServer {
         }
     }
 
-    /// The session's `t3-code` instruction entry: `text`, or none.
+    /// The session's `domovoi` instruction entry: `text`, or none.
     async fn instruct(&self, session: &str, text: Option<String>) {
         let held = self.instructed.lock().await.get(session).cloned();
         if held == text {
@@ -683,22 +1291,50 @@ impl OpenCodeServer {
         }
     }
 
+    /// Switches `session` to `desired_agent` when it differs from the tracked agent.
+    async fn switch_agent(&self, session: &str, desired_agent: &str) -> Result<(), String> {
+        if self.agents.lock().await.get(session).is_some_and(|agent| agent == desired_agent) {
+            return Ok(());
+        }
+        self.call(reqwest::Method::POST, &format!("/api/session/{session}/agent"), Some(json!({ "agent": desired_agent }))).await?;
+        self.agents.lock().await.insert(session.to_owned(), desired_agent.to_owned());
+        Ok(())
+    }
+
     /// The session a turn runs in: the thread's, a fork of the source's for a
     /// forked thread's first turn, or a new one.
-    async fn open_session(&self, turn: &Turn, input: &TurnInput, rules: &Value) -> Result<String, String> {
-        let model = model_ref(&input.model_selection.model);
+    async fn open_session(&self, turn: &Turn, input: &TurnInput, mcp: Option<&str>) -> Result<String, String> {
+        let desired_agent = if input.interaction_mode == "plan" { "plan" } else { "build" };
+        let listed = self.listed_variants_for(&input.model_selection.model).await;
+        let model = model_ref(&input.model_selection, listed.as_ref());
         let model = model.as_ref();
-        let set_model = |id: String| async move {
-            if let Some(m) = model {
-                let _ = self.call(reqwest::Method::POST, &format!("/api/session/{id}/model"), Some(json!({ "model": m }))).await;
+        let agent_paths = self.agent_paths_for(&input.cwd, &input.runtime_mode, &input.interaction_mode, desired_agent).await;
+
+        let configure_existing = |id: String, perms: Value| async move {
+            // Switch agent BEFORE writing permissions so plan path rules align.
+            self.switch_agent(&id, desired_agent).await?;
+            let mut patch = json!({ "permissions": perms });
+            if let Some(title) = input.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+                patch["title"] = Value::String(title.to_owned());
             }
-            id
+            self.call(reqwest::Method::PATCH, &format!("/api/session/{id}"), Some(patch)).await?;
+            if let Some(m) = model
+                && let Err(e) = self.call(reqwest::Method::POST, &format!("/api/session/{id}/model"), Some(json!({ "model": m }))).await
+            {
+                tracing::warn!(session = %id, "could not switch OpenCode model: {e}");
+            }
+            Ok::<_, String>(id)
         };
+
         if let Some(id) = turn.native_thread_id() {
-            // Settings may have changed since the last turn.
-            let _ = self.call(reqwest::Method::PATCH, &format!("/api/session/{id}"), Some(json!({ "permissions": rules }))).await;
-            return Ok(set_model(id).await);
+            let grants = self.grants.lock().await.get(&id).cloned().unwrap_or_default();
+            let perms = rules(&input.runtime_mode, &input.interaction_mode, &agent_paths, &grants, mcp);
+            match configure_existing(id, perms).await {
+                Err(error) if error.starts_with("OpenCode answered 404 ") => {}
+                result => return result,
+            }
         }
+        let perms = rules(&input.runtime_mode, &input.interaction_mode, &agent_paths, &[], mcp);
         if let Some((source, _)) = &input.fork {
             // A copy of the source's history before its next turn after the fork point.
             let body = match &input.fork_before {
@@ -707,19 +1343,30 @@ impl OpenCodeServer {
             };
             let forked = self.call(reqwest::Method::POST, &format!("/api/session/{source}/fork"), Some(body)).await.map_err(|e| format!("Could not fork the OpenCode session: {e}"))?;
             let id = forked["data"]["id"].as_str().filter(|id| !id.is_empty()).ok_or("Could not fork the OpenCode session: it named no session.")?.to_owned();
-            self.call(reqwest::Method::PATCH, &format!("/api/session/{id}"), Some(json!({ "permissions": rules }))).await.map_err(|e| format!("Could not set the forked session's permissions: {e}"))?;
             // A fork stays in its source's folder: move it to this thread's.
             if forked["data"]["location"]["directory"].as_str() != Some(input.cwd.as_str()) {
                 self.call(reqwest::Method::POST, &format!("/api/session/{id}/move"), Some(json!({ "directory": input.cwd }))).await.map_err(|e| format!("Could not move the forked session: {e}"))?;
             }
-            return Ok(set_model(id).await);
+            self.switch_agent(&id, desired_agent).await?;
+            self.call(reqwest::Method::PATCH, &format!("/api/session/{id}"), Some(json!({ "permissions": perms }))).await.map_err(|e| format!("Could not set the forked session's permissions: {e}"))?;
+            if let Some(m) = model
+                && let Err(e) = self.call(reqwest::Method::POST, &format!("/api/session/{id}/model"), Some(json!({ "model": m }))).await
+            {
+                tracing::warn!(session = %id, "could not switch forked OpenCode model: {e}");
+            }
+            return Ok(id);
         }
-        let mut body = json!({ "location": { "directory": input.cwd }, "permissions": rules });
+        let mut body = json!({ "location": { "directory": input.cwd }, "permissions": perms, "agent": desired_agent });
         if let Some(m) = model {
             body["model"] = m.clone();
         }
+        if let Some(title) = input.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+            body["title"] = Value::String(title.to_owned());
+        }
         let r = self.call(reqwest::Method::POST, "/api/session", Some(body)).await.map_err(|e| format!("Could not start an OpenCode session: {e}"))?;
-        r["data"]["id"].as_str().filter(|id| !id.is_empty()).map(str::to_owned).ok_or_else(|| "Could not start an OpenCode session: it named no session.".to_owned())
+        let id = r["data"]["id"].as_str().filter(|id| !id.is_empty()).map(str::to_owned).ok_or_else(|| "Could not start an OpenCode session: it named no session.".to_owned())?;
+        self.agents.lock().await.insert(id.clone(), desired_agent.to_owned());
+        Ok(id)
     }
 
     /// Rolls the session back to before message `before` (t3code
@@ -738,12 +1385,74 @@ impl OpenCodeServer {
         Ok(())
     }
 
+    /// One-shot text generation over a temporary OpenCode session (used by `text_gen.rs`).
+    /// Avoids spawning a cold `opencode run` subprocess and honors model variants.
+    pub async fn generate_text(&self, cwd: &str, model: &ModelSelection, prompt: &str, timeout: Duration) -> Result<String, String> {
+        let listed = self.listed_variants_for(&model.model).await;
+        let model_val = model_ref(model, listed.as_ref()).ok_or_else(|| format!("OpenCode model '{}' must use 'provider/model' format.", model.model))?;
+        let permissions = json!([{ "action": "*", "resource": "*", "effect": "deny" }]);
+        let created = self
+            .call(reqwest::Method::POST, "/api/session", Some(json!({ "title": "Domovoi text generation", "location": { "directory": cwd }, "model": model_val, "permissions": permissions })))
+            .await
+            .map_err(|e| format!("Could not start OpenCode text generation session: {e}"))?;
+        let session = created["data"]["id"].as_str().filter(|id| !id.is_empty()).ok_or("OpenCode created no session for text generation.")?.to_owned();
+        #[expect(clippy::disallowed_methods, reason = "bounded temporary session event stream")]
+        let (tx, mut events) = mpsc::unbounded_channel();
+        let mine = tx.clone();
+        self.routes.lock().await.insert(session.clone(), tx);
+
+        let result = tokio::time::timeout(timeout, async {
+            self.call(reqwest::Method::POST, &format!("/api/session/{session}/prompt"), Some(json!({ "text": prompt }))).await?;
+            let mut texts: Vec<(String, String)> = Vec::new();
+            while let Some(ev) = events.recv().await {
+                let ty = ev["type"].as_str().unwrap_or_default();
+                let d = &ev["data"];
+                match ty {
+                    "domovoi.server.exited" => return Err("The OpenCode server exited.".to_owned()),
+                    "permission.asked" => {
+                        if let Some(pid) = d["id"].as_str() {
+                            let _ = self.call(reqwest::Method::POST, &format!("/api/session/{session}/permission/{pid}/reply"), Some(json!({ "decision": "reject", "message": "Tools are not available while generating text." }))).await;
+                        }
+                    }
+                    "session.text.ended" => {
+                        let key = format!("{}:{}", d["assistantMessageID"].as_str().unwrap_or(""), d["ordinal"].as_u64().unwrap_or(0));
+                        let text = d["text"].as_str().unwrap_or_default().to_owned();
+                        if let Some(slot) = texts.iter_mut().find(|(k, _)| *k == key) {
+                            slot.1 = text;
+                        } else {
+                            texts.push((key, text));
+                        }
+                    }
+                    "session.execution.succeeded" => {
+                        let combined = texts.into_iter().map(|(_, t)| t).collect::<Vec<_>>().join("\n").trim().to_owned();
+                        return if combined.is_empty() { Err("OpenCode returned empty output.".to_owned()) } else { Ok(combined) };
+                    }
+                    "session.execution.interrupted" => return Err("OpenCode stopped the generation.".to_owned()),
+                    "session.execution.failed" => return Err(readable_error(&d["error"])),
+                    _ => {}
+                }
+            }
+            Err("The OpenCode event stream was lost.".to_owned())
+        })
+        .await;
+
+        self.routes.lock().await.retain(|_, tx| !tx.same_channel(&mine));
+        if result.is_err() {
+            let _ = self.call(reqwest::Method::POST, &format!("/api/session/{session}/interrupt"), None).await;
+        }
+        let _ = self.call(reqwest::Method::DELETE, &format!("/api/session/{session}"), None).await;
+        match result {
+            Ok(inner) => inner,
+            Err(_) => Err(format!("OpenCode did not finish generating within {} seconds.", timeout.as_secs())),
+        }
+    }
+
     /// Runs one turn to completion, recording it on `turn`.
     pub async fn run_turn(&self, mut turn: Turn, input: TurnInput, mut controls: mpsc::UnboundedReceiver<Control>) -> Turn {
         let slug = input.model_selection.model.clone();
         turn.session(ProviderSessionStatus::Ready, &input.cwd, &slug, None);
         let mcp = self.add_mcp(&input.thread_id, &input.cwd).await;
-        let session = match self.open_session(&turn, &input, &rules(&input.runtime_mode, mcp.as_deref())).await {
+        let session = match self.open_session(&turn, &input, mcp.as_deref()).await {
             Ok(session) => session,
             Err(e) => {
                 turn.complete(TurnEnd::Failed, Some(&e));
@@ -757,29 +1466,82 @@ impl OpenCodeServer {
         let mine = tx.clone();
         self.routes.lock().await.insert(session.clone(), tx);
         turn.thread_status(ProviderThreadStatus::Active, Some(&session));
-        let files: Vec<Value> = input.images.iter().map(|(_, p)| json!({ "uri": format!("file://{}", p.display()), "name": p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() })).collect();
-        let text = if input.text.trim_start().starts_with('/') {
-            input.text.clone()
-        } else {
-            let instructions = crate::agent_instructions::question_guidance("question", Some(&input.interaction_mode));
-            format!("<domovoi_instructions>\n{instructions}\n</domovoi_instructions>\n\n<user_request>\n{}\n</user_request>", input.text)
-        };
-        let attempt = turn.run.active_attempt_id.as_ref().map_or_else(|| turn.run.id.as_str().to_owned(), |a| a.as_str().to_owned());
-        let prompt_id = prompt_id(&session, &attempt);
-        let mut prompt = json!({ "id": prompt_id, "text": text });
-        if !files.is_empty() {
-            prompt["files"] = Value::Array(files);
-        }
-        if let Err(e) = self.call(reqwest::Method::POST, &format!("/api/session/{session}/prompt"), Some(prompt)).await {
-            self.routes.lock().await.retain(|_, tx| !tx.same_channel(&mine));
-            turn.complete(TurnEnd::Failed, Some(&format!("OpenCode refused the message: {e}")));
-            return turn;
-        }
-        turn.turn_started(&prompt_id);
 
-        let mut live = Live::new(self, session, prompt_id);
+        let files = prompt_files(&input.images);
+        let mut skills = Vec::new();
+        if input.text.contains('$') {
+            let known: HashSet<_> = self.skills(&input.cwd).await.into_iter().map(|skill| skill.name).collect();
+            skills = extract_skill_mentions(&input.text, &known).into_iter().map(|id| json!({ "id": id })).collect();
+        }
+        let attempt = turn.run.active_attempt_id.as_ref().map_or_else(|| turn.run.id.as_str().to_owned(), |a| a.as_str().to_owned());
+        let submitted_prompt_id = prompt_id(&session, &attempt);
+
+        // Route registered OpenCode slash commands through `/api/session/{id}/command`.
+        let slash = parse_slash_command(&input.text);
+        let used_command = if let Some((cmd_name, cmd_args)) = slash {
+            let known_cmds = self.commands(&input.cwd).await;
+            if known_cmds.iter().any(|c| c.name == cmd_name) {
+                let mut body = json!({ "name": cmd_name, "text": cmd_args });
+                if !files.is_empty() {
+                    body["files"] = Value::Array(files.clone());
+                }
+                if !skills.is_empty() {
+                    body["skills"] = Value::Array(skills.clone());
+                }
+                if let Err(e) = self.call(reqwest::Method::POST, &format!("/api/session/{session}/command"), Some(body)).await {
+                    self.routes.lock().await.retain(|_, tx| !tx.same_channel(&mine));
+                    turn.complete(TurnEnd::Failed, Some(&format!("OpenCode refused the command: {e}")));
+                    return turn;
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        if !used_command {
+            let text = if input.text.trim_start().starts_with('/') {
+                input.text.clone()
+            } else {
+                let mut instructions = crate::agent_instructions::question_guidance("question", Some(&input.interaction_mode));
+                if input.interaction_mode == "plan" {
+                    instructions.push('\n');
+                    instructions.push_str(PLAN_INSTRUCTIONS);
+                }
+                format!("<domovoi_instructions>\n{instructions}\n</domovoi_instructions>\n\n<user_request>\n{}\n</user_request>", input.text)
+            };
+            let mut prompt = json!({ "id": submitted_prompt_id, "text": text });
+            if !files.is_empty() {
+                prompt["files"] = Value::Array(files);
+            }
+            if !skills.is_empty() {
+                prompt["skills"] = Value::Array(skills);
+            }
+            if let Err(e) = self.call(reqwest::Method::POST, &format!("/api/session/{session}/prompt"), Some(prompt)).await {
+                self.routes.lock().await.retain(|_, tx| !tx.same_channel(&mine));
+                let msg = if e.starts_with("OpenCode answered 404 ") {
+                    turn.clear_native_thread();
+                    "The OpenCode session no longer exists. Send the message again to continue in a new session.".to_owned()
+                } else {
+                    format!("OpenCode refused the message: {e}")
+                };
+                turn.complete(TurnEnd::Failed, Some(&msg));
+                return turn;
+            }
+        }
+        turn.turn_started(&submitted_prompt_id);
+
+        let plan_patterns = if input.interaction_mode == "plan" { self.plan_patterns_for(&input.cwd).await } else { vec![] };
+        let mut live = Live::new(self, session, submitted_prompt_id, input.interaction_mode.clone(), input.cwd.clone(), slug, plan_patterns);
+        live.native_command = used_command;
+        let mut shell_tick = tokio::time::interval(SHELL_POLL_INTERVAL);
+        shell_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
         let end = loop {
             let wake = live.wake_by;
+            let has_shells = !live.shells.is_empty();
             tokio::select! {
                 Some(c) = controls.recv() => {
                     if let Some(end) = live.control(&mut turn, c).await {
@@ -791,32 +1553,43 @@ impl OpenCodeServer {
                         break end;
                     }
                 }
-                // The background subagents all reported, and OpenCode did not wake the session with them.
+                _ = shell_tick.tick(), if has_shells => {
+                    if let Some(end) = live.poll_shells(&mut turn).await {
+                        break end;
+                    }
+                }
+                // Background work all reported, and OpenCode did not wake the session with it.
                 () = async { if let Some(at) = wake { tokio::time::sleep_until(at).await } }, if wake.is_some() => break (TurnEnd::Completed, None),
                 else => break (TurnEnd::Failed, Some("The OpenCode turn lost its events.".to_owned())),
             }
         };
         self.routes.lock().await.retain(|_, tx| !tx.same_channel(&mine));
         let (end, error) = end;
+        if end == TurnEnd::Completed {
+            live.finalize_plan(&mut turn).await;
+        }
         live.subs.end(&turn, end == TurnEnd::Completed);
+        turn.background_tasks(vec![]);
         for request in live.forms.keys() {
             turn.cancel_request(request);
         }
         if live.limited {
             self.read_usage_limits(&turn.instance, &input.cwd).await;
-            turn.usage_limited(crate::usage_limits::exhausted_reset_at(&turn.instance));
+            let reset = live.usage_reset_at.or_else(|| crate::usage_limits::exhausted_reset_at(&turn.instance));
+            turn.usage_limited(reset);
         }
         turn.complete(end, error.as_deref());
         turn
     }
 }
 
-/// An asked permission: who asked, and what for.
+/// An asked permission: who asked, what for, and saveable patterns.
 struct Asked {
     session: String,
     id: String,
     action: String,
     resources: Vec<String>,
+    save: Vec<String>,
 }
 
 /// A `subagent` tool call of the turn's session.
@@ -824,6 +1597,15 @@ struct Asked {
 struct Call {
     /// Its subagent's native id, once the call says what it asks.
     native: Option<String>,
+    description: Option<String>,
+}
+
+/// A background shell command launched by OpenCode (`metadata.shellID` without exit).
+struct BgShell {
+    tool_id: String,
+    command: String,
+    output: String,
+    cursor: u64,
 }
 
 /// A running turn's state.
@@ -831,11 +1613,21 @@ struct Live<'a> {
     server: &'a OpenCodeServer,
     session: String,
     prompt_id: String,
+    native_command: bool,
+    interaction_mode: String,
+    cwd: String,
+    active_model: String,
+    plan_patterns: Vec<String>,
+    plan_key: String,
+    plan_captured: bool,
+    plan_file: Option<PathBuf>,
+    last_assistant_text: Option<String>,
+    asked_user_input: bool,
     texts: HashMap<String, String>,
     tools: HashMap<String, (String, Value)>,
     /// Tool calls that are not items (the `question` tool: its form is the request).
     hidden: HashSet<String>,
-    /// t3code request id -> the OpenCode permission.
+    /// Domovoi request id -> the OpenCode permission.
     asked: HashMap<String, Asked>,
     forms: HashMap<String, Form>,
     seen_forms: HashSet<String>,
@@ -850,28 +1642,282 @@ struct Live<'a> {
     strays: HashMap<String, Vec<Value>>,
     /// Subagents in the background: the turn waits for their reports.
     background: HashSet<String>,
+    /// Background subagent descriptions for `PendingBackgroundTask`.
+    background_desc: HashMap<String, String>,
+    /// Background shells launched during the turn (`shellID -> BgShell`).
+    shells: HashMap<String, BgShell>,
     /// Subagents the user stopped.
     stopped: HashSet<String>,
-    /// The session's execution ended with background subagents owed.
+    /// The session's execution ended with background subagents or shells owed.
     idle: bool,
     wake_by: Option<tokio::time::Instant>,
+    /// Last reported total context tokens (for compaction `before_token_count`).
+    last_used_tokens: Option<u64>,
+    compaction_id: Option<String>,
+    compaction_seq: u64,
     /// A usage limit stopped the turn.
     limited: bool,
+    usage_reset_at: Option<Timestamp>,
 }
 
 type End = (TurnEnd, Option<String>);
 
 impl<'a> Live<'a> {
-    fn new(server: &'a OpenCodeServer, session: String, prompt_id: String) -> Self {
+    fn new(
+        server: &'a OpenCodeServer,
+        session: String,
+        prompt_id: String,
+        interaction_mode: String,
+        cwd: String,
+        active_model: String,
+        plan_patterns: Vec<String>,
+    ) -> Self {
+        let plan_key = format!("opencode-plan:{prompt_id}");
         Live {
-            server, session, prompt_id, texts: HashMap::new(), tools: HashMap::new(), hidden: HashSet::new(), asked: HashMap::new(), forms: HashMap::new(),
-            seen_forms: HashSet::new(), subs: Subagents::default(), calls: HashMap::new(), children: HashMap::new(), parents: HashMap::new(),
-            strays: HashMap::new(), background: HashSet::new(), stopped: HashSet::new(), idle: false, wake_by: None, limited: false,
+            server,
+            session,
+            prompt_id,
+            native_command: false,
+            interaction_mode,
+            cwd,
+            active_model,
+            plan_patterns,
+            plan_key,
+            plan_captured: false,
+            plan_file: None,
+            last_assistant_text: None,
+            asked_user_input: false,
+            texts: HashMap::new(),
+            tools: HashMap::new(),
+            hidden: HashSet::new(),
+            asked: HashMap::new(),
+            forms: HashMap::new(),
+            seen_forms: HashSet::new(),
+            subs: Subagents::default(),
+            calls: HashMap::new(),
+            children: HashMap::new(),
+            parents: HashMap::new(),
+            strays: HashMap::new(),
+            background: HashSet::new(),
+            background_desc: HashMap::new(),
+            shells: HashMap::new(),
+            stopped: HashSet::new(),
+            idle: false,
+            wake_by: None,
+            last_used_tokens: None,
+            compaction_id: None,
+            compaction_seq: 0,
+            limited: false,
+            usage_reset_at: None,
         }
     }
 
     async fn post(&self, path: &str, body: Option<Value>) -> Result<Value, String> {
         self.server.call(reqwest::Method::POST, path, body).await
+    }
+
+    fn publish_background_tasks(&self, turn: &mut Turn) {
+        let mut tasks = Vec::new();
+        for native in &self.background {
+            tasks.push(PendingBackgroundTask {
+                command: None,
+                item_id: None,
+                source_thread_id: None,
+                task_id: native.clone(),
+                description: self.background_desc.get(native).cloned(),
+                parent_task_id: None,
+                native_item_id: Some(native.clone()),
+                awaited: Some(true),
+                kind: Some(BackgroundTaskKind::Subagent),
+                provider_instance_id: Some(ProviderInstanceId::from(turn.instance.as_str())),
+                child_thread_id: self.subs.child_of(native).map(ThreadId::from),
+            });
+        }
+        for (shell_id, shell) in &self.shells {
+            tasks.push(PendingBackgroundTask {
+                command: Some(shell.command.clone()),
+                item_id: None,
+                source_thread_id: None,
+                task_id: shell_id.clone(),
+                description: Some(shell.command.clone()),
+                parent_task_id: None,
+                native_item_id: Some(shell.tool_id.clone()),
+                awaited: Some(true),
+                kind: Some(BackgroundTaskKind::Command),
+                provider_instance_id: None,
+                child_thread_id: None,
+            });
+        }
+        turn.background_tasks(tasks);
+    }
+
+    fn has_background(&self) -> bool {
+        !self.background.is_empty() || !self.shells.is_empty()
+    }
+
+    fn arm_wake_if_ready(&mut self) {
+        if self.idle && !self.has_background() {
+            self.wake_by = Some(tokio::time::Instant::now() + WAKE_GRACE);
+        }
+    }
+
+    /// Polls running background shells for incremental output and detects shells
+    /// that exited without delivering an inbox event.
+    async fn poll_shells(&mut self, turn: &mut Turn) -> Option<End> {
+        let ids: Vec<String> = self.shells.keys().cloned().collect();
+        let mut finished = Vec::new();
+        for shell_id in ids {
+            let (cursor, tool_id, command) = match self.shells.get(&shell_id) {
+                Some(s) => (s.cursor, s.tool_id.clone(), s.command.clone()),
+                None => continue,
+            };
+            let cursor_str = cursor.to_string();
+            let query = [("location[directory]", self.cwd.as_str()), ("cursor", cursor_str.as_str()), ("limit", "65536")];
+            if let Ok(resp) = self.server.call_at(reqwest::Method::GET, &format!("/api/shell/{shell_id}/output"), &query, None).await {
+                let data = &resp["data"];
+                let chunk = data["output"].as_str().or(resp["output"].as_str()).unwrap_or_default();
+                let next_cursor = data["cursor"].as_u64().or(resp["cursor"].as_u64()).unwrap_or(cursor);
+                if let Some(shell) = self.shells.get_mut(&shell_id) {
+                    if !chunk.is_empty() {
+                        shell.output.push_str(chunk);
+                        if shell.output.len() > 64 * 1024 {
+                            let trim = shell.output.len() - 64 * 1024;
+                            let cut = shell.output.ceil_char_boundary(trim);
+                            shell.output.drain(..cut);
+                        }
+                        let len = shell.output.len();
+                        let work = Work::Command { input: command.clone(), output: Some(shell.output.clone()), exit_code: None };
+                        turn.item_streaming(&tool_id, work, len);
+                    }
+                    if next_cursor > shell.cursor {
+                        shell.cursor = next_cursor;
+                    }
+                }
+            }
+            if self.idle
+                && let Ok(info) = self.server.call_at(reqwest::Method::GET, &format!("/api/shell/{shell_id}"), &located(&self.cwd), None).await
+            {
+                let status = info["data"]["status"].as_str().or(info["status"].as_str());
+                if matches!(status, Some("exited" | "timeout" | "killed")) {
+                    let exit = info["data"]["exit"].as_i64().or(info["exit"].as_i64());
+                    finished.push((shell_id, status.unwrap_or("exited").to_owned(), exit));
+                }
+            }
+        }
+        for (shell_id, status, exit) in finished {
+            self.finish_shell(turn, &shell_id, &status, exit, None);
+        }
+        None
+    }
+
+    fn finish_shell(&mut self, turn: &mut Turn, shell_id: &str, state: &str, exit: Option<i64>, fallback_output: Option<&str>) {
+        let Some(shell) = self.shells.remove(shell_id) else { return };
+        let output = if !shell.output.is_empty() {
+            shell.output
+        } else {
+            fallback_output.unwrap_or_default().to_owned()
+        };
+        let status = match state {
+            "killed" | "cancelled" => TurnItemStatus::Interrupted,
+            "error" | "timeout" => TurnItemStatus::Failed,
+            _ if exit.is_some_and(|c| c != 0) => TurnItemStatus::Failed,
+            _ => TurnItemStatus::Completed,
+        };
+        let failed = matches!(status, TurnItemStatus::Failed);
+        let code = exit.unwrap_or(i64::from(failed));
+        turn.item(&shell.tool_id, Work::Command { input: shell.command, output: Some(output), exit_code: Some(code) }, status);
+        self.publish_background_tasks(turn);
+        self.arm_wake_if_ready();
+    }
+
+    /// Reconciles turn state after an SSE stream reconnect.
+    async fn reconcile_after_reconnect(&mut self, turn: &mut Turn) -> Option<End> {
+        let Ok(active) = self.server.call(reqwest::Method::GET, "/api/session/active", None).await else {
+            return None;
+        };
+        let still_running = active.get(&self.session).is_some()
+            || active["data"].get(&self.session).is_some()
+            || active["data"].as_array().is_some_and(|arr| arr.iter().any(|s| s["id"] == self.session || s["sessionID"] == self.session));
+        if still_running {
+            return None;
+        }
+        if self.has_background() {
+            self.idle = true;
+            return None;
+        }
+        let page = self.server.call_at(
+            reqwest::Method::GET,
+            &format!("/api/session/{}/message", self.session),
+            &[("order", "desc"), ("limit", "50")],
+            None,
+        ).await;
+        let page = match page {
+            Ok(page) => page,
+            Err(error) if error.starts_with("OpenCode answered 404 ") => {
+                turn.clear_native_thread();
+                return Some((TurnEnd::Failed, Some("The OpenCode session was removed during the turn.".into())));
+            }
+            Err(_) => return None,
+        };
+        let messages = page["data"].as_array()?;
+        let start = messages.iter().position(|message| message["id"] == self.prompt_id)?;
+        let recent = &messages[..start];
+        let last = recent.iter().find(|message| message["type"] == "assistant");
+        if let Some(message) = last
+            && message["error"].is_object()
+            && message["finish"] == "error"
+        {
+            self.limited = is_usage_limit(&message["error"]);
+            return Some((TurnEnd::Failed, Some(readable_error(&message["error"]))));
+        }
+        for message in recent.iter().rev().filter(|message| message["type"] == "assistant") {
+            if let (Some(id), Some(parts)) = (message["id"].as_str(), message["content"].as_array()) {
+                for (ordinal, part) in parts.iter().enumerate() {
+                    if part["type"] == "text"
+                        && let Some(text) = part["text"].as_str().filter(|text| !text.is_empty())
+                    {
+                        self.handle_text_ended(turn, &format!("{id}:text:{ordinal}"), text);
+                    }
+                }
+            }
+        }
+        Some((TurnEnd::Completed, None))
+    }
+
+    /// Finalizes any captured plan-file or Tier 3 fallback plan before completing the turn.
+    async fn finalize_plan(&mut self, turn: &mut Turn) {
+        if self.interaction_mode != "plan" || self.plan_captured {
+            return;
+        }
+        if let Some(path) = self.plan_file.clone()
+            && let Some(markdown) = read_plan_file(&path, &self.plan_patterns).await
+        {
+            turn.plan(&self.plan_key, Plan::Proposed { markdown }, true);
+            self.plan_captured = true;
+            return;
+        }
+        if !self.asked_user_input
+            && let Some(text) = self.last_assistant_text.as_deref()
+            && looks_like_plan(text)
+        {
+            turn.plan(&self.plan_key, Plan::Proposed { markdown: text.trim().to_owned() }, true);
+            self.plan_captured = true;
+        }
+    }
+
+    fn handle_text_ended(&mut self, turn: &mut Turn, id: &str, text: &str) {
+        if self.interaction_mode == "plan"
+            && let Some((markdown, prose)) = extract_proposed_plan(text)
+        {
+            turn.plan(&self.plan_key, Plan::Proposed { markdown }, true);
+            self.plan_captured = true;
+            turn.assistant(id, &prose, false, None);
+            return;
+        }
+        if !text.trim().is_empty() {
+            self.last_assistant_text = Some(text.to_owned());
+        }
+        turn.assistant(id, text, false, None);
     }
 
     async fn control(&mut self, turn: &mut Turn, control: Control) -> Option<End> {
@@ -901,24 +1947,57 @@ impl<'a> Live<'a> {
                             }, TurnItemStatus::Completed);
                         }
                     }
-                } else if let Some(asked) = self.asked.remove(&request_id) {
+                } else if let Some(asked) = self.asked.get(&request_id) {
+                    let (asked_session, asked_id, asked_action, asked_resources, asked_save) = (
+                        asked.session.clone(),
+                        asked.id.clone(),
+                        asked.action.clone(),
+                        asked.resources.clone(),
+                        asked.save.clone(),
+                    );
                     let reply = match decision.as_str() {
                         "acceptForSession" | "acceptAlways" => json!({ "decision": "always" }),
                         d if super::turn::decision_allows(d) => json!({ "decision": "once" }),
                         // Declined, the agent hears why and goes on; cancelled, it stops.
                         "decline" => {
-                            let on = if asked.resources.is_empty() { String::new() } else { format!(" ({})", asked.resources.join(", ")) };
-                            let note = format!("The user declined the {} request{on}. Do not retry it; continue without it or ask the user how to proceed.", asked.action);
-                            let _ = self.post(&format!("/api/session/{}/synthetic", asked.session), Some(json!({ "text": note, "delivery": "steer", "resume": false }))).await;
+                            let on = if asked_resources.is_empty() { String::new() } else { format!(" ({})", asked_resources.join(", ")) };
+                            let note = format!("The user declined the {asked_action} request{on}. Do not retry it; continue without it or ask the user how to proceed.");
+                            let _ = self.post(&format!("/api/session/{asked_session}/synthetic"), Some(json!({ "text": note, "delivery": "steer", "resume": false }))).await;
                             json!({ "decision": "reject", "message": DECLINED })
                         }
                         _ => json!({ "decision": "reject" }),
                     };
-                    let _ = self.post(&format!("/api/session/{}/permission/{}/reply", asked.session, asked.id), Some(reply)).await;
-                    turn.resolve_request(&request_id, &decision, None);
+                    match self.post(&format!("/api/session/{asked_session}/permission/{asked_id}/reply"), Some(reply)).await {
+                        Ok(_) => {
+                            self.asked.remove(&request_id);
+                            if matches!(decision.as_str(), "acceptForSession" | "acceptAlways") {
+                                let patterns = if asked_save.is_empty() { asked_resources } else { asked_save };
+                                let mut grants = self.server.grants.lock().await;
+                                let entry = grants.entry(asked_session).or_default();
+                                for resource in patterns {
+                                    let rule = json!({ "action": asked_action, "resource": resource, "effect": "allow" });
+                                    if !entry.contains(&rule) {
+                                        entry.push(rule);
+                                    }
+                                }
+                            }
+                            turn.resolve_request(&request_id, &decision, None);
+                        }
+                        Err(error) => {
+                            turn.item(&format!("permission-error:{request_id}"), Work::Notice {
+                                message: format!("Could not send the permission response. Try again. {error}"),
+                            }, TurnItemStatus::Completed);
+                        }
+                    }
                 }
             }
             Control::Interrupt => {
+                // Stop any running background shells too.
+                let shell_ids: Vec<String> = self.shells.keys().cloned().collect();
+                for shell_id in shell_ids {
+                    let _ = self.server.call_at(reqwest::Method::DELETE, &format!("/api/shell/{shell_id}"), &located(&self.cwd), None).await;
+                    self.finish_shell(turn, &shell_id, "killed", None, None);
+                }
                 if self.idle {
                     // Only background subagents still work: stop them, and the turn with them.
                     for session in self.sessions_of(|native| self.background.contains(native)) {
@@ -932,9 +2011,14 @@ impl<'a> Live<'a> {
                     let _ = self.post(&format!("/api/session/{session}/interrupt"), None).await;
                 }
             }
-            Control::Steer { text, reply, .. } => {
+            Control::Steer { text, images, reply } => {
                 // A prompt while it works is delivered into the running execution.
-                let r = self.post(&format!("/api/session/{}/prompt", self.session), Some(json!({ "text": text }))).await;
+                let files = prompt_files(&images);
+                let mut body = json!({ "text": text, "delivery": "steer" });
+                if !files.is_empty() {
+                    body["files"] = Value::Array(files);
+                }
+                let r = self.post(&format!("/api/session/{}/prompt", self.session), Some(body)).await;
                 let _ = reply.send(r.map(|_| ()));
             }
             Control::StopSubagent { native_id, reply } => {
@@ -967,20 +2051,28 @@ impl<'a> Live<'a> {
         let d = &ev["data"];
         match ty.as_str() {
             "domovoi.server.exited" => return Some((TurnEnd::Failed, Some("The OpenCode server exited.".to_owned()))),
+            "domovoi.stream.reconnected" => return self.reconcile_after_reconnect(turn).await,
             // A subagent's questions and approvals are the turn's too.
             "permission.asked" => {
                 let id = d["id"].as_str().unwrap_or_default().to_owned();
                 let action = d["action"].as_str().unwrap_or("permission").to_owned();
                 let resources: Vec<String> = d["resources"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+                let save: Vec<String> = d["save"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
                 let prompt = if resources.is_empty() { format!("Allow {action}") } else { resources.join("\n") };
                 let item = if sid == self.session { d["source"]["id"].as_str().unwrap_or(&id).to_owned() } else { id.clone() };
-                let rid = turn.open_request(&id, &item, approval_kind(request_kind(&action)), &prompt);
-                self.asked.insert(rid, Asked { session: sid, id, action, resources });
+                let tool_name = self.tools.get(&item).map(|(name, _)| name.as_str());
+                let kind = approval_kind(request_kind(&action, tool_name));
+                let options = (!save.is_empty()).then(|| approval_options(&action, &save));
+                let rid = turn.open_request_with(&id, &item, kind, &prompt, options);
+                self.asked.insert(rid, Asked { session: sid, id, action, resources, save });
                 return None;
             }
             "form.created" => {
+                if sid == self.session {
+                    self.asked_user_input = true;
+                }
                 let form = &d["form"];
-                let Some(id) = form["id"].as_str().or(d["id"].as_str()) else { return None };
+                let id = form["id"].as_str().or(d["id"].as_str())?;
                 if !self.seen_forms.insert(id.to_owned()) {
                     return None;
                 }
@@ -997,7 +2089,7 @@ impl<'a> Live<'a> {
                 return None;
             }
             "form.replied" | "form.cancelled" => {
-                let Some(id) = d["id"].as_str() else { return None };
+                let id = d["id"].as_str()?;
                 if let Some(request) = self.forms.iter().find(|(_, form)| form.id == id).map(|(request, _)| request.clone()) {
                     self.forms.remove(&request);
                     if ty == "form.replied" {
@@ -1024,13 +2116,24 @@ impl<'a> Live<'a> {
                 let id = native("text");
                 let t = self.texts.entry(id.clone()).or_default();
                 t.push_str(d["delta"].as_str().unwrap_or_default());
-                let t = t.clone();
-                turn.assistant(&id, &t, true, None);
+                // Avoid streaming raw <proposed_plan> tags into the chat bubble.
+                if self.interaction_mode == "plan" && t.contains("<proposed_plan>") {
+                    if let Some((before, _)) = t.split_once("<proposed_plan>") {
+                        let preview = before.trim();
+                        if !preview.is_empty() {
+                            turn.assistant(&id, preview, true, None);
+                        }
+                    }
+                } else {
+                    let t = t.clone();
+                    turn.assistant(&id, &t, true, None);
+                }
             }
             "session.text.ended" => {
                 let id = native("text");
-                let t = d["text"].as_str().map(str::to_owned).or_else(|| self.texts.remove(&id)).unwrap_or_default();
-                turn.assistant(&id, &t, false, None);
+                let streamed = self.texts.remove(&id);
+                let t = d["text"].as_str().map(str::to_owned).or(streamed).unwrap_or_default();
+                self.handle_text_ended(turn, &id, &t);
             }
             "session.reasoning.delta" => {
                 let id = native("reasoning");
@@ -1042,7 +2145,8 @@ impl<'a> Live<'a> {
             }
             "session.reasoning.ended" => {
                 let id = native("reasoning");
-                let t = d["text"].as_str().map(str::to_owned).or_else(|| self.texts.remove(&id)).unwrap_or_default();
+                let streamed = self.texts.remove(&id);
+                let t = d["text"].as_str().map(str::to_owned).or(streamed).unwrap_or_default();
                 turn.item(&id, Work::Reasoning { text: t, streaming: false }, TurnItemStatus::Completed);
             }
             "session.tool.input.started" => match d["name"].as_str().unwrap_or("tool") {
@@ -1052,8 +2156,12 @@ impl<'a> Live<'a> {
                 "subagent" => {
                     self.calls.entry(tool_id).or_default();
                 }
+                "todowrite" => {
+                    self.tools.insert(tool_id, ("todowrite".to_owned(), Value::Null));
+                }
                 name => {
-                    self.tools.insert(tool_id, (name.to_owned(), Value::Null));
+                    self.tools.insert(tool_id.clone(), (name.to_owned(), Value::Null));
+                    turn.item(&tool_id, work_of(name, &Value::Null, None), TurnItemStatus::Running);
                 }
             },
             "session.tool.called" => {
@@ -1067,7 +2175,9 @@ impl<'a> Live<'a> {
                 }
                 let name = self.tools.get(&tool_id).map(|t| t.0.clone()).or_else(|| d["name"].as_str().map(str::to_owned)).unwrap_or_else(|| "tool".into());
                 self.tools.insert(tool_id.clone(), (name.clone(), d["input"].clone()));
-                turn.item(&tool_id, work_of(&name, &d["input"], None), TurnItemStatus::Running);
+                if name != "todowrite" {
+                    turn.item(&tool_id, work_of(&name, &d["input"], None), TurnItemStatus::Running);
+                }
             }
             "session.tool.progress" => {
                 if let (Some(native), Some(child)) = (self.call_native(&tool_id), d["metadata"]["sessionID"].as_str()) {
@@ -1083,35 +2193,134 @@ impl<'a> Live<'a> {
                     return None;
                 }
                 let (name, input) = self.tools.get(&tool_id).cloned().unwrap_or_else(|| ("tool".into(), Value::Null));
+                let meta = &d["metadata"];
+                // Project `todowrite` tool completions into `Plan::Todo`.
+                if name == "todowrite" && ty == "session.tool.success" && let Some(todos) = meta["todos"].as_array() {
+                    let todo_id = format!("{}:todo:{}", self.session, self.prompt_id);
+                    let steps = todo_steps(todos, &todo_id);
+                    turn.plan(&todo_id, Plan::Todo { steps, explanation: None }, true);
+                    return None;
+                }
+                // Backgrounded shell call: keep Running and track until its inbox report arrives.
+                if ty == "session.tool.success"
+                    && matches!(name.as_str(), "shell" | "bash")
+                    && let Some(shell_id) = meta["shellID"].as_str().filter(|s| !s.is_empty())
+                    && meta["exit"].is_null()
+                    && meta["signal"].is_null()
+                    && meta["timeout"] != true
+                {
+                    let command = input["command"].as_str().unwrap_or_default().to_owned();
+                    self.shells.insert(shell_id.to_owned(), BgShell { tool_id: tool_id.clone(), command: command.clone(), output: String::new(), cursor: 0 });
+                    turn.item(&tool_id, Work::Command { input: command, output: None, exit_code: None }, TurnItemStatus::Running);
+                    self.publish_background_tasks(turn);
+                    return None;
+                }
                 let (output, exit, failed) = tool_result(&ty, d);
-                let status = if failed { TurnItemStatus::Failed } else { TurnItemStatus::Completed };
-                turn.item(&tool_id, work_of(&name, &input, Some((&output, exit, failed))), status);
+                let aborted = ty == "session.tool.failed" && d["error"]["type"] == "aborted";
+                let status = if aborted {
+                    TurnItemStatus::Interrupted
+                } else if failed {
+                    TurnItemStatus::Failed
+                } else {
+                    TurnItemStatus::Completed
+                };
+                let content = d["content"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+                turn.item(&tool_id, work_of(&name, &input, Some((&output, exit, failed, meta, content))), status);
+                if name == "execute" && !failed {
+                    let html_tool = format!("{}.html_render", mcp_server_name(&turn.thread_id));
+                    for (index, call) in meta["toolCalls"].as_array().into_iter().flatten().enumerate() {
+                        if call["tool"] == html_tool && call["status"] == "completed" && call["input"].is_object() {
+                            turn.item(
+                                &format!("{tool_id}:html:{index}"),
+                                Work::Tool { name: html_tool.clone(), input: call["input"].clone(), output: None, viewed_image_path: None },
+                                TurnItemStatus::Completed,
+                            );
+                        }
+                    }
+                }
+                // Tier 2 plan capture: draft ProposedPlan when writing/editing a `.md` file in the plan agent's allowed dir.
+                if self.interaction_mode == "plan"
+                    && !self.plan_captured
+                    && !failed
+                    && matches!(name.as_str(), "write" | "edit" | "patch")
+                    && let Some(raw_path) = input["filePath"].as_str().or(input["path"].as_str())
+                {
+                    let path = Path::new(&self.cwd).join(raw_path);
+                    if let Some(markdown) = read_plan_file(&path, &self.plan_patterns).await {
+                        self.plan_file = Some(path);
+                        turn.plan(&self.plan_key, Plan::Proposed { markdown }, false);
+                    }
+                }
             }
-            "session.inbox.enqueued" => self.report(turn, &d["item"]),
-            "session.step.ended" => {
+            "session.inbox.enqueued" => {
+                if self.native_command && d["item"]["type"] == "user"
+                    && let Some(id) = d["inboxID"].as_str().or(d["item"]["id"].as_str())
+                {
+                    self.native_command = false;
+                    self.prompt_id = id.to_owned();
+                    turn.set_turn_cursor(id);
+                }
+                self.report(turn, &d["item"]);
+            }
+            "session.step.started" => {
+                if let (Some(p), Some(m)) = (d["model"]["providerID"].as_str(), d["model"]["id"].as_str()) {
+                    self.active_model = format!("{p}/{m}");
+                }
+            }
+            "session.step.ended" | "session.step.failed" => {
                 let t = &d["tokens"];
                 if let (Some(i), Some(o)) = (t["input"].as_u64(), t["output"].as_u64()) {
+                    let cache_read = t["cache"]["read"].as_u64().unwrap_or(0);
+                    let cache_write = t["cache"]["write"].as_u64().unwrap_or(0);
+                    let reasoning = t["reasoning"].as_u64().unwrap_or(0);
+                    let total_input = i + cache_read + cache_write;
+                    let total_output = o + reasoning;
+                    let used = total_input + total_output;
+                    self.last_used_tokens = Some(used);
+                    let max_tokens = self.server.context_window_for(&self.active_model).await;
                     turn.token_usage(WindowUse {
-                        used_tokens: i + o,
-                        max_tokens: None,
-                        input_tokens: i,
-                        cached_input_tokens: t["cache"]["read"].as_u64().unwrap_or(0),
-                        output_tokens: o,
-                        reasoning_output_tokens: t["reasoning"].as_u64().unwrap_or(0),
+                        used_tokens: used,
+                        max_tokens,
+                        input_tokens: total_input,
+                        cached_input_tokens: cache_read,
+                        output_tokens: total_output,
+                        reasoning_output_tokens: reasoning,
                     });
                 }
             }
+            "session.compaction.started" => {
+                self.compaction_seq += 1;
+                let id = format!("compaction:{}:{}", self.prompt_id, self.compaction_seq);
+                self.compaction_id = Some(id.clone());
+                turn.item(&id, Work::Compaction { before_token_count: self.last_used_tokens }, TurnItemStatus::Running);
+            }
             "session.compaction.ended" => {
-                turn.item(&format!("compaction:{}", ev["id"].as_str().unwrap_or("")), Work::Compaction { before_token_count: None }, TurnItemStatus::Completed);
+                let id = self.compaction_id.take().unwrap_or_else(|| format!("compaction:{}", ev["id"].as_str().unwrap_or("")));
+                turn.item(&id, Work::Compaction { before_token_count: self.last_used_tokens }, TurnItemStatus::Completed);
+            }
+            "session.compaction.failed" => {
+                let id = self.compaction_id.take().unwrap_or_else(|| format!("compaction:{}", ev["id"].as_str().unwrap_or("")));
+                turn.item(&id, Work::Compaction { before_token_count: self.last_used_tokens }, TurnItemStatus::Failed);
+            }
+            "session.retry.scheduled" => {
+                let attempt = d["attempt"].as_u64().unwrap_or(1);
+                let msg = d["message"].as_str().or(d["error"]["message"].as_str()).unwrap_or("Transient provider error");
+                let delay = d["at"].as_i64().map(|at| (at.saturating_sub(crate::time_fmt::now_millis()).max(0) + 500) / 1000);
+                let notice = match delay {
+                    Some(secs) if secs > 0 => format!("Retrying (attempt {attempt}) in {secs}s: {msg}"),
+                    _ => format!("Retrying (attempt {attempt}): {msg}"),
+                };
+                turn.item(&format!("retry:{}:{attempt}", self.prompt_id), Work::Notice { message: notice }, TurnItemStatus::Completed);
             }
             "session.execution.started" => {
-                // OpenCode woke the session with background subagents' reports.
+                // OpenCode woke the session with background reports.
                 self.idle = false;
                 self.wake_by = None;
             }
             "session.execution.succeeded" => {
-                if !self.background.is_empty() {
+                if self.has_background() {
                     self.idle = true;
+                    self.publish_background_tasks(turn);
                     return None;
                 }
                 return Some((TurnEnd::Completed, None));
@@ -1119,8 +2328,11 @@ impl<'a> Live<'a> {
             "session.execution.interrupted" => return Some((TurnEnd::Interrupted, None)),
             "session.execution.failed" => {
                 let e = &d["error"];
+                let msg = readable_error(e);
                 self.limited = is_usage_limit(e);
-                let msg = e["message"].as_str().or(e["data"]["message"].as_str()).or(e.as_str()).unwrap_or("OpenCode failed.").to_owned();
+                if let Some(reset) = claude_usage_limit_reset(&msg) {
+                    self.usage_reset_at = reset;
+                }
                 return Some((TurnEnd::Failed, Some(msg)));
             }
             _ => {}
@@ -1140,8 +2352,11 @@ impl<'a> Live<'a> {
         // Model-made tool ids can repeat across turns; the turn's prompt is unique.
         let native = format!("{}/{tool_id}", self.prompt_id);
         let prompt = input["prompt"].as_str().unwrap_or_default();
-        self.subs.start(turn, &native, prompt, input["description"].as_str(), input["model"].as_str());
-        self.calls.entry(tool_id.to_owned()).or_default().native = Some(native);
+        let description = input["description"].as_str();
+        self.subs.start(turn, &native, prompt, description, input["model"].as_str());
+        let entry = self.calls.entry(tool_id.to_owned()).or_default();
+        entry.native = Some(native);
+        entry.description = description.map(str::to_owned).or_else(|| (!prompt.is_empty()).then(|| prompt.chars().take(72).collect()));
     }
 
     /// The `subagent` call returned: the subagent's answer, or (background)
@@ -1159,7 +2374,11 @@ impl<'a> Live<'a> {
             let status = if d["error"]["type"] == "aborted" || self.stopped.contains(&native) { "interrupted" } else { "failed" };
             self.subs.finish(turn, &native, status, d["error"]["message"].as_str());
         } else if d["metadata"]["status"] == "running" {
+            if let Some(desc) = self.calls.get(tool_id).and_then(|c| c.description.clone()) {
+                self.background_desc.insert(native.clone(), desc);
+            }
             self.background.insert(native);
+            self.publish_background_tasks(turn);
         } else {
             let status = if self.stopped.contains(&native) { "interrupted" } else { "completed" };
             let text = d["content"].as_array().into_iter().flatten().filter_map(|c| c["text"].as_str()).collect::<Vec<_>>().join("\n");
@@ -1167,27 +2386,40 @@ impl<'a> Live<'a> {
         }
     }
 
-    /// A background subagent's report, delivered to the session's inbox.
-    fn report(&mut self, turn: &Turn, item: &Value) {
-        let metadata = &item["payload"]["metadata"];
-        if item["type"] != "synthetic" || metadata["source"] != "subagent" {
+    /// A background subagent's or background shell's report, delivered to the session's inbox.
+    fn report(&mut self, turn: &mut Turn, item: &Value) {
+        if item["type"] != "synthetic" {
             return;
         }
-        let Some(native) = metadata["childID"].as_str().and_then(|child| self.children.get(child)).cloned() else { return };
-        let status = if self.stopped.contains(&native) {
-            "interrupted"
-        } else {
-            match metadata["state"].as_str() {
-                Some("error") => "failed",
-                Some("cancelled") => "cancelled",
-                _ => "completed",
+        let metadata = &item["payload"]["metadata"];
+        match metadata["source"].as_str() {
+            Some("subagent") => {
+                let Some(native) = metadata["childID"].as_str().and_then(|child| self.children.get(child)).cloned() else { return };
+                let status = if self.stopped.contains(&native) {
+                    "interrupted"
+                } else {
+                    match metadata["state"].as_str() {
+                        Some("error") => "failed",
+                        Some("cancelled") => "cancelled",
+                        _ => "completed",
+                    }
+                };
+                let text = subagent_output(item["payload"]["text"].as_str().unwrap_or_default());
+                self.subs.finish(turn, &native, status, Some(&text));
+                self.background.remove(&native);
+                self.background_desc.remove(&native);
+                self.publish_background_tasks(turn);
+                self.arm_wake_if_ready();
             }
-        };
-        let text = subagent_output(item["payload"]["text"].as_str().unwrap_or_default());
-        self.subs.finish(turn, &native, status, Some(&text));
-        self.background.remove(&native);
-        if self.idle && self.background.is_empty() {
-            self.wake_by = Some(tokio::time::Instant::now() + WAKE_GRACE);
+            Some("shell") => {
+                let Some(shell_id) = metadata["shellID"].as_str().or(metadata["jobID"].as_str()) else { return };
+                let state = metadata["state"].as_str().unwrap_or("completed");
+                let exit = metadata["exit"].as_i64();
+                let state = if metadata["signal"].is_string() { "killed" } else { state };
+                let fallback = item["payload"]["text"].as_str();
+                self.finish_shell(turn, shell_id, state, exit, fallback);
+            }
+            _ => {}
         }
     }
 
@@ -1254,8 +2486,16 @@ impl<'a> Live<'a> {
             "session.tool.success" | "session.tool.failed" => {
                 let (name, input) = self.tools.get(&tool).cloned().unwrap_or_else(|| ("tool".into(), Value::Null));
                 let (output, exit, failed) = tool_result(ty, d);
-                let status = if failed { TurnItemStatus::Failed } else { TurnItemStatus::Completed };
-                self.subs.record_work(turn, &owner, &tool, work_of(&name, &input, Some((&output, exit, failed))), status);
+                let aborted = ty == "session.tool.failed" && d["error"]["type"] == "aborted";
+                let status = if aborted {
+                    TurnItemStatus::Interrupted
+                } else if failed {
+                    TurnItemStatus::Failed
+                } else {
+                    TurnItemStatus::Completed
+                };
+                let content = d["content"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+                self.subs.record_work(turn, &owner, &tool, work_of(&name, &input, Some((&output, exit, failed, &d["metadata"], content))), status);
             }
             _ => {}
         }
@@ -1269,34 +2509,92 @@ fn tool_result(ty: &str, d: &Value) -> (String, Option<i64>, bool) {
     } else {
         d["content"].as_array().into_iter().flatten().filter_map(|c| c["text"].as_str()).collect::<Vec<_>>().join("\n")
     };
-    let exit = d["metadata"]["exit"].as_i64();
+    let exit = d["metadata"]["exit"].as_i64().or_else(|| d["metadata"]["exitCode"].as_i64());
     (output, exit, ty == "session.tool.failed" || exit.is_some_and(|c| c != 0))
 }
 
-/// An OpenCode tool call as work: shell commands, file edits, or a generic
-/// tool. `result`: (output, exit code, failed).
-fn work_of(name: &str, input: &Value, result: Option<(&str, Option<i64>, bool)>) -> Work {
-    match name {
-        "shell" | "bash" => Work::Command {
-            input: input["command"].as_str().unwrap_or_default().to_owned(),
-            output: result.map(|(out, _, _)| out.to_owned()),
-            exit_code: result.map(|(_, code, failed)| code.unwrap_or(i64::from(failed))),
-        },
-        "edit" | "write" | "patch" => {
-            let path = input["filePath"].as_str().or(input["path"].as_str()).unwrap_or("file");
-            let file_name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(path.to_owned());
-            let operation = if name == "write" { "add" } else { "update" };
-            let changes = vec![FileChangeDetail { operation: operation.into(), path: path.to_owned(), old_path: None, file_type: None, mime_type: None }];
-            let texts = input["oldString"].as_str().zip(input["newString"].as_str()).map(|(old, new)| (old.to_owned(), new.to_owned()));
-            Work::FileChange { file_name, changes, texts, patch: None, error: None }
+fn is_mcp_tool(name: &str) -> bool {
+    name.starts_with("mcp__") || name.starts_with("domovoi-") || name.starts_with("t3-code-")
+}
+
+/// Output, exit code, failure flag, metadata and content parts.
+type ToolResult<'a> = (&'a str, Option<i64>, bool, &'a Value, &'a [Value]);
+
+/// An OpenCode tool call as work: shell commands, file edits, web search,
+/// clean file reads (with image previews), or a generic tool.
+fn work_of(name: &str, input: &Value, result: Option<ToolResult<'_>>) -> Work {
+    let lower = name.to_ascii_lowercase();
+    if !is_mcp_tool(name) {
+        match lower.as_str() {
+            "shell" | "bash" => {
+                return Work::Command {
+                    input: input["command"].as_str().or(input["cmd"].as_str()).unwrap_or_default().to_owned(),
+                    output: result.map(|(out, _, _, _, _)| out.to_owned()),
+                    exit_code: result.map(|(_, code, failed, _, _)| code.unwrap_or(i64::from(failed))),
+                };
+            }
+            "edit" | "write" | "patch" => {
+                let path = input["filePath"].as_str().or(input["path"].as_str()).or(input["file"].as_str()).unwrap_or("file");
+                let file_name = Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_owned());
+                let operation = if lower == "write" { "add" } else { "update" };
+                let changes = vec![FileChangeDetail { operation: operation.into(), path: path.to_owned(), old_path: None, file_type: None, mime_type: None }];
+                let texts = input["oldString"]
+                    .as_str()
+                    .or(input["oldText"].as_str())
+                    .zip(input["newString"].as_str().or(input["newText"].as_str()))
+                    .map(|(old, new)| (old.to_owned(), new.to_owned()))
+                    .or_else(|| (lower == "write").then(|| input["content"].as_str().map(|c| (String::new(), c.to_owned()))).flatten());
+                let patch = result.and_then(|(_, _, _, meta, _)| meta["diff"].as_str().or(meta["patch"].as_str()).map(str::to_owned));
+                let error = result.and_then(|(out, _, failed, _, _)| (failed && !out.trim().is_empty()).then(|| out.to_owned()));
+                return Work::FileChange { file_name, changes, texts, patch, error };
+            }
+            n if n == "websearch" || n == "webfetch" || n == "codesearch" || n == "code_search" || n.contains("web") => {
+                let pattern = input["query"].as_str().or(input["url"].as_str()).or(input["pattern"].as_str()).map(str::trim).filter(|s| !s.is_empty());
+                let patterns = pattern.map(|p| vec![p.to_owned()]).unwrap_or_default();
+                let url = input["url"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+                let results = result.and_then(|(out, _, _, _, _)| {
+                    let trimmed = out.trim();
+                    (!trimmed.is_empty()).then(|| {
+                        let snippet: String = trimmed.chars().take(MAX_SEARCH_PREVIEW).collect();
+                        vec![WebSearchResult { title: None, url, snippet: Some(snippet) }]
+                    })
+                });
+                return Work::WebSearch { patterns, results };
+            }
+            "read" => {
+                let path = input["filePath"].as_str().or(input["path"].as_str()).or(input["file"].as_str());
+                let has_image_file = result.is_some_and(|(_, _, _, _, parts)| {
+                    parts.iter().any(|p| p["type"] == "file" && p["mime"].as_str().is_some_and(|m| m.starts_with("image/")))
+                });
+                let viewed_image_path = path.filter(|p| is_image_path(p) || has_image_file).map(str::to_owned);
+                let output = result.map(|(out, _, _, _, _)| Value::String(native_read_output(out)));
+                return Work::Tool { name: name.to_owned(), input: input.clone(), output, viewed_image_path };
+            }
+            _ => {}
         }
-        _ => Work::Tool { name: name.to_owned(), input: input.clone(), output: result.map(|(out, _, _)| Value::String(out.to_owned())), viewed_image_path: None },
+    }
+    let viewed_image_path = result
+        .and_then(|(_, _, _, meta, _)| meta["path"].as_str().filter(|p| is_image_path(p)).map(str::to_owned));
+    Work::Tool {
+        name: name.to_owned(),
+        input: input.clone(),
+        output: result.map(|(out, _, _, _, _)| Value::String(out.to_owned())),
+        viewed_image_path,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use domovoi_model::typed::{OptionSelection, ProviderInstanceId};
+
+    fn sel(model: &str, opts: Vec<(&str, &str)>) -> ModelSelection {
+        ModelSelection {
+            instance_id: ProviderInstanceId::from("opencode"),
+            model: model.into(),
+            options: (!opts.is_empty()).then(|| opts.into_iter().map(|(k, v)| OptionSelection { id: k.into(), value: OptionValue::Choice(v.into()) }).collect()),
+        }
+    }
 
     #[test]
     fn events_are_read_from_sse_frames_and_rules_follow_the_mode() {
@@ -1306,12 +2604,137 @@ mod tests {
         assert_eq!(evs[0]["type"], "a");
         buf.push_str("}\n\n");
         assert_eq!(take_events(&mut buf)[0]["type"], "b");
-        assert_eq!(rules("full-access", None), json!([{ "action": "*", "resource": "*", "effect": "allow" }]));
-        assert_eq!(rules("auto-accept-edits", None)[1]["effect"], "allow");
-        assert_eq!(rules("approval-required", None)[1]["effect"], "ask");
-        assert_eq!(model_ref("ollama/qwen3.5:4b"), Some(json!({ "providerID": "ollama", "id": "qwen3.5:4b" })));
-        assert_eq!(model_ref("nope"), None);
-        assert_eq!(request_kind("shell"), "command");
+        assert_eq!(rules("full-access", "default", &[], &[], None), json!([{ "action": "*", "resource": "*", "effect": "allow" }]));
+        assert_eq!(rules("auto-accept-edits", "default", &[], &[], None)[1]["effect"], "allow");
+        assert_eq!(rules("approval-required", "default", &[], &[], None)[1]["effect"], "ask");
+        assert_eq!(model_ref(&sel("ollama/qwen3.5:4b", vec![]), None), Some(json!({ "providerID": "ollama", "id": "qwen3.5:4b" })));
+        assert_eq!(model_ref(&sel("nope", vec![]), None), None);
+        assert_eq!(request_kind("shell", None), "command");
+        assert_eq!(request_kind("other", Some("edit")), "file-change");
+    }
+
+    #[test]
+    fn plan_mode_denies_edits_and_preserves_agent_plan_paths_and_grants() {
+        let agent_paths = vec![json!({ "action": "edit", "resource": "/home/u/.opencode/plan/*", "effect": "allow" })];
+        let grants = vec![json!({ "action": "shell", "resource": "cargo test", "effect": "allow" })];
+        let r = rules("full-access", "plan", &agent_paths, &grants, Some("domovoi-t1"));
+        let arr = r.as_array().unwrap();
+        // Order: full-access allow -> grants -> plan edit deny -> agent plan path allow -> mcp rules (last 3).
+        assert_eq!(arr[0], json!({ "action": "*", "resource": "*", "effect": "allow" }));
+        assert_eq!(arr[1], grants[0]);
+        assert_eq!(arr[2], json!({ "action": "edit", "resource": "*", "effect": "deny" }));
+        assert_eq!(arr[3], agent_paths[0]);
+        assert_eq!(arr[arr.len() - 3..], [
+            json!({ "action": "domovoi-*", "resource": "*", "effect": "deny" }),
+            json!({ "action": "t3-code-*", "resource": "*", "effect": "deny" }),
+            json!({ "action": "domovoi-t1_*", "resource": "*", "effect": "allow" }),
+        ]);
+    }
+
+    #[test]
+    fn model_variants_are_forwarded_and_clamped_against_catalog() {
+        let listed: HashSet<String> = ["low", "high", "max"].into_iter().map(str::to_owned).collect();
+        assert_eq!(
+            model_ref(&sel("opencode/glm-5.4", vec![("variant", "high")]), Some(&listed)),
+            Some(json!({ "providerID": "opencode", "id": "glm-5.4", "variant": "high" }))
+        );
+        // Unknown variant is dropped rather than sent so OpenCode does not reject the turn.
+        assert_eq!(
+            model_ref(&sel("opencode/glm-5.4", vec![("variant", "ultrathink")]), Some(&listed)),
+            Some(json!({ "providerID": "opencode", "id": "glm-5.4" }))
+        );
+        // Default sentinel omits variant.
+        assert_eq!(
+            model_ref(&sel("opencode/glm-5.4", vec![("variant", "default")]), Some(&listed)),
+            Some(json!({ "providerID": "opencode", "id": "glm-5.4" }))
+        );
+        // Falls back to reasoningEffort from a provider switch.
+        assert_eq!(
+            model_ref(&sel("opencode/glm-5.4", vec![("reasoningEffort", "low")]), Some(&listed)),
+            Some(json!({ "providerID": "opencode", "id": "glm-5.4", "variant": "low" }))
+        );
+    }
+
+    #[test]
+    fn proposed_plan_extraction_and_fallback_detection() {
+        let tagged = "Here is the plan:\n<proposed_plan>\n# Plan\n1. Step one\n</proposed_plan>\nLet me know.";
+        let (md, prose) = extract_proposed_plan(tagged).unwrap();
+        assert_eq!(md, "# Plan\n1. Step one");
+        assert_eq!(prose, "Here is the plan:\n\nLet me know.");
+
+        let only_tag = "<proposed_plan>\n## Steps\n- Do A\n</proposed_plan>";
+        let (md, prose) = extract_proposed_plan(only_tag).unwrap();
+        assert_eq!(md, "## Steps\n- Do A");
+        assert!(prose.is_empty());
+
+        assert!(looks_like_plan("## Architecture Plan\n- Step 1\n- Step 2"));
+        assert!(!looks_like_plan("Done."));
+        assert!(!looks_like_plan("Which database would you prefer?"));
+        assert!(matches_plan_pattern(Path::new("/home/u/.opencode/plan/my-plan.md"), "/home/u/.opencode/plan/*"));
+        assert!(!matches_plan_pattern(Path::new("/home/u/.opencode/plan/probe.rs"), "/home/u/.opencode/plan/*"));
+        assert!(!matches_plan_pattern(Path::new("/home/u/repo/README.md"), "/home/u/.opencode/plan/*"));
+    }
+
+    #[test]
+    fn rich_tool_mapping_and_read_envelope_and_todos() {
+        let wrapped = "<path>/w/a.rs</path>\n<type>file</type>\n<content>\n1: fn main() {}\n</content>\n<note>tail</note>";
+        assert_eq!(native_read_output(wrapped), "1: fn main() {}\n<note>tail</note>");
+
+        // Write tool populates texts as ("", content) and diff/error when present.
+        let Work::FileChange { texts, patch, error, .. } = work_of(
+            "write",
+            &json!({ "path": "/w/a.rs", "content": "fn main() {}" }),
+            Some(("disk full", None, true, &json!({ "diff": "@@ +1 @@" }), &[])),
+        ) else {
+            panic!("expected FileChange");
+        };
+        assert_eq!(texts, Some((String::new(), "fn main() {}".into())));
+        assert_eq!(patch.as_deref(), Some("@@ +1 @@"));
+        assert_eq!(error.as_deref(), Some("disk full"));
+
+        // WebSearch maps to Work::WebSearch.
+        let Work::WebSearch { patterns, results } = work_of(
+            "websearch",
+            &json!({ "query": "rust async" }),
+            Some(("Result snippet", None, false, &Value::Null, &[])),
+        ) else {
+            panic!("expected WebSearch");
+        };
+        assert_eq!(patterns, ["rust async"]);
+        assert_eq!(results.unwrap()[0].snippet.as_deref(), Some("Result snippet"));
+
+        // Read on an image sets viewed_image_path.
+        let Work::Tool { viewed_image_path, .. } = work_of("read", &json!({ "filePath": "/w/shot.png" }), None) else {
+            panic!("expected Tool");
+        };
+        assert_eq!(viewed_image_path.as_deref(), Some("/w/shot.png"));
+
+        // Todos skip cancelled entries and map statuses.
+        let steps = todo_steps(&[
+            json!({ "content": "Audit", "status": "completed" }),
+            json!({ "content": "Fix", "status": "in_progress" }),
+            json!({ "content": "Skip", "status": "cancelled" }),
+            json!({ "content": "Test", "status": "pending" }),
+        ], "p");
+        assert_eq!(steps.len(), 3);
+        assert_eq!(steps[0].status, PlanStepStatus::Completed);
+        assert_eq!(steps[1].status, PlanStepStatus::Running);
+        assert_eq!(steps[2].status, PlanStepStatus::Pending);
+    }
+
+    #[test]
+    fn slash_commands_skills_and_approval_options() {
+        assert_eq!(parse_slash_command("/review HEAD~1"), Some(("review", "HEAD~1")));
+        assert_eq!(parse_slash_command("/init"), Some(("init", "")));
+        assert_eq!(parse_slash_command("hello"), None);
+
+        let known: HashSet<String> = ["opencode", "review"].into_iter().map(str::to_owned).collect();
+        assert_eq!(extract_skill_mentions("Use $opencode and $review, costs $5, skip a$review", &known), ["opencode", "review"]);
+
+        let opts = approval_options("shell", &["cargo test".into()]);
+        assert_eq!(opts.len(), 4);
+        assert_eq!(opts[2].decision, ApprovalDecision::AcceptForSession);
+        assert_eq!(opts[2].label, "Allow cargo test this session");
     }
 
     #[test]
@@ -1320,7 +2743,7 @@ mod tests {
         let long = mcp_server_name(&"x".repeat(80));
         assert_eq!(long.len(), "domovoi-".len() + 16);
         assert!(long.starts_with("domovoi-") && long[8..].chars().all(|c| c.is_ascii_hexdigit()));
-        let r = rules("full-access", Some("domovoi-t1"));
+        let r = rules("full-access", "default", &[], &[], Some("domovoi-t1"));
         assert_eq!(r[1], json!({ "action": "domovoi-*", "resource": "*", "effect": "deny" }));
         assert_eq!(r[2], json!({ "action": "t3-code-*", "resource": "*", "effect": "deny" }));
         assert_eq!(r[3], json!({ "action": "domovoi-t1_*", "resource": "*", "effect": "allow" }));
@@ -1350,6 +2773,9 @@ mod tests {
         assert!(is_usage_limit(&json!({ "type": "provider.quota", "status": 429, "message": "" })));
         assert!(!is_usage_limit(&json!({ "type": "provider.quota", "status": 402, "message": "pay" })));
         assert!(!is_usage_limit(&json!({ "type": "provider.overloaded", "message": "" })));
+        let claude_limit = json!({ "type": "provider.unknown", "message": "You've hit your Claude limit. Resets at 2026-12-08T00:00:00.000Z." });
+        assert!(is_usage_limit(&claude_limit));
+        assert_eq!(claude_usage_limit_reset(claude_limit["message"].as_str().unwrap()), Some(Some(Timestamp::from("2026-12-08T00:00:00.000Z"))));
     }
 
     #[test]

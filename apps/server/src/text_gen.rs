@@ -158,6 +158,7 @@ struct Selection {
     model: Option<String>,
     /// The value of its first `effort` or `reasoningEffort` option, when that is text.
     effort: Option<String>,
+    variant: Option<String>,
 }
 
 impl Selection {
@@ -170,6 +171,12 @@ impl Selection {
             instance: selection.instance_id.as_ref().map(|id| id.as_str().to_owned()),
             model: selection.model.clone(),
             effort: selection.options.as_ref().and_then(effort),
+            variant: selection.options.as_ref().and_then(|options| {
+                match &options.iter().find(|option| option.id == "variant")?.value {
+                    OptionValue::Choice(value) => Some(value.clone()),
+                    OptionValue::Switch(_) => None,
+                }
+            }),
         }
     }
 }
@@ -275,7 +282,7 @@ pub async fn generate_with_failover<A: DeserializeOwned>(
             continue;
         }
         let _job = crate::failover::global().acquire_job(&cand.instance_id);
-        let cand_sel = Selection { instance: Some(cand.instance_id.clone()), model: Some(cand.model.clone()), effort: selection.effort.clone() };
+        let cand_sel = Selection { instance: Some(cand.instance_id.clone()), model: Some(cand.model.clone()), effort: selection.effort.clone(), variant: selection.variant.clone() };
         match run_once::<A>(
             operation,
             cwd,
@@ -447,10 +454,24 @@ async fn run_codex(req: &Run<'_>, cwd: &std::path::Path, scratch: &std::path::Pa
 /// The model's answer through the OpenCode CLI (`opencode run --format json`).
 async fn run_opencode(req: &Run<'_>, cwd: &std::path::Path, timeout: Duration) -> Result<Value, TextGenerationError> {
     let op = req.operation;
+    let prompt = format!("{}\n\nRespond with ONLY a single JSON object (no prose) matching this JSON schema:\n{}", req.prompt, req.schema);
+    let variant = req.selection.variant.as_ref().or(req.selection.effort.as_ref());
+    if let Some(host) = crate::adapters::HOST.get() {
+        let server = host.opencode().await.map_err(|e| error(op, e))?;
+        let selection = domovoi_model::typed::ModelSelection {
+            instance_id: req.selection.instance.as_deref().unwrap_or("opencode").into(),
+            model: req.model.clone(),
+            options: variant.map(|value| vec![OptionSelection { id: "variant".into(), value: OptionValue::Choice(value.clone()) }]),
+        };
+        let text = server.generate_text(&cwd.to_string_lossy(), &selection, &prompt, timeout).await.map_err(|e| error(op, e))?;
+        return parse_json_text(&text).ok_or_else(|| error(op, "OpenCode gave no structured JSON answer."));
+    }
     let bin = crate::providers::executable(crate::adapters::opencode::OPENCODE_TOOL).map_err(|e| error(op, e))?;
     let mut cmd = crate::process::command(bin);
     cmd.current_dir(cwd).args(["run", "--format", "json", "--model", &req.model]);
-    let prompt = format!("{}\n\nRespond with ONLY a single JSON object (no prose) matching this JSON schema:\n{}", req.prompt, req.schema);
+    if let Some(variant) = variant {
+        cmd.args(["--variant", variant]);
+    }
     let (code, stdout, stderr) = run(op, cmd, &prompt, timeout).await?;
     // OpenCode emits NDJSON events or final text; inspect last text/object line first.
     let mut combined = String::new();

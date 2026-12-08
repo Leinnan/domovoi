@@ -467,6 +467,12 @@ impl Turn {
         })));
     }
 
+    pub(super) fn clear_native_thread(&mut self) {
+        self.provider_thread.native_thread_ref = None;
+        self.provider_thread.native_conversation_head_ref = None;
+        self.thread_status(ProviderThreadStatus::Idle, None);
+    }
+
     pub fn thread_status(&mut self, status: ProviderThreadStatus, native_thread_id: Option<&str>) {
         let pt = &mut self.provider_thread;
         pt.status = status;

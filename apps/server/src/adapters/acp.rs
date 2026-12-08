@@ -60,6 +60,7 @@
 
 use super::turn::{Plan, Turn, TurnEnd, WindowUse, Work};
 use super::{Control, TurnInput};
+use crate::antigravity::activity::Activity;
 use crate::antigravity::launch::SignIn;
 use crate::jsonrpc::{Incoming, RpcClient};
 use serde_json::{Value, json};
@@ -78,8 +79,8 @@ fn cancel_grace() -> std::time::Duration {
     let ms = std::env::var("DOMOVOI_ANTIGRAVITY_CANCEL_GRACE_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(15_000);
     std::time::Duration::from_millis(ms)
 }
-/// How often Antigravity background subagents are polled from disk.
-fn subagent_poll_interval() -> std::time::Duration {
+/// How often Antigravity command logs and background subagents are polled.
+fn antigravity_poll_interval() -> std::time::Duration {
     let ms = std::env::var("DOMOVOI_ANTIGRAVITY_POLL_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(1_000);
     std::time::Duration::from_millis(ms.max(20))
 }
@@ -93,8 +94,12 @@ fn wake_settle_deadline() -> std::time::Duration {
     let ms = std::env::var("DOMOVOI_ANTIGRAVITY_SETTLE_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(4_000);
     std::time::Duration::from_millis(ms.max(50))
 }
-/// Antigravity can leave a prompt open with nothing sent; approvals pause this.
-const INACTIVITY_LIMIT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+const INACTIVITY_ERROR: &str = "Domovoi stopped the Antigravity turn after its inactivity deadline passed without progress.";
+
+fn inactivity_failure(turn: &Turn, cancellation: &str) -> (TurnEnd, Option<String>) {
+    tracing::info!(thread = %turn.thread_id, run = %turn.run.id, cancellation, "Antigravity inactivity cancellation finished");
+    (TurnEnd::Failed, Some(INACTIVITY_ERROR.to_owned()))
+}
 
 /// What starts an agent: the program, its arguments and environment.
 #[derive(Debug, Clone, PartialEq)]
@@ -1346,11 +1351,11 @@ impl AcpSession {
         let mut parent_step_before_wake: Option<i64> = None;
         let mut wake_deadline: Option<tokio::time::Instant> = None;
         let mut settle_deadline: Option<tokio::time::Instant> = None;
-        let mut poll = tokio::time::interval(subagent_poll_interval());
+        let mut poll = tokio::time::interval(antigravity_poll_interval());
         poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        // Antigravity: how long the agent may stay silent, and how long a stop may take.
-        let quiet = tokio::time::sleep(INACTIVITY_LIMIT);
-        tokio::pin!(quiet);
+        let inactivity_limit = crate::antigravity::activity::inactivity_limit();
+        let mut timed_out = false;
+        let mut queued_at_deadline: Option<usize> = None;
         let grace = tokio::time::sleep(std::time::Duration::MAX / 4);
         tokio::pin!(grace);
         let sign_in = async {
@@ -1361,12 +1366,44 @@ impl AcpSession {
         };
         tokio::pin!(sign_in);
         let (end, error) = loop {
+            let watch_quiet = antigravity && !interrupted && !timed_out && state.asked.is_empty() && state.questions.is_empty();
+            let quiet_deadline = state.activity.deadline(inactivity_limit);
+            if watch_quiet && tokio::time::Instant::now() >= quiet_deadline {
+                if queued_at_deadline.is_none() {
+                    if let Some(ag) = &self.antigravity {
+                        state.poll_antigravity_activity(&mut turn, ag, &self.session_id, log_mark);
+                    }
+                    if tokio::time::Instant::now() < state.activity.deadline(inactivity_limit) {
+                        continue;
+                    }
+                    // Process the ACP updates already queued. New traffic
+                    // must show progress to postpone the deadline.
+                    queued_at_deadline = Some(events.len());
+                }
+                if queued_at_deadline == Some(0) && !events.is_closed() && controls.is_empty() && (prompt_done || done.is_empty()) {
+                    let now = tokio::time::Instant::now();
+                    tracing::warn!(thread = %turn.thread_id, run = %turn.run.id, session = %self.session_id,
+                        last_progress = state.activity.source, quiet_ms = now.duration_since(state.activity.last_progress).as_millis() as u64,
+                        running_commands = state.activity.running_commands(), "Antigravity turn reached the inactivity limit");
+                    self.broken.store(true, Ordering::SeqCst);
+                    timed_out = true;
+                    let deadline = now + cancel_grace();
+                    let cancel = self.rpc.notify("session/cancel", Some(json!({ "sessionId": self.session_id })));
+                    if !matches!(tokio::time::timeout_at(deadline, cancel).await, Ok(Ok(()))) {
+                        break inactivity_failure(&turn, "send_failed");
+                    }
+                    grace.as_mut().reset(deadline);
+                    continue;
+                }
+            } else {
+                queued_at_deadline = None;
+            }
             tokio::select! {
                 answer = &mut done, if !prompt_done => {
                     // The reader passed on what came before the answer first: take it in.
                     while let Ok(ev) = events.try_recv() {
                         if let Incoming::Notification { method, params } = ev
-                            && method == "session/update"
+                            && method == "session/update" && self.current_turn_event(&params)
                         {
                             self.update(&mut state, &mut turn, &params["update"], &steers);
                         }
@@ -1383,6 +1420,13 @@ impl AcpSession {
                             cached_input_tokens: cached,
                             output_tokens: output,
                             reasoning_output_tokens: reasoning,
+                        });
+                    }
+                    if timed_out {
+                        break inactivity_failure(&turn, match &answer {
+                            Ok(Ok(r)) if r["stopReason"] == "cancelled" => "acknowledged",
+                            Ok(Ok(_)) => "prompt_finished",
+                            _ => "prompt_failed",
                         });
                     }
                     if let (Ok(Ok(r)), Some(a)) = (&answer, &self.antigravity)
@@ -1469,17 +1513,15 @@ impl AcpSession {
                             prompt_done = true;
                             awaiting_background = true;
                             parent_step_before_wake = crate::antigravity::child_work::latest_step_idx(&ag.profile_home, &self.session_id);
-                            quiet.as_mut().reset(tokio::time::Instant::now() + INACTIVITY_LIMIT);
+                            state.activity.progress("background work started");
                             continue;
                         }
                     }
                     break outcome;
                 }
-                _ = poll.tick(), if antigravity && (!state.bg_subagents.is_empty() || awaiting_background) => {
+                _ = poll.tick(), if antigravity && !timed_out && (!state.bg_subagents.is_empty() || awaiting_background || state.activity.running_commands() > 0) => {
                     if let Some(ag) = &self.antigravity {
-                        if state.poll_antigravity_subagents(&mut turn, ag, &self.session_id) {
-                            quiet.as_mut().reset(tokio::time::Instant::now() + INACTIVITY_LIMIT);
-                        }
+                        state.poll_antigravity_activity(&mut turn, ag, &self.session_id, log_mark);
                         if awaiting_background {
                             if !state.bg_subagents.is_empty() {
                                 wake_deadline = None;
@@ -1490,7 +1532,7 @@ impl AcpSession {
                                 if crate::antigravity::child_work::parent_turn_settled(&ag.profile_home, &self.session_id, parent_step_before_wake) {
                                     while let Ok(ev) = events.try_recv() {
                                         if let Incoming::Notification { method, params } = ev
-                                            && method == "session/update"
+                                            && method == "session/update" && self.current_turn_event(&params)
                                         {
                                             self.update(&mut state, &mut turn, &params["update"], &steers);
                                         }
@@ -1504,20 +1546,20 @@ impl AcpSession {
                         }
                     }
                 }
-                _ = tokio::time::sleep_until(wake_deadline.unwrap_or_else(tokio::time::Instant::now)), if wake_deadline.is_some() => {
+                _ = tokio::time::sleep_until(wake_deadline.unwrap_or_else(tokio::time::Instant::now)), if wake_deadline.is_some() && !timed_out => {
                     while let Ok(ev) = events.try_recv() {
                         if let Incoming::Notification { method, params } = ev
-                            && method == "session/update"
+                            && method == "session/update" && self.current_turn_event(&params)
                         {
                             self.update(&mut state, &mut turn, &params["update"], &steers);
                         }
                     }
                     break (TurnEnd::Completed, None);
                 }
-                _ = tokio::time::sleep_until(settle_deadline.unwrap_or_else(tokio::time::Instant::now)), if settle_deadline.is_some() => {
+                _ = tokio::time::sleep_until(settle_deadline.unwrap_or_else(tokio::time::Instant::now)), if settle_deadline.is_some() && !timed_out => {
                     while let Ok(ev) = events.try_recv() {
                         if let Incoming::Notification { method, params } = ev
-                            && method == "session/update"
+                            && method == "session/update" && self.current_turn_event(&params)
                         {
                             self.update(&mut state, &mut turn, &params["update"], &steers);
                         }
@@ -1526,6 +1568,7 @@ impl AcpSession {
                 }
                 Some(c) = controls.recv() => match c {
                     Control::Respond { request_id, decision, answers } => {
+                        let pending = state.asked.len() + state.questions.len();
                         if let Some((rpc_id, params)) = state.questions.remove(&request_id) {
                             let reply = crate::antigravity::acp::question_answer(&params, answers.as_ref()).filter(|_| decision != "cancel" && decision != "decline");
                             let _ = self.rpc.respond(rpc_id, reply.unwrap_or_else(|| json!({ "outcome": { "outcome": "cancelled" } }))).await;
@@ -1540,7 +1583,7 @@ impl AcpSession {
                             let _ = self.rpc.respond(rpc_id, reply).await;
                             turn.resolve_request(&request_id, &decision, given);
                         } else if let Some((rpc_id, options)) = state.asked.remove(&request_id) {
-                            let (kind, session_offered) = state.asked_kinds.remove(&request_id).unwrap_or_default();
+                            let (kind, session_offered, item) = state.asked_kinds.remove(&request_id).unwrap_or_default();
                             // A card that never offered "this session" is not answered with it.
                             let decision = if decision == "acceptForSession" && !session_offered { "accept".to_owned() } else { decision };
                             // Claude's "always" writes rules of its own choosing, some into
@@ -1561,12 +1604,21 @@ impl AcpSession {
                                     grants.turn = Some(turn.run.id.as_str().to_owned());
                                 }
                             }
-                            let _ = self.rpc.respond(rpc_id, permission_outcome(&options, answered)).await;
+                            let outcome = permission_outcome(&options, answered);
+                            if antigravity {
+                                state.activity.permission_answered(&item, super::turn::decision_allows(answered) && outcome["outcome"]["outcome"] == "selected");
+                            }
+                            let _ = self.rpc.respond(rpc_id, outcome).await;
                             turn.resolve_request(&request_id, &decision, None);
                         }
-                        quiet.as_mut().reset(tokio::time::Instant::now() + INACTIVITY_LIMIT);
+                        if antigravity && pending > state.asked.len() + state.questions.len() {
+                            state.activity.progress("user response");
+                        }
                     }
                     Control::Interrupt => {
+                        if timed_out {
+                            continue;
+                        }
                         interrupted = true;
                         let mut cancel = json!({ "sessionId": self.session_id });
                         if let Some(meta) = self.cli.and_then(crate::acp_cli::Kind::cancel_meta) {
@@ -1591,7 +1643,14 @@ impl AcpSession {
                     }
                 },
                 ev = events.recv() => {
-                    quiet.as_mut().reset(tokio::time::Instant::now() + INACTIVITY_LIMIT);
+                    if let Some(queued) = &mut queued_at_deadline {
+                        *queued = queued.saturating_sub(1);
+                    }
+                    if let Some(Incoming::Notification { params, .. }) = &ev
+                        && !self.current_turn_event(params)
+                    {
+                        continue;
+                    }
                     // Claude's wait for its background commands ends at their report or its limit.
                     if awaiting_background && !claude {
                         wake_activity_seen = true;
@@ -1601,6 +1660,9 @@ impl AcpSession {
                     match ev {
                         None | Some(Incoming::Closed) => {
                             self.broken.store(true, Ordering::SeqCst);
+                            if timed_out {
+                                break inactivity_failure(&turn, "agent_exited");
+                            }
                             let exited = if claude { "Claude Code exited." } else { "The ACP agent exited." };
                             break if interrupted { (TurnEnd::Interrupted, None) } else { (TurnEnd::Failed, Some(exited.to_owned())) };
                         }
@@ -1623,10 +1685,17 @@ impl AcpSession {
                             };
                         }
                         Some(Incoming::Notification { .. }) => {}
+                        Some(Incoming::Request { .. }) if timed_out => {}
                         Some(Incoming::Request { id, method, params }) if method == "session/request_permission" => {
+                            if antigravity && self.current_turn_event(&params) {
+                                state.activity.progress("ACP permission request");
+                            }
                             self.ask(&mut turn, &mut state, id, &params, &input).await;
                         }
                         Some(Incoming::Request { id, method, params }) if method == "fs/read_text_file" && antigravity => {
+                            if self.current_turn_event(&params) {
+                                state.activity.progress("ACP file read");
+                            }
                             let roots = self.antigravity.as_ref().map(|a| a.roots.clone()).unwrap_or_default();
                             let read = crate::antigravity::acp::read_text_file(&params, &roots);
                             let served = state.repair.attempted(params["path"].as_str().unwrap_or_default(), read.is_ok());
@@ -1685,16 +1754,16 @@ impl AcpSession {
                         }
                     }
                 }
-                () = &mut quiet, if antigravity && state.asked.is_empty() && state.questions.is_empty() => {
-                    self.broken.store(true, Ordering::SeqCst);
-                    break (TurnEnd::Failed, Some("Antigravity sent nothing for 15 minutes; the turn was stopped.".to_owned()));
-                }
-                () = &mut grace, if interrupted => {
+                _ = tokio::time::sleep_until(quiet_deadline), if watch_quiet && queued_at_deadline.is_none() => {}
+                () = &mut grace, if interrupted || timed_out => {
+                    if timed_out {
+                        break inactivity_failure(&turn, "grace_expired");
+                    }
                     // It did not end the stopped turn: the process goes, so the next turn starts clean.
                     self.broken.store(true, Ordering::SeqCst);
                     break (TurnEnd::Interrupted, Some("The ACP agent did not finish cancellation".to_owned()));
                 }
-                _ = &mut sign_in, if !interrupted => {
+                _ = &mut sign_in, if !interrupted && !timed_out => {
                     self.signed_out();
                     self.broken.store(true, Ordering::SeqCst);
                     break (TurnEnd::Failed, Some(crate::antigravity::SIGN_IN_REQUIRED.to_owned()));
@@ -1884,8 +1953,15 @@ impl AcpSession {
         }
     }
 
+    fn current_turn_event(&self, params: &Value) -> bool {
+        self.antigravity.is_none() || params["sessionId"].as_str().is_none_or(|session| session == self.session_id)
+    }
+
     /// One `session/update`, recorded; Antigravity's config options kept.
     fn update(&self, state: &mut TurnState, turn: &mut Turn, u: &Value, steers: &std::sync::Mutex<SteerWaits>) {
+        if self.antigravity.is_some() && !matches!(u["sessionUpdate"].as_str(), Some("tool_call" | "tool_call_update")) {
+            state.activity.progress("ACP session update");
+        }
         if u["sessionUpdate"] == "config_option_update"
             && let Some(options) = u["configOptions"].as_array()
         {
@@ -2048,7 +2124,7 @@ impl AcpSession {
             let prompt = call["title"].as_str().filter(|t| !t.trim().is_empty()).map(str::to_owned).or_else(|| call["rawInput"]["command"].as_str().map(str::to_owned)).unwrap_or_else(|| format!("Use {tool}"));
             let native = format!("permission:{item}:{}", crate::util::new_uuid());
             let rid = turn.open_request(&native, &item, super::claude::request_kind(&tool), &prompt);
-            state.asked_kinds.insert(rid.clone(), (tool_kind(call["kind"].as_str().unwrap_or("other")).to_owned(), true));
+            state.asked_kinds.insert(rid.clone(), (tool_kind(call["kind"].as_str().unwrap_or("other")).to_owned(), true, item));
             state.claude.asked.insert(rid.clone(), (tool, call["rawInput"].clone()));
             state.asked.insert(rid, (rpc_id, options));
             return;
@@ -2066,6 +2142,9 @@ impl AcpSession {
             }
             return;
         }
+        if self.antigravity.is_some() {
+            state.activity.permission_requested(&item, call);
+        }
         let options = params["options"].clone();
         let kind = tool_kind(state.kinds.get(call["toolCallId"].as_str().unwrap_or_default()).map_or(call["kind"].as_str().unwrap_or("other"), String::as_str));
         let decided = if self.antigravity.is_some() {
@@ -2080,7 +2159,11 @@ impl AcpSession {
             (crate::acp_cli::flavor_disposition(self.cli, &input.runtime_mode, kind, &options) == crate::acp_cli::Disposition::Allow).then_some("accept")
         };
         if let Some(decision) = decided {
-            let _ = self.rpc.respond(rpc_id, permission_outcome(&options, decision)).await;
+            let outcome = permission_outcome(&options, decision);
+            if self.antigravity.is_some() {
+                state.activity.permission_answered(&item, outcome["outcome"]["outcome"] == "selected");
+            }
+            let _ = self.rpc.respond(rpc_id, outcome).await;
             return;
         }
         let request_kind = match kind {
@@ -2099,7 +2182,7 @@ impl AcpSession {
         };
         let session_offered = offered.as_ref().is_none_or(|o| o.iter().any(|o| o.decision == domovoi_model::typed::ApprovalDecision::AcceptForSession));
         let rid = turn.open_request_with(&native, &item, request_kind, &prompt, offered);
-        state.asked_kinds.insert(rid.clone(), (kind.to_owned(), session_offered));
+        state.asked_kinds.insert(rid.clone(), (kind.to_owned(), session_offered, item));
         state.asked.insert(rid, (rpc_id, options));
     }
 }
@@ -2381,13 +2464,14 @@ struct TurnState {
     questions: HashMap<String, (Value, Value)>,
     /// Grok's questions (`ask_user_question`), the same way.
     xai_questions: HashMap<String, (Value, Value)>,
-    /// What each permission asked is for: its tool kind, and whether "for the session" was offered.
-    asked_kinds: HashMap<String, (String, bool)>,
+    /// What each permission asked is for: its tool kind, session allowance, and tool-call id.
+    asked_kinds: HashMap<String, (String, bool, String)>,
     message_questions: std::collections::BTreeMap<String, Vec<domovoi_model::typed::UserInputQuestion>>,
     /// The context window as the agent last reported it (used, size).
     window: Option<(u64, Option<u64>)>,
     /// Antigravity's turn: its tool calls read its way.
     antigravity: bool,
+    activity: Activity,
     /// Antigravity's reads the client served, reported done.
     repair: crate::antigravity::protocol::ReadRepair,
     /// Antigravity's edits, placed when first seen (before they change the file).
@@ -2581,6 +2665,13 @@ impl TurnState {
         self.bg_subagents.values().any(|bg| bg.is_async && (bg.conversation_id.is_some() || has_db))
     }
 
+    fn poll_antigravity_activity(&mut self, turn: &mut Turn, ag: &Antigravity, session_id: &str, log_mark: Option<i64>) {
+        self.activity.poll_commands(&ag.profile_home, session_id, log_mark);
+        if self.poll_antigravity_subagents(turn, ag, session_id) {
+            self.activity.progress("native subagent progress");
+        }
+    }
+
     /// Reads Antigravity's session DB and child `transcript.jsonl` files for
     /// active background subagents, mirroring their tool calls and messages
     /// into their child threads and completing any that finished.
@@ -2707,12 +2798,17 @@ impl TurnState {
                 self.close_thought(turn);
                 let Some(id) = u["toolCallId"].as_str().map(str::to_owned) else { return };
                 let known = self.tools.entry(id.clone()).or_insert_with(|| json!({}));
+                let mut changed = false;
                 if let (Some(known), Some(fields)) = (known.as_object_mut(), u.as_object()) {
                     for (k, v) in fields {
                         if !v.is_null() {
+                            changed |= k != "sessionUpdate" && known.get(k) != Some(v);
                             known.insert(k.clone(), v.clone());
                         }
                     }
+                }
+                if self.antigravity {
+                    self.activity.tool_update(&id, known, changed);
                 }
                 let known = known.clone();
                 if self.antigravity && known["name"] == "ask_question" {

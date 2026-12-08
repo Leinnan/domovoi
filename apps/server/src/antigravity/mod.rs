@@ -18,6 +18,7 @@
 #![expect(clippy::disallowed_types, clippy::disallowed_macros, reason = "the ACP agent's `session/new` answer and config options, read as the agent sends them")]
 
 pub mod acp;
+pub mod activity;
 pub mod auth;
 pub mod child_work;
 pub mod launch;

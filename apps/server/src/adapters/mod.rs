@@ -458,7 +458,7 @@ impl Host {
                 return Ok(s.clone());
             }
         }
-        let s = opencode::OpenCodeServer::start().await?;
+        let s = opencode::OpenCodeServer::start(self.log_dir.clone()).await?;
         *slot = Some(s.clone());
         Ok(s)
     }
@@ -857,6 +857,16 @@ impl ProviderHost for Host {
         }
         if let Some(s) = self.acp.lock().await.get(thread_id).cloned() {
             s.set_thread_mode(thread.interaction_mode.as_str(), thread.runtime_mode.as_str()).await;
+        }
+        let server = self.opencode.lock().await.clone();
+        if let Some(server) = server
+            && let Some(id) = thread.active_provider_thread_id
+            && let Ok(Some(provider)) = self.orch.store().record::<ProviderThread>(thread_id, id.as_str())
+            && provider.driver.as_str() == "opencode"
+            && let Some(session) = provider.native_thread_ref.and_then(|reference| reference.native_id)
+            && let Ok(cwd) = self.thread_cwd(thread_id)
+        {
+            server.set_session_mode(&session, &cwd, thread_id, thread.interaction_mode.as_str(), thread.runtime_mode.as_str()).await;
         }
     }
 

@@ -198,9 +198,9 @@
   "threads": {
    "canCreateEmptyThread": true,
    "canReadThreadSnapshot": true,
-   "canRollbackThread": false,
-   "canForkThread": false,
-   "canForkFromTurn": false,
+   "canRollbackThread": true,
+   "canForkThread": true,
+   "canForkFromTurn": true,
    "canForkFromSubagentThread": false,
    "exposesNativeThreadId": true
   },
@@ -219,7 +219,7 @@
    "streamsAssistantText": true,
    "streamsReasoning": true,
    "streamsToolOutput": true,
-   "streamsPlanText": true,
+   "streamsPlanText": false,
    "emitsMessageCompleted": true
   },
   "tools": {
@@ -234,16 +234,16 @@
    "supportsCommandApproval": true,
    "supportsFileReadApproval": true,
    "supportsFileChangeApproval": true,
-   "supportsApplyPatchApproval": false,
+   "supportsApplyPatchApproval": true,
    "approvalsHaveNativeRequestIds": true,
    "approvalCallbacksAreLiveOnly": true,
-   "approvalsCanOriginateFromSubagents": false
+   "approvalsCanOriginateFromSubagents": true
   },
   "planning": {
-   "emitsPlanUpdated": false,
-   "emitsTodoList": false,
-   "emitsProposedPlan": false,
-   "supportsStructuredQuestions": false,
+   "emitsPlanUpdated": true,
+   "emitsTodoList": true,
+   "emitsProposedPlan": true,
+   "supportsStructuredQuestions": true,
    "planDeltasHaveItemIds": false
   },
   "subagents": {
@@ -252,7 +252,7 @@
    "emitsSubagentLifecycle": true,
    "canWaitForSubagents": true,
    "canCloseSubagents": true,
-   "canForkSubagentThread": true
+   "canForkSubagentThread": false
   },
   "context": {
    "acceptsSystemContext": true,

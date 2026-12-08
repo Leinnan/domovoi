@@ -801,6 +801,80 @@ fn antigravity_roots(env: &ScanEnv) -> Vec<PathBuf> {
     crate::antigravity::usage::roots(&env.home, &profiles)
 }
 
+fn opencode_dir(home: &Path) -> PathBuf {
+    std::env::var_os("XDG_DATA_HOME").filter(|p| !p.is_empty())
+        .map_or_else(|| home.join(".local/share"), PathBuf::from).join("opencode")
+}
+
+/// Reads v2 assistant records within the requested time window.
+fn scan_opencode(dir: &Path, w: &Window, pricer: &mut Pricer, buckets: &mut Buckets) -> Option<UsageSource> {
+    let path = dir.join("opencode.db");
+    if !path.is_file() {
+        return None;
+    }
+    let mut sessions = HashSet::new();
+    let mut malformed = 0;
+    let read = || -> rusqlite::Result<()> {
+        let conn = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.busy_timeout(std::time::Duration::from_secs(2))?;
+        let mut stmt = conn.prepare(
+            "SELECT time_created, session_id, data FROM session_message
+             WHERE type = 'assistant' AND time_created >= ?1 AND time_created < ?2",
+        )?;
+        let mut rows = stmt.query([w.start_ms, w.end_ms])?;
+        while let Some(row) = rows.next()? {
+            let raw: String = row.get(2)?;
+            let Ok(data) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                malformed += 1;
+                continue;
+            };
+            let Some(tokens) = data.get("tokens").filter(|tokens| tokens.is_object()) else { continue };
+            let Some(model) = data.pointer("/model/id").and_then(serde_json::Value::as_str) else {
+                malformed += 1;
+                continue;
+            };
+            let model: Arc<str> = match data.pointer("/model/providerID").and_then(serde_json::Value::as_str) {
+                Some(provider) if !provider.is_empty() => format!("{provider}{PI_PROVIDER_END}{model}").into(),
+                _ => model.into(),
+            };
+            let ts_ms = row.get(0)?;
+            let Some((day, hour)) = w.key(ts_ms) else { continue };
+            let Some(resolved) = pricer.resolve("opencode", &model) else { continue };
+            let session: Arc<str> = row.get::<_, String>(1)?.into();
+            let count = |pointer| tokens.pointer(pointer).and_then(serde_json::Value::as_u64).unwrap_or_default();
+            let reasoning = count("/reasoning");
+            let rec = Rec {
+                ts_ms, model, session: session.clone(),
+                uncached: count("/input"), cached: count("/cache/read"), creation: count("/cache/write"),
+                output: count("/output").saturating_add(reasoning), reasoning,
+                creation_1h: 0,
+                reported_usd: data["cost"].as_f64().filter(|cost| *cost >= 0.0).unwrap_or(f64::NAN),
+                speed: Speed::Standard, dedupe: 0,
+            };
+            sessions.insert(session.clone());
+            let bucket = buckets.entry((day, hour, "opencode", resolved.model.clone())).or_default();
+            accumulate(bucket, &rec, &resolved, &session);
+        }
+        Ok(())
+    };
+    let failed = read().err();
+    Some(UsageSource {
+        fingerprint: UsageSourceFingerprint {
+            host_id: "local".into(),
+            provider: UsageProviderKind::Opencode,
+            resolved_home_path: dir.to_string_lossy().into_owned(),
+            volume_id: "local".into(),
+        },
+        status: if failed.is_some() || malformed > 0 { UsageSourceStatus::Partial } else { UsageSourceStatus::Ok },
+        scanned_files: u64::from(failed.is_none()),
+        skipped_files: u64::from(failed.is_some()),
+        malformed_records: malformed,
+        distinct_sessions: sessions.len() as u64,
+        message: failed.map(|e| format!("Could not read all OpenCode history: {e}")),
+        refreshing: None,
+    })
+}
+
 /// Fills the cache for the last 30 days, so the first usage request is fast.
 pub fn warm(env: &ScanEnv) {
     let now = crate::time_fmt::now_millis();
@@ -913,6 +987,7 @@ pub fn summary(env: &ScanEnv, input: &SummaryInput, settings: &ServerSettings, r
             refreshing: None,
         });
     }
+    sources.extend(scan_opencode(&opencode_dir(&env.home), &w, &mut pricer, &mut buckets));
     prune(cutoff);
     let rounded = |v: f64| Some(crate::usage_pricing::round_usd(v)).filter(|r| *r != 0.0).map(usd);
     let rows: Vec<UsageBucket> = buckets
@@ -1022,6 +1097,37 @@ mod tests {
     fn refused(env: &ScanEnv, asked: &Value) -> Value {
         let input: SummaryInput = serde_json::from_value(asked.clone()).expect("an input");
         json!(super::summary(env, &input, &ServerSettings::default(), &no_rates()).err().expect("a failure"))
+    }
+
+    #[test]
+    fn opencode_scans_native_usage_and_reported_cost() {
+        let home = std::env::temp_dir().join(format!("domovoi-opencode-usage-{}", crate::util::new_uuid()));
+        std::fs::create_dir_all(&home).unwrap();
+        let db = rusqlite::Connection::open(home.join("opencode.db")).unwrap();
+        db.execute_batch("CREATE TABLE session_message (type TEXT, time_created INTEGER, session_id TEXT, data TEXT)").unwrap();
+        let record = json!({
+            "model": { "providerID": "fake", "id": "m1" },
+            "tokens": { "input": 10, "output": 4, "reasoning": 3, "cache": { "read": 8, "write": 2 } },
+            "cost": 0.125
+        }).to_string();
+        for (role, time) in [("assistant", 0), ("assistant", -1), ("user", 0)] {
+            db.execute("INSERT INTO session_message VALUES (?1, ?2, 'ses_1', ?3)", rusqlite::params![role, time, record]).unwrap();
+        }
+        drop(db);
+        let date = jiff::civil::date(1970, 1, 1);
+        let w = Window { tz: jiff::tz::TimeZone::UTC, since: date, until: date, start_ms: 0, end_ms: 86_400_000, hourly: false };
+        let rates = no_rates();
+        let settings = ServerSettings::default();
+        let mut pricer = Pricer::new(&rates.table, &settings, None);
+        let mut buckets = Buckets::new();
+        let source = scan_opencode(&home, &w, &mut pricer, &mut buckets).unwrap();
+        assert_eq!(source.distinct_sessions, 1);
+        assert_eq!(buckets.len(), 1);
+        let ((_, _, provider, model), totals) = buckets.first_key_value().unwrap();
+        assert_eq!((*provider, model.as_ref()), ("opencode", "fake/m1"));
+        assert_eq!((totals.records, totals.uncached, totals.cached, totals.creation, totals.output, totals.reasoning), (1, 10, 8, 2, 7, 3));
+        assert_eq!(totals.cost_usd, 0.125);
+        std::fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]
