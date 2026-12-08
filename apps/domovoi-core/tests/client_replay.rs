@@ -767,6 +767,82 @@ fn providers_snapshot(model: &mut Model, sent: &[Value]) {
 }
 
 #[test]
+fn composer_restores_last_used_model_options_across_drafts() {
+    let (mut model, sent) = connected();
+    let config_id = sent.iter().find(|r| r["tag"] == "subscribeServerConfig").unwrap()["id"].as_str().unwrap();
+    let options = json!([
+        { "type": "select", "id": "effort", "options": [{ "id": "medium", "label": "Medium", "isDefault": true }, { "id": "low", "label": "Low" }, { "id": "high", "label": "High" }] },
+        { "type": "boolean", "id": "fastMode" },
+        { "type": "select", "id": "contextWindow", "options": [{ "id": "200k", "label": "200k" }] }
+    ]);
+    let fast = json!({ "slug": "fast", "name": "Fast", "aliases": ["fast-default"], "capabilities": { "optionDescriptors": options } });
+    let providers = json!([
+        { "instanceId": "codex", "status": "ready", "enabled": true, "models": [fast, { "slug": "deep", "name": "Deep", "capabilities": { "optionDescriptors": options } }] },
+        { "instanceId": "work", "status": "ready", "enabled": true, "models": [fast] }
+    ]);
+    let history = |sequence, effort| json!([
+        { "sequence": sequence, "selection": { "instanceId": "codex", "model": "fast-default", "options": [
+            { "id": "effort", "value": effort }, { "id": "fastMode", "value": true }, { "id": "contextWindow", "value": "removed" }
+        ] } },
+        { "sequence": 1, "selection": { "instanceId": "codex", "model": "deep", "options": [{ "id": "effort", "value": "high" }] } }
+    ]);
+    let mut snapshot = records::config_snapshot(providers, json!({}));
+    snapshot["config"]["lastUsedModelSelections"] = history(2, "low");
+    let _ = sock(&mut model, chunk(config_id, &[snapshot]));
+    model.selected_project = Some("p1".into());
+    model.route = "new-thread".into();
+    let pick = |model: &mut Model, instance: &str, slug: &str| {
+        let _ = run(model, Event::SelectModel { instance_id: instance.into(), model: slug.into() });
+        DomovoiApp.view(model).composer
+    };
+
+    let fast = pick(&mut model, "codex", "fast");
+    assert_eq!(fast.selected_effort.as_deref(), Some("low"));
+    assert!(fast.traits[0].on);
+    assert_eq!(fast.traits[1].value, "200k");
+    assert_eq!(pick(&mut model, "work", "fast").selected_effort.as_deref(), Some("medium"));
+    assert_eq!(pick(&mut model, "codex", "deep").selected_effort.as_deref(), Some("high"));
+
+    let _ = run(&mut model, Event::SetDraft { text: "/model fast".into() });
+    let _ = run(&mut model, Event::Send);
+    assert_eq!(DomovoiApp.view(&model).composer.selected_effort.as_deref(), Some("low"));
+    let _ = run(&mut model, Event::SelectEffort { value: "medium".into() });
+    let _ = run(&mut model, Event::SetModelOption { id: "fastMode".into(), value: "false".into() });
+    let _ = run(&mut model, Event::SetDraft { text: "hello".into() });
+    let sent = sent_requests(&run(&mut model, Event::Send));
+    let launch = sent.iter().find(|r| r["tag"] == "orchestration.launchThread").unwrap();
+    assert_eq!(launch["payload"]["modelSelection"]["options"], json!([
+        { "id": "effort", "value": "medium" }, { "id": "fastMode", "value": false }
+    ]));
+    let _ = sock(&mut model, exit_fail(launch["id"].as_str().unwrap(), json!({ "message": "Launch failed" })));
+    assert_eq!(DomovoiApp.view(&model).composer.selected_effort.as_deref(), Some("medium"));
+    assert_eq!(DomovoiApp.view(&model).composer.draft, "hello");
+    let sent = sent_requests(&run(&mut model, Event::Send));
+    let launch = sent.iter().find(|r| r["tag"] == "orchestration.launchThread").unwrap();
+    let _ = sock(&mut model, exit_ok(launch["id"].as_str().unwrap(), json!({ "sequence": 3 })));
+    assert_eq!(model.composer.model_edits.len(), 1, "the config update is still in flight");
+
+    model.selected_thread = None;
+    let _ = pick(&mut model, "codex", "fast");
+    let _ = run(&mut model, Event::SelectEffort { value: "high".into() });
+    let update = json!({ "type": "lastUsedModelSelections", "version": 1, "payload": { "selections": history(4, "low") } });
+    let _ = sock(&mut model, chunk(config_id, &[update]));
+    let fast = pick(&mut model, "codex", "fast");
+    assert_eq!(fast.selected_effort.as_deref(), Some("high"), "an older send cannot erase a newer edit");
+    assert!(fast.traits[0].on, "the config update supersedes the sent fast-mode edit");
+
+    model.selected_project = Some("p2".into());
+    assert_eq!(pick(&mut model, "codex", "fast").selected_effort.as_deref(), Some("low"));
+    model.threads.push(records::shell(json!({ "id": "existing", "projectId": "p2", "providerInstanceId": "codex",
+        "modelSelection": { "instanceId": "codex", "model": "fast", "options": [{ "id": "effort", "value": "medium" }] }
+    })));
+    model.selected_thread = Some("existing".into());
+    assert_eq!(DomovoiApp.view(&model).composer.selected_effort.as_deref(), Some("medium"));
+    let sent = sent_requests(&run(&mut model, Event::SelectModel { instance_id: "codex".into(), model: "deep".into() }));
+    assert_eq!(sent[0]["payload"]["modelSelection"]["options"], json!([{ "id": "effort", "value": "high" }]));
+}
+
+#[test]
 fn composing_and_launching_a_thread() {
     let (mut model, sent) = connected();
     model.selected_project = Some("p1".into());

@@ -1043,6 +1043,17 @@ async fn probe_acp_agent(id: &str) -> Result<(Value, Vec<ServerProviderModel>, b
 }
 
 impl ProviderRegistry {
+    #[cfg(test)]
+    pub(crate) async fn set_test_catalog(&self, providers: Vec<ServerProvider>) {
+        *self.statuses.write().await = providers;
+    }
+
+    pub async fn cached_provider(&self, instance: &str) -> Option<ServerProvider> {
+        let mut provider = self.statuses.read().await.iter().find(|provider| provider.instance_id.as_str() == instance).cloned()?;
+        overlay(std::slice::from_mut(&mut provider));
+        Some(provider)
+    }
+
     pub async fn refresh(&self, only: Option<&str>) -> Vec<ServerProvider> {
         let mut current = self.statuses.read().await.clone();
         let wanted = |id: &str| only.is_none_or(|o| o == id);

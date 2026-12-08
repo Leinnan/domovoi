@@ -476,6 +476,7 @@ fn chunk(model: &mut Model, route: &Route, v: Value) -> Vec<Cmd> {
                     let terminal_details = config.terminal_details == Some(true);
                     model.supports_thread_windows = config.thread_windows == Some(true);
                     model.set_settings(Some(config.settings));
+                    update::receive_last_used_model_selections(model, config.last_used_model_selections);
                     model.providers = listed(model, "a provider", config.providers);
                     model.keybindings = listed(model, "a keyboard shortcut", config.keybindings);
                     if terminal_details {
@@ -484,6 +485,7 @@ fn chunk(model: &mut Model, route: &Route, v: Value) -> Vec<Cmd> {
                 }
                 Some(ServerConfigStreamEvent::ProviderStatuses(event)) => model.providers = listed(model, "a provider", event.payload.providers),
                 Some(ServerConfigStreamEvent::SettingsUpdated(event)) => model.set_settings(Some(event.payload.settings)),
+                Some(ServerConfigStreamEvent::LastUsedModelSelections(event)) => update::receive_last_used_model_selections(model, Some(event.payload.selections)),
                 Some(ServerConfigStreamEvent::KeybindingsUpdated(event)) => model.keybindings = listed(model, "a keyboard shortcut", event.payload.keybindings),
                 _ => {}
             }
@@ -692,6 +694,7 @@ fn project_made(model: &mut Model, sent: Value) -> Option<String> {
 fn attachments_lost(model: &mut Model) {
     model.composer.sending = false;
     model.composer.pending_send = None;
+    model.composer.upload_target = None;
     for a in model.composer.attachments.iter_mut() {
         a.uploading = false;
         a.upload_id = None;
@@ -732,10 +735,8 @@ pub fn attachment_uploaded(model: &mut Model, local_id: &str, attachment_id: Str
     if model.composer.attachments.iter().any(|a| a.id.is_none()) || model.composer.pending_send.is_none() {
         return crux_core::render::render();
     }
-    let ctx = std::mem::take(&mut model.composer.upload_target);
     let text = model.composer.pending_send.take().unwrap_or_default();
-    let target = update::SendTarget::from_route(&ctx).unwrap_or_else(|| update::SendTarget::now(model));
-    let [thread_id, message_id, new_thread, ..] = ctx.as_slice() else {
+    let Some(target) = model.composer.upload_target.take() else {
         attachments_lost(model);
         return crux_core::render::render();
     };
@@ -747,19 +748,21 @@ pub fn attachment_uploaded(model: &mut Model, local_id: &str, attachment_id: Str
             Some(domovoi_model::typed::ChatAttachment::Image(domovoi_model::typed::ImageAttachment { id: a.id.clone()?, name: a.name.clone(), mime_type: a.mime_type.clone(), size_bytes: a.size_bytes, source: None }))
         })
         .collect();
-    update::finish_send(model, thread_id, message_id, new_thread == "true", text, attachments, target)
+    update::finish_send(model, text, attachments, target)
 }
 
 fn exit_ok(model: &mut Model, route: Route, value: Value) -> Vec<Cmd> {
     match route {
         Route::Launch(tid) => {
-            update::outbox_done(model, &Route::Launch(tid.clone()));
+            let out = update::outbox_done(model, &Route::Launch(tid.clone()));
+            update::model_send_accepted(model, out, value["sequence"].as_u64());
             model.composer.sending = false;
             // Shown since it was sent: now there is a stream to open.
             vec![update::opened_launched(model, &tid)]
         }
         Route::Send(ref id) => {
-            update::outbox_done(model, &route);
+            let out = update::outbox_done(model, &route);
+            update::model_send_accepted(model, out, value["sequence"].as_u64());
             // A side chat made: its first message goes.
             crate::side_chat::fork_made(model, &id).into_iter().collect()
         }

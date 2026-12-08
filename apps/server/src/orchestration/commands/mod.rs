@@ -37,8 +37,8 @@ pub use failure::{DispatchFailure, LaunchFailure, LaunchRefusal, Refusal};
 pub use launch::LaunchResult;
 
 use super::events::{Origin, enc};
-use crate::store::Store;
-use domovoi_model::typed::{AppThread, Command, CommandId, DispatchCommandResult, ProviderInstanceId, Run, RunStatus, ThreadId, Timestamp};
+use crate::store::{Store, StoreError};
+use domovoi_model::typed::{AppThread, Command, CommandId, DispatchCommandResult, ModelSelection, ProviderInstanceId, Run, RunStatus, ThreadId, Timestamp};
 use tokio::sync::{Mutex, mpsc};
 
 /// What a command that was carried out is answered with.
@@ -148,6 +148,7 @@ pub fn can_native_fork(driver: &str) -> bool {
 
 pub struct Orchestrator {
     store: Store,
+    providers: crate::providers::ProviderRegistry,
     /// Commands on one thread run one at a time (each reads the thread,
     /// decides and writes); commands on other threads go on meanwhile.
     threads: ThreadLocks,
@@ -213,11 +214,48 @@ impl Orchestrator {
     pub fn new(store: Store) -> (Self, mpsc::UnboundedReceiver<Effect>) {
         #[expect(clippy::disallowed_methods, reason = "effects are queued inside a command's transaction, which cannot wait; there are as many as commands accepted")]
         let (tx, rx) = mpsc::unbounded_channel();
-        (Orchestrator { store, threads: ThreadLocks::default(), effects: tx }, rx)
+        (Orchestrator { store, providers: Default::default(), threads: ThreadLocks::default(), effects: tx }, rx)
     }
 
     pub fn store(&self) -> &Store {
         &self.store
+    }
+
+    pub fn providers(&self) -> &crate::providers::ProviderRegistry {
+        &self.providers
+    }
+
+    /// Fetch capabilities before the write transaction, which cannot await.
+    async fn model_options_catalog(&self, selection: Option<&ModelSelection>) -> Result<Option<domovoi_model::typed::ServerProvider>, StoreError> {
+        let Some(selection) = selection.filter(|selection| selection.options.is_none()) else { return Ok(None) };
+        let instance = selection.instance_id.as_str();
+        if let Some(provider) = self.providers.cached_provider(instance).await {
+            return Ok(Some(provider));
+        }
+        if self.store.has_last_used_model_selections(&selection.instance_id)? {
+            return Ok(self.providers.snapshot().await.into_iter().find(|provider| provider.instance_id == selection.instance_id));
+        }
+        Ok(None)
+    }
+
+    fn restore_model_options(
+        &self,
+        selection: &ModelSelection,
+        current: Option<&ModelSelection>,
+        provider: Option<&domovoi_model::typed::ServerProvider>,
+    ) -> Result<ModelSelection, StoreError> {
+        if selection.options.is_some() {
+            return Ok(selection.clone());
+        }
+        if current.is_some_and(|current| current.instance_id == selection.instance_id && current.model == selection.model) {
+            return Ok(selection.clone());
+        }
+        let Some(provider) = provider.filter(|provider| provider.enabled && provider.instance_id == selection.instance_id) else { return Ok(selection.clone()) };
+        let Some(model) = provider.model_named(&selection.model) else { return Ok(selection.clone()) };
+        let history = self.store.last_used_model_selections(Some(&selection.instance_id))?;
+        let options = domovoi_model::typed::LastUsedModelSelection::latest(&history, &selection.instance_id, model)
+            .map(|latest| latest.supported_options(model));
+        Ok(ModelSelection { options, ..selection.clone() })
     }
 
     /// Queues an effect for the worker; one that must survive a restart is
@@ -282,6 +320,13 @@ impl Orchestrator {
         if let Some(answered) = self.store.command_receipt::<DispatchResult>(command_id).map_err(|e| failed(e.into()))? {
             return Ok(answered);
         }
+        let selection = match &command {
+            Command::ThreadModelSelectionSet(c) => Some(&c.model_selection),
+            Command::ProviderSwitch(c) => Some(&c.model_selection),
+            Command::MessageDispatch(c) if message::remembers_model(c) => c.model_selection.as_ref(),
+            _ => None,
+        };
+        let catalog = self.model_options_catalog(selection).await.map_err(|error| failed(error.into()))?;
         // The command's events, its outbox entries and its receipt commit
         // together: a command that fails part way leaves nothing, and a retry
         // does not repeat what it already wrote.
@@ -289,7 +334,7 @@ impl Orchestrator {
             .db()
             .clone()
             .batch(|| -> Result<DispatchResult, Refusal> {
-                let result = self.handle(&command)?;
+                let result = self.handle(&command, catalog.as_ref())?;
                 self.store.put_command_receipt(command_id, &result)?;
                 Ok(result)
             })
@@ -297,10 +342,10 @@ impl Orchestrator {
     }
 
     /// Applies one command (inside `dispatch`'s batch).
-    fn handle(&self, command: &Command) -> Result<DispatchResult, Refusal> {
+    fn handle(&self, command: &Command, catalog: Option<&domovoi_model::typed::ServerProvider>) -> Result<DispatchResult, Refusal> {
         use domovoi_model::typed::ThreadChange as Change;
         match command {
-            Command::MessageDispatch(c) => self.message_dispatch(c),
+            Command::MessageDispatch(c) => self.message_dispatch(c, catalog),
             Command::ThreadVisit(c) => self.thread_visit(c),
             Command::ThreadRuntimeModeSet(c) => self.edit_thread(&c.thread_id, &c.command_id, Change::RuntimeModeUpdated, true, |t| t.runtime_mode = c.runtime_mode.clone()),
             Command::ThreadInteractionModeSet(c) => {
@@ -311,8 +356,8 @@ impl Orchestrator {
             Command::ThreadTitleRegenerationComplete(c) => self.title_regeneration_complete(c),
             Command::ThreadFork(c) => self.fork(fork::Fork::new_thread(c)),
             Command::ThreadMergeBack(c) => self.fork(fork::Fork::merge_back(c)),
-            Command::ProviderSwitch(c) => self.model_selection_set(&c.thread_id, &c.command_id, &c.model_selection),
-            Command::ThreadModelSelectionSet(c) => self.model_selection_set(&c.thread_id, &c.command_id, &c.model_selection),
+            Command::ProviderSwitch(c) => self.model_selection_set(&c.thread_id, &c.command_id, &c.model_selection, catalog),
+            Command::ThreadModelSelectionSet(c) => self.model_selection_set(&c.thread_id, &c.command_id, &c.model_selection, catalog),
             Command::SubagentStop(c) => self.stop_subagent(c),
             Command::ThreadArchive(c) => self.archive(&c.thread_id, &c.command_id, true),
             Command::ThreadUnarchive(c) => self.archive(&c.thread_id, &c.command_id, false),

@@ -6,8 +6,8 @@ use crate::db::Db;
 use rusqlite::{OptionalExtension, params};
 use std::sync::Arc;
 use crate::wire::shell::ProjectShell;
-use domovoi_model::typed::{DomainEvent, ThreadShell};
-use tokio::sync::broadcast;
+use domovoi_model::typed::{DomainEvent, LastUsedModelSelection, ModelSelection, ProviderInstanceId, ThreadShell};
+use tokio::sync::{broadcast, watch};
 
 /// An event as the log holds it: its place in the log, what it changed, and
 /// for a thread's event what it says.
@@ -43,6 +43,7 @@ pub struct Store {
     db: Db,
     /// Shared, not copied, by every subscriber.
     tx: broadcast::Sender<Arc<StoredEvent>>,
+    model_selection_updates: watch::Sender<()>,
     /// Recently used threads, kept current by every thread event.
     threads: Arc<crate::orchestration::thread_cache::ThreadCache>,
     /// Each thread's shell as the last snapshot of all threads read it, with
@@ -67,7 +68,7 @@ pub enum StoreError {
 impl Store {
     pub fn new(db: Db) -> Self {
         let (tx, _) = broadcast::channel(4096);
-        Store { db, tx, threads: Arc::default(), snapshot_shells: Arc::default(), blobs: None }
+        Store { db, tx, model_selection_updates: watch::channel(()).0, threads: Arc::default(), snapshot_shells: Arc::default(), blobs: None }
     }
 
     /// The store, moving tool results' images into `userdata`'s image store.
@@ -100,6 +101,48 @@ impl Store {
 
     pub fn subscribe(&self) -> broadcast::Receiver<Arc<StoredEvent>> {
         self.tx.subscribe()
+    }
+
+    pub fn subscribe_last_used_model_selections(&self) -> watch::Receiver<()> {
+        self.model_selection_updates.subscribe()
+    }
+
+    /// Written in the same batch as the message and its command receipt.
+    pub fn remember_model_selection(&self, sequence: u64, selection: &ModelSelection) -> Result<(), StoreError> {
+        let encoded = serde_json::to_string(selection).map_err(|error| StoreError::Invalid(error.to_string()))?;
+        let changed = self.db.with(|conn| conn.execute(
+            "INSERT INTO last_used_model_selections (provider_instance_id, model, sequence, selection) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (provider_instance_id, model) DO UPDATE SET sequence = excluded.sequence, selection = excluded.selection
+             WHERE excluded.sequence > last_used_model_selections.sequence",
+            params![selection.instance_id.as_str(), &selection.model, sequence as i64, encoded],
+        ))?;
+        if changed != 0 {
+            let updates = self.model_selection_updates.clone();
+            self.db.after_commit_notify(move || { updates.send_replace(()); });
+        }
+        Ok(())
+    }
+
+    pub fn has_last_used_model_selections(&self, instance: &ProviderInstanceId) -> Result<bool, StoreError> {
+        Ok(self.db.read(|conn| conn.prepare_cached("SELECT EXISTS (SELECT 1 FROM last_used_model_selections WHERE provider_instance_id = ?1)")?
+            .query_row([instance.as_str()], |row| row.get(0)))?)
+    }
+
+    pub fn last_used_model_selections(&self, instance: Option<&ProviderInstanceId>) -> Result<Vec<LastUsedModelSelection>, StoreError> {
+        let rows = self.db.read(|conn| {
+            let sql = if instance.is_some() {
+                "SELECT sequence, selection FROM last_used_model_selections WHERE provider_instance_id = ?1 ORDER BY model"
+            } else {
+                "SELECT sequence, selection FROM last_used_model_selections ORDER BY provider_instance_id, model"
+            };
+            let mut query = conn.prepare_cached(sql)?;
+            let args = instance.map(ProviderInstanceId::as_str);
+            query.query_map(rusqlite::params_from_iter(args), |row| Ok((row.get::<_, i64>(0)? as u64, row.get::<_, String>(1)?)))?.collect::<Result<Vec<_>, _>>()
+        })?;
+        rows.into_iter().map(|(sequence, selection)| {
+            let selection = serde_json::from_str(&selection).map_err(|error| StoreError::Invalid(error.to_string()))?;
+            Ok(LastUsedModelSelection { sequence, selection })
+        }).collect()
     }
 
     /// The newest event's sequence (0 with none). An error is an error: a

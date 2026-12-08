@@ -184,6 +184,9 @@ impl AppState {
             keybindings: kb.keybindings.into(),
             issues: kb.issues.into(),
             providers: self.providers.snapshot().await.into(),
+            last_used_model_selections: self.store.last_used_model_selections(None).inspect_err(|error| {
+                tracing::warn!(%error, "Could not read the last-used model selections");
+            }).ok(),
             terminal_details: Some(true),
             thread_windows: Some(true),
             observability: ServerObservability {

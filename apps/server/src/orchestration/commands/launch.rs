@@ -32,8 +32,12 @@ impl Orchestrator {
     /// to do. A launch that names an issue and comes without one is refused,
     /// so no thread starts on an issue its agent was not shown.
     pub async fn launch_thread_on_issue(&self, input: ThreadLaunchInput, issue: Option<MessageIssue>, attended: bool) -> Result<LaunchResult, LaunchFailure> {
+        self.launch_thread_with_selection(input, issue, attended, false).await
+    }
+
+    pub async fn launch_thread_with_selection(&self, input: ThreadLaunchInput, issue: Option<MessageIssue>, attended: bool, restore_options: bool) -> Result<LaunchResult, LaunchFailure> {
         let (command_id, project_id) = (input.command_id.clone(), input.project_id.clone());
-        self.launch(input, issue, attended).await.map_err(|refusal| LaunchFailure { command_id: Some(command_id), project_id: Some(project_id), refusal })
+        self.launch(input, issue, attended, restore_options).await.map_err(|refusal| LaunchFailure { command_id: Some(command_id), project_id: Some(project_id), refusal })
     }
 
     /// What a launch was answered with, if it was carried out already: a
@@ -42,7 +46,7 @@ impl Orchestrator {
         Ok(self.store.command_receipt::<LaunchResult>(command_id)?)
     }
 
-    async fn launch(&self, input: ThreadLaunchInput, issue: Option<MessageIssue>, attended: bool) -> Result<LaunchResult, LaunchRefusal> {
+    async fn launch(&self, input: ThreadLaunchInput, issue: Option<MessageIssue>, attended: bool, restore_options: bool) -> Result<LaunchResult, LaunchRefusal> {
         let command_id = input.command_id.as_str();
         // Keyed by the thread, or by the command when the id is generated
         // here: a launch sent twice still makes one thread. Provisioning a
@@ -183,7 +187,14 @@ impl Orchestrator {
         };
         // Created, first message, receipt: all or nothing, as in `dispatch`.
         let issue = issue.map(|(_, read)| read);
-        self.store.db().clone().batch(|| self.launch_records(&input, thread, issue, attended))
+        let catalog = if restore_options { self.model_options_catalog(Some(&input.model_selection)).await? } else { None };
+        self.store.db().clone().batch(|| {
+            let mut thread = thread;
+            if let Some(catalog) = catalog.as_ref() {
+                thread.model_selection = self.restore_model_options(&thread.model_selection, None, Some(catalog))?;
+            }
+            self.launch_records(&input, thread, issue, attended)
+        })
     }
 
     /// The writes of a launch, after the workspace is ready (inside a batch).
@@ -191,6 +202,7 @@ impl Orchestrator {
         let (command_id, thread_id) = (&input.command_id, thread.id.clone());
         let created_by = thread.created_by.clone();
         let creation_source = thread.creation_source.clone();
+        let selection = thread.model_selection.clone();
         let origin = Self::origin(command_id, Some(&thread.provider_instance_id));
         self.store.append_event(thread_id.as_str(), EventBody::Thread { change: ThreadChange::Created, thread: Box::new(thread) }, &origin)?;
         let mut sequence = None;
@@ -208,8 +220,8 @@ impl Orchestrator {
             // The issue's title is the thread's: nothing is generated over it.
             first.title_seed = (input.generate_title == Some(true) && issue.is_none()).then(|| input.title.clone());
             first.issue = issue;
-            first.model_selection = Some(input.model_selection.clone());
-            sequence = Some(self.message_dispatch(&first).map_err(LaunchRefusal::InitialMessage)?.sequence);
+            first.model_selection = Some(selection);
+            sequence = Some(self.message_dispatch(&first, None).map_err(LaunchRefusal::InitialMessage)?.sequence);
         }
         // A worktree made on a branch nobody named gets its name from the first message.
         // One started on an issue was named for the issue already.

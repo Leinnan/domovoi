@@ -357,6 +357,11 @@ const MIGRATIONS: &[&str] = &[
     "CREATE TABLE push_activities (
         token TEXT PRIMARY KEY, thread_id TEXT NOT NULL, session_hash TEXT NOT NULL, environment TEXT NOT NULL, created_at TEXT NOT NULL);
      CREATE INDEX push_activities_session ON push_activities (session_hash);",
+    // 22: The model options from each model's last accepted user send.
+    "CREATE TABLE last_used_model_selections (
+        provider_instance_id TEXT NOT NULL, model TEXT NOT NULL, sequence INTEGER NOT NULL, selection TEXT NOT NULL,
+        PRIMARY KEY (provider_instance_id, model)
+    );",
 ];
 
 impl Db {

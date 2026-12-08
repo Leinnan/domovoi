@@ -29,7 +29,7 @@ async fn dispatch_json(o: &Orchestrator, command: Value) -> Result<Value, Value>
 
 /// `orchestration.launchThread`, as the RPC edge runs it.
 async fn launch_json(o: &Orchestrator, input: Value) -> Result<Value, Value> {
-    crate::rpc::shell::launch_thread(o, input, false).await.map(|answer| json!(answer)).map_err(|failure| json!(failure))
+    crate::rpc::shell::launch_thread(o, input, false, false).await.map(|answer| json!(answer)).map_err(|failure| json!(failure))
 }
 
 /// Replaces what differs from run to run: generated ids, generated branch

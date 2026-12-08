@@ -4,7 +4,7 @@
 //! (`editor.ts`), an administrator's policy (`managedPolicy.ts`), and its
 //! lifecycle events.
 
-use super::common::{RuntimeMode, Timestamp, double_option};
+use super::common::{ModelSelection, OptionSelection, OptionValue, RuntimeMode, Timestamp, double_option};
 use super::environment::ExecutionEnvironmentDescriptor;
 use super::ids::{ProjectId, ProviderDriverKind, ProviderInstanceId, ThreadId};
 use super::keybinding::ResolvedKeybindingsConfig;
@@ -131,6 +131,14 @@ tagged_union_deserialize! {
 }
 
 impl ProviderOptionDescriptor {
+    pub fn accepts(&self, value: &OptionValue) -> bool {
+        match (self, value) {
+            (Self::Select(select), OptionValue::Choice(value)) => select.options.iter().any(|option| option.id == *value),
+            (Self::Boolean(_), OptionValue::Switch(_)) => true,
+            _ => false,
+        }
+    }
+
     /// The option's id, which a model selection names it by.
     pub fn id(&self) -> Option<&str> {
         match self {
@@ -266,6 +274,41 @@ pub struct ServerProviderModel {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_text_generation: Option<bool>,
     pub capabilities: Option<ModelCapabilities>,
+}
+
+impl ServerProviderModel {
+    pub fn answers_to(&self, slug: &str) -> bool {
+        self.slug == slug || self.aliases.iter().flatten().any(|alias| alias == slug)
+    }
+
+    pub fn descriptors(&self) -> &[ProviderOptionDescriptor] {
+        self.capabilities.as_ref().and_then(|caps| caps.option_descriptors.as_deref()).unwrap_or_default()
+    }
+}
+
+/// The model selection from the most recent accepted user send under this slug.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LastUsedModelSelection {
+    pub sequence: u64,
+    pub selection: ModelSelection,
+}
+
+impl LastUsedModelSelection {
+    /// Picks the newest use across the provider's current names for this model.
+    pub fn latest<'a>(
+        history: &'a [Self],
+        instance: &ProviderInstanceId,
+        model: &ServerProviderModel,
+    ) -> Option<&'a Self> {
+        history.iter().filter(|entry| entry.selection.instance_id == *instance && model.answers_to(&entry.selection.model)).max_by_key(|entry| entry.sequence)
+    }
+
+    pub fn supported_options(&self, model: &ServerProviderModel) -> Vec<OptionSelection> {
+        self.selection.options.iter().flatten()
+            .filter(|option| model.descriptors().iter().any(|descriptor| descriptor.id() == Some(option.id.as_str()) && descriptor.accepts(&option.value)))
+            .cloned().collect()
+    }
 }
 
 /// A model the installed provider is too old to run (`ServerProviderUpdateRequiredModel`).
@@ -562,6 +605,12 @@ server_provider_record! {
         slash_commands,
         /// The schema reads an absent list as empty.
         skills,
+    }
+}
+
+impl ServerProvider {
+    pub fn model_named(&self, slug: &str) -> Option<&ServerProviderModel> {
+        self.models.iter().find(|model| model.slug == slug).or_else(|| self.models.iter().find(|model| model.answers_to(slug)))
     }
 }
 
@@ -939,6 +988,9 @@ pub struct ServerConfigOf<S> {
     pub keybindings: ResolvedKeybindingsConfig,
     pub issues: ForwardList<ServerConfigIssue>,
     pub providers: ForwardList<ServerProvider>,
+    /// Per-model options from recent user sends. Omitted on older servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_model_selections: Option<Vec<LastUsedModelSelection>>,
     /// Domovoi's live and saved terminal metadata.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_details: Option<bool>,
@@ -980,6 +1032,12 @@ pub struct ServerConfigProviderStatusesPayload {
 #[serde(rename_all = "camelCase")]
 pub struct ServerConfigProviderStatusDeltasPayload {
     pub providers: ForwardList<ServerProviderDelta>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerConfigLastUsedModelSelectionsPayload {
+    pub selections: Vec<LastUsedModelSelection>,
 }
 
 /// The settings after a change to them (`ServerConfigSettingsUpdatedPayload`).
@@ -1047,6 +1105,11 @@ config_stream_event! {
     ServerConfigStreamProviderStatusDeltasEvent(ServerConfigProviderStatusDeltasPayload)
 }
 
+config_stream_event! {
+    /// The latest model selections after a user send committed.
+    ServerConfigStreamLastUsedModelSelectionsEvent(ServerConfigLastUsedModelSelectionsPayload)
+}
+
 /// The settings changed (`ServerConfigStreamSettingsUpdatedEvent`).
 pub type ServerConfigStreamSettingsUpdatedEvent = ServerConfigStreamSettingsUpdatedEventOf<ServerSettings>;
 
@@ -1080,6 +1143,7 @@ pub enum ServerConfigStreamEventOf<S> {
     KeybindingsUpdated(ServerConfigStreamKeybindingsUpdatedEvent),
     ProviderStatuses(ServerConfigStreamProviderStatusesEvent),
     ProviderStatusDeltas(ServerConfigStreamProviderStatusDeltasEvent),
+    LastUsedModelSelections(ServerConfigStreamLastUsedModelSelectionsEvent),
     SettingsUpdated(Box<ServerConfigStreamSettingsUpdatedEventOf<S>>),
     EnvironmentThemesUpdated(ServerConfigStreamEnvironmentThemesUpdatedEvent),
     UsageLimitSourcesUpdated(ServerConfigStreamUsageLimitSourcesUpdatedEvent),
@@ -1094,6 +1158,7 @@ tagged_union_deserialize! {
         "keybindingsUpdated" => KeybindingsUpdated,
         "providerStatuses" => ProviderStatuses,
         "providerStatusDeltas" => ProviderStatusDeltas,
+        "lastUsedModelSelections" => LastUsedModelSelections,
         "settingsUpdated" => SettingsUpdated,
         "environmentThemesUpdated" => EnvironmentThemesUpdated,
         "usageLimitSourcesUpdated" => UsageLimitSourcesUpdated,

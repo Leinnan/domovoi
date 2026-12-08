@@ -172,8 +172,9 @@ impl Orchestrator {
 
     /// A new model on the same provider instance, or a switch to another
     /// (`thread.model-selection.set` and `provider.switch` both do either).
-    pub(super) fn model_selection_set(&self, thread_id: &ThreadId, command_id: &CommandId, selection: &ModelSelection) -> Result<DispatchResult, Refusal> {
+    pub(super) fn model_selection_set(&self, thread_id: &ThreadId, command_id: &CommandId, selection: &ModelSelection, catalog: Option<&domovoi_model::typed::ServerProvider>) -> Result<DispatchResult, Refusal> {
         let mut thread = self.thread(thread_id)?;
+        let selection = self.restore_model_options(selection, Some(&thread.model_selection), catalog)?;
         let change =
             if selection.instance_id == thread.provider_instance_id { ThreadChange::ModelSelectionUpdated } else { ThreadChange::ProviderSwitched };
         if change == ThreadChange::ProviderSwitched {
@@ -181,7 +182,7 @@ impl Orchestrator {
             self.close_message_questions(thread_id, &outline.runtime_requests, &Self::origin(command_id, None))?;
         }
         thread.provider_instance_id = selection.instance_id.clone();
-        thread.model_selection = selection.clone();
+        thread.model_selection = selection;
         self.write_thread(command_id, change, thread, true)
     }
 

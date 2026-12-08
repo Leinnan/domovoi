@@ -268,7 +268,8 @@ async fn wait(c: &Call<'_>) -> Result<Value, String> {
 pub(crate) async fn launch_thread(c: &Call<'_>, spec: &Value, command_id: String) -> Result<Value, String> {
     let t = &c.caller.thread;
     let thread_id = format!("thread:project:{}:{}", c.caller.project_id, crate::util::new_uuid());
-    let model = spec.get("modelSelection").filter(|m| m.is_object()).cloned().unwrap_or_else(|| json!(t.model_selection));
+    let supplied_model = spec.get("modelSelection").filter(|m| m.is_object());
+    let model = supplied_model.cloned().unwrap_or_else(|| json!(t.model_selection));
     let mut input = json!({
         "commandId": command_id, "creationSource": "mcp", "createdBy": "agent", "threadId": thread_id, "projectId": c.caller.project_id,
         "title": spec["title"].as_str().filter(|s| !s.trim().is_empty()).unwrap_or("New thread"), "generateTitle": spec["title"].as_str().is_none(),
@@ -279,7 +280,7 @@ pub(crate) async fn launch_thread(c: &Call<'_>, spec: &Value, command_id: String
     if let Some(text) = spec["message"].as_str().or(spec["prompt"].as_str()).filter(|s| !s.trim().is_empty()) {
         input["initialMessage"] = json!({ "text": text, "attachments": [] });
     }
-    let launched = crate::rpc::shell::launch_thread(c.orch(), input, c.attended()).await.map_err(|e| e.to_string())?;
+    let launched = crate::rpc::shell::launch_thread(c.orch(), input, c.attended(), supplied_model.is_some()).await.map_err(|e| e.to_string())?;
     let v = serde_json::to_value(&launched).unwrap_or(Value::Null);
     let thread = &v["projection"]["thread"];
     let run = v["projection"]["runs"].as_array().and_then(|r| r.last()).cloned().unwrap_or(Value::Null);

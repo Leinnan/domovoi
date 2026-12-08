@@ -105,6 +105,69 @@ async fn a_run_is_attended_only_when_a_person_is_behind_it() {
 }
 
 #[tokio::test]
+async fn last_used_model_settings_follow_accepted_user_sends() {
+    let (o, _rx) = setup();
+    let mut launch_a = launch("a");
+    launch_a.model_selection = model("codex", "deep");
+    o.launch_thread(launch_a).await.unwrap();
+    o.launch_thread(launch("b")).await.unwrap();
+    assert!(o.store.last_used_model_selections(None).unwrap().is_empty());
+
+    let mut provider = crate::providers::entry("codex", "codex", "Codex");
+    provider.models = vec![serde_json::from_value(json!({
+        "slug": "quick", "name": "Quick", "isCustom": false, "aliases": ["quick-default"],
+        "capabilities": { "optionDescriptors": [{ "type": "select", "id": "effort", "label": "Effort", "options": [
+            { "id": "low", "label": "Low" }, { "id": "high", "label": "High" }
+        ] }] }
+    })).unwrap()];
+    o.providers().set_test_catalog(vec![provider]).await;
+
+    let chosen = |slug: &str, effort: &str| serde_json::from_value::<ModelSelection>(json!({
+        "instanceId": "codex", "model": slug, "options": [{ "id": "effort", "value": effort }, { "id": "removed", "value": true }]
+    })).unwrap();
+    let send_on = |thread: &str, message: &str, selection: ModelSelection| {
+        let mut command = send(message, thread, message, "Try it", DispatchMode::QueueAfterActive);
+        command.attended = Some(true);
+        command.model_selection = Some(selection);
+        command
+    };
+    let low = send_on("a", "low", chosen("quick-default", "low"));
+    let high = send_on("b", "high", chosen("quick", "high"));
+    let mut received = o.store.subscribe_last_used_model_selections();
+    let (low_answer, high_answer) = tokio::join!(o.dispatch(low.clone().into()), o.dispatch(high.into()));
+    let (low_answer, high_answer) = (low_answer.unwrap(), high_answer.unwrap());
+    assert!(received.has_changed().unwrap());
+    let _ = received.borrow_and_update();
+    assert_eq!(o.dispatch(low.into()).await.unwrap(), low_answer);
+    assert!(!received.has_changed().unwrap(), "a duplicate command does not write history");
+
+    let mut scheduled = send_on("b", "timer", chosen("quick", "removed"));
+    scheduled.scheduled_task_id = Some("scheduled".into());
+    o.dispatch(scheduled.into()).await.unwrap();
+    assert!(!received.has_changed().unwrap());
+    let switch = |id: &str, selection| domovoi_model::typed::command::ThreadModelSelectionSet {
+        command_id: id.into(), thread_id: "a".into(), model_selection: selection,
+    };
+    o.dispatch(switch("away", model("codex", "deep")).into()).await.unwrap();
+    o.dispatch(switch("back", model("codex", "quick")).into()).await.unwrap();
+    let restored = &held(&o, "a").record.model_selection;
+    let latest = if high_answer.sequence > low_answer.sequence { "high" } else { "low" };
+    assert_eq!(serde_json::to_value(&restored.options).unwrap(), json!([{ "id": "effort", "value": latest }]));
+    assert!(!received.has_changed().unwrap(), "switching alone leaves history alone");
+
+    let defaults = ModelSelection { options: Some(vec![]), ..model("codex", "quick") };
+    o.dispatch(switch("clear", defaults.clone()).into()).await.unwrap();
+    assert_eq!(held(&o, "a").record.model_selection, defaults);
+    let mut next = send_on("a", "default-send", defaults.clone());
+    next.model_selection = None;
+    o.dispatch(next.into()).await.unwrap();
+    let mut launch_c = launch("c");
+    launch_c.model_selection = model("codex", "quick-default");
+    let launched = o.launch_thread_with_selection(launch_c, None, false, true).await.unwrap();
+    assert_eq!(held(&o, launched.thread_id.as_str()).record.model_selection.options, Some(vec![]));
+}
+
+#[tokio::test]
 async fn a_command_waits_only_for_its_own_thread() {
     let (o, _rx) = setup();
     o.launch_thread(launch("tA")).await.unwrap();

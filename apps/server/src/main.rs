@@ -694,7 +694,7 @@ async fn serve(args: &Args, paths: state::Paths, base: Base, shutdown: tokio_uti
         environment,
         auth,
         store,
-        providers: providers::ProviderRegistry::default(),
+        providers: orchestrator.providers().clone(),
         settings: tokio::sync::RwLock::new(initial_settings),
         cwd: std::env::current_dir()?.to_string_lossy().into_owned(),
         server_epoch: util::new_uuid(),

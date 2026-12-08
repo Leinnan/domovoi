@@ -202,7 +202,7 @@ async fn launch(o: &Orchestrator, thread_id: &str, project: &str, instance: &str
             "initialMessage": { "messageId": format!("{thread_id}-m1"), "text": "hello", "attachments": [] } }),
         fields,
     );
-    outcome(crate::rpc::shell::launch_thread(o, input, false).await.map(|launched| launched.thread_id))
+    outcome(crate::rpc::shell::launch_thread(o, input, false, false).await.map(|launched| launched.thread_id))
 }
 
 async fn send(o: &Orchestrator, thread_id: &str, n: u64, text: &str) -> Value {

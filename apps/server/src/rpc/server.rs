@@ -11,8 +11,8 @@ use serde::de::IgnoredAny;
 use serde::Deserialize;
 use std::sync::Arc;
 use domovoi_model::typed::{
-    EnvironmentTheme, ServerConfigEnvironmentThemesUpdatedPayload, ServerConfigProviderStatusesPayload, ServerConfigSettingsUpdatedPayloadOf,
-    ServerConfigStreamEnvironmentThemesUpdatedEvent, ServerConfigStreamEventOf, ServerConfigStreamKeybindingsUpdatedEvent,
+    EnvironmentTheme, ServerConfigEnvironmentThemesUpdatedPayload, ServerConfigLastUsedModelSelectionsPayload, ServerConfigProviderStatusesPayload, ServerConfigSettingsUpdatedPayloadOf,
+    ServerConfigStreamEnvironmentThemesUpdatedEvent, ServerConfigStreamEventOf, ServerConfigStreamKeybindingsUpdatedEvent, ServerConfigStreamLastUsedModelSelectionsEvent,
     ServerConfigStreamProviderStatusesEvent, ServerConfigStreamSettingsUpdatedEventOf, ServerConfigStreamSnapshotEventOf,
     ServerConfigStreamUsageLimitSourcesUpdatedEvent, ServerConfigUsageLimitSourcesUpdatedPayload, ServerLifecycleReadyPayload,
     ServerLifecycleStreamEvent, ServerLifecycleStreamReadyEvent, ServerLifecycleStreamWelcomeEvent, ServerLifecycleWelcomePayload, ServerProvider,
@@ -31,6 +31,8 @@ struct ConfigSubscription {
     environment_themes: bool,
     #[serde(default)]
     usage_limit_sources: bool,
+    #[serde(default)]
+    last_used_model_selections: bool,
 }
 
 fn providers_event(providers: Vec<ServerProvider>) -> ConfigEvent {
@@ -63,7 +65,11 @@ fn config_stream(ctx: Arc<ConnCtx>, input: ConfigSubscription) -> BoxStream<'sta
         let updates = state.provider_updates.subscribe();
         let settings_rx = crate::settings::subscribe();
         let keybindings_rx = crate::keybindings::subscribe();
-        let config = state.server_config().await;
+        let mut model_selections = state.store.subscribe_last_used_model_selections();
+        let mut config = state.server_config().await;
+        if !input.last_used_model_selections {
+            config.last_used_model_selections = None;
+        }
         yield Ok(ConfigEvent::Snapshot(Box::new(ServerConfigStreamSnapshotEventOf { version: 1, config })));
         if input.usage_limit_sources {
             yield Ok(no_sources_event());
@@ -84,6 +90,14 @@ fn config_stream(ctx: Arc<ConnCtx>, input: ConfigSubscription) -> BoxStream<'sta
                 },
                 Some(next) = keybindings.next() => if let Ok(resolved) = next {
                     yield Ok(keybindings_event(resolved));
+                },
+                Ok(()) = model_selections.changed(), if input.last_used_model_selections => {
+                    match state.store.last_used_model_selections(None) {
+                        Ok(selections) => yield Ok(ConfigEvent::LastUsedModelSelections(ServerConfigStreamLastUsedModelSelectionsEvent {
+                            version: 1, payload: ServerConfigLastUsedModelSelectionsPayload { selections },
+                        })),
+                        Err(error) => tracing::warn!(%error, "Could not read the last-used model selections"),
+                    }
                 },
                 else => return,
             }

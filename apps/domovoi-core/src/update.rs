@@ -6,7 +6,7 @@
 //! `requests.rs` from what it is about. Nothing here writes JSON.
 
 use crate::app::{Event, iso_from_millis};
-use crate::model::{Attachment, Connection, Launching, Mention, Model, Outgoing, Palette};
+use crate::model::{Attachment, Connection, Launching, Mention, Model, ModelEditKey, ModelOptionEdit, Outgoing, Palette, UsedModelEdits};
 use crate::requests::{self, DiffSource, EditedScheduledTask, FindStep, NewScheduledTask, ProjectChange, Request, SettingsPatch};
 use crate::rpc::Route;
 use crate::socket::{SocketEvent, SocketOperation};
@@ -23,7 +23,7 @@ use domovoi_model::typed::command::{
 };
 use domovoi_model::typed::{
     self, ActivityRunStatus, Actor, ChatAttachment, CommandId, CreationSource, DispatchMode, ForkSourcePoint, GitStackedAction, ImageAttachment,
-    InitialMessage, InteractionMode, IntervalSchedule, MessageRole, ModelFavorite, ModelSelection, OptionSelection, OptionValue, ProjectId,
+    InitialMessage, InteractionMode, IntervalSchedule, LastUsedModelSelection, MessageRole, ModelFavorite, ModelSelection, OptionSelection, OptionValue, ProjectId,
     ProviderInstanceId, ProviderModelPreference, ProviderOptionDescriptor, PullRequestLinkSource, PullRequestListEntry, PullRequestMergeMethod,
     PullRequestMergeability, PullRequestState, RunId, RuntimeMode, RuntimeRequestKind, ScheduledTaskSchedule, ServerProviderModel,
     ServerProviderState, ServerSettings, SourcePlanRef, ThreadId, ThreadLaunchInput, ThreadShell, Timestamp, TurnItem, WorkspaceStrategy,
@@ -171,6 +171,12 @@ pub(crate) fn dispatch(model: &mut Model, command: impl Into<typed::Command>, la
     }
     let out = Outgoing {
         route: Route::Send(command.command_id().as_str().to_owned()),
+        model_edits: match &command {
+            typed::Command::MessageDispatch(c) if model.selected_thread.as_deref() == Some(c.thread_id.as_str()) => {
+                c.model_selection.as_ref().and_then(|selection| used_model_edits(model, selection.instance_id.as_str(), &selection.model))
+            }
+            _ => None,
+        },
         request: requests::orchestration_dispatch_command(command),
         message_id: None,
         label: label.into(),
@@ -807,19 +813,13 @@ fn provider_ready(model: &Model, instance: &str) -> bool {
     model.providers.iter().any(|p| p.instance_id.as_str() == instance && p.status == ServerProviderState::Ready)
 }
 
-/// Whether model `m` answers to `slug`: its own, or one of its aliases (a
-/// thread saved on `antigravity-default` runs the model that carries it).
-pub fn answers_to(m: &ServerProviderModel, slug: &str) -> bool {
-    m.slug == slug || m.aliases.iter().flatten().any(|a| a == slug)
-}
-
 /// The listed model of `instance` that `slug` names (its own slug first,
 /// else an alias), with how the composer selects it: by `slug`, as saved.
 pub fn model_record<'a>(model: &'a Model, instance: &str, slug: &str) -> Option<(&'a ServerProviderModel, ModelOption)> {
-    let options = model_options(model);
-    let at = options.iter().position(|(m, o)| o.instance_id == instance && m.slug == slug).or_else(|| options.iter().position(|(m, o)| o.instance_id == instance && answers_to(m, slug)))?;
-    let (m, o) = options.into_iter().nth(at)?;
-    Some((m, ModelOption { model: slug.to_owned(), ..o }))
+    let provider = model.providers.iter().find(|provider| provider.enabled && provider.instance_id.as_str() == instance)?;
+    let record = provider.model_named(slug)?;
+    let label = format!("{} · {}", provider.display_name.as_deref().unwrap_or(instance), record.name);
+    Some((record, ModelOption { instance_id: instance.to_owned(), model: slug.to_owned(), label }))
 }
 
 /// The sign-in and install streams of the providers that offer them (the
@@ -869,7 +869,7 @@ pub fn current_model(model: &Model) -> Option<ModelOption> {
 
 /// The option descriptors of the model `opt` names.
 fn descriptors<'a>(model: &'a Model, opt: &ModelOption) -> &'a [ProviderOptionDescriptor] {
-    model_record(model, &opt.instance_id, &opt.model).and_then(|(m, _)| m.capabilities.as_ref()?.option_descriptors.as_deref()).unwrap_or_default()
+    model_record(model, &opt.instance_id, &opt.model).map_or(&[], |(m, _)| m.descriptors())
 }
 
 /// Whether a descriptor is a reasoning select by its role (Antigravity's
@@ -892,33 +892,22 @@ pub fn effort_default_allowed(model: &Model, opt: &ModelOption) -> bool {
     effort_descriptor(model, opt).is_some_and(|d| reasoning_by_role(d) && d.current_value().is_none() && !d.options().iter().any(|o| o.is_default == Some(true)))
 }
 
-/// The effort a model runs at here: the one picked for it in this thread (or
-/// this new thread), the thread's own when the thread runs that model, or the
-/// model's default. Only an effort the model offers: one kept from another
-/// model (`xhigh` from Codex) would go to a provider that can't take it.
+/// The effort a model runs at here, from the draft, thread, history or provider.
 pub fn current_effort(model: &Model, opt: &ModelOption) -> Option<String> {
     let d = effort_descriptor(model, opt)?;
     let offered = |v: &str| d.options().iter().any(|o| o.id == v);
     let defaultable = effort_default_allowed(model, opt);
-    if let Some(e) = model.composer.efforts.get(&effort_key(model, opt)) {
+    if let Some(e) = d.id().and_then(|id| model_option_edit(model, opt, id)) {
         if offered(e) {
-            return Some(e.clone());
+            return Some(e.to_owned());
         }
         // "Default" picked: left to the provider.
         if e.is_empty() && defaultable {
             return None;
         }
     }
-    if let Some(t) = model.selected_thread.as_deref().and_then(|t| model.thread_shell(t))
-        && t.model_selection.instance_id.as_str() == opt.instance_id
-        && t.model_selection.model == opt.model
-    {
-        let set = t.model_selection.options.iter().flatten().find(|o| Some(o.id.as_str()) == d.id());
-        if let Some(OptionValue::Choice(v)) = set.map(|o| &o.value)
-            && offered(v)
-        {
-            return Some(v.clone());
-        }
+    if let Some(OptionValue::Choice(value)) = saved_model_option(model, opt, d) {
+        return Some(value.clone());
     }
     if defaultable {
         return None;
@@ -927,10 +916,38 @@ pub fn current_effort(model: &Model, opt: &ModelOption) -> Option<String> {
     current.map(str::to_owned).or_else(|| d.options().iter().find(|o| o.is_default == Some(true)).or(d.options().first()).map(|o| o.id.clone()))
 }
 
-/// Where an effort picked for `opt` is kept: per thread (or new thread in a
-/// project), so a choice in one thread doesn't change another's.
-fn effort_key(model: &Model, opt: &ModelOption) -> String {
-    format!("{}/{}/{}", model.draft_key(), opt.instance_id, opt.model)
+fn saved_model_option<'a>(model: &'a Model, opt: &ModelOption, descriptor: &ProviderOptionDescriptor) -> Option<&'a OptionValue> {
+    let record = model_record(model, &opt.instance_id, &opt.model).map(|(record, _)| record);
+    let selection = model.selected_thread.as_deref().and_then(|thread| model.thread_shell(thread))
+        .map(|thread| &thread.model_selection)
+        .filter(|selection| selection.instance_id.as_str() == opt.instance_id
+            && (selection.model == opt.model || record.is_some_and(|record| record.answers_to(&selection.model))));
+    let selection = match selection {
+        Some(selection) => selection,
+        None => &LastUsedModelSelection::latest(model.last_used_model_selections.as_deref()?, &opt.instance_id.as_str().into(), record?)?.selection,
+    };
+    selection.options.iter().flatten().find(|option| descriptor.id() == Some(option.id.as_str()) && descriptor.accepts(&option.value))
+        .map(|option| &option.value)
+}
+
+fn model_edit_key(model: &Model, instance: &str, slug: &str) -> ModelEditKey {
+    let canonical = model_record(model, instance, slug).map_or(slug, |(record, _)| &record.slug);
+    ModelEditKey { draft: model.draft_key(), instance: instance.to_owned(), model: canonical.to_owned() }
+}
+
+fn model_option_edit<'a>(model: &'a Model, opt: &ModelOption, id: &str) -> Option<&'a str> {
+    model.composer.model_edits.get(&model_edit_key(model, &opt.instance_id, &opt.model))?.get(id).map(|edit| edit.value.as_str())
+}
+
+fn edit_model_option(model: &mut Model, opt: &ModelOption, id: String, value: String) {
+    let key = model_edit_key(model, &opt.instance_id, &opt.model);
+    model.composer.model_edit_revision += 1;
+    model.composer.model_edits.entry(key).or_default().insert(id, ModelOptionEdit { value, revision: model.composer.model_edit_revision });
+}
+
+fn used_model_edits(model: &Model, instance: &str, slug: &str) -> Option<UsedModelEdits> {
+    let key = model_edit_key(model, instance, slug);
+    model.composer.model_edits.contains_key(&key).then_some(UsedModelEdits { key, revision: model.composer.model_edit_revision })
 }
 
 /// The model's options other than effort (fast mode, context window…).
@@ -943,25 +960,19 @@ pub fn trait_descriptors<'a>(model: &'a Model, opt: &ModelOption) -> Vec<&'a Pro
         .collect()
 }
 
-/// Where a model option picked for `opt` is kept (beside its effort).
-fn trait_key(model: &Model, opt: &ModelOption, id: &str) -> String {
-    format!("{}#{id}", effort_key(model, opt))
-}
-
-/// A model option as picked here, or as the thread runs it (`None`: left
-/// to the provider's default).
+/// A model option from the draft, thread or history (`None`: provider default).
 pub fn chosen_trait(model: &Model, opt: &ModelOption, d: &ProviderOptionDescriptor) -> Option<OptionValue> {
     let id = d.id()?;
-    if let Some(v) = model.composer.efforts.get(&trait_key(model, opt, id)) {
-        return Some(match d {
+    if let Some(v) = model_option_edit(model, opt, id) {
+        let value = match d {
             ProviderOptionDescriptor::Boolean(_) => OptionValue::Switch(v == "true"),
-            _ => OptionValue::Choice(v.clone()),
-        });
+            _ => OptionValue::Choice(v.to_owned()),
+        };
+        if d.accepts(&value) {
+            return Some(value);
+        }
     }
-    let t = model.selected_thread.as_deref().and_then(|t| model.thread_shell(t))?;
-    (t.model_selection.instance_id.as_str() == opt.instance_id && t.model_selection.model == opt.model)
-        .then(|| t.model_selection.options.iter().flatten().find(|o| o.id == id).map(|o| o.value.clone()))
-        .flatten()
+    saved_model_option(model, opt, d).cloned()
 }
 
 /// The model as a command names it, with the effort and options chosen for it.
@@ -973,7 +984,8 @@ fn model_selection(model: &Model, opt: &ModelOption) -> ModelSelection {
             options.push(OptionSelection { id: id.to_owned(), value });
         }
     }
-    ModelSelection { instance_id: opt.instance_id.as_str().into(), model: opt.model.clone(), options: (!options.is_empty()).then_some(options) }
+    let resolved = model.last_used_model_selections.is_some() && model_record(model, &opt.instance_id, &opt.model).is_some();
+    ModelSelection { instance_id: opt.instance_id.as_str().into(), model: opt.model.clone(), options: (resolved || !options.is_empty()).then_some(options) }
 }
 
 /// The run a message can join now: the thread's running turn, when its
@@ -1197,6 +1209,7 @@ fn send_message(model: &mut Model) -> Cmd {
         return render();
     }
     model.composer.sending = true;
+    let target = SendTarget::now(model, thread_id, message_id, new_thread);
     // Each picked image is uploaded as it is, over HTTP; the message goes
     // once every one is (`attachment_uploaded`).
     let pending: Vec<(String, Request)> =
@@ -1207,48 +1220,42 @@ fn send_message(model: &mut Model) -> Cmd {
             a.upload_id = None;
         }
         model.composer.pending_send = Some(text);
-        model.composer.upload_target = SendTarget::now(model).route(&thread_id, &message_id, new_thread);
+        model.composer.upload_target = Some(target);
         let cmds: Vec<Cmd> = pending.into_iter().map(|(local_id, request)| call(model, request, Route::UploadUrl(local_id))).collect();
         return Command::all(cmds).and(render());
     }
-    let target = SendTarget::now(model);
-    finish_send(model, &thread_id, &message_id, new_thread, text, vec![], target)
+    finish_send(model, text, vec![], target)
 }
 
 /// Where a send goes, fixed when it is asked for: an upload that finishes
 /// later still sends there, whatever is selected by then.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct SendTarget {
-    pub draft_key: String,
-    pub project: Option<String>,
-    pub model: Option<ModelOption>,
+    thread_id: String,
+    message_id: String,
+    new_thread: bool,
+    draft_key: String,
+    project: Option<String>,
+    selection: Option<ModelSelection>,
+    model_edits: Option<UsedModelEdits>,
 }
 
 impl SendTarget {
-    pub fn now(model: &Model) -> Self {
-        Self { draft_key: model.draft_key(), project: model.selected_project.clone(), model: current_model(model) }
-    }
-
-    /// The upload's route: thread, message, whether it starts the thread,
-    /// then this target.
-    fn route(&self, thread_id: &str, message_id: &str, new_thread: bool) -> Vec<String> {
-        let (instance, slug, label) = self.model.as_ref().map_or_else(Default::default, |m| (m.instance_id.clone(), m.model.clone(), m.label.clone()));
-        vec![thread_id.into(), message_id.into(), new_thread.to_string(), self.draft_key.clone(), self.project.clone().unwrap_or_default(), instance, slug, label]
-    }
-
-    /// The target an upload's route carries (`None` for a route without one).
-    pub fn from_route(ctx: &[String]) -> Option<Self> {
-        let [_, _, _, draft_key, project, instance, slug, label] = ctx else { return None };
-        Some(Self {
-            draft_key: draft_key.clone(),
-            project: (!project.is_empty()).then(|| project.clone()),
-            model: (!instance.is_empty()).then(|| ModelOption { instance_id: instance.clone(), model: slug.clone(), label: label.clone() }),
-        })
+    fn now(model: &Model, thread_id: String, message_id: String, new_thread: bool) -> Self {
+        let option = current_model(model);
+        Self {
+            thread_id, message_id, new_thread,
+            draft_key: model.draft_key(),
+            project: model.selected_project.clone(),
+            selection: option.as_ref().map(|option| model_selection(model, option)),
+            model_edits: option.as_ref().and_then(|option| used_model_edits(model, &option.instance_id, &option.model)),
+        }
     }
 }
 
-pub fn finish_send(model: &mut Model, thread_id: &str, message_id: &str, new_thread: bool, text: String, attachments: Vec<ChatAttachment>, target: SendTarget) -> Cmd {
-    let key = target.draft_key.clone();
+pub fn finish_send(model: &mut Model, text: String, attachments: Vec<ChatAttachment>, target: SendTarget) -> Cmd {
+    let SendTarget { thread_id, message_id, new_thread, draft_key: key, project, selection, model_edits } = target;
+    let (thread_id, message_id) = (thread_id.as_str(), message_id.as_str());
     model.composer.drafts.remove(&key);
     model.composer.draft_revision += 1;
     model.composer.attachments.clear();
@@ -1264,20 +1271,21 @@ pub fn finish_send(model: &mut Model, thread_id: &str, message_id: &str, new_thr
             Some(run) => DispatchMode::SteerActive { target_run_id: run.into() },
             None => DispatchMode::QueueAfterActive,
         };
+        let model_edits = matches!(dispatch_mode, DispatchMode::QueueAfterActive).then_some(model_edits).flatten();
         let command = MessageDispatch {
             attachments,
-            model_selection: target.model.as_ref().map(|opt| model_selection(model, opt)),
+            model_selection: selection,
             dispatch_mode,
             ..MessageDispatch::new(command_id.as_str(), thread_id, message_id, text.as_str(), Actor::User, CreationSource::Web)
         };
         let request = requests::orchestration_dispatch_command(command.into());
-        let out = Outgoing { request, message_id: Some(message_id.to_owned()), route: Route::Send(command_id), label: "Send message".into(), draft_key: key, text, sent_ms: model.now_ms };
+        let out = Outgoing { request, message_id: Some(message_id.to_owned()), route: Route::Send(command_id), label: "Send message".into(), draft_key: key, text, sent_ms: model.now_ms, model_edits };
         return send_outgoing(model, out).and(render());
     }
-    let project = target.project.clone().unwrap_or_default();
+    let project = project.unwrap_or_default();
     // Checked before sending, but an upload can outlast the providers that
     // were ready then.
-    let Some(opt) = target.model.clone().filter(|o| model_options(model).iter().any(|(_, m)| m.instance_id == o.instance_id && m.model == o.model)) else {
+    let Some(selection) = selection.filter(|selection| model_record(model, selection.instance_id.as_str(), &selection.model).is_some()) else {
         model.composer.sending = false;
         model.toast("error", "No provider is ready. Check Settings → Providers.");
         return render();
@@ -1300,7 +1308,7 @@ pub fn finish_send(model: &mut Model, thread_id: &str, message_id: &str, new_thr
         project_id: project.clone().into(),
         title: if title.is_empty() { "New thread".to_owned() } else { title },
         generate_title: Some(true),
-        model_selection: model_selection(model, &opt),
+        model_selection: selection,
         runtime_mode: composer_runtime_mode(model).as_str().into(),
         interaction_mode: composer_interaction_mode(model).as_str().into(),
         workspace_strategy,
@@ -1314,7 +1322,7 @@ pub fn finish_send(model: &mut Model, thread_id: &str, message_id: &str, new_thr
     };
     let request = requests::orchestration_launch_thread(launch);
     let shown_title = issue.as_ref().map_or_else(|| launch_title(&text), |draft| draft.label.clone());
-    let out = Outgoing { request, message_id: None, route: Route::Launch(thread_id.to_owned()), label: "Start thread".into(), draft_key: key, text: text.clone(), sent_ms: model.now_ms };
+    let out = Outgoing { request, message_id: None, route: Route::Launch(thread_id.to_owned()), label: "Start thread".into(), draft_key: key, text: text.clone(), sent_ms: model.now_ms, model_edits };
     let sent = send_outgoing(model, out);
     let pr_link = model.composer.pending_pr_link.take();
     // Shown at once, as the server will have it: the thread open, listed,
@@ -1415,6 +1423,37 @@ pub fn outbox_done(model: &mut Model, route: &Route) -> Option<Outgoing> {
         model.composer.sending = false;
     }
     Some(out)
+}
+
+pub fn model_send_accepted(model: &mut Model, out: Option<Outgoing>, sequence: Option<u64>) {
+    if model.last_used_model_selections.is_some()
+        && let (Some(edits), Some(sequence)) = (out.and_then(|out| out.model_edits), sequence)
+    {
+        model.composer.accepted_model_edits.push((sequence, edits));
+        retire_accepted_model_edits(model);
+    }
+}
+
+pub fn receive_last_used_model_selections(model: &mut Model, selections: Option<Vec<LastUsedModelSelection>>) {
+    model.last_used_model_selections = selections;
+    retire_accepted_model_edits(model);
+}
+
+fn retire_accepted_model_edits(model: &mut Model) {
+    let Some(sequence) = model.last_used_model_selections.iter().flatten().map(|entry| entry.sequence).max() else { return };
+    let edits = &mut model.composer.model_edits;
+    model.composer.accepted_model_edits.retain(|(accepted_at, used)| {
+        if *accepted_at > sequence {
+            return true;
+        }
+        if let Some(options) = edits.get_mut(&used.key) {
+            options.retain(|_, option| option.revision > used.revision);
+            if options.is_empty() {
+                edits.remove(&used.key);
+            }
+        }
+        false
+    });
 }
 
 /// A send that didn't arrive: its text goes back where it was typed, unless
@@ -2769,8 +2808,8 @@ pub fn update(event: Event, model: &mut Model) -> Cmd {
         Event::SetModelHidden { instance_id, model: slug, hidden } => set_model_hidden(model, instance_id, slug, hidden),
         Event::SelectEffort { value } => {
             let Some(opt) = current_model(model) else { return Command::done() };
-            let key = effort_key(model, &opt);
-            model.composer.efforts.insert(key, value);
+            let Some(id) = effort_descriptor(model, &opt).and_then(ProviderOptionDescriptor::id).map(str::to_owned) else { return Command::done() };
+            edit_model_option(model, &opt, id, value);
             match model.selected_thread.clone() {
                 Some(tid) => {
                     let set = ThreadModelSelectionSet { command_id: command_id(), thread_id: tid.into(), model_selection: model_selection(model, &opt) };
@@ -2784,8 +2823,7 @@ pub fn update(event: Event, model: &mut Model) -> Cmd {
             if !trait_descriptors(model, &opt).iter().any(|d| d.id() == Some(id.as_str())) {
                 return Command::done();
             }
-            let key = trait_key(model, &opt, &id);
-            model.composer.efforts.insert(key, value);
+            edit_model_option(model, &opt, id, value);
             match model.selected_thread.clone() {
                 Some(tid) => {
                     let set = ThreadModelSelectionSet { command_id: command_id(), thread_id: tid.into(), model_selection: model_selection(model, &opt) };

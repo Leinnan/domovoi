@@ -207,7 +207,7 @@ pub fn secrets_answer_request(thread: &ThreadId, item: &str, answer: SecretAnswe
 // ---- the server ----
 
 pub fn subscribe_server_config() -> Request {
-    built("subscribeServerConfig", json!({ "environmentThemes": false, "usageLimitSources": false }))
+    built("subscribeServerConfig", json!({ "environmentThemes": false, "usageLimitSources": false, "lastUsedModelSelections": true }))
 }
 
 pub fn subscribe_server_lifecycle() -> Request {

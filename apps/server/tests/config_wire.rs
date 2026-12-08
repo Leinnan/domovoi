@@ -42,13 +42,19 @@ impl Drop for Server {
     }
 }
 
-fn start() -> Server {
-    let dir = std::env::temp_dir().join(format!("domovoi-config-wire-{}", std::process::id()));
+fn start(name: &str) -> Server {
+    let dir = std::env::temp_dir().join(format!("domovoi-config-wire-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let home = dir.join("home");
     // A server key of its own, so the endpoint id is the same every run.
     std::fs::create_dir_all(home.join("remote")).unwrap();
     std::fs::write(home.join("remote").join("secret.key"), format!("{:064x}", 7)).unwrap();
+    let (child, port, pairing) = spawn(&dir);
+    Server { child, port, pairing, dir }
+}
+
+fn spawn(dir: &Path) -> (Child, u16, String) {
+    let home = dir.join("home");
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let bin = std::env::var("DOMOVOI_SERVER_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_domovoi-server").to_owned());
     let mut child = Command::new(bin)
@@ -77,7 +83,7 @@ fn start() -> Server {
             break;
         }
     }
-    Server { child, port, pairing, dir }
+    (child, port, pairing)
 }
 
 /// One client: its session's `Authorization` header and its socket, with the frames read but not yet asked for.
@@ -204,9 +210,49 @@ const BOOTSTRAP: &str = "urn:domovoi:params:oauth:token-type:environment-bootstr
 const ACCESS: &str = "urn:ietf:params:oauth:token-type:access_token";
 
 #[tokio::test(flavor = "multi_thread")]
+async fn last_used_model_selections_sync_and_survive_restart() {
+    let mut server = start("model-history");
+    let base = format!("http://127.0.0.1:{}", server.port);
+    let (session, _) = sign_in(&base, &server.pairing).await;
+    let mut sender = Client { ws: open_socket(server.port, &session).await, session: session.clone(), seen: vec![], next_id: 0 };
+
+    let link: Value = http_client().post(format!("{base}/api/domovoi/remote/pairing"))
+        .header("authorization", &session).json(&json!({})).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    let (reader_session, _) = sign_in(&base, link["code"].as_str().unwrap()).await;
+    let mut reader = Client { ws: open_socket(server.port, &reader_session).await, session: reader_session.clone(), seen: vec![], next_id: 0 };
+    let subscription = json!({ "lastUsedModelSelections": true });
+    let config = reader.send("subscribeServerConfig", subscription.clone()).await;
+    assert_eq!(reader.event(&config, "snapshot").await["config"]["lastUsedModelSelections"], json!([]));
+
+    let created = sender.call("projects.mutate", json!({
+        "type": "project.create", "commandId": "create", "projectId": "p", "title": "Workspace", "workspaceRoot": server.dir,
+        "createWorkspaceRootIfMissing": false, "defaultModelSelection": null
+    })).await;
+    assert_eq!(created["_tag"], "Success", "{created}");
+    let selection = json!({ "instanceId": "codex", "model": "gpt-6-luna", "options": [{ "id": "reasoningEffort", "value": "low" }] });
+    let launched = sender.call("orchestration.launchThread", json!({
+        "commandId": "launch", "threadId": "t", "projectId": "p", "title": "Workspace", "generateTitle": false,
+        "modelSelection": selection, "runtimeMode": "full-access", "interactionMode": "default", "workspaceStrategy": { "type": "root" },
+        "initialMessage": { "messageId": "m", "text": "Hello", "attachments": [] }
+    })).await;
+    assert_eq!(launched["_tag"], "Success", "{launched}");
+    let expected = json!([{ "sequence": launched["value"]["sequence"], "selection": selection }]);
+    let update = reader.event(&config, "lastUsedModelSelections").await;
+    assert_eq!(update["payload"]["selections"], expected);
+
+    drop((sender, reader));
+    server.child.kill().unwrap();
+    server.child.wait().unwrap();
+    (server.child, server.port, server.pairing) = spawn(&server.dir);
+    let mut reader = Client { ws: open_socket(server.port, &reader_session).await, session: reader_session, seen: vec![], next_id: 0 };
+    let config = reader.send("subscribeServerConfig", subscription).await;
+    assert_eq!(reader.event(&config, "snapshot").await["config"]["lastUsedModelSelections"], expected);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn config_and_access_streams_permissions_and_pairing() {
     let started = dump::started();
-    let server = start();
+    let server = start("access");
     let base = format!("http://127.0.0.1:{}", server.port);
     let http = http_client();
     let mut steps: Vec<Value> = vec![];

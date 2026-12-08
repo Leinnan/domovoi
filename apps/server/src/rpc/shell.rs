@@ -658,7 +658,7 @@ fn as_a_client_sent(mut input: Value) -> Value {
 
 /// `orchestration.launchThread`, from a launch's wire JSON; `attended` when
 /// a person is behind it.
-pub(crate) async fn launch_thread(orchestrator: &Orchestrator, input: Value, attended: bool) -> Result<LaunchResult, LaunchFailure> {
+pub(crate) async fn launch_thread(orchestrator: &Orchestrator, input: Value, attended: bool, restore_options: bool) -> Result<LaunchResult, LaunchFailure> {
     let named = |key: &str| input.get(key).and_then(Value::as_str).map(str::to_owned);
     let (command_id, project_id) = (named("commandId"), named("projectId"));
     let refused = |refusal: LaunchRefusal| LaunchFailure { command_id: command_id.clone().map(Into::into), project_id: project_id.clone().map(Into::into), refusal };
@@ -666,7 +666,7 @@ pub(crate) async fn launch_thread(orchestrator: &Orchestrator, input: Value, att
         return Err(refused(LaunchRefusal::NoCommandId));
     }
     let input: ThreadLaunchInput = serde_json::from_value(input).map_err(|e| refused(LaunchRefusal::Malformed(e.to_string())))?;
-    orchestrator.launch_thread_attended(input, attended).await
+    orchestrator.launch_thread_with_selection(input, None, attended, restore_options).await
 }
 
 /// `orchestration.launchThread` for a client: a thread started on an issue
@@ -679,16 +679,16 @@ async fn launch_thread_for_client(state: &crate::state::SharedState, input: Valu
     let on_issue = input.get("issue").is_some_and(|issue| !issue.is_null());
     let attended = from_a_person(&input);
     let Some(command_id) = command_id.filter(|_| on_issue) else {
-        return launch_thread(&state.orchestrator, input, attended).await;
+        return launch_thread(&state.orchestrator, input, attended, attended).await;
     };
     let refused = |refusal: LaunchRefusal| LaunchFailure { command_id: Some(command_id.as_str().into()), project_id: project_id.clone().map(Into::into), refusal };
     let input: ThreadLaunchInput = serde_json::from_value(input).map_err(|e| refused(LaunchRefusal::Malformed(e.to_string())))?;
     if let Some(answered) = state.orchestrator.launch_answered(&command_id).map_err(&refused)? {
         return Ok(answered);
     }
-    let Some(named) = input.issue.clone() else { return state.orchestrator.launch_thread_attended(input, attended).await };
+    let Some(named) = input.issue.clone() else { return state.orchestrator.launch_thread_with_selection(input, None, attended, attended).await };
     let read = crate::rpc::issues::snapshot::for_launch(state, &named.issue).await.map_err(|e| refused(LaunchRefusal::Issue(e.in_words())))?;
-    let launched = state.orchestrator.launch_thread_on_issue(input, Some(read.message), attended).await?;
+    let launched = state.orchestrator.launch_thread_with_selection(input, Some(read.message), attended, attended).await?;
     if named.assign_to_me == Some(true) {
         // Best effort, after the thread exists: a tracker that refuses leaves a log line, not a failed launch.
         let (state, issue, detail) = (state.clone(), named.issue, read.detail);

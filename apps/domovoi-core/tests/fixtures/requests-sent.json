@@ -22,6 +22,7 @@
       {
         "payload": {
           "environmentThemes": false,
+          "lastUsedModelSelections": true,
           "usageLimitSources": false
         },
         "rpc": "subscribeServerConfig"
@@ -3325,6 +3326,7 @@
       {
         "payload": {
           "environmentThemes": false,
+          "lastUsedModelSelections": true,
           "usageLimitSources": false
         },
         "rpc": "subscribeServerConfig"

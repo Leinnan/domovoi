@@ -235,6 +235,7 @@ fn message(model: &mut Model, thread_id: &str, message_id: &str, text: String, d
         draft_key,
         text,
         sent_ms: model.now_ms,
+        model_edits: None,
     };
     send_outgoing(model, out)
 }

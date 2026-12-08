@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use domovoi_model::typed::{
     AgentSessionProjectCandidate, AuthAccessSnapshot, ConversationMessage, DatabaseStorageStatus, ExecutionEnvironmentDescriptor,
-    FilesystemBrowseEntry, FindInThreadResult, HostResourcesSnapshot, ProjectEntry, ProjectShell, PullRequestListEntry,
+    FilesystemBrowseEntry, FindInThreadResult, HostResourcesSnapshot, LastUsedModelSelection, ProjectEntry, ProjectShell, PullRequestListEntry,
     PullRequestSummary, RemoteAccessStatus, RemotePairingLink, ResolvedKeybindingRule, ScheduledTask, ServerProcessDiagnosticsResult,
     ServerProvider, ServerSettings, ShellStatus, StorageCleanupReport, TerminalSummary, Thread, ThreadSearchMatch, ThreadShell, TurnItem,
     TurnItemId, UsageSummary, VcsStatusLocal, VcsStatusRemote,
@@ -227,6 +227,7 @@ pub struct Model {
     // Server state
     /// The server's settings, once its config has come.
     pub settings: Option<ServerSettings>,
+    pub last_used_model_selections: Option<Vec<LastUsedModelSelection>>,
     /// Values typed into settings that their records cannot hold (words
     /// where a number goes), shown until the server answers.
     pub setting_misfits: Vec<(String, crate::settings::Typed)>,
@@ -489,6 +490,8 @@ pub struct BuiltRow {
 pub struct Parked {
     pub drafts: HashMap<String, String>,
     pub outbox: Vec<Outgoing>,
+    pub model_edits: HashMap<ModelEditKey, HashMap<String, ModelOptionEdit>>,
+    pub accepted_model_edits: Vec<(u64, UsedModelEdits)>,
 }
 
 /// The import picker: Claude Code, Codex and Pi sessions the server found.
@@ -582,7 +585,10 @@ pub struct Composer {
     pub model_query: String,
     /// The model picker lists hidden models too.
     pub show_hidden_models: bool,
-    pub efforts: HashMap<String, String>,
+    pub model_edits: HashMap<ModelEditKey, HashMap<String, ModelOptionEdit>>,
+    pub model_edit_revision: u64,
+    /// Accepted sends whose selections are still on their way through the config stream.
+    pub accepted_model_edits: Vec<(u64, UsedModelEdits)>,
     pub runtime_mode: String,
     pub interaction_mode: String,
     pub workspace_mode: String,
@@ -601,8 +607,8 @@ pub struct Composer {
     pub sending: bool,
     /// A message waiting for its attachments to upload.
     pub pending_send: Option<String>,
-    /// Where that message goes (`SendTarget::route`), fixed when it was sent.
-    pub upload_target: Vec<String>,
+    /// Where that message goes and which options it uses, fixed when it was sent.
+    pub upload_target: Option<crate::update::SendTarget>,
     /// The message being sent goes into the turn under way (`Steer`).
     pub steer_next: bool,
     /// Messages and new threads sent but not yet answered. A dropped
@@ -625,6 +631,24 @@ pub struct Composer {
     pub model_picker_requested: u32,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ModelEditKey {
+    pub draft: String,
+    pub instance: String,
+    pub model: String,
+}
+
+pub struct ModelOptionEdit {
+    pub value: String,
+    pub revision: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct UsedModelEdits {
+    pub key: ModelEditKey,
+    pub revision: u64,
+}
+
 /// A send waiting for the server's answer.
 #[derive(Debug, Clone)]
 pub struct Outgoing {
@@ -641,6 +665,7 @@ pub struct Outgoing {
     pub text: String,
     /// When it was last sent.
     pub sent_ms: i64,
+    pub model_edits: Option<UsedModelEdits>,
 }
 
 #[derive(Default)]
@@ -1114,14 +1139,17 @@ impl Model {
         if let Some(id) = self.active_env.clone() {
             let drafts: HashMap<String, String> = std::mem::take(&mut self.composer.drafts).into_iter().filter(|(_, v)| !v.trim().is_empty()).collect();
             let outbox = std::mem::take(&mut self.composer.outbox);
-            if drafts.is_empty() && outbox.is_empty() {
+            let model_edits = std::mem::take(&mut self.composer.model_edits);
+            let accepted_model_edits = std::mem::take(&mut self.composer.accepted_model_edits);
+            if drafts.is_empty() && outbox.is_empty() && model_edits.is_empty() && accepted_model_edits.is_empty() {
                 parked.remove(&id);
             } else {
-                parked.insert(id, Parked { drafts, outbox });
+                parked.insert(id, Parked { drafts, outbox, model_edits, accepted_model_edits });
             }
         }
         let keep = Model {
             parked,
+            composer: Composer { model_edit_revision: self.composer.model_edit_revision, ..Default::default() },
             offline: self.offline,
             now_ms: self.now_ms,
             shown_ms: self.shown_ms,
@@ -1250,6 +1278,7 @@ impl Model {
         if self.composer.pending_send.is_some() || self.composer.attachments.iter().any(|a| a.uploading) {
             self.composer.sending = false;
             self.composer.pending_send = None;
+            self.composer.upload_target = None;
             for a in &mut self.composer.attachments {
                 a.uploading = false;
             }
@@ -1277,6 +1306,8 @@ impl Model {
         if let Some(p) = self.active_env.clone().and_then(|id| self.parked.remove(&id)) {
             self.composer.drafts = p.drafts;
             self.composer.outbox = p.outbox;
+            self.composer.model_edits = p.model_edits;
+            self.composer.accepted_model_edits = p.accepted_model_edits;
             self.composer.draft_revision += 1;
         }
     }

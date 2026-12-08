@@ -16,7 +16,7 @@ use domovoi_model::typed::{
     ContextTransferResolution, ContextTransferStatus, ContextTransferType, ConversationMessage, CreationSource, DispatchMode, EventBody,
     ExecutionNode, HandoffStatus, HandoffStrategy, InputIntent, InteractionMode, MessageId, MessageIssue, MessageRole, NodeKind, NodeStatus, PlanArtifact, PlanStatus,
     ProviderInstanceId, ProviderThread, ProviderThreadFork, ProviderThreadId, ProviderTurn, ProviderTurnStatus, Run, RunAttempt, RunAttemptReason,
-    RunAttemptStatus, RunId, RunOrdinalRange, RunStatus, ScheduledTaskId, Thread, ThreadChange, ThreadId, Timestamp, TitleRegeneration, TurnItem, TurnItemStatus,
+    RunAttemptStatus, RunId, RunOrdinalRange, RunStatus, ScheduledTaskId, ServerProvider, Thread, ThreadChange, ThreadId, Timestamp, TitleRegeneration, TurnItem, TurnItemStatus,
 };
 
 /// A message as it reaches the agent: what the user message and its turn item share.
@@ -295,12 +295,18 @@ fn completed(mut plan: PlanArtifact) -> PlanArtifact {
     plan
 }
 
+pub(super) fn remembers_model(c: &MessageDispatch) -> bool {
+    c.attended == Some(true) && c.created_by == Actor::User && matches!(c.creation_source, CreationSource::Web | CreationSource::Mobile)
+        && c.scheduled_task_id.is_none() && c.guest_message_id.is_none() && c.idle_compaction.is_none()
+        && c.restart_continuation_of_run_id.is_none() && c.usage_limit_continuation_of_run_id.is_none()
+}
+
 impl Orchestrator {
-    pub(super) fn message_dispatch(&self, c: &MessageDispatch) -> Result<DispatchResult, Refusal> {
-        self.message_dispatch_inner(c, false)
+    pub(super) fn message_dispatch(&self, c: &MessageDispatch, catalog: Option<&ServerProvider>) -> Result<DispatchResult, Refusal> {
+        self.message_dispatch_inner(c, false, remembers_model(c), catalog)
     }
 
-    pub(super) fn message_dispatch_inner(&self, c: &MessageDispatch, answering_question: bool) -> Result<DispatchResult, Refusal> {
+    pub(super) fn message_dispatch_inner(&self, c: &MessageDispatch, answering_question: bool, remember_model: bool, catalog: Option<&ServerProvider>) -> Result<DispatchResult, Refusal> {
         let (thread_id, command_id) = (&c.thread_id, &c.command_id);
         let tid = thread_id.as_str();
         let mut thread = self.thread(thread_id)?;
@@ -352,7 +358,11 @@ impl Orchestrator {
         if let (DispatchMode::SteerActive { target_run_id }, None, false) = (&c.dispatch_mode, &source_plan, fresh)
             && let Some(target) = steerable_run(&outline, target_run_id)
         {
-            return self.steer_into(command_id, thread_id, sent(InputIntent::Steer), &outline, &target);
+            let result = self.steer_into(command_id, thread_id, sent(InputIntent::Steer), &outline, &target)?;
+            if remember_model {
+                self.store.remember_model_selection(result.sequence, &target.model_selection)?;
+            }
+            return Ok(result);
         }
         let restart_target = match &c.dispatch_mode {
             DispatchMode::RestartActive { target_run_id } if runs.iter().any(|run| run.id == *target_run_id && is_active(&run.status)) => Some(target_run_id),
@@ -407,11 +417,15 @@ impl Orchestrator {
             emit(thread_event(ThreadChange::MetadataUpdated, &thread))?;
             self.send_effect(Effect::GenerateTitle { thread_id: tid.to_owned(), request_id: command_id.as_str().to_owned(), regenerate: false });
         }
-        if let Some(selection) = c.model_selection.as_ref().filter(|selection| **selection != thread.model_selection) {
+        let selection = match &c.model_selection {
+            Some(selection) if remember_model => Some(self.restore_model_options(selection, Some(&thread.model_selection), catalog)?),
+            other => other.clone(),
+        };
+        if let Some(selection) = selection.filter(|selection| *selection != thread.model_selection) {
             let change =
                 if selection.instance_id == thread.provider_instance_id { ThreadChange::ModelSelectionUpdated } else { ThreadChange::ProviderSwitched };
-            thread.model_selection = selection.clone();
             thread.provider_instance_id = selection.instance_id.clone();
+            thread.model_selection = selection;
             thread.updated_at = at.clone();
             emit(thread_event(change, &thread))?;
         }
@@ -607,7 +621,11 @@ impl Orchestrator {
         } else if let Some(target) = restart_target {
             self.send_effect(Effect::Interrupt { thread_id: tid.to_owned(), run_id: target.as_str().to_owned() });
         }
-        self.answer(last)
+        let result = self.answer(last)?;
+        if remember_model {
+            self.store.remember_model_selection(result.sequence, &thread.model_selection)?;
+        }
+        Ok(result)
     }
 
     /// Adds a message to a running run: the message and its `steer` turn
@@ -645,7 +663,7 @@ impl Orchestrator {
             MessageDispatch::new(format!("steer-requeue:{message_id}"), thread_id, message_id, message.text, message.created_by, message.creation_source);
         queued.attachments = message.attachments;
         queued.attended = attended.then_some(true);
-        if let Err(refusal) = self.message_dispatch(&queued) {
+        if let Err(refusal) = self.message_dispatch_inner(&queued, false, false, None) {
             tracing::warn!(%thread_id, "could not queue a steer the provider refused: {refusal}");
         }
     }
