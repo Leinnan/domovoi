@@ -1671,3 +1671,59 @@ request merging.
   `a_scripted_pi_turn_records_every_kind_of_item` (the scripted pi sets the
   status; `server.getConfig` lists the windows under pi) and `client_replay`
   (`a_pi_thread_shows_the_limits_of_the_account_its_model_runs_on`).
+
+## Upstream T3 Code audit: the fixes taken from v0.1.15
+
+[upstream-t3code.md](upstream-t3code.md) records what upstream changed after the
+v0.1.11 pin, and which of its fixes apply here. Each fix below was checked
+against the upstream commit and its test, then made in the smallest change the
+lint gate accepts.
+
+- A webhook body's media type is read before any `;` parameter
+  (`webhooks.rs`), so a JSON body cannot be taken for a form because a
+  parameter names form encoding (#46567); a repeated query or form parameter
+  keeps its first value in `{{query}}` and `{{query.name}}` alike (#49195);
+  and a `[]` is a wildcard only when it ends a path segment, so a property
+  named `marker[]suffix` stays literal (#46606). Verified by
+  `a_mislabelled_content_type_and_repeated_parameters_read_as_one_value` and
+  `brackets_inside_a_property_name_are_literal`.
+- Resource telemetry and diagnostics name a process; they no longer send its
+  arguments, which can carry a token (#49200). Verified by
+  `a_process_argument_never_reaches_a_client` (a child's `$0` is a marker the
+  payloads must not contain).
+- `peerLinks.list` probes nothing while Linked environments is off or locked
+  off: each link is listed as unusable with the reason, an expired one as
+  expired, and a linked read refuses as linking already did (#48016). Verified
+  by `a_link_listed_while_the_feature_is_off_says_why`.
+- The server's own git commands run with `-c maintenance.auto=false -c
+  gc.auto=0`, so a turn is not left waiting on a background `gc` (#41200).
+  Verified by `the_server_s_own_git_never_starts_auto_maintenance`.
+- Auto-accept edits in a pi thread approves an `edit`/`write` only when its
+  path stays inside the thread's folder after `realpath`; a path out of it, or
+  one the extension cannot resolve, is asked about like any other (#49258,
+  `adapters/pi_extension.ts`). The embedded extension has no test harness here,
+  so it was checked by parsing it with `esbuild --loader=ts`.
+- `git rev-parse` output loses its line ending and nothing else, so a
+  repository whose path ends in a space resolves to itself (#41666, #41725,
+  #41777). `util::without_line_ending` replaces `.trim()` in `vcs.rs`,
+  `vcs_ops.rs` and `checkpoint.rs`; verified by
+  `a_path_keeps_the_spaces_trim_would_eat`.
+
+- A settings patch that names project scripts the host will run requires
+  `orchestration:operate` as well as `settings:write` (#41979), and checking a
+  secret source requires `providers:manage` rather than `settings:write`
+  (#43541). Both are covered by `permissions::tests::payload_dependent_rules`.
+
+`fixtures/native/antigravity-plan.md` is restored: two tests include it
+(`rpc_calls::mermaid_diagrams_are_drawn_for_clients` and
+`client_replay::antigravity_plan_diagrams_render_inline_and_open_in_artifacts`)
+and commit `5e58ea6` had referenced it without adding it, so the workspace's
+test targets did not build. Both tests pass with it.
+
+How this pass was verified: `cargo test --workspace --no-fail-fast`, the same
+lint flags on the server's binaries with no finding in the files changed here,
+`esbuild --loader=ts` on the embedded pi extension, and the triage of all
+1,697 upstream commits recorded in the audit reports. Two assertions in that run
+depend on load (`remote_access::an_app_on_this_machine_signs_in_by_writing_a_file`
+and `provider_turns::antigravity_reports_limits_skills_titles_and_batches`);
+each passes when run alone. The server's `clippy -D clippy::disallowed_types` check passes.

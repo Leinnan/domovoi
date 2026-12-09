@@ -232,6 +232,7 @@ pub struct Model {
     /// where a number goes), shown until the server answers.
     pub setting_misfits: Vec<(String, crate::settings::Typed)>,
     pub providers: Vec<ServerProvider>,
+    pub open_code: crate::opencode::State,
     pub keybindings: Vec<ResolvedKeybindingRule>,
     /// The server's own description of itself (from its welcome).
     pub environment: Option<ExecutionEnvironmentDescriptor>,
@@ -260,6 +261,8 @@ pub struct Model {
     pub thread_sequence: u64,
     pub thread_loading: bool,
     pub supports_thread_windows: bool,
+    pub supports_thread_handoffs: bool,
+    pub handoff: crate::handoff::State,
     pub thread_windowed: bool,
     pub thread_force_full: bool,
     pub defer_artifact_history: bool,

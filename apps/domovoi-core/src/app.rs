@@ -70,6 +70,8 @@ pub struct ScheduledTaskEdit {
 #[derive(Facet, Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[repr(C)]
 pub enum Event {
+    /// An action in the cross-machine thread picker.
+    ThreadHandoff { action: String, value: String },
     // Connection and lifecycle
     /// At launch: restore saved environments and reconnect to the last one.
     /// `surface` is `desktop` or `mobile`; the label and OS describe this
@@ -251,6 +253,9 @@ pub enum Event {
     /// Has the agent compact its context now (`/compact`), leaving the draft
     /// as it is (`ContextUsageView.can_compact`).
     Compact,
+    /// Loads the active conversation behind the OpenCode context meter.
+    InspectOpenCodeContext,
+    CloseOpenCodeContext,
     /// Has the server name the thread again from its conversation.
     RegenerateTitle { thread_id: String },
     /// Forgets the tools "Allow for Thread" allowed in the thread: its next

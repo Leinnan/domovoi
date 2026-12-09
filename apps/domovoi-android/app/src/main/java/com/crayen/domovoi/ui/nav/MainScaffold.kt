@@ -240,7 +240,9 @@ fun MainScaffold(core: Core) {
         val id = sidebar.selectedThreadId ?: return@LaunchedEffect
         val threads = stacks.getValue(Tab.Threads)
         val showing = threads.any { it == Screen.Thread(id) }
-        if (!showing && threads.lastOrNull() !is Screen.NewThread && threads.size > 1) threadsNav.show(Screen.Thread(id))
+        if (!showing && threads.lastOrNull() !is Screen.NewThread && core.view.route.value == "thread") {
+            threadsNav.show(Screen.Thread(id))
+        }
     }
 
     // A side chat opened beside its thread (Ask, `/side`): the extra pane shows

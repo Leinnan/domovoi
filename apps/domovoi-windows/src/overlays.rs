@@ -481,9 +481,9 @@ fn folder_browser(core: &CoreLink, folders: &FolderBrowserView, typed: &str, fie
     StackPanel::new().orientation(Orientation::Vertical).spacing(8.0).min_width(440.0).children(body).into()
 }
 
-/// Folders where Claude Code, Codex or Pi worked: tick the ones to bring in.
+/// Folders with terminal sessions to bring in.
 fn import_sessions(core: &CoreLink, sessions: &AgentSessionsView, picked: &BTreeSet<String>, on_edit: &Callback<Edit>) -> View {
-    let mut body: Vec<View> = vec![note("Folders on the server where Claude Code, Codex or Pi worked. Each becomes a project with its recent sessions as threads.")];
+    let mut body: Vec<View> = vec![note("Folders on the server where Claude Code, Codex, OpenCode or Pi worked. Each becomes a project with its recent sessions as threads.")];
     if let Some(error) = &sessions.error {
         body.push(InfoBar::new().is_open(true).is_closable(false).severity(InfoBarSeverity::Error).message(error).into());
     }

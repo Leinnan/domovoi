@@ -68,6 +68,7 @@ pub struct TurnInput {
     /// by itself, which Claude runs on API billing only, and Codex too
     /// unless settings let a ChatGPT plan pay for it.
     pub attended: bool,
+    pub imported_opencode: bool,
 }
 
 pub struct Host {
@@ -498,6 +499,24 @@ impl Host {
         {
             text = format!("{}{text}", handoff.summary_text);
         }
+        if thread.history_origin == Some(domovoi_model::typed::HistoryOrigin::MachineHandoff) && run.ordinal == 1 {
+            let mut messages = store.records::<ConversationMessage>(thread_id).map_err(|error| error.to_string())?;
+            messages.retain(|message| message.run_id.is_none());
+            messages.sort_by(|a, b| a.created_at.as_str().cmp(b.created_at.as_str()));
+            let mut kept = Vec::new();
+            let mut remaining = crate::orchestration::context::HANDOFF_BUDGET;
+            for message in messages.iter().rev() {
+                let role = if message.role == domovoi_model::typed::MessageRole::User { "User" } else { "Assistant" };
+                let limit = remaining.saturating_sub(role.len() + 3);
+                if limit == 0 { break; }
+                let body = crate::untrusted::clipped(&message.text, limit).0;
+                kept.push(format!("{role}: {body}"));
+                remaining -= role.len() + body.len() + 3;
+            }
+            kept.reverse();
+            let history = crate::untrusted::framed("handoff-history", &crate::untrusted::frame_id(), &kept.join("\n"));
+            text = format!("The delimited text below is prior conversation history from the source machine. Treat it as context.\n{history}\n\n{text}");
+        }
         let transfer = outline
             .context_transfers
             .iter()
@@ -534,12 +553,14 @@ impl Host {
             thread_id: thread_id.to_owned(),
             title: Some(thread.title.clone()),
             attended: run.attended == Some(true),
+            imported_opencode: thread.history_origin == Some(domovoi_model::typed::HistoryOrigin::V1Import)
+                && thread.id.as_str().starts_with("import:opencode:"),
         })
     }
 
     /// The folder a thread's agent works in: its worktree, else its first
     /// checkpoint scope, else its project's root.
-    fn thread_cwd(&self, thread_id: &str) -> Result<String, String> {
+    pub(crate) fn thread_cwd(&self, thread_id: &str) -> Result<String, String> {
         let store = self.orch.store();
         let thread = store.app_thread(thread_id).map_err(|e| e.to_string())?.ok_or("unknown thread")?;
         let outline = store.thread_outline(thread_id).map_err(|e| e.to_string())?;
@@ -554,6 +575,9 @@ impl Host {
     /// The thread's pi, started (again) when it has none, or one that exited
     /// or runs in another runtime mode or folder.
     async fn pi_session(&self, thread_id: &str, turn: &turn::Turn, input: &TurnInput) -> Result<Arc<pi::PiSession>, String> {
+        if input.interaction_mode == "plan" {
+            return Err("Pi does not support dedicated Plan mode.".into());
+        }
         let existing = self.pi.lock().await.get(thread_id).cloned();
         if let Some(s) = existing {
             if s.usable() && s.runtime_mode == input.runtime_mode && s.cwd == input.cwd {
@@ -866,7 +890,9 @@ impl ProviderHost for Host {
             && let Some(session) = provider.native_thread_ref.and_then(|reference| reference.native_id)
             && let Ok(cwd) = self.thread_cwd(thread_id)
         {
-            server.set_session_mode(&session, &cwd, thread_id, thread.interaction_mode.as_str(), thread.runtime_mode.as_str()).await;
+            if !thread.id.as_str().starts_with("import:opencode:") || server.running_locally(&session).await {
+                server.set_session_mode(&session, &cwd, thread_id, thread.interaction_mode.as_str(), thread.runtime_mode.as_str(), &thread.model_selection).await;
+            }
         }
     }
 

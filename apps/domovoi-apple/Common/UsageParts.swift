@@ -104,12 +104,42 @@ struct ContextSection: View {
 struct SessionUsageDetails: View {
     let usage: SessionUsageView
     var compact: (() -> Void)?
+    var inspectContext: (() -> Void)?
     var showAll: (() -> Void)?
 
     var body: some View {
         VStack(alignment: .leading, spacing: Space.m) {
             if let context = usage.context {
                 ContextSection(context: context, compact: compact)
+            }
+            if usage.canInspectContext, let inspectContext {
+                if let inspection = usage.contextInspection {
+                    if inspection.loading { ProgressView("Reading active context…") }
+                    if !inspection.error.isEmpty { Text(inspection.error).font(.callout).foregroundStyle(.secondary) }
+                    ForEach(Array(inspection.usage.enumerated()), id: \.offset) { _, line in
+                        HStack { Text(line.label); Spacer(); Text(line.value).monospacedDigit() }.font(TypeRole.meta)
+                    }
+                    if !inspection.history.isEmpty {
+                        Text("Active history").font(.headline)
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: Space.m) {
+                                ForEach(Array(inspection.history.enumerated()), id: \.offset) { _, entry in
+                                    VStack(alignment: .leading, spacing: Space.xs) {
+                                        Text(entry.label).font(TypeRole.meta).foregroundStyle(.secondary)
+                                        Text(entry.value).font(.callout).textSelection(.enabled)
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                            }
+                        }
+                        .frame(maxHeight: 220)
+                    } else if !inspection.loading, inspection.error.isEmpty {
+                        Text("No conversation entries in the active context.").font(TypeRole.meta).foregroundStyle(.secondary)
+                    }
+                    if inspection.truncated { Text("Some context previews were shortened.").font(TypeRole.meta).foregroundStyle(.secondary) }
+                }
+                Button(usage.contextInspection == nil ? "Inspect OpenCode Context" : "Refresh Context", action: inspectContext)
+                    .disabled(usage.contextInspection?.loading == true)
             }
             if let limits = usage.limits {
                 if usage.context != nil { Divider() }

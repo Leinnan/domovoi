@@ -173,7 +173,14 @@ fn render_code_block<'a, M: Clone + 'a>(
             body = body.push(w::muted(status, TEXT_SMALL))
                 .push(w::scroll_both(w::code_spans_view(&block.spans, &block.text, &h, body_size)));
         } else {
-            body = body.push(w::muted(if url.is_some() { "Loading diagram…" } else { "Rendering diagram…" }, TEXT_SMALL));
+            let progress = if url.is_some() {
+                "Loading diagram…"
+            } else if diagram.is_some_and(|diagram| diagram.pending) {
+                "Rendering diagram…"
+            } else {
+                "Waiting to render diagram…"
+            };
+            body = body.push(w::muted(progress, TEXT_SMALL));
         }
         let card = container(body).padding(M).width(Length::Fill).style(w::card_style);
         let generation = diagram.and_then(|diagram| diagram.load_key.clone());

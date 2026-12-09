@@ -74,6 +74,32 @@ pub struct ProviderOptionChoice {
     pub is_default: Option<bool>,
 }
 
+/// A bounded look at the active OpenCode conversation and its context window.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenCodeContext {
+    pub used_tokens: Option<u64>,
+    pub max_tokens: Option<u64>,
+    pub buckets: Option<Vec<OpenCodeContextBucket>>,
+    pub entries: Vec<OpenCodeContextEntry>,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenCodeContextBucket {
+    pub id: String,
+    pub tokens: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenCodeContextEntry {
+    pub id: String,
+    pub role: String,
+    pub text: String,
+}
+
 string_enum! {
     /// What a select option stands for when its id is the provider's own (`SelectProviderOptionDescriptor.role`).
     ProviderOptionRole {
@@ -997,6 +1023,8 @@ pub struct ServerConfigOf<S> {
     /// Supports opening a bounded transcript and loading its earlier pages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_windows: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_handoffs: Option<bool>,
     pub observability: ServerObservability,
     pub settings: S,
     /// Present when an administrator's policy manages the server.

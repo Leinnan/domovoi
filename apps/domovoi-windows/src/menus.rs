@@ -24,6 +24,7 @@ pub fn event(what: &str, id: &str, now_ms: i64) -> Option<Event> {
         "t-snooze-wake" => snooze(0),
         "t-unread" => Event::MarkThreadUnread { thread_id: thread_id() },
         "t-retitle" => Event::RegenerateTitle { thread_id: thread_id() },
+        "t-handoff" => Event::ThreadHandoff { action: "open".into(), value: String::new() },
         "t-fork" => Event::ForkThread { thread_id: thread_id() },
         "t-archive" => Event::ArchiveThread { thread_id: thread_id(), archived: true },
         "t-unarchive" => Event::ArchiveThread { thread_id: thread_id(), archived: false },

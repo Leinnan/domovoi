@@ -47,7 +47,7 @@ pub async fn is_git_repository(cwd: &str) -> bool {
 
 /// Captures the working tree into `checkpoint_ref`; returns the commit id.
 pub async fn capture(cwd: &str, checkpoint_ref: &str) -> Result<String, GitError> {
-    let git_dir = git(cwd, &["rev-parse", "--absolute-git-dir"]).await?.trim().to_owned();
+    let git_dir = crate::util::without_line_ending(&git(cwd, &["rev-parse", "--absolute-git-dir"]).await?).to_owned();
     let tmp_index = format!("{git_dir}/domovoi-checkpoint-{}.index", crate::util::new_uuid());
     let env = [("GIT_INDEX_FILE", tmp_index.as_str())];
     let head = git(cwd, &["rev-parse", "--verify", "--quiet", "HEAD"]).await.ok().map(|s| s.trim().to_owned());

@@ -173,9 +173,9 @@ pub fn unknown(id: &str, known: &BTreeSet<String>) -> String {
 }
 
 /// Whether the sessions of the instance's terminal CLI are imported at all
-/// (`crate::agent_sessions`): those of Claude Code, Codex and Pi.
+/// (`crate::agent_sessions`).
 pub fn has_session_import(id: &str) -> bool {
-    matches!(id, "claudeAgent" | "codex" | "pi")
+    matches!(id, "claudeAgent" | "codex" | "opencode" | "pi")
 }
 
 /// A provider instance as `domovoi-server providers list` shows it.
@@ -380,7 +380,7 @@ mod tests {
         assert_eq!(row("pi").message.as_deref(), Some("Pi is disabled in Domovoi's settings."));
         assert_eq!((row("codex").enabled, row("codex").import_sessions, row("codex").off_by.as_deref()), (true, Some(false), None));
         assert_eq!((row("claudeAgent").enabled, row("claudeAgent").import_sessions), (true, Some(true)));
-        assert_eq!((row("opencode").enabled, row("opencode").import_sessions), (true, None), "OpenCode has no terminal sessions to import");
+        assert_eq!((row("opencode").enabled, row("opencode").import_sessions), (true, Some(true)));
         assert_eq!((row("grok").enabled, row("grok").off_by.as_deref()), (false, Some("settings")), "off until settings turn it on");
         assert_eq!((row("work").driver.as_str(), row("work").status.as_deref()), ("antigravity", None), "no server, no status");
         assert_eq!(unknown("pie", &known_ids(&settings)), "No provider is called pie. The providers here: antigravity, claudeAgent, codex, fx, grok, kiro, opencode, pi, work.");

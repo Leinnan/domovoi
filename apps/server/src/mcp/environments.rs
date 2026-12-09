@@ -17,12 +17,10 @@ use serde_json::{Value, json};
 
 /// The next step for an agent whose machine is not linked (`NOT_LISTED`).
 const NOT_LISTED: &str = "Not listed: not linked yet. Ask the user to link it in Settings, with a pairing link from that machine (domovoi-server pair --remote there).";
-/// What an agent hears while the beta is off here (`linkedEnvironmentsOff`).
-const LINKS_OFF: &str =
-    "Linked environments is off on this machine, so no tool can act on another machine. Leave out environmentId to work here; the user can turn it on in Settings → Labs.";
-
 pub fn tools() -> Vec<Value> {
     vec![
+        tool("thread_handoff", "Propose continuing this thread on another machine. The user must choose the destination and approve the move.",
+            json!({ "environmentId": s("Optional suggested machine."), "continuationPrompt": s("Optional summary of what the agent should do next.") }), &[], false),
         tool(
             "environment_links",
             "List linked environments (the user's other machines) and whether each answers now. Expired: the user links it again with a new pairing code from that machine.",
@@ -42,6 +40,8 @@ pub fn tools() -> Vec<Value> {
 
 pub async fn call(c: &Call<'_>, name: &str) -> Option<Result<Value, String>> {
     Some(match name {
+        "thread_handoff" => crate::machine_handoff::propose(c.state, &c.caller.thread_id, c.str("environmentId"), c.str("continuationPrompt")).await
+            .map(|handoff| json!({"state": "proposed", "id": handoff.id})).map_err(|error| error.to_string()),
         "environment_links" => links(c).await,
         "environment_unlink" => unlink(c).await,
         _ => return None,
@@ -62,7 +62,7 @@ pub async fn forwarded(c: &Call<'_>, name: &str) -> Option<Result<Value, String>
 /// there) from its shell snapshot, newest first, read with the link's token.
 async fn list_threads_there(c: &Call<'_>, environment_id: &str) -> Result<Value, String> {
     if !crate::peer_links::enabled(c.state).await {
-        return Err(LINKS_OFF.into());
+        return Err(crate::peer_links::disabled_message());
     }
     let links = crate::peer_links::links(c.state).map_err(|e| e.to_string())?;
     let snapshot: domovoi_model::typed::ShellHttpSnapshot = links.fetch(c.state, environment_id, "/api/orchestration/shell").await.map_err(|e| e.to_string())?;
@@ -90,7 +90,7 @@ async fn list_threads_there(c: &Call<'_>, environment_id: &str) -> Result<Value,
 /// `OrchestratorMcpEnvironmentLinksResult`.
 async fn links(c: &Call<'_>) -> Result<Value, String> {
     if !crate::peer_links::enabled(c.state).await {
-        return Err(LINKS_OFF.into());
+        return Err(crate::peer_links::disabled_message());
     }
     let links = crate::peer_links::links(c.state).map_err(|e| e.to_string())?;
     let listed = links.list(c.state).await.map_err(|e| e.to_string())?;

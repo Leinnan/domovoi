@@ -218,6 +218,30 @@ pub fn subscribe_auth_access() -> Request {
     bare("subscribeAuthAccess")
 }
 
+pub fn enable_handoff_links() -> Request {
+    built("server.updateSettings", json!({ "patch": { "linkedEnvironmentsEnabled": true } }))
+}
+
+pub fn handoff_link(ticket: &str, code: &str, expected: Option<&str>) -> Request {
+    built("peerLinks.link", json!({ "url": ticket, "pairingCode": code, "access": "full-access", "expectedEnvironmentId": expected }))
+}
+
+pub fn handoff_options(input: &domovoi_model::typed::MachineHandoffQuery) -> Request {
+    built("threads.handoff.options", json!(input))
+}
+
+pub fn handoff_start(input: &domovoi_model::typed::MachineHandoffStart) -> Request {
+    built("threads.handoff.start", json!(input))
+}
+
+pub fn handoff_cancel(input: &domovoi_model::typed::MachineHandoffCancel) -> Request {
+    built("threads.handoff.cancel", json!(input))
+}
+
+pub fn handoff_clone(input: &domovoi_model::typed::MachineHandoffQuery) -> Request {
+    built("threads.handoff.cloneProject", json!(input))
+}
+
 /// What `server.updateSettings` changes.
 pub enum SettingsPatch<'a> {
     /// Settings as their record holds them: the ones set are the ones changed.
@@ -496,6 +520,14 @@ pub fn filesystem_browse(partial_path: &str) -> Request {
 
 pub fn agent_sessions_scan() -> Request {
     bare("agentSessions.scan")
+}
+
+pub fn open_code_agents(project_id: &str, thread_id: Option<&str>) -> Request {
+    built("provider.getOpenCodeAgents", json!({ "projectId": project_id, "threadId": thread_id }))
+}
+
+pub fn open_code_context(thread_id: &str) -> Request {
+    built("orchestration.getOpenCodeContext", json!({ "threadId": thread_id }))
 }
 
 /// The agents' own sessions of the folder `workspace_root`, into `project`.

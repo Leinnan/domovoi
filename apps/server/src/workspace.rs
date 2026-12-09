@@ -269,9 +269,28 @@ pub fn list(root: &Path) -> ProjectEntriesResult {
     ProjectEntriesResult { entries: all.iter().map(Entry::record).collect(), truncated }
 }
 
-/// `normalizeSearchQuery` with t3code's mention prefix trimming (`^[@./]+`).
+/// `normalizeSearchQuery` with t3code's mention prefix trimming (`^[@/]` and a
+/// dot only as `./` or `../`): `@.gitattributes`, `./.gitattributes` and
+/// `.gitattributes` all name the dotfile, which a bare `trim_start_matches('.')`
+/// would have turned into `gitattributes`.
 fn normalize_query(q: &str) -> String {
-    q.trim().trim_start_matches(['@', '.', '/']).to_lowercase()
+    let mut rest = q.trim();
+    loop {
+        if let Some(next) = rest.strip_prefix(['@', '/']) {
+            rest = next;
+            continue;
+        }
+        let dots = rest.len() - rest.trim_start_matches('.').len();
+        if (1..=2).contains(&dots) {
+            let after = &rest[dots..];
+            if after.is_empty() || after.starts_with('/') {
+                rest = after.trim_start_matches('/');
+                continue;
+            }
+        }
+        break;
+    }
+    rest.to_lowercase()
 }
 
 pub fn is_image_path(p: &str) -> bool {
@@ -789,6 +808,19 @@ mod tests {
         std::fs::write(d.join("debug.log"), "add add").unwrap();
         std::process::Command::new("git").args(["init", "-q"]).current_dir(&d).status().unwrap();
         d.canonicalize().unwrap()
+    }
+
+    #[test]
+    fn a_dotfile_query_keeps_its_dot() {
+        assert_eq!(normalize_query(".gitattributes"), ".gitattributes");
+        assert_eq!(normalize_query("@.gitattributes"), ".gitattributes");
+        assert_eq!(normalize_query("./.gitattributes"), ".gitattributes");
+        assert_eq!(normalize_query("../.env"), ".env");
+        assert_eq!(normalize_query("@./src/App.tsx"), "src/app.tsx");
+        assert_eq!(normalize_query("/src"), "src");
+        assert_eq!(normalize_query("  .github  "), ".github");
+        assert_eq!(normalize_query("..."), "...");
+        assert_eq!(normalize_query("@.../file"), ".../file");
     }
 
     #[test]

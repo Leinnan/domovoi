@@ -32,6 +32,9 @@
 
 #![expect(clippy::disallowed_types, clippy::disallowed_macros, reason = "OpenCode's HTTP bodies and SSE events")]
 
+mod workspace;
+pub(crate) use workspace::{NativeSession, message_text};
+
 use super::subagents::Subagents;
 use super::turn::{Plan, Turn, TurnEnd, WindowUse, Work, approval_kind};
 use super::{Control, TurnInput};
@@ -1104,10 +1107,7 @@ impl OpenCodeServer {
         if self.agent_rules.lock().await.contains_key(directory) {
             return;
         }
-        let Ok(body) = self.call_at(reqwest::Method::GET, "/api/agent", &located(directory), None).await else {
-            return;
-        };
-        let Some(agents) = body["data"].as_array() else { return };
+        let Ok(agents) = self.registered_agents(directory).await else { return };
         if agents.is_empty() {
             return;
         }
@@ -1135,7 +1135,8 @@ impl OpenCodeServer {
         let cache = self.agent_rules.lock().await;
         let Some(by_agent) = cache.get(directory) else { return vec![] };
         let mut out = Vec::new();
-        if let Some(r) = by_agent.get(agent) {
+        // A custom primary agent cannot relax Domovoi's workspace approval policy.
+        if matches!(agent, "build" | "plan") && let Some(r) = by_agent.get(agent) {
             out.extend(r.iter().cloned());
         }
         if interaction_mode == "plan" && agent != "plan"
@@ -1216,8 +1217,14 @@ impl OpenCodeServer {
 
     /// Updates a live OpenCode session's agent and permission rules when the
     /// thread's interaction or runtime mode changes (`Host::runtime_mode_changed`).
-    pub async fn set_session_mode(&self, session: &str, cwd: &str, thread_id: &str, interaction_mode: &str, runtime_mode: &str) {
-        let desired_agent = if interaction_mode == "plan" { "plan" } else { "build" };
+    pub async fn set_session_mode(&self, session: &str, cwd: &str, thread_id: &str, interaction_mode: &str, runtime_mode: &str, selection: &ModelSelection) {
+        let desired_agent = match self.desired_agent(cwd, interaction_mode, selection).await {
+            Ok(agent) => agent,
+            Err(error) => {
+                tracing::warn!(%session, "could not select OpenCode agent: {error}");
+                return;
+            }
+        };
         if let Err(error) = self.switch_agent(session, desired_agent).await {
             tracing::warn!(%session, agent = desired_agent, "could not switch OpenCode session agent: {error}");
             return;
@@ -1304,7 +1311,7 @@ impl OpenCodeServer {
     /// The session a turn runs in: the thread's, a fork of the source's for a
     /// forked thread's first turn, or a new one.
     async fn open_session(&self, turn: &Turn, input: &TurnInput, mcp: Option<&str>) -> Result<String, String> {
-        let desired_agent = if input.interaction_mode == "plan" { "plan" } else { "build" };
+        let desired_agent = self.desired_agent(&input.cwd, &input.interaction_mode, &input.model_selection).await?;
         let listed = self.listed_variants_for(&input.model_selection.model).await;
         let model = model_ref(&input.model_selection, listed.as_ref());
         let model = model.as_ref();
@@ -1330,9 +1337,12 @@ impl OpenCodeServer {
             let grants = self.grants.lock().await.get(&id).cloned().unwrap_or_default();
             let perms = rules(&input.runtime_mode, &input.interaction_mode, &agent_paths, &grants, mcp);
             match configure_existing(id, perms).await {
-                Err(error) if error.starts_with("OpenCode answered 404 ") => {}
+                Err(error) if !input.imported_opencode && error.starts_with("OpenCode answered 404 ") => {}
                 result => return result,
             }
+        }
+        if input.imported_opencode {
+            return Err("The original OpenCode session is unavailable.".to_owned());
         }
         let perms = rules(&input.runtime_mode, &input.interaction_mode, &agent_paths, &[], mcp);
         if let Some((source, _)) = &input.fork {
@@ -1449,7 +1459,24 @@ impl OpenCodeServer {
 
     /// Runs one turn to completion, recording it on `turn`.
     pub async fn run_turn(&self, mut turn: Turn, input: TurnInput, mut controls: mpsc::UnboundedReceiver<Control>) -> Turn {
+        if input.text.trim() == "/compact" {
+            if input.images.is_empty() && input.files.is_empty() {
+                return self.compact_turn(turn, &input, controls).await;
+            }
+            turn.complete(TurnEnd::Failed, Some("Send /compact without attachments."));
+            return turn;
+        }
         let slug = input.model_selection.model.clone();
+        if input.imported_opencode {
+            let checked = match turn.native_thread_id() {
+                Some(id) => self.check_session(&id, &input.cwd, false).await.map(|_| ()),
+                None => Err("The original OpenCode session is unavailable.".into()),
+            };
+            if let Err(error) = checked {
+                turn.complete(TurnEnd::Failed, Some(&error));
+                return turn;
+            }
+        }
         turn.session(ProviderSessionStatus::Ready, &input.cwd, &slug, None);
         let mcp = self.add_mcp(&input.thread_id, &input.cwd).await;
         let session = match self.open_session(&turn, &input, mcp.as_deref()).await {
@@ -1521,7 +1548,7 @@ impl OpenCodeServer {
             }
             if let Err(e) = self.call(reqwest::Method::POST, &format!("/api/session/{session}/prompt"), Some(prompt)).await {
                 self.routes.lock().await.retain(|_, tx| !tx.same_channel(&mine));
-                let msg = if e.starts_with("OpenCode answered 404 ") {
+                let msg = if !input.imported_opencode && e.starts_with("OpenCode answered 404 ") {
                     turn.clear_native_thread();
                     "The OpenCode session no longer exists. Send the message again to continue in a new session.".to_owned()
                 } else {
@@ -1536,6 +1563,7 @@ impl OpenCodeServer {
         let plan_patterns = if input.interaction_mode == "plan" { self.plan_patterns_for(&input.cwd).await } else { vec![] };
         let mut live = Live::new(self, session, submitted_prompt_id, input.interaction_mode.clone(), input.cwd.clone(), slug, plan_patterns);
         live.native_command = used_command;
+        live.preserve_native = input.imported_opencode;
         let mut shell_tick = tokio::time::interval(SHELL_POLL_INTERVAL);
         shell_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -1614,6 +1642,7 @@ struct Live<'a> {
     session: String,
     prompt_id: String,
     native_command: bool,
+    preserve_native: bool,
     interaction_mode: String,
     cwd: String,
     active_model: String,
@@ -1678,6 +1707,7 @@ impl<'a> Live<'a> {
             session,
             prompt_id,
             native_command: false,
+            preserve_native: false,
             interaction_mode,
             cwd,
             active_model,
@@ -1854,7 +1884,9 @@ impl<'a> Live<'a> {
         let page = match page {
             Ok(page) => page,
             Err(error) if error.starts_with("OpenCode answered 404 ") => {
-                turn.clear_native_thread();
+                if !self.preserve_native {
+                    turn.clear_native_thread();
+                }
                 return Some((TurnEnd::Failed, Some("The OpenCode session was removed during the turn.".into())));
             }
             Err(_) => return None,
@@ -2012,6 +2044,10 @@ impl<'a> Live<'a> {
                 }
             }
             Control::Steer { text, images, reply } => {
+                if text.trim() == "/compact" {
+                    let _ = reply.send(Err("Wait for the OpenCode turn to finish before compacting context.".into()));
+                    return None;
+                }
                 // A prompt while it works is delivered into the running execution.
                 let files = prompt_files(&images);
                 let mut body = json!({ "text": text, "delivery": "steer" });

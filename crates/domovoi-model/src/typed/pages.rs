@@ -856,6 +856,7 @@ string_enum! {
         ClaudeAgent = "claudeAgent",
         Codex = "codex",
         Pi = "pi",
+        OpenCode = "opencode",
     }
 }
 

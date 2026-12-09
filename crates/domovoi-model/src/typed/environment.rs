@@ -219,6 +219,9 @@ pub struct ExecutionEnvironmentCapabilities {
     /// The server honors `workspaceSnapshotsOnDemand` on its config stream and provider refreshes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_workspace_snapshots_on_demand: Option<bool>,
+    /// The server offers OpenCode agent discovery and session context inspection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_code_session_controls: Option<bool>,
     /// The server honors `modelCatalogOnly` on a provider refresh.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_catalog_refresh: Option<bool>,

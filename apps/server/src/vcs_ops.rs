@@ -200,7 +200,8 @@ pub async fn switch_ref(cwd: &str, ref_name: &str) -> Result<VcsSwitchRefResult,
 }
 
 async fn git_common_dir(cwd: &str) -> String {
-    run(cwd, &["rev-parse", "--path-format=absolute", "--git-common-dir"], &[]).await.map(|o| o.stdout.trim().to_owned()).unwrap_or_else(|_| cwd.into())
+    run(cwd, &["rev-parse", "--path-format=absolute", "--git-common-dir"], &[]).await.ok()
+        .filter(|o| o.code == 0).map(|o| crate::util::without_line_ending(&o.stdout).to_owned()).unwrap_or_else(|| cwd.into())
 }
 
 /// The default worktree folder: `<worktrees>/<repo>/<branch prefix>-<hash>`.
@@ -403,9 +404,10 @@ async fn review_index(cwd: &str, path_args: &[String], only: Option<&str>) -> Op
     if paths.is_empty() || paths.len() > REVIEW_UNTRACKED_MAX_FILES {
         return None;
     }
-    let git_index = run(cwd, &["rev-parse", "--path-format=absolute", "--git-path", "index"], &[]).await.ok()?.stdout.trim().to_owned();
+    let index = run(cwd, &["rev-parse", "--path-format=absolute", "--git-path", "index"], &[]).await.ok().filter(|o| o.code == 0)?;
+    let git_index = crate::util::without_line_ending(&index.stdout);
     let tmp = std::env::temp_dir().join(format!("domovoi-review-index-{}", crate::util::new_uuid()));
-    if std::fs::copy(&git_index, &tmp).is_err() {
+    if std::fs::copy(git_index, &tmp).is_err() {
         // An unborn repository has no index yet; start from an empty one.
         std::fs::write(&tmp, b"").ok()?;
         let _ = std::fs::remove_file(&tmp);
@@ -524,7 +526,7 @@ pub async fn diff_preview(input: &DiffPreviewInput) -> Result<ReviewDiffPreviewR
         sources,
         incomplete,
     };
-    let Some(root) = run(cwd, &["rev-parse", "--show-toplevel"], &[]).await.ok().filter(|o| o.code == 0).map(|o| o.stdout.trim().to_owned()) else {
+    let Some(root) = run(cwd, &["rev-parse", "--show-toplevel"], &[]).await.ok().filter(|o| o.code == 0).map(|o| crate::util::without_line_ending(&o.stdout).to_owned()) else {
         return Ok(preview(vec![], None));
     };
     let file = input.file.as_ref();
@@ -660,7 +662,8 @@ pub struct DiffFileContents {
 pub async fn diff_file_contents(input: &DiffFileContentsInput) -> Result<DiffFileContents, GitCommandError> {
     let cwd = input.cwd.as_str();
     let err = |d: String| command_error("GitVcsDriver.getReviewDiffFileContents", "git", cwd, d, None);
-    let root = git_ok("GitVcsDriver.getReviewDiffFileContents.repositoryRoot", cwd, &["rev-parse", "--show-toplevel"], "Could not resolve the Git repository root.").await?.stdout.trim().to_owned();
+    let root = git_ok("GitVcsDriver.getReviewDiffFileContents.repositoryRoot", cwd, &["rev-parse", "--show-toplevel"], "Could not resolve the Git repository root.").await?.stdout;
+    let root = crate::util::without_line_ending(&root).to_owned();
     let change = input.change_type.as_deref().unwrap_or("change");
     let source_kind = input.source_kind.as_deref();
     let old_path = input.old_path.as_str();

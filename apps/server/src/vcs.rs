@@ -178,7 +178,7 @@ pub async fn repository_identity(cwd: &str) -> Option<RepositoryIdentity> {
     }
     let (remote_name, remote_url) = primary_remote(cwd).await?;
     let (host, owner, name) = parse_remote(&remote_url)?;
-    let root = git(cwd, &["rev-parse", "--show-toplevel"]).await.map(|s| s.trim().to_owned());
+    let root = git(cwd, &["rev-parse", "--show-toplevel"]).await.map(|s| crate::util::without_line_ending(&s).to_owned());
     Some(RepositoryIdentity {
         canonical_key: format!("{host}/{owner}/{name}").to_lowercase(),
         locator: RepositoryIdentityLocator { source: "git-remote".into(), remote_name, remote_url },
@@ -218,7 +218,7 @@ pub async fn local_status(cwd: &str) -> VcsStatusLocal {
             branch_changes: None,
         };
     }
-    let root = git(cwd, &["rev-parse", "--show-toplevel"]).await.map(|s| s.trim().to_owned()).unwrap_or_else(|| cwd.into());
+    let root = git(cwd, &["rev-parse", "--show-toplevel"]).await.map(|s| crate::util::without_line_ending(&s).to_owned()).unwrap_or_else(|| cwd.into());
     let ref_name = git(cwd, &["symbolic-ref", "--quiet", "--short", "HEAD"]).await.map(|s| s.trim().to_owned());
     let remote = primary_remote(cwd).await;
     let default = default_branch(cwd, remote.as_ref().map(|r| r.0.as_str())).await;
@@ -342,7 +342,7 @@ pub async fn list_refs(cwd: &str, query: Option<&str>, limit: usize) -> VcsListR
     }
     let total = refs.len();
     refs.truncate(limit);
-    let top = git(cwd, &["rev-parse", "--show-toplevel"]).await.map(|s| s.trim().to_owned());
+    let top = git(cwd, &["rev-parse", "--show-toplevel"]).await.map(|s| crate::util::without_line_ending(&s).to_owned());
     let at_root = top.as_deref().map(|t| Path::new(t) == Path::new(cwd)).unwrap_or(false);
     VcsListRefsResult {
         is_at_repository_root: Some(at_root),

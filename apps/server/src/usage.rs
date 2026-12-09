@@ -29,6 +29,11 @@
 //! prefix; duplicate copies of a record count the first copy, not the largest
 //! of each token count.
 
+#![expect(
+    clippy::disallowed_types,
+    reason = "an OpenCode session's stored messages are its own JSON, read as it was written"
+)]
+
 use crate::agent_sessions::{ScanEnv, Source};
 use crate::rpc::shell::{if_fits, text_or_empty};
 use crate::usage_pricing::{ModelRate, RateTable, Snapshot, Speed, Tokens};
@@ -338,6 +343,7 @@ fn parse_lines(source: Source, path: &Path, bytes: &[u8], entry: &mut FileEntry,
     let stem: Arc<str> = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default().into();
     for line in lines(bytes) {
         match source {
+            Source::OpenCode => return, // Its SQLite usage source is read separately.
             Source::Claude => {
                 if !contains(line, b"\"usage\"") {
                     continue;
@@ -486,7 +492,7 @@ fn log_root(source: Source, dir: &Path) -> PathBuf {
         Source::Claude => dir.join("projects"),
         Source::Codex => dir.join("sessions"),
         // A pi home is its sessions folder.
-        Source::Pi => dir.to_path_buf(),
+        Source::Pi | Source::OpenCode => dir.to_path_buf(),
     }
 }
 
@@ -922,6 +928,7 @@ pub fn summary(env: &ScanEnv, input: &SummaryInput, settings: &ServerSettings, r
             Source::Claude => "claude",
             Source::Codex => "codex",
             Source::Pi => "pi",
+            Source::OpenCode => continue,
         };
         let (entries, scanned) = scan(*source, dir, &w, retained_since);
         let distinct_sessions = aggregate(provider, &entries, &w, &mut seen, &mut buckets, &mut pricer) as u64;

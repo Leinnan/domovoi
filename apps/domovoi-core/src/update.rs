@@ -398,7 +398,7 @@ impl Model {
 /// and whichever panel tab is showing.
 pub fn refresh_context(model: &mut Model) -> Cmd {
     let Some(cwd) = model.active_cwd() else { return Command::done() };
-    let mut cmds = vec![];
+    let mut cmds = vec![crate::opencode::load_agents(model)];
     if model.panel.git.cwd != cwd {
         let old = model.panel.git.cwd.clone();
         if !old.is_empty() {
@@ -957,12 +957,16 @@ pub fn trait_descriptors<'a>(model: &'a Model, opt: &ModelOption) -> Vec<&'a Pro
         .iter()
         .filter(|d| matches!(d, ProviderOptionDescriptor::Select(_) | ProviderOptionDescriptor::Boolean(_)))
         .filter(|d| !matches!(d.id(), Some("effort" | "reasoningEffort")) && d.id() != effort)
+        .chain(crate::opencode::agent_descriptor(model, opt))
         .collect()
 }
 
 /// A model option from the draft, thread or history (`None`: provider default).
 pub fn chosen_trait(model: &Model, opt: &ModelOption, d: &ProviderOptionDescriptor) -> Option<OptionValue> {
     let id = d.id()?;
+    if id == "agent" && opt.instance_id == "opencode" {
+        return open_code_agent(model, opt).map(OptionValue::Choice);
+    }
     if let Some(v) = model_option_edit(model, opt, id) {
         let value = match d {
             ProviderOptionDescriptor::Boolean(_) => OptionValue::Switch(v == "true"),
@@ -975,14 +979,21 @@ pub fn chosen_trait(model: &Model, opt: &ModelOption, d: &ProviderOptionDescript
     saved_model_option(model, opt, d).cloned()
 }
 
+fn open_code_agent(model: &Model, opt: &ModelOption) -> Option<String> {
+    model_option_edit(model, opt, "agent").or_else(|| crate::opencode::saved_agent(model)).map(str::to_owned)
+}
+
 /// The model as a command names it, with the effort and options chosen for it.
 fn model_selection(model: &Model, opt: &ModelOption) -> ModelSelection {
     let effort = effort_descriptor(model, opt).and_then(ProviderOptionDescriptor::id).zip(current_effort(model, opt));
     let mut options: Vec<OptionSelection> = effort.map(|(id, effort)| OptionSelection { id: id.to_owned(), value: OptionValue::Choice(effort) }).into_iter().collect();
-    for d in trait_descriptors(model, opt) {
+    for d in trait_descriptors(model, opt).into_iter().filter(|d| !(opt.instance_id == "opencode" && d.id() == Some("agent"))) {
         if let (Some(id), Some(value)) = (d.id(), chosen_trait(model, opt, d)) {
             options.push(OptionSelection { id: id.to_owned(), value });
         }
+    }
+    if opt.instance_id == "opencode" && let Some(id) = open_code_agent(model, opt) {
+        options.push(OptionSelection { id: "agent".into(), value: OptionValue::Choice(id) });
     }
     let resolved = model.last_used_model_selections.is_some() && model_record(model, &opt.instance_id, &opt.model).is_some();
     ModelSelection { instance_id: opt.instance_id.as_str().into(), model: opt.model.clone(), options: (resolved || !options.is_empty()).then_some(options) }
@@ -1171,6 +1182,9 @@ fn replace_draft(model: &mut Model, text: String) {
 
 /// Sends the draft: persists attachments first, then dispatches or launches.
 fn send_message(model: &mut Model) -> Cmd {
+    if model.selected_thread.as_deref().is_some_and(|id| crate::handoff::locked(model, id)) {
+        return Command::done();
+    }
     if model.composer.issue_picker.is_some() {
         return Command::done();
     }
@@ -2044,6 +2058,7 @@ pub fn update(event: Event, model: &mut Model) -> Cmd {
         Event::PushEndpoint { endpoint, p256dh, auth } => crate::environments::push_endpoint(model, endpoint, p256dh, auth),
         Event::ActivityToken { server_id, thread_id, token, environment } => crate::environments::activity_token(model, server_id, thread_id, token, environment),
         Event::ActivityStartToken { token, environment } => crate::environments::activity_start_token(model, token, environment),
+        Event::ThreadHandoff { action, value } => crate::handoff::act(model, &action, value),
         Event::OpenNotification { environment_id, thread_id } => crate::environments::open_notification(model, environment_id, thread_id),
         Event::RespondFromNotification { environment_id, thread_id, request_id, decision } => {
             // Only the server in use: answering another would switch servers unseen.
@@ -2708,6 +2723,11 @@ pub fn update(event: Event, model: &mut Model) -> Cmd {
             };
             dispatch(model, compact, "Compact context").and(render())
         }
+        Event::InspectOpenCodeContext => crate::opencode::inspect(model).and(render()),
+        Event::CloseOpenCodeContext => {
+            crate::opencode::close_inspector(model);
+            render()
+        }
         Event::RegenerateTitle { thread_id } => {
             let regenerate = ThreadMetadataUpdate {
                 command_id: command_id(),
@@ -2782,6 +2802,12 @@ pub fn update(event: Event, model: &mut Model) -> Cmd {
             let Some((_, opt)) = model_record(model, &instance_id, &slug) else { return Command::done() };
             model.composer.model_query.clear();
             model.composer.show_hidden_models = false;
+            if instance_id == "opencode"
+                && let Some(previous) = current_model(model).filter(|previous| previous.instance_id == "opencode")
+                && let Some(agent) = open_code_agent(model, &previous)
+            {
+                edit_model_option(model, &opt, "agent".into(), agent);
+            }
             match model.selected_thread.clone() {
                 Some(tid) => {
                     let set = ThreadModelSelectionSet { command_id: command_id(), thread_id: tid.into(), model_selection: model_selection(model, &opt) };
@@ -2789,7 +2815,7 @@ pub fn update(event: Event, model: &mut Model) -> Cmd {
                 }
                 None => {
                     model.composer.model = Some(opt);
-                    render()
+                    crate::opencode::load_agents(model).and(render())
                 }
             }
         }
@@ -2820,7 +2846,9 @@ pub fn update(event: Event, model: &mut Model) -> Cmd {
         }
         Event::SetModelOption { id, value } => {
             let Some(opt) = current_model(model) else { return Command::done() };
-            if !trait_descriptors(model, &opt).iter().any(|d| d.id() == Some(id.as_str())) {
+            if !trait_descriptors(model, &opt).iter().any(|d| d.id() == Some(id.as_str())
+                && (opt.instance_id != "opencode" || id != "agent" || d.options().iter().any(|option| option.id == value)))
+            {
                 return Command::done();
             }
             edit_model_option(model, &opt, id, value);

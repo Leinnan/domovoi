@@ -205,6 +205,14 @@ pub fn seconds_until(iso: &str) -> i64 {
     (ms / 1000).max(0)
 }
 
+/// A line of a tool's output with only its line ending removed. A path may
+/// end in a space, which `trim` would destroy: `git rev-parse --show-toplevel`
+/// in a folder whose name ends in one answers that name.
+pub fn without_line_ending(s: &str) -> &str {
+    let Some(line) = s.strip_suffix('\n') else { return s };
+    if cfg!(windows) { line.strip_suffix('\r').unwrap_or(line) } else { line }
+}
+
 /// Locks a mutex, carrying on after another thread panicked while holding
 /// it: the data here is plain state, and one panic must not turn every
 /// later request into another.
@@ -220,6 +228,15 @@ mod tests {
     fn mode(path: &std::path::Path) -> u32 {
         use std::os::unix::fs::PermissionsExt;
         std::fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn a_path_keeps_the_spaces_trim_would_eat() {
+        assert_eq!(without_line_ending("/work/repo \n"), "/work/repo ");
+        assert_eq!(without_line_ending("/work/repo\r\n"), if cfg!(windows) { "/work/repo" } else { "/work/repo\r" });
+        assert_eq!(without_line_ending("/work/repo\n\n"), "/work/repo\n");
+        assert_eq!(without_line_ending("/work/repo"), "/work/repo");
+        assert_eq!(without_line_ending(" \t"), " \t");
     }
 
     #[cfg(unix)]

@@ -1,7 +1,7 @@
 import App
 import SwiftUI
 
-/// The ways to get a project: import Claude Code / Codex sessions, pick a
+/// The ways to get a project: import terminal sessions, pick a
 /// folder on the server, make a new one, or start without one.
 @MainActor
 struct AddProjectActions {

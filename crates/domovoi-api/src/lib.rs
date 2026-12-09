@@ -135,6 +135,7 @@ methods! {
     "orchestration.getArchivedShellSnapshot" => Unary, ORCHESTRATION_READ, Client;
     "orchestration.getFullThreadDiff" => Unary, ORCHESTRATION_READ, Client;
     "orchestration.getNativeChildWork" => Unary, ORCHESTRATION_READ, Kept(kept::WORKFLOWS);
+    "orchestration.getOpenCodeContext" => Unary, ORCHESTRATION_READ, Client;
     "orchestration.getThreadFamily" => Unary, ORCHESTRATION_READ, Kept(kept::THREAD_READS);
     "orchestration.getThreadHistory" => Unary, ORCHESTRATION_READ, Client;
     "orchestration.getThreadLinkMetadata" => Unary, ORCHESTRATION_READ, Kept(kept::THREAD_READS);
@@ -152,7 +153,7 @@ methods! {
     "orchestration.subscribeShell" => Stream, ORCHESTRATION_READ, Client;
     "orchestration.subscribeThread" => Stream, ORCHESTRATION_READ, Client;
     "orchestration.subscribeThreadWindow" => Stream, ORCHESTRATION_READ, Client;
-    "peerLinks.link" => Unary, ACCESS_WRITE, Kept(kept::LINKED_SERVERS);
+    "peerLinks.link" => Unary, ACCESS_WRITE, Client;
     "peerLinks.list" => Unary, ACCESS_READ, Kept(kept::LINKED_SERVERS);
     "peerLinks.unlink" => Unary, ACCESS_WRITE, Kept(kept::LINKED_SERVERS);
     "preview.adjust" => Unary, PREVIEW_OPERATE, Kept(kept::PREVIEW);
@@ -185,6 +186,7 @@ methods! {
     "provider.auth.logout" => Unary, PROVIDERS_MANAGE, Kept(kept::SINGLE_CALLS);
     "provider.auth.start" => Unary, PROVIDERS_MANAGE, Client;
     "provider.auth.subscribe" => Stream, PROVIDERS_MANAGE, Client;
+    "provider.getOpenCodeAgents" => Unary, ORCHESTRATION_READ, Client;
     "provider.install.cancel" => Unary, PROVIDERS_MANAGE, Client;
     "provider.install.remove" => Unary, PROVIDERS_MANAGE, Client;
     "provider.install.start" => Unary, PROVIDERS_MANAGE, Client;
@@ -248,7 +250,7 @@ methods! {
     "secrets.answerRequest" => Unary, ORCHESTRATION_OPERATE, Client;
     "server.acceptAcpRegistryUrlAuth" => Unary, PROVIDERS_MANAGE, Kept(kept::ACP_REGISTRY);
     "server.checkOtlpEndpoint" => Unary, SETTINGS_WRITE, Kept(kept::TRACE_DIAGNOSTICS);
-    "server.checkSecretSource" => Unary, SETTINGS_WRITE, Kept(kept::ADMINISTRATION);
+    "server.checkSecretSource" => Unary, PROVIDERS_MANAGE, Kept(kept::ADMINISTRATION);
     "server.discoverSourceControl" => Unary, ORCHESTRATION_READ, Kept(kept::VERSION_CONTROL);
     "server.getConfig" => Unary, ORCHESTRATION_READ, Kept(kept::ADMINISTRATION);
     "server.getDatabaseStorage" => Stream, ORCHESTRATION_READ, Client;
@@ -302,6 +304,10 @@ methods! {
     "terminal.open" => Unary, TERMINAL_OPERATE, Kept(kept::SINGLE_CALLS);
     "terminal.resize" => Unary, TERMINAL_OPERATE, Client;
     "terminal.write" => Unary, TERMINAL_OPERATE, Client;
+    "threads.handoff.cancel" => Unary, ORCHESTRATION_OPERATE, Client;
+    "threads.handoff.cloneProject" => Unary, SOURCE_CONTROL_WRITE, Client;
+    "threads.handoff.options" => Unary, ORCHESTRATION_READ, Client;
+    "threads.handoff.start" => Unary, ORCHESTRATION_OPERATE, Client;
     "vcs.createRef" => Unary, SOURCE_CONTROL_WRITE, Client;
     "vcs.createWorktree" => Unary, SOURCE_CONTROL_WRITE, Client;
     "vcs.init" => Unary, SOURCE_CONTROL_WRITE, Kept(kept::VERSION_CONTROL);

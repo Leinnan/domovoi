@@ -589,6 +589,29 @@ impl Turn {
         }));
     }
 
+    /// A native compaction reports the new occupancy without a model step's token breakdown.
+    pub(super) fn context_occupancy(&mut self, used: u64, max: Option<u64>) {
+        self.provider_thread.context_usage = Some(Some(ContextUsage {
+            used_tokens: used,
+            max_tokens: max.filter(|max| *max > 0),
+            total_processed_tokens: None,
+            input_tokens: None,
+            cached_input_tokens: None,
+            output_tokens: None,
+            reasoning_output_tokens: None,
+            last_used_tokens: None,
+            last_input_tokens: None,
+            last_cached_input_tokens: None,
+            last_output_tokens: None,
+            last_reasoning_output_tokens: None,
+            tool_uses: None,
+            duration_ms: None,
+            compacts_automatically: None,
+            auto_compact_threshold: None,
+            cost: None,
+        }));
+    }
+
     fn native_item_id(&self, prefix: &str, native_id: &str) -> String {
         format!("{prefix}:provider:{}:native-item:{}", self.driver, enc(native_id))
     }

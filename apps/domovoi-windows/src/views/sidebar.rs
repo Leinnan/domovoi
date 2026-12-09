@@ -515,6 +515,9 @@ pub fn thread_menu(row: &ThreadRowView, open: Option<&ThreadPageView>, on_menu: 
         if row.archived { item("t-unarchive", "Unarchive") } else { item("t-archive", "Archive") },
         MenuItem::separator("separator-1"),
     ];
+    if open.and_then(|page| page.machine_handoff.as_ref()).is_some_and(|handoff| handoff.can_open && !handoff.locked) {
+        items.push(item("t-handoff", "Continue on Another Machine…"));
+    }
     // Only the open thread's page knows where it works.
     if open.is_some_and(|page| page.id == *id && page.worktree_path.is_some() && page.project_title == "No project") {
         items.push(item("t-promote", "Make This Folder a Project"));

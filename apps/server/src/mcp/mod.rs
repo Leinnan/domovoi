@@ -277,6 +277,11 @@ impl Caller {
 }
 
 async fn call_tool(state: &Arc<AppState>, caller: &Caller, name: &str, args: &Value) -> Result<Value, String> {
+    if caller.thread.machine_handoff.as_ref().is_some_and(|handoff| handoff.locked())
+        && !read_only_tools().iter().any(|tool| tool == name)
+    {
+        return Err("This thread is read-only while moving or after it has moved.".into());
+    }
     let call = Call { state, caller, args };
     // A call naming a linked environment goes there (`PeerForwarding`).
     if let Some(answer) = environments::forwarded(&call, name).await {

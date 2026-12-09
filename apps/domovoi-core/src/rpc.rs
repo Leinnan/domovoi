@@ -38,6 +38,11 @@ pub enum Route {
     /// `message.dispatch` from the composer, by command id.
     Send(String),
     ProjectCreated,
+    HandoffOptions { thread_id: String, environment_id: Option<String> },
+    HandoffStarted(String),
+    HandoffLinked(String),
+    HandoffEnabled(String),
+    HandoffCloned { thread_id: String, environment_id: String },
     ProjectIconChanged(String),
     ProjectIconAsset { project_id: String, request: String },
     ProjectIconFiles(String),
@@ -45,6 +50,8 @@ pub enum Route {
     /// `assets.createUrl` for a Mermaid diagram, by the shell's key.
     Diagram { key: String, request: String },
     AgentScan,
+    OpenCodeAgents(crate::opencode::Workspace),
+    OpenCodeContext { thread_id: String, request: u64 },
     /// `project.create` for an import, then its sessions.
     ImportProject { path: String, project_id: String },
     ImportSessions(String),

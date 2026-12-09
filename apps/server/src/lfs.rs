@@ -99,7 +99,7 @@ async fn store(directory: &Path) -> Option<PathBuf> {
     if !common.status.success() {
         return None;
     }
-    let common = PathBuf::from(String::from_utf8(common.stdout).ok()?.trim_end_matches(['\r', '\n']));
+    let common = PathBuf::from(crate::util::without_line_ending(std::str::from_utf8(&common.stdout).ok()?));
     if !common.is_absolute() {
         return None;
     }

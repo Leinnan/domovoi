@@ -1,4 +1,5 @@
 {
+ "openCodeSessionControls": true,
  "repositoryIdentity": true,
  "connectionProbe": true,
  "attachmentUploads": true,

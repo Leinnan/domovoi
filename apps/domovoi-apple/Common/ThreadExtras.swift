@@ -244,6 +244,8 @@ struct UsageMeter: View {
     var showsLabel = false
     /// Compacts now (`ContextUsageView.can_compact`).
     var compact: (() -> Void)?
+    var inspectContext: (() -> Void)?
+    var closeContext: (() -> Void)?
     /// Opens the Usage page.
     var showAll: (() -> Void)?
     @State private var showing = false
@@ -335,10 +337,19 @@ struct UsageMeter: View {
         .popover(isPresented: $showing) {
             SessionUsageDetails(
                 usage: usage,
-                compact: compact.map { compact in { showing = false; compact() } },
+                compact: compact.map { compact in
+                    {
+                        if !usage.canInspectContext { showing = false }
+                        compact()
+                    }
+                },
+                inspectContext: inspectContext,
                 showAll: showAll.map { showAll in { showing = false; showAll() } }
             )
             .presentationCompactAdaptation(.popover)
+        }
+        .onChange(of: showing) { _, open in
+            if !open, usage.canInspectContext { closeContext?() }
         }
         .accessibilityLabel("Usage")
         .accessibilityValue(summary.joined(separator: ". "))

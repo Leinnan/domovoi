@@ -49,6 +49,7 @@ mod orchestration;
 #[cfg(test)]
 mod perf_tests;
 mod peer_links;
+mod machine_handoff;
 mod permissions;
 mod pi_rpc;
 mod policy;
@@ -711,6 +712,7 @@ async fn serve(args: &Args, paths: state::Paths, base: Base, shutdown: tokio_uti
         status: tokio::sync::watch::Sender::new(control::ServerStatus::default()),
     });
     let _ = state::STATE.set(state.clone());
+    machine_handoff::spawn(state.clone());
     if state.settings.read().await.continue_threads_after_server_update != Some(false) {
         orchestration::recovery::continue_after_restart(state.orchestrator.clone(), continuation);
     }

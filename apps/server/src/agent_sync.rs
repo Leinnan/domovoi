@@ -1,4 +1,4 @@
-//! Keeps the server in step with Claude Code, Codex and Pi on this machine.
+//! Keeps the server in step with Claude Code, Codex, OpenCode and Pi on this machine.
 //!
 //! - **Automatic import** (at start, then every 10 minutes): every folder with
 //!   sessions from the last 14 days becomes a project with its recent sessions
@@ -34,26 +34,45 @@ pub fn spawn(state: SharedState) {
             let settings = state.settings.read().await.clone();
             let env = ScanEnv::new(&settings, &state.paths.home);
             let store = state.store.clone();
+            let open_code = tokio::select! {
+                () = state.shutdown.cancelled() => return,
+                snapshot = agent_sessions::opencode::Snapshot::read(&settings) => snapshot,
+            };
             let full = tick % FULL_EVERY == 0;
             let moved = std::mem::take(&mut seen);
             let result = tokio::task::spawn_blocking(move || {
                 let mut seen = moved;
-                let report = if full { auto_import(&env, &store) } else { Report::default() };
+                let report = if full {
+                    if let Some(snapshot) = &open_code { auto_import_with_opencode(&env, &store, Some(snapshot)) } else { auto_import(&env, &store) }
+                } else {
+                    Report::default()
+                };
                 let synced = sync(&env, &store, &mut seen);
-                (seen, report, synced)
+                (seen, report, synced, env, open_code)
             })
             .await;
             match result {
-                Ok((s, report, synced)) => {
+                Ok((s, report, synced, env, open_code)) => {
                     seen = s;
                     if report.projects > 0 || report.sessions > 0 {
-                        tracing::info!("imported {} project(s) and {} session(s) from Claude Code, Codex and Pi", report.projects, report.sessions);
+                        tracing::info!("imported {} project(s) and {} terminal session(s)", report.projects, report.sessions);
                     }
                     if let Some(e) = report.error {
                         tracing::warn!("session import: {e}");
                     }
                     if synced > 0 {
-                        tracing::info!("synced {synced} folder(s) with new Claude Code, Codex or Pi activity");
+                        tracing::info!("synced {synced} folder(s) with new terminal activity");
+                    }
+                    if let Some(snapshot) = open_code {
+                        let imported = tokio::select! {
+                            () = state.shutdown.cancelled() => return,
+                            imported = snapshot.import(&env, &state.store, None, None) => imported,
+                        };
+                        match imported {
+                            Ok(result) if result.imported_count > 0 => tracing::info!(count = result.imported_count, "synced OpenCode terminal sessions"),
+                            Err(error) => tracing::warn!(%error, "OpenCode session sync failed"),
+                            _ => {}
+                        }
                     }
                 }
                 Err(e) => tracing::warn!("session import stopped: {e}"),
@@ -128,9 +147,13 @@ const MAX_ROUNDS: usize = 6;
 
 /// One full pass: new projects for recently active folders.
 pub fn auto_import(env: &ScanEnv, store: &Store) -> Report {
+    auto_import_with_opencode(env, store, None)
+}
+
+fn auto_import_with_opencode(env: &ScanEnv, store: &Store, open_code: Option<&agent_sessions::opencode::Snapshot>) -> Report {
     let mut total = Report::default();
     for _ in 0..MAX_ROUNDS {
-        let (round, truncated) = auto_import_round(env, store);
+        let (round, truncated) = auto_import_round(env, store, open_code);
         let progressed = round.projects + round.sessions > 0;
         total.projects += round.projects;
         total.sessions += round.sessions;
@@ -143,7 +166,7 @@ pub fn auto_import(env: &ScanEnv, store: &Store) -> Report {
 }
 
 /// One scan's worth; also says whether the scan was cut short.
-fn auto_import_round(env: &ScanEnv, store: &Store) -> (Report, bool) {
+fn auto_import_round(env: &ScanEnv, store: &Store, open_code: Option<&agent_sessions::opencode::Snapshot>) -> (Report, bool) {
     let mut report = Report::default();
     let removed = match reconcile_roots(store) {
         Ok(r) => r,
@@ -152,7 +175,7 @@ fn auto_import_round(env: &ScanEnv, store: &Store) -> (Report, bool) {
             return (report, false);
         }
     };
-    let scanned = match agent_sessions::scan(env, store) {
+    let scanned = match open_code.map_or_else(|| agent_sessions::scan(env, store), |snapshot| agent_sessions::scan_with_opencode(env, store, Some(snapshot))) {
         Ok(s) => s,
         Err(e) => {
             report.error = Some(match e {
@@ -310,6 +333,7 @@ pub fn sync(env: &ScanEnv, store: &Store, seen: &mut Seen) -> usize {
                     jsonl_files(&dir, &mut files);
                 }
             }
+            agent_sessions::Source::OpenCode => {}
         }
     }
     let mut dirty: HashSet<usize> = HashSet::new();

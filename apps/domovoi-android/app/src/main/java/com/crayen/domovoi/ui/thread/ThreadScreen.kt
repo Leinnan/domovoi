@@ -385,6 +385,12 @@ fun ThreadScreen(core: Core, threadId: String, nav: Navigator, snackbars: Snackb
                                     core.update(Event.ArchiveThread(thread.id, !thread.archived))
                                     if (!thread.archived) nav.back()
                                 })
+                                if (thread.machineHandoff?.let { it.canOpen && !it.locked } == true) {
+                                    DropdownMenuItem(text = { Text("Continue on another machine…") }, onClick = {
+                                        menu = false
+                                        core.update(Event.ThreadHandoff("open", ""))
+                                    })
+                                }
                                 DropdownMenuItem(text = { Text("Thread info") }, onClick = { menu = false; info = true })
                                 DropdownMenuItem(text = { Text("Copy thread ID") }, onClick = { menu = false; copyText(context, thread.id) })
                                 val boundTasks = thread.scheduledTasks.filter { it.relation == "bound" }
@@ -458,7 +464,10 @@ fun ThreadScreen(core: Core, threadId: String, nav: Navigator, snackbars: Snackb
                 if (thread != null && (thread.plan != null || thread.tasks != null)) {
                     WorkProgressStrip(thread.plan, thread.tasks, Modifier.widthIn(max = Space.column)) { progress = true }
                 }
-                Composer(core, Modifier.widthIn(max = Space.column).fillMaxWidth())
+                thread?.machineHandoff?.let { MachineHandoffCard(it, core::update) }
+                if (thread?.machineHandoff?.locked != true) {
+                    Composer(core, Modifier.widthIn(max = Space.column).fillMaxWidth())
+                }
             }
         },
     ) { padding ->
@@ -527,9 +536,10 @@ fun ThreadScreen(core: Core, threadId: String, nav: Navigator, snackbars: Snackb
     if (contextDetails && usage != null) {
         UsageDetailsSheet(
             usage,
-            onCompact = { contextDetails = false; core.update(Event.Compact) },
-            onShowAll = { contextDetails = false; nav.open(Screen.Usage) },
-        ) { contextDetails = false }
+            onCompact = { if (!usage.canInspectContext) contextDetails = false; core.update(Event.Compact) },
+            onInspect = { core.update(Event.InspectOpenCodeContext) },
+            onShowAll = { contextDetails = false; core.update(Event.CloseOpenCodeContext); nav.open(Screen.Usage) },
+        ) { contextDetails = false; core.update(Event.CloseOpenCodeContext) }
     }
     if (info && thread != null) ThreadInfoDialog(thread) { info = false }
     if (linkingPr) {
@@ -725,7 +735,7 @@ private fun usageSummary(usage: SessionUsageView): List<String> = buildList {
  * runs on, and the way to the Usage tab.
  */
 @Composable
-private fun UsageDetailsSheet(usage: SessionUsageView, onCompact: () -> Unit, onShowAll: () -> Unit, onDismiss: () -> Unit) {
+private fun UsageDetailsSheet(usage: SessionUsageView, onCompact: () -> Unit, onInspect: () -> Unit, onShowAll: () -> Unit, onDismiss: () -> Unit) {
     val uriHandler = LocalUriHandler.current
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(
@@ -758,6 +768,27 @@ private fun UsageDetailsSheet(usage: SessionUsageView, onCompact: () -> Unit, on
                 }
                 if (context.canCompact) {
                     OutlinedButton(onClick = onCompact, modifier = Modifier.fillMaxWidth()) { Text("Compact now") }
+                }
+            }
+            if (usage.canInspectContext) {
+                val inspection = usage.contextInspection
+                if (inspection != null) {
+                    if (inspection.loading) Text("Reading active context…")
+                    if (inspection.error.isNotEmpty()) Text(inspection.error, color = MaterialTheme.colorScheme.error)
+                    inspection.usage.forEach { line -> StatRow(line.label, line.value) }
+                    if (inspection.history.isNotEmpty()) {
+                        Text("Active history", style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { heading() })
+                        inspection.history.forEach { entry ->
+                            Text(entry.label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(entry.value, style = MaterialTheme.typography.bodyMedium)
+                        }
+                    } else if (!inspection.loading && inspection.error.isEmpty()) {
+                        Text("No conversation entries in the active context.")
+                    }
+                    if (inspection.truncated) Text("Some context previews were shortened.", style = MaterialTheme.typography.labelMedium)
+                }
+                OutlinedButton(onClick = onInspect, enabled = inspection?.loading != true, modifier = Modifier.fillMaxWidth()) {
+                    Text(if (inspection == null) "Inspect OpenCode context" else "Refresh context")
                 }
             }
             usage.limits?.let { limits ->

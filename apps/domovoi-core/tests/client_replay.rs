@@ -6176,7 +6176,7 @@ fn a_provider_is_switched_off_and_its_imported_sessions_removed() {
     let pi = provider(&model, "pi");
     assert_eq!((pi.enabled, pi.can_switch, pi.has_session_import, pi.imports_sessions), (false, false, true, false), "the server was started without it");
     let opencode = provider(&model, "opencode");
-    assert!(opencode.can_switch && !opencode.has_session_import, "nothing imports OpenCode's sessions");
+    assert!(opencode.can_switch && !opencode.has_session_import, "an older server does not import OpenCode sessions");
 
     // One switch is written; the rest of the instance stays as settings have it.
     let mutation = |effects: &[Effect]| sent_requests(effects).iter().find(|r| r["tag"] == "server.updateSettings").unwrap()["payload"]["providerInstanceMutation"].clone();
@@ -6214,6 +6214,60 @@ fn a_provider_is_switched_off_and_its_imported_sessions_removed() {
     let _ = sock(&mut model, exit_ok(removal["id"].as_str().unwrap(), json!({ "removedCount": 4, "keptContinuedCount": 1 })));
     let imported = provider(&model, "codex").imported;
     assert_eq!((imported.busy, imported.counted, imported.notice.as_str()), (false, false, "Removed 4 imported sessions; kept 1 that you continued here."));
+}
+
+#[test]
+fn opencode_agent_selection_and_context_use_the_open_workspace() {
+    let (mut model, sent) = connected();
+    let id = |tag: &str| sent.iter().find(|r| r["tag"] == tag).unwrap()["id"].as_str().unwrap();
+    let _ = sock(&mut model, chunk(id("subscribeServerLifecycle"), &[records::welcome(json!({
+        "capabilities": { "openCodeSessionControls": true },
+    }))]));
+    let providers = json!([{ "instanceId": "opencode", "driver": "opencode", "displayName": "OpenCode", "status": "ready", "enabled": true,
+        "models": [{ "slug": "fake/one", "name": "One" }, { "slug": "fake/two", "name": "Two" }] }]);
+    let _ = sock(&mut model, chunk(id("subscribeServerConfig"), &[records::config_snapshot(providers, json!({}))]));
+    let selection = json!({ "instanceId": "opencode", "model": "fake/one" });
+    let _ = sock(&mut model, chunk(id("orchestration.subscribeShell"), &[records::shell_snapshot(1,
+        json!([{ "id": "p1", "workspaceRoot": "/w" }]),
+        json!([{ "id": "t1", "projectId": "p1", "providerInstanceId": "opencode", "modelSelection": selection, "worktreePath": "/worktree" }]),
+    )]));
+    let sent = sent_requests(&run(&mut model, Event::SelectThread { thread_id: "t1".into() }));
+    let agents = sent.iter().find(|r| r["tag"] == "provider.getOpenCodeAgents").unwrap();
+    assert_eq!(agents["payload"], json!({ "projectId": "p1", "threadId": "t1" }));
+    let _ = sock(&mut model, exit_ok(agents["id"].as_str().unwrap(),
+        json!([{ "id": "build", "label": "Build" }, { "id": "writer", "label": "Writer" }])));
+    let traits = DomovoiApp.view(&model).composer.traits;
+    let agent = traits.iter().find(|choice| choice.id == "agent").unwrap();
+    assert_eq!(agent.choices.iter().map(|choice| choice.value.as_str()).collect::<Vec<_>>(), ["build", "writer"]);
+    let _ = run(&mut model, Event::SetModelOption { id: "agent".into(), value: "writer".into() });
+    let changed = sent_requests(&run(&mut model, Event::SelectModel { instance_id: "opencode".into(), model: "fake/two".into() }));
+    assert_eq!(changed.iter().find(|r| r["tag"] == "orchestration.dispatchCommand").unwrap()["payload"]["modelSelection"],
+        json!({ "instanceId": "opencode", "model": "fake/two", "options": [{ "id": "agent", "value": "writer" }] }));
+
+    let stream = sent.iter().find(|r| matches!(r["tag"].as_str(), Some("orchestration.subscribeThreadWindow" | "orchestration.subscribeThread")))
+        .unwrap()["id"].as_str().unwrap();
+    let _ = sock(&mut model, chunk(stream, &[records::snapshot(2, json!({
+        "thread": { "id": "t1", "projectId": "p1", "providerInstanceId": "opencode", "modelSelection": selection, "activeProviderThreadId": "pt1" },
+        "providerThreads": [{ "id": "pt1", "driver": "opencode", "providerInstanceId": "opencode",
+            "nativeThreadRef": { "driver": "opencode", "nativeId": "ses_original", "strength": "strong" } }],
+    }))]));
+    let page = DomovoiApp.view(&model).thread.unwrap();
+    assert!(page.usage.unwrap().can_inspect_context);
+    assert!(page.context.unwrap().can_compact);
+    let requested = sent_requests(&run(&mut model, Event::InspectOpenCodeContext));
+    let request = requested.iter().find(|r| r["tag"] == "orchestration.getOpenCodeContext").unwrap();
+    assert_eq!(request["payload"], json!({ "threadId": "t1" }));
+    let _ = sock(&mut model, exit_ok(request["id"].as_str().unwrap(), json!({
+        "usedTokens": 21, "maxTokens": 1000, "buckets": null, "truncated": false,
+        "entries": [{ "id": "msg_1", "role": "summary", "text": "Remember the first decision." }],
+    })));
+    let inspector = DomovoiApp.view(&model).thread.unwrap().usage.unwrap().context_inspection.unwrap();
+    assert_eq!(inspector.usage[1].value, "Unavailable");
+    assert_eq!(inspector.history[0].value, "Remember the first decision.");
+    let _ = run(&mut model, Event::SetDraft { text: "Keep me".into() });
+    let request = sent_requests(&run(&mut model, Event::Compact));
+    assert_eq!(request.iter().find(|r| r["tag"] == "orchestration.dispatchCommand").unwrap()["payload"]["text"], "/compact");
+    assert_eq!(model.draft(), "Keep me");
 }
 
 #[test]
@@ -7214,4 +7268,62 @@ fn ai_pr_review_codebase_index_and_failover_pool_flows() {
     let sent = sent_requests(&run(&mut model, Event::CancelPrReview { run_id: "rev-1".into() }));
     assert_eq!(sent[0]["tag"], "pullRequests.reviews.cancel");
     assert_eq!(sent[0]["payload"]["runId"], "rev-1");
+}
+
+#[test]
+fn an_agent_handoff_needs_confirmation_and_the_departed_thread_cannot_send() {
+    fn request(effects: &[Effect], tag: &str) -> Value {
+        sent_requests(effects).into_iter().find(|frame| frame["tag"] == tag).unwrap_or_else(|| panic!("no {tag} request"))
+    }
+
+    let (mut model, sent) = connected();
+    let config_id = sent.iter().find(|r| r["tag"] == "subscribeServerConfig").unwrap()["id"].as_str().unwrap();
+    let shell_id = sent.iter().find(|r| r["tag"] == "orchestration.subscribeShell").unwrap()["id"].as_str().unwrap();
+    let mut config = records::config_snapshot(json!([{ "instanceId": "codex" }]), json!({ "linkedEnvironmentsEnabled": true }));
+    config["config"]["threadHandoffs"] = json!(true);
+    let _ = sock(&mut model, chunk(config_id, &[config]));
+    let proposal = json!({
+        "id": "t1", "projectId": "p1", "title": "Project thread",
+        "machineHandoff": {
+            "id": "move-1", "phase": "proposed", "environmentId": "second",
+            "continuationPrompt": "Finish the review."
+        }
+    });
+    let _ = sock(&mut model, chunk(shell_id, &[records::shell_snapshot(1, json!([{ "id": "p1" }]), json!([proposal.clone()]))]));
+    let _ = run(&mut model, Event::SelectThread { thread_id: "t1".into() });
+    let candidate = DomovoiApp.view(&model).thread.unwrap().machine_handoff.unwrap();
+    assert!(candidate.can_open && candidate.can_decline);
+
+    let query = request(&run(&mut model, Event::ThreadHandoff { action: "open".into(), value: String::new() }), "threads.handoff.options");
+    let destinations = sock(&mut model, exit_ok(query["id"].as_str().unwrap(), json!({
+        "repository": "example.org/team/project", "cloneUrl": "https://example.org/team/project.git",
+        "peers": [{ "environmentId": "second", "label": "Second machine", "writable": true }]
+    })));
+    assert!(sent_requests(&destinations).iter().all(|r| r["tag"] != "threads.handoff.start"));
+    let target = request(&destinations, "threads.handoff.options");
+    assert_eq!(target["payload"]["environmentId"], "second");
+    let model_options = sock(&mut model, exit_ok(target["id"].as_str().unwrap(), json!({
+        "repository": "example.org/team/project", "cloneUrl": "https://example.org/team/project.git", "peers": [],
+        "target": {
+            "projects": [{ "id": "there", "title": "Project" }],
+            "models": [{ "selection": { "instanceId": "codex", "model": "model-1" }, "label": "Codex", "driver": "codex", "planMode": true }]
+        }
+    })));
+    assert!(sent_requests(&model_options).iter().all(|r| r["tag"] != "threads.handoff.start"));
+    assert!(DomovoiApp.view(&model).thread.unwrap().machine_handoff.unwrap().can_confirm);
+    let start = request(&run(&mut model, Event::ThreadHandoff { action: "confirm".into(), value: String::new() }), "threads.handoff.start");
+    assert_eq!(start["payload"]["proposalId"], "move-1");
+    assert_eq!(start["payload"]["destination"]["continuationPrompt"], "Finish the review.");
+
+    let mut departed = proposal;
+    departed["machineHandoff"]["phase"] = json!("departed");
+    departed["machineHandoff"]["destinationThreadId"] = json!("new-id");
+    let mut update = records::thread_updated(departed);
+    update["sequence"] = json!(2);
+    let _ = sock(&mut model, chunk(shell_id, &[update]));
+    let _ = run(&mut model, Event::SetDraft { text: "Send locally".into() });
+    let view = DomovoiApp.view(&model);
+    let handoff = view.thread.unwrap().machine_handoff.unwrap();
+    assert!(handoff.departed && handoff.locked && !view.composer.can_send);
+    assert!(sent_requests(&run(&mut model, Event::Send)).is_empty());
 }

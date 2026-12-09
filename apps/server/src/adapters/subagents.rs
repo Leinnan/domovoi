@@ -73,6 +73,7 @@ impl Subagents {
         let node_id = NodeId::from(format!("node:provider:{}:native-item:{}", turn.driver, enc(native_id)));
         let ordinal = self.by_native.len() + 1;
         let thread = AppThread {
+            machine_handoff: None,
             id: child_id.clone(),
             title: child_title(&parent.title, title, prompt, ordinal),
             created_by: Actor::Agent,

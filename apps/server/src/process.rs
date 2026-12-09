@@ -61,6 +61,7 @@ pub fn interrupt(pid: u32) -> bool {
 /// syntax, and std refuses to pass the ones it can't escape safely.
 #[expect(clippy::disallowed_methods, reason = "the one place commands are made")]
 pub fn command(program: impl AsRef<OsStr>) -> tokio::process::Command {
+    let git = program.as_ref() == OsStr::new("git");
     #[cfg(windows)]
     let program = windows_program(program.as_ref());
     #[cfg(windows)]
@@ -77,6 +78,9 @@ pub fn command(program: impl AsRef<OsStr>) -> tokio::process::Command {
     cmd.kill_on_drop(true);
     #[cfg(windows)]
     cmd.creation_flags(NO_WINDOW);
+    if git {
+        cmd.args(GIT_CONFIG).env("GIT_TERMINAL_PROMPT", "0");
+    }
     cmd
 }
 
@@ -237,10 +241,13 @@ impl Tree {
     }
 }
 
+// Avoid auto-maintenance holding a lock while a turn waits (t3code #41200).
+const GIT_CONFIG: [&str; 4] = ["-c", "maintenance.auto=false", "-c", "gc.auto=0"];
+
 /// `git` in `cwd`, which fails instead of stopping to ask for a password.
 pub fn git(cwd: impl AsRef<Path>) -> tokio::process::Command {
     let mut cmd = command("git");
-    cmd.current_dir(cwd).env("GIT_TERMINAL_PROMPT", "0");
+    cmd.current_dir(cwd);
     cmd
 }
 
@@ -268,15 +275,17 @@ pub async fn output(mut cmd: tokio::process::Command, limit: Duration) -> std::i
 /// launch, a child the caller kills itself).
 #[expect(clippy::disallowed_methods, reason = "the one place commands are made")]
 pub fn blocking_command(program: impl AsRef<OsStr>) -> std::process::Command {
+    let program = program.as_ref();
+    let mut cmd = std::process::Command::new(program);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let mut cmd = std::process::Command::new(program);
         cmd.creation_flags(NO_WINDOW);
-        cmd
     }
-    #[cfg(not(windows))]
-    std::process::Command::new(program)
+    if program == OsStr::new("git") {
+        cmd.args(GIT_CONFIG).env("GIT_TERMINAL_PROMPT", "0");
+    }
+    cmd
 }
 
 /// `output` for code that is not async: runs `cmd` to its end with no input,
@@ -324,6 +333,15 @@ fn gave_up(limit: Duration) -> std::io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_server_s_own_git_never_starts_auto_maintenance() {
+        let cmd = git(".");
+        let args: Vec<String> = cmd.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(args.windows(2).any(|w| w == ["-c", "maintenance.auto=false"]), "{args:?}");
+        assert!(args.windows(2).any(|w| w == ["-c", "gc.auto=0"]), "{args:?}");
+        assert_eq!(cmd.as_std().get_program(), "git");
+    }
 
     /// A child started interruptible gets Ctrl+Break and runs its handler
     /// (it exits 7 from it); this test process, on the same console, does not.

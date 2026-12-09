@@ -1,7 +1,7 @@
 import App
 import SwiftUI
 
-/// Folders on the server with Claude Code or Codex sessions; the ticked ones
+/// Folders on the server with importable terminal sessions; the ticked ones
 /// become projects with their recent sessions.
 struct ImportSessionsSheet: View {
     @ObservedObject var core: Core
@@ -13,7 +13,7 @@ struct ImportSessionsSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Space.m) {
-            Text("Import from Claude Code and Codex").font(.title2.bold())
+            Text("Import Terminal Sessions").font(.title2.bold())
             Text("Each folder becomes a project with its sessions from the last 30 days. Continuing one resumes the same session.")
                 .foregroundStyle(.secondary)
             if let error = sessions.error {

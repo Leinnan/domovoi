@@ -195,6 +195,7 @@ Want to build from source instead? See [docs/development.md](docs/development.md
 ### Developers and contributors
 
 - [Development guide (architecture, repository layout, building, packaging & testing)](docs/development.md)
+- [Upstream T3 Code: what changed after the v0.1.11 pin, and what is left to port](docs/upstream-t3code.md)
 - [Verification and automated test suites](docs/verification.md)
 - [Performance measurements and benchmarks](docs/performance.md)
 - [TestFlight uploads](docs/testflight.md)

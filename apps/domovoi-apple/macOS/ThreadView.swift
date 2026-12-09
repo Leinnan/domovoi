@@ -62,7 +62,12 @@ struct ThreadView: View {
             .animation(.snappy, value: header?.waitingChildren.map(\.threadId))
             .id(header?.id)
             .transition(.identity)
-            ComposerPane(core: core)
+            if let move = header?.machineHandoff {
+                MachineHandoffCard(move: move, send: { core.update($0) }).padding(.horizontal, Space.gutter)
+            }
+            if header?.machineHandoff?.locked != true {
+                ComposerPane(core: core)
+            }
         }
         .navigationTitle(header.map { $0.title.isEmpty ? "New Thread" : $0.title } ?? "Thread")
         .navigationSubtitle(header?.subtitle ?? "")
@@ -87,7 +92,9 @@ struct ThreadView: View {
                 }
                 if let usage = thread.usage {
                     ToolbarItem {
-                        UsageMeter(usage: usage, showsLabel: true, compact: { core.update(.compact) }, showAll: { core.update(.showRoute(route: "usage")) })
+                        UsageMeter(usage: usage, showsLabel: true, compact: { core.update(.compact) },
+                                   inspectContext: { core.update(.inspectOpenCodeContext) }, closeContext: { core.update(.closeOpenCodeContext) },
+                                   showAll: { core.update(.showRoute(route: "usage")) })
                             .padding(.horizontal, Space.xs)
                     }
                 }
@@ -113,6 +120,9 @@ struct ThreadView: View {
                         Button("Regenerate Title") { core.update(.regenerateTitle(threadId: thread.id)) }
                             .disabled(!thread.hasItems)
                         Divider()
+                        if thread.machineHandoff?.canOpen == true, thread.machineHandoff?.locked == false {
+                            Button("Continue on Another Machine…") { core.update(.threadHandoff(action: "open", value: "")) }
+                        }
                         Button(thread.pinned ? "Unpin" : "Pin") { core.update(.pinThread(threadId: thread.id, pinned: !thread.pinned)) }
                         Button(thread.settled ? "Unsettle" : "Settle") { core.update(.settleThread(threadId: thread.id, settled: !thread.settled)) }
                         Button(thread.archived ? "Unarchive" : "Archive") { core.update(.archiveThread(threadId: thread.id, archived: !thread.archived)) }

@@ -213,7 +213,7 @@ macro_rules! page_header {
             runtime_mode, interaction_mode, status, working, loading, has_earlier, loading_earlier, pinned, settled, archived, pending_requests,
             pending_sends, working_since_ms, working_activity, checkpoints, find, parent, can_merge_back, can_fork, context, usage, queued,
             queue_held, background, background_tasks, limit_resets, limit_plan, plan, tasks, waiting_children, artifact_count, secret_requests, links,
-            scheduled_tasks, can_create_pull_request, pull_request_sheet, pull_request_status, can_ask_side_chat, side_chats
+            scheduled_tasks, can_create_pull_request, pull_request_sheet, pull_request_status, can_ask_side_chat, side_chats, machine_handoff
         )
     };
 }

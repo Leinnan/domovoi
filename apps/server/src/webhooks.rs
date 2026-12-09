@@ -139,10 +139,15 @@ fn query_pairs(query: &str) -> Vec<(String, String)> {
 
 fn parse_body(request: &WebhookRequest) -> Option<Value> {
     let content_type = request.headers.get("content-type").map(|c| c.to_ascii_lowercase()).unwrap_or_default();
-    if content_type.contains("application/x-www-form-urlencoded") {
+    // The media type is what comes before any parameter. A parameter can name
+    // another type (`application/json; profile="application/x-www-form-urlencoded"`),
+    // and that does not make the body a form.
+    let media_type = content_type.split(';').next().unwrap_or("").trim();
+    if media_type == "application/x-www-form-urlencoded" {
         let mut map = serde_json::Map::new();
         for (k, v) in query_pairs(&request.body_text) {
-            map.insert(k, Value::String(v));
+            // The same rule as the query below: a repeated name keeps its first value.
+            map.entry(k).or_insert(Value::String(v));
         }
         return Some(Value::Object(map));
     }
@@ -216,7 +221,9 @@ impl<'a> Resolver<'a> {
             "query" if segments.is_empty() => {
                 let mut map = serde_json::Map::new();
                 for (k, v) in query_pairs(&redact_query(&self.request.query)) {
-                    map.insert(k, Value::String(v));
+                    // A repeated name keeps its first value everywhere, as the
+                    // named form below and URLSearchParams read it.
+                    map.entry(k).or_insert(Value::String(v));
                 }
                 Some(Value::Object(map))
             }
@@ -328,11 +335,18 @@ fn filter_path(filter: &WebhookFilter) -> &str {
     }
 }
 
+/// A `[]` wildcard is a whole segment ending in `[]` (`labels[].name`).
+/// Brackets inside a property's own name (`marker[]suffix`) are literal text:
+/// t3code's `hasWebhookWildcard`, `WILDCARD = /^(.*)\[\]$/` per segment.
+fn has_array_wildcard(path: &str) -> bool {
+    path.split('.').any(|segment| wildcard(segment).is_some())
+}
+
 /// t3code `matchesWebhookFilter`: null is missing; a `[]` path matches when
 /// any element does (`notEquals` when none equals, `exists` when there is one).
 fn matches_filter(filter: &WebhookFilter, value: Option<&Value>) -> bool {
     let exists = matches!(filter, WebhookFilter::Exists(_));
-    if let (Some(Value::Array(items)), true) = (value, filter_path(filter).contains("[]")) {
+    if let (Some(Value::Array(items)), true) = (value, has_array_wildcard(filter_path(filter))) {
         if exists {
             return items.iter().any(|v| !v.is_null());
         }
@@ -1022,6 +1036,36 @@ mod tests {
         assert!(failed_filter(&f(json!([{ "path": "body.none", "op": "exists" }])), &r).is_some(), "null is missing");
         assert_eq!(failed_filter(&f(json!([{ "path": "body.labels[]", "op": "exists" }])), &r), None);
         assert!(failed_filter(&f(json!([{ "path": "body.ref", "op": "matches", "value": "x" }])), &r).is_some(), "an unknown comparison never matches");
+    }
+
+    #[test]
+    fn a_mislabelled_content_type_and_repeated_parameters_read_as_one_value() {
+        // A parameter naming form encoding does not make a JSON body a form.
+        let json = request(
+            r#"{"action":"opened"}"#,
+            &[("content-type", r#"application/json; profile="application/x-www-form-urlencoded""#)],
+            "",
+        );
+        assert_eq!(render("{{body.action}}", &json, "", true).prompt, "opened");
+        // A repeated parameter keeps its first value, in both forms.
+        let repeated = request("", &[], "event=push&event=ping");
+        assert_eq!(render("{{query.event}}", &repeated, "", true).prompt, "push");
+        let whole = render("{{query}}", &repeated, "", true).prompt;
+        assert!(whole.contains("\"event\": \"push\""), "{}", whole);
+        let form = request("event=push&event=ping", &[("content-type", "application/x-www-form-urlencoded")], "");
+        assert_eq!(render("{{body.event}}", &form, "", true).prompt, "push");
+    }
+
+    #[test]
+    fn brackets_inside_a_property_name_are_literal() {
+        let r = request(r#"{"marker[]suffix":{"labels":["bug"]}}"#, &[], "");
+        let f = |v: Value| -> Vec<WebhookFilter> { serde_json::from_value(v).unwrap() };
+        // Without a wildcard segment, an array is not compared element by element.
+        assert!(failed_filter(&f(json!([{ "path": "body.marker[]suffix.labels", "op": "equals", "value": "bug" }])), &r).is_some());
+        // The same path with a real wildcard matches.
+        assert_eq!(failed_filter(&f(json!([{ "path": "body.marker[]suffix.labels[]", "op": "equals", "value": "bug" }])), &r), None);
+        // The literal array is still there for `exists`.
+        assert_eq!(failed_filter(&f(json!([{ "path": "body.marker[]suffix.labels", "op": "exists" }])), &r), None);
     }
 
     #[test]

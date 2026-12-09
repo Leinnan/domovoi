@@ -202,6 +202,7 @@ fn shell_chunk(model: &mut Model, item: Value) -> Vec<Cmd> {
         }
         ShellStreamItem::Synchronized | ShellStreamItem::SnapshotRequired | ShellStreamItem::Other(_) => {}
     }
+    cmds.push(crate::opencode::load_agents(model));
     cmds
 }
 
@@ -364,6 +365,9 @@ fn thread_chunk(model: &mut Model, tid: &str, item: Value) -> Vec<Cmd> {
             };
             let checkpoint = matches!(event.body, EventBody::CheckpointCaptured(_));
             let moved = matches!(event.body, EventBody::Thread { change: ThreadChange::MetadataUpdated, .. });
+            let compacted = matches!(&event.body, EventBody::TurnItemUpdated(item)
+                if matches!(item, TurnItem::Compaction(_))
+                    && *item.status() == domovoi_model::typed::TurnItemStatus::Completed);
             // Only an event's reach is judged.
             if let Some(thread) = model.thread.as_mut() {
                 let applied = thread.apply(*event);
@@ -383,6 +387,9 @@ fn thread_chunk(model: &mut Model, tid: &str, item: Value) -> Vec<Cmd> {
             // The thread moved to a worktree or another project.
             if moved {
                 return vec![update::refresh_context(model)];
+            }
+            if compacted {
+                return vec![crate::opencode::refresh_inspector(model)];
             }
             vec![]
         }
@@ -475,12 +482,13 @@ fn chunk(model: &mut Model, route: &Route, v: Value) -> Vec<Cmd> {
                     let config = snapshot.config;
                     let terminal_details = config.terminal_details == Some(true);
                     model.supports_thread_windows = config.thread_windows == Some(true);
+                    model.supports_thread_handoffs = config.thread_handoffs == Some(true);
                     model.set_settings(Some(config.settings));
                     update::receive_last_used_model_selections(model, config.last_used_model_selections);
                     model.providers = listed(model, "a provider", config.providers);
                     model.keybindings = listed(model, "a keyboard shortcut", config.keybindings);
                     if terminal_details {
-                        return vec![update::subscribe(model, crate::requests::subscribe_terminal_details(), Route::TerminalDetails)];
+                        return vec![update::subscribe(model, crate::requests::subscribe_terminal_details(), Route::TerminalDetails), crate::opencode::load_agents(model)];
                     }
                 }
                 Some(ServerConfigStreamEvent::ProviderStatuses(event)) => model.providers = listed(model, "a provider", event.payload.providers),
@@ -489,12 +497,12 @@ fn chunk(model: &mut Model, route: &Route, v: Value) -> Vec<Cmd> {
                 Some(ServerConfigStreamEvent::KeybindingsUpdated(event)) => model.keybindings = listed(model, "a keyboard shortcut", event.payload.keybindings),
                 _ => {}
             }
-            vec![]
+            vec![crate::opencode::load_agents(model)]
         }
         Route::Lifecycle => {
             if let Some(ServerLifecycleStreamEvent::Welcome(welcome)) = read(model, "the server's welcome", v) {
                 model.environment = Some(welcome.payload.environment);
-                return vec![crate::environments::on_welcome(model)];
+                return vec![crate::environments::on_welcome(model), crate::handoff::opened_environment(model), crate::opencode::load_agents(model)];
             }
             vec![]
         }
@@ -753,6 +761,17 @@ pub fn attachment_uploaded(model: &mut Model, local_id: &str, attachment_id: Str
 
 fn exit_ok(model: &mut Model, route: Route, value: Value) -> Vec<Cmd> {
     match route {
+        Route::HandoffOptions { .. } | Route::HandoffCloned { .. } | Route::HandoffStarted(_) | Route::HandoffEnabled(_) | Route::HandoffLinked(_) => {
+            use crate::handoff::Answer;
+            let response = match &route {
+                Route::HandoffOptions { .. } => serde_json::from_value(value).map(Answer::Options),
+                Route::HandoffCloned { .. } => serde_json::from_value(value).map(Answer::Cloned),
+                Route::HandoffLinked(_) => serde_json::from_value(value).map(Answer::Linked),
+                Route::HandoffEnabled(_) => Ok(Answer::Enabled),
+                _ => Ok(Answer::Started),
+            };
+            vec![crate::handoff::answered(model, &route, response.map_err(|_| "The server returned an unreadable handoff response.".into()))]
+        }
         Route::Launch(tid) => {
             let out = update::outbox_done(model, &Route::Launch(tid.clone()));
             update::model_send_accepted(model, out, value["sequence"].as_u64());
@@ -790,6 +809,16 @@ fn exit_ok(model: &mut Model, route: Route, value: Value) -> Vec<Cmd> {
             model.sessions.scanning = false;
             model.sessions.scanned = true;
             model.sessions.candidates = read::<AgentSessionScanResult>(model, "the sessions found", value).map(|scan| scan.candidates).unwrap_or_default();
+            vec![]
+        }
+        Route::OpenCodeAgents(workspace) => {
+            let choices = read(model, "OpenCode agents", value).unwrap_or_default();
+            crate::opencode::agents_answered(model, &workspace, choices);
+            vec![]
+        }
+        Route::OpenCodeContext { thread_id, request } => {
+            let context = serde_json::from_value(value).map_err(|error| error.to_string());
+            crate::opencode::context_answered(model, &thread_id, request, context);
             vec![]
         }
         Route::ImportProject { path, project_id } => {
@@ -1514,6 +1543,8 @@ fn import_step_done(model: &mut Model) -> Cmd {
 fn exit_failed(model: &mut Model, route: Route, cause: &Value) -> Vec<Cmd> {
     let message = failure_message(cause);
     match &route {
+        Route::HandoffOptions { .. } | Route::HandoffCloned { .. } | Route::HandoffStarted(_) | Route::HandoffEnabled(_) | Route::HandoffLinked(_) =>
+            return vec![crate::handoff::answered(model, &route, Err(message))],
         Route::SecretAnswer { item_id, .. } => {
             model.secrets_answering.remove(item_id);
             model.toast("error", format!("Secret: {}", secret_failure(cause).unwrap_or(&message)));
@@ -1522,6 +1553,11 @@ fn exit_failed(model: &mut Model, route: Route, cause: &Value) -> Vec<Cmd> {
         Route::AgentScan => {
             model.sessions.scanning = false;
             model.sessions.error = Some(message);
+            return vec![];
+        }
+        Route::OpenCodeAgents(_) => return vec![],
+        Route::OpenCodeContext { thread_id, request } => {
+            crate::opencode::context_answered(model, thread_id, *request, Err(message));
             return vec![];
         }
         Route::ImportedCounted(instance) | Route::ImportedRemoved(instance) => {
@@ -1731,6 +1767,7 @@ fn exit_failed(model: &mut Model, route: Route, cause: &Value) -> Vec<Cmd> {
             if model.thread_windowed && message == "Unknown request tag: orchestration.subscribeThreadWindow" =>
         {
             model.supports_thread_windows = false;
+            model.supports_thread_handoffs = false;
             model.thread_windowed = false;
             model.thread_sequence = 0;
             model.history_before = None;

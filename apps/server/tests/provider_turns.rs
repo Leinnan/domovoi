@@ -517,6 +517,35 @@ counter = {"session": 0, "message": 0, "event": 0, "running": False}
 # Each session's folder and prompts ({"id", "text"}), and a staged revert.
 sessions = {}
 lock = threading.Lock()
+terminal_seed = os.path.join(out, "opencode-terminal.json")
+if os.environ.get("FAKE_OPENCODE_TERMINAL"):
+    sessions["ses_terminal"] = {
+        "directory": os.path.realpath(os.path.join(out, "..", "w")), "prompts": [], "staged": None,
+    }
+    if not os.path.exists(terminal_seed):
+        open(terminal_seed, "w").write(json.dumps({"revision": 1, "prompts": ["Same question", "Same question"]}))
+def session_info(sid):
+    s = sessions[sid]
+    revision = json.load(open(terminal_seed))["revision"] if sid == "ses_terminal" else 1
+    result = {"id": sid, "title": "OpenCode terminal", "agent": "writer", "location": {"directory": s["directory"]},
+              "model": {"providerID": "fake", "id": "m1", "variant": "high"},
+              "time": {"created": 1780000000000, "updated": int(time.time() // 60 * 60000) - 1000 + revision}}
+    if s.get("staged"):
+        result["revert"] = {"messageID": s["staged"]}
+    return result
+def history(sid):
+    if sid != "ses_terminal":
+        return []
+    prompts = json.load(open(terminal_seed))["prompts"]
+    result = []
+    for i, prompt in enumerate(prompts):
+        at = 1780000000000 + i * 100
+        result.extend([
+            {"id": "msg_t%d" % i, "type": "user", "text": prompt, "time": {"created": at}},
+            {"id": "msg_a%d" % i, "type": "assistant", "content": [{"type": "text", "text": "Same answer"}],
+             "time": {"created": at + 1, "completed": at + 2}},
+        ])
+    return result
 def save():
     with open(os.path.join(out, "opencode-sessions.json"), "w") as f:
         json.dump(sessions, f)
@@ -705,8 +734,29 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.startswith("/api/skill?"):
             return self.reply({"data": [{"id": "review", "name": "Review", "path": "/tmp/review/SKILL.md"}]})
         if self.path.startswith("/api/agent?"):
-            return self.reply({"data": [{"id": "plan", "permissions": [
-                {"action": "edit", "effect": "allow", "resource": "/tmp/opencode/plans/*"}]}]})
+            agents = [{"id": "plan", "permissions": [{"action": "edit", "effect": "allow", "resource": "/tmp/opencode/plans/*"}]}]
+            if os.environ.get("FAKE_OPENCODE_TERMINAL"):
+                agents += [{"id": "build", "mode": "primary"}, {"id": "writer", "name": "Writer", "mode": "all"},
+                           {"id": "child", "mode": "subagent"}, {"id": "invisible", "mode": "primary", "hidden": True}]
+            return self.reply({"data": agents})
+        parts = self.parts()
+        if parts == ["api", "session"]:
+            return self.reply({"data": [session_info("ses_terminal")] if "ses_terminal" in sessions else []})
+        if parts == ["api", "session", "active"]:
+            return self.reply({"data": []})
+        if len(parts) >= 3 and parts[:2] == ["api", "session"] and parts[2] == "ses_terminal":
+            s = sessions["ses_terminal"]
+            if len(parts) == 3:
+                return self.reply({"data": session_info("ses_terminal")})
+            if parts[3] == "message":
+                if len(parts) == 5:
+                    compaction = s.get("compaction")
+                    return self.reply({"data": compaction}, 200 if compaction and compaction["id"] == parts[4] else 404)
+                return self.reply({"data": list(reversed(history("ses_terminal")))})
+            if parts[3] == "context":
+                return self.reply({"data": [s["compaction"]] if s.get("compaction") else history("ses_terminal")})
+        if self.path.startswith("/api/experimental/session/ses_terminal/context/usage"):
+            return self.reply({"data": {"window": {"measured": 21, "limit": 200000}, "buckets": [{"id": "user", "tokens": 7}]}})
         if self.path.startswith("/api/shell/sh_apk/output"):
             return self.reply({"data": {"output": "APK built.", "cursor": 10, "size": 10}})
         if self.path == "/api/model":
@@ -754,6 +804,9 @@ class Handler(BaseHTTPRequestHandler):
             emit(parts[2], "session.inbox.enqueued", inboxID=message, item={"type": "user", "id": message})
             threading.Thread(target=run, args=(parts[2], message, body["text"]), daemon=True).start()
             return self.reply({})
+        if len(parts) == 4 and parts[3] == "compact" and parts[2] == "ses_terminal":
+            sessions["ses_terminal"]["compaction"] = {"id": body["id"], "type": "compaction", "status": "completed", "summary": "Earlier discussion summarized."}
+            return self.reply({"data": {"id": body["id"]}})
         if len(parts) == 4 and parts[3] == "prompt":
             if not streams:
                 time.sleep(1.0)
@@ -1715,7 +1768,11 @@ fn start_with_env(name: &str, scripted: bool, env: &[(&str, &str)]) -> Server {
 
 /// Stops the server as launchd or Ctrl-C would (SIGTERM, then waits), and
 /// starts it again on the same home and port.
-fn restart(mut server: Server) -> Server {
+fn restart(server: Server) -> Server {
+    restart_after_stop(server, |_| {})
+}
+
+fn restart_after_stop(mut server: Server, after_stop: impl FnOnce(&std::path::Path)) -> Server {
     // SIGTERM on Unix; Windows has none, so the server's own `stop`.
     if cfg!(windows) {
         let home = server.dir.join("home");
@@ -1730,6 +1787,7 @@ fn restart(mut server: Server) -> Server {
         assert!(std::time::Instant::now() < deadline, "the server did not exit within 10 s of being stopped");
         std::thread::sleep(Duration::from_millis(100));
     }
+    after_stop(&server.dir);
     let (dir, port, started_ms) = (server.dir.clone(), server.port, server.started_ms);
     // Keep the home: the next server reads it.
     std::mem::forget(server);
@@ -1781,6 +1839,9 @@ fn spawn_in(dir: PathBuf, port: u16) -> Option<Server> {
     } else {
         // The scripted `claude` speaks stream-json: its tests are of the driver the adapter replaced.
         server.env("DOMOVOI_CLAUDE_DRIVER", "stream-json");
+    }
+    if extra.iter().any(|(name, _)| name == "DOMOVOI_TEST_HANDOFF_REMOTE") {
+        server.args(["--remote", "--relay", "disabled"]);
     }
     let mut child = server
         .env("DOMOVOI_NO_SESSION_IMPORT", "1")
@@ -3408,6 +3469,72 @@ async fn a_scripted_opencode_turn_records_every_kind_of_item() {
     assert!(sent.iter().any(|r| r["path"] == "/api/session/ses_1/revert/commit"));
     assert_eq!(opencode_prompts(&server, "ses_1"), ["ALL of it"]);
     assert!(stage["body"]["messageID"].as_str().unwrap().starts_with("msg_domovoi_turn_ses_1:"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn opencode_sync_resumes_the_original_session_and_compacts_its_active_context() {
+    let server = start_with_env("opencode-terminal", true, &[("FAKE_OPENCODE_TERMINAL", "1"), ("DOMOVOI_NO_SESSION_IMPORT", "")]);
+    let mut ws = socket(&server, &signed_in(&server).await).await;
+    let id = "import:opencode:ses_terminal";
+    let all = until(&mut ws, id, "automatic OpenCode import", |all| {
+        all.iter().filter(|event| event["type"] == "message.updated" && event["payload"]["text"] == "Same question").count() == 2
+    }).await;
+    let thread = last(&all, "thread.created").unwrap();
+    let project = thread["projectId"].as_str().unwrap();
+    assert_eq!(thread["modelSelection"]["model"], "fake/m1");
+    assert_eq!(thread["modelSelection"]["options"], json!([{ "id": "variant", "value": "high" }, { "id": "agent", "value": "writer" }]));
+    let agents = call(&mut ws, "oc-agents", "provider.getOpenCodeAgents", json!({ "projectId": project, "threadId": id })).await;
+    let choices = agents["exit"]["value"].as_array().unwrap_or_else(|| panic!("{agents}"));
+    assert_eq!(choices.iter().map(|choice| choice["id"].as_str().unwrap()).collect::<Vec<_>>(), ["build", "writer"]);
+
+    std::fs::write(server.dir.join("out/opencode-terminal.json"), r#"{"revision":2,"prompts":["Same question","Same question","Same question"]}"#).unwrap();
+    let workspace = server.dir.join("w").canonicalize().unwrap();
+    for n in 0..2 {
+        let answer = call(&mut ws, &format!("oc-import-{n}"), "agentSessions.import", json!({ "projectId": project, "expectedWorkspaceRoot": workspace })).await;
+        assert_eq!(answer["exit"]["_tag"], "Success", "{answer}");
+    }
+    let all = events(&mut ws, &fresh_id("oc-history"), id).await;
+    assert_eq!(all.iter().filter(|event| event["type"] == "message.updated" && event["payload"]["text"] == "Same question").count(), 3);
+
+    drop(ws);
+    let server = restart(server);
+    let mut ws = socket(&server, &signed_in(&server).await).await;
+    for (number, mode, text) in [(1, "plan", "Continue this conversation"), (2, "default", "Proceed"), (3, "default", "/compact")] {
+        let mode_change = call(&mut ws, &format!("oc-mode-{number}"), "orchestration.dispatchCommand", json!({
+            "type": "thread.interaction-mode.set", "commandId": format!("oc-mode-{number}"), "threadId": id, "interactionMode": mode,
+        })).await;
+        assert_eq!(mode_change["exit"]["_tag"], "Success", "{mode_change}");
+        let send = call(&mut ws, &format!("oc-send-{number}"), "orchestration.dispatchCommand", json!({
+            "type": "message.dispatch", "commandId": format!("oc-send-{number}"), "threadId": id, "messageId": format!("oc-m-{number}"),
+            "createdBy": "user", "creationSource": "web", "dispatchMode": { "type": "queue_after_active" }, "text": text, "attachments": [],
+        })).await;
+        assert_eq!(send["exit"]["_tag"], "Success", "{send}");
+        until(&mut ws, id, text, |all| all.iter().rev().find(|event| event["type"] == "run.updated" && event["payload"]["ordinal"] == number)
+            .is_some_and(|event| event["payload"]["status"] == "completed")).await;
+    }
+    let context = call(&mut ws, "oc-context", "orchestration.getOpenCodeContext", json!({ "threadId": id })).await;
+    let context = &context["exit"]["value"];
+    assert_eq!(context["usedTokens"], 21);
+    assert_eq!(context["buckets"], json!([{ "id": "user", "tokens": 7 }]));
+    assert_eq!(context["entries"][0]["text"], "Earlier discussion summarized.");
+    let sent = std::fs::read_to_string(server.dir.join("out/opencode-requests.log")).unwrap();
+    let sent = sent.lines().map(|line| serde_json::from_str::<Value>(line).unwrap()).collect::<Vec<_>>();
+    assert_eq!(sent.iter().filter(|request| request["method"] == "POST" && request["path"] == "/api/session").count(), 0);
+    let agents = sent.iter().filter(|request| request["path"] == "/api/session/ses_terminal/agent")
+        .filter_map(|request| request["body"]["agent"].as_str()).collect::<Vec<_>>();
+    assert_eq!(agents, ["plan", "writer"]);
+    assert_eq!(sent.iter().filter(|request| request["path"] == "/api/session/ses_terminal/compact").count(), 1);
+    assert_eq!(sent.iter().filter(|request| request["path"] == "/api/session/ses_terminal/prompt").count(), 2);
+
+    let updated = call(&mut ws, "oc-disable-import", "server.updateSettings", json!({
+        "patch": {}, "providerInstanceMutation": { "operation": "upsert", "instanceId": "opencode",
+            "instance": { "driver": "opencode", "importSessions": false } },
+    })).await;
+    assert_eq!(updated["exit"]["_tag"], "Success", "{updated}");
+    let scan = call(&mut ws, "oc-scan-disabled", "agentSessions.scan", json!({})).await;
+    assert_eq!(scan["exit"]["value"]["candidates"], json!([]));
+    let still_held = call(&mut ws, "oc-context-after-disable", "orchestration.getOpenCodeContext", json!({ "threadId": id })).await;
+    assert_eq!(still_held["exit"]["_tag"], "Success", "{still_held}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -6262,4 +6389,111 @@ async fn agents_drive_the_server_browser() {
     assert_eq!(r["exit"]["_tag"], "Success", "{r}");
     let off = tool("preview_status", json!({})).await;
     assert!(off["isError"] == true && off["content"][0]["text"].as_str().unwrap().contains("does not grant the preview capability"), "{off}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_handoff_moves_git_and_conversation_once_over_iroh() {
+    async fn ok(socket: &mut Ws, method: &str, data: Value) -> Value {
+        let reply = call(socket, &fresh_id("handoff"), method, data).await;
+        assert_eq!(reply["exit"]["_tag"], "Success", "{method}: {reply}");
+        reply["exit"]["value"].clone()
+    }
+
+    async fn environment(server: &Server) -> String {
+        let url = format!("http://127.0.0.1:{}/.well-known/domovoi/environment", server.port);
+        let description: Value = http().get(url).send().await.unwrap().json().await.unwrap();
+        description["environmentId"].as_str().unwrap().to_owned()
+    }
+
+    fn pair(server: &Server) -> Value {
+        let result = Command::new(server_bin())
+            .env("DOMOVOI_NO_SESSION_IMPORT", "1")
+            .env("DOMOVOI_NO_SHELL_ENV", "1")
+            .args(["--home-dir", server.dir.join("home").to_str().unwrap(), "--port", &server.port.to_string(), "pair", "--remote", "--json"])
+            .output().unwrap();
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        serde_json::from_slice(&result.stdout).unwrap()
+    }
+
+    let remote = [("DOMOVOI_TEST_HANDOFF_REMOTE", "1")];
+    let a = start_with_env("handoff-source", true, &remote);
+    let b = start_with_env("handoff-destination", true, &remote);
+    let a_token = signed_in(&a).await;
+    let b_token = signed_in(&b).await;
+    let mut here = socket(&a, &a_token).await;
+    let mut there = socket(&b, &b_token).await;
+    for ws in [&mut here, &mut there] {
+        ok(ws, "server.updateSettings", json!({ "patch": { "linkedEnvironmentsEnabled": true, "continueThreadsAfterServerUpdate": false } })).await;
+    }
+    let b_id = environment(&b).await;
+    let repo = workspace_repository(&a);
+    let destination = b.dir.join("w");
+    git(&b.dir, &["clone", "-q", repo.to_str().unwrap(), destination.to_str().unwrap()]);
+    let remote_url = "https://handoff.invalid/example/project.git";
+    git(&repo, &["remote", "add", "origin", remote_url]);
+    git(&destination, &["remote", "set-url", "origin", remote_url]);
+    ok(&mut there, "projects.mutate", json!({ "type": "project.create", "commandId": "project", "projectId": "destination",
+        "title": "Destination", "workspaceRoot": destination, "createWorkspaceRootIfMissing": false })).await;
+    launched(&mut here, &repo, "pi", "fake/m1", "The source conversation.").await;
+    until(&mut here, "t1", "source run completes", |all| run_status(all, 1).as_deref() == Some("completed")).await;
+
+    let pairing = pair(&b);
+    ok(&mut here, "peerLinks.link", json!({ "url": pairing["link"], "pairingCode": pairing["code"], "access": "full-access", "expectedEnvironmentId": b_id })).await;
+    let options = ok(&mut here, "threads.handoff.options", json!({ "threadId": "t1", "environmentId": b_id })).await;
+    assert_eq!(options["target"]["projects"][0]["id"], "destination");
+    let model = options["target"]["models"].as_array().unwrap().iter().find(|m| m["selection"]["model"] == "fake/m1" && m["selection"]["instanceId"] == "pi").unwrap();
+    std::fs::write(repo.join("a.txt"), "staged change\n").unwrap();
+    git(&repo, &["add", "a.txt"]);
+    std::fs::write(repo.join("a.txt"), "unstaged change\n").unwrap();
+    std::fs::write(repo.join("new.txt"), "new file\n").unwrap();
+
+    let requested = json!({ "threadId": "t1", "destination": {
+        "repository": options["repository"], "environmentId": b_id, "projectId": "destination",
+        "modelSelection": model["selection"], "runtimeMode": "approval-required", "interactionMode": "default",
+        "continuationPrompt": "Continue on the destination."
+    } });
+    let started = ok(&mut here, "threads.handoff.start", requested.clone()).await;
+    assert_eq!(started["phase"], "preparing");
+    let source = until(&mut here, "t1", "source records receipt", |all| all.iter().any(|e| e["payload"]["machineHandoff"]["phase"] == "departed")).await;
+    let moved = source.iter().find(|e| e["payload"]["machineHandoff"]["phase"] == "departed").unwrap();
+    let dest_id = moved["payload"]["machineHandoff"]["destinationThreadId"].as_str().unwrap();
+    let imported = until(&mut there, dest_id, "continuation completes", |all| last(all, "run.updated").is_some_and(|run| run["status"] == "completed")).await;
+    let created = imported.iter().find(|e| e["type"] == "thread.created").unwrap();
+    let worktree = PathBuf::from(created["payload"]["worktreePath"].as_str().unwrap());
+    assert_eq!(std::fs::read_to_string(worktree.join("a.txt")).unwrap(), "unstaged change\n");
+    assert_eq!(std::fs::read_to_string(worktree.join("new.txt")).unwrap(), "new file\n");
+    assert!(imported.iter().any(|e| e["type"] == "message.updated" && e["payload"]["text"] == "The source conversation."));
+    let agent_input = std::fs::read_to_string(b.dir.join("out/pi-prompts.log")).unwrap();
+    assert!(agent_input.contains("The source conversation.") && agent_input.contains("Continue on the destination."), "{agent_input}");
+    let duplicate = ok(&mut here, "threads.handoff.start", requested.clone()).await;
+    assert_eq!(duplicate["id"], started["id"]);
+    assert_eq!(duplicate["destinationThreadId"], dest_id);
+
+    // The destination committed but the source did not persist its acknowledgment.
+    // Reconstruct that journal state on the stopped source before replay.
+    let a = restart_after_stop(a, |path| {
+        let connection = rusqlite::Connection::open(path.join("home/userdata/domovoi.sqlite")).unwrap();
+        connection.execute("UPDATE threads SET record = json_set(record, '$.machineHandoff.phase', 'transferring',
+            '$.machineHandoff.destinationThreadId', NULL) WHERE id = 't1'", []).unwrap();
+    });
+    let b = restart(b);
+    let mut here = socket(&a, &a_token).await;
+    let mut there = socket(&b, &b_token).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let recovered = loop {
+        let state = ok(&mut here, "threads.handoff.start", requested.clone()).await;
+        if state["phase"] == "departed" { break state; }
+        assert!(tokio::time::Instant::now() < deadline, "receipt was not recovered: {state}");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    };
+    assert_eq!(recovered["destinationThreadId"], dest_id);
+    let message = domovoi_model::typed::command::MessageDispatch::new(
+        "after-move", "t1", "after", "Remain on source", domovoi_model::typed::Actor::User, domovoi_model::typed::CreationSource::Web,
+    );
+    let command = serde_json::to_value(domovoi_model::typed::Command::from(message)).unwrap();
+    let refused = call(&mut here, &fresh_id("moved"), "orchestration.dispatchCommand", command).await;
+    assert_eq!(refused["exit"]["_tag"], "Failure", "{refused}");
+    assert!(refused.to_string().contains("read-only"), "{refused}");
+    let events = events(&mut there, &fresh_id("replay"), dest_id).await;
+    assert_eq!(events.iter().filter(|e| e["type"] == "run.created").count(), 1);
 }

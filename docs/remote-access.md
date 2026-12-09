@@ -79,6 +79,18 @@ sign-in, drafts and offline copy. What happens to the sign-in on the server:
   sign-in stays until it expires (30 days unused) or you remove the device on
   that server (Settings → Access, or `domovoi-server remote revoke`).
 
+## Continue a thread on another machine
+
+Enable **Linked environments** in the server’s Threads settings on both machines. Open the source thread’s menu and choose **Continue on another machine**. An agent can also propose a move for you to review.
+
+1. Choose a destination with a full-access link. To create or upgrade the link in the picker, paste a fresh remote pairing link from that machine.
+2. Select a project for the same repository. If it is missing, use **Clone project on destination**. The destination uses its own Git credentials.
+3. Choose a compatible model, review the continuation instructions, and confirm the move. A manual move starts when the thread is idle. If you approve an agent’s proposal mid-turn, the move waits for the turn to finish.
+
+The destination continues in a new Git worktree with recent conversation history, unpushed commits, staged and unstaged changes, and non-ignored new files. Select **Open destination thread** from the read-only source thread. If the app has never connected to the destination, it needs a separate pairing link to open the thread there.
+
+Ignored files, attachments stored on the source, and provider session files stay on the original machine. A move requires a single Git checkout with a commit and a recognized remote. Git LFS and submodules are unsupported, and bundles above 50 MiB require pushing the branch first. Finish queued work and disable thread-bound schedules before moving. If the connection drops during import, the source waits for the destination’s receipt and retries when the link is reachable. Use **Repair destination link** if the link needs a fresh pairing code.
+
 ## The app on the same machine
 
 A desktop app on the machine the server runs on signs in with no pairing code.

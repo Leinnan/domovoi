@@ -69,6 +69,11 @@ pub fn thread_view<'a>(app: &'a App, thread: &'a ThreadPageView) -> Element<'a, 
     let mut main = Column::new().spacing(0.0).height(Length::Fill);
     main = main.push(thread_header(app, thread));
     main = main.push(w::divider());
+    if let Some(handoff) = &thread.machine_handoff
+        && (handoff.picker || !handoff.status.is_empty())
+    {
+        main = main.push(machine_handoff(handoff));
+    }
 
     if let Some(find) = &thread.find {
         main = main.push(find_bar(app, find));
@@ -263,14 +268,15 @@ pub fn thread_view<'a>(app: &'a App, thread: &'a ThreadPageView) -> Element<'a, 
                 .padding(M),
         );
     }
-    if let Some(p) = crate::views::composer::popover(app) {
+    let read_only = thread.machine_handoff.as_ref().is_some_and(|handoff| handoff.locked);
+    if !read_only && let Some(p) = crate::views::composer::popover(app) {
         body = body.push(p);
     }
     main = main.push(body);
     if thread.plan.is_some() || thread.tasks.is_some() {
         main = main.push(work_progress(app, thread));
     }
-    main = main.push(crate::views::composer::view(app));
+    if !read_only { main = main.push(crate::views::composer::view(app)); }
     main.into()
 }
 
@@ -413,6 +419,81 @@ fn thread_header<'a>(app: &'a App, t: &'a ThreadPageView) -> Element<'a, Message
     right = right.push(w::icon_button(Icon::Ellipsis, "Thread actions", Some(Message::Overlay(Some(Overlay::ThreadMenu(t.id.clone()))))));
 
     w::page_header(left, right)
+}
+
+#[derive(Clone, PartialEq)]
+struct HandoffChoice(domovoi_core::view::ChoiceView);
+
+impl std::fmt::Display for HandoffChoice {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str(&self.0.label)
+    }
+}
+
+fn handoff_action(action: &str, value: String) -> Message {
+    core(Event::ThreadHandoff { action: action.to_owned(), value })
+}
+
+fn machine_handoff(state: &domovoi_core::view::MachineHandoffView) -> Element<'_, Message> {
+    let pick = |label: &'static str, action: &'static str, items: &[domovoi_core::view::ChoiceView], selected: &str| {
+        let options: Vec<_> = items.iter().cloned().map(HandoffChoice).collect();
+        let selection = options.iter().find(|item| item.0.value == selected).cloned();
+        w::pick_list(options, selection, move |choice: HandoffChoice| handoff_action(action, choice.0.value)).placeholder(label)
+    };
+    let mut fields = column![].spacing(XS);
+    if !state.status.is_empty() {
+        fields = fields.push(text(&state.status).size(TEXT_SMALL));
+    }
+    if let Some(error) = &state.error {
+        fields = fields.push(w::muted(error, TEXT_SMALL));
+    }
+    if state.can_decline {
+        fields = fields.push(row![
+            w::small_button("Review move", w::secondary_style, state.can_open.then(|| handoff_action("open", String::new()))),
+            w::small_button("Cancel move", w::ghost_style, Some(handoff_action("cancel", String::new()))),
+        ].spacing(XS));
+    }
+    if state.locked && state.can_open {
+        fields = fields.push(w::small_button("Repair destination link", w::secondary_style, Some(handoff_action("open", String::new()))));
+    }
+    if state.departed {
+        if !state.destination_connected {
+            fields = fields.push(w::input("Destination pairing link", &state.pairing).secure(true).on_input(|s| handoff_action("pairing", s)));
+        }
+        fields = fields.push(w::small_button("Open destination thread", w::secondary_style,
+            (state.destination_connected || !state.pairing.is_empty()).then(|| handoff_action("openDestination", String::new()))));
+    }
+    if state.picker {
+        fields = fields.push(text("Continue on another machine").size(TEXT_SMALL).font(fonts::medium()));
+        if !state.linked_enabled {
+            fields = fields.push(w::small_button("Enable Linked Environments", w::secondary_style,
+                (!state.loading).then(|| handoff_action("enable", String::new()))));
+        } else {
+            if !state.repository.is_empty() { fields = fields.push(w::muted(&state.repository, TEXT_SMALL)); }
+            if !state.peers.is_empty() { fields = fields.push(pick("Choose machine", "environment", &state.peers, &state.environment)); }
+            fields = fields.push(row![
+                w::input("Destination pairing link", &state.pairing).secure(true).on_input(|s| handoff_action("pairing", s)),
+                w::small_button("Link machine with full access", w::secondary_style,
+                    (!state.loading && !state.pairing.is_empty()).then(|| handoff_action("link", String::new()))),
+            ].spacing(XS));
+            if !state.projects.is_empty() { fields = fields.push(pick("Choose project", "project", &state.projects, &state.project)); }
+            if !state.models.is_empty() { fields = fields.push(pick("Choose model", "model", &state.models, &state.model)); }
+            if state.can_clone {
+                fields = fields.push(row![
+                    w::muted(&state.clone_url, TEXT_SMALL),
+                    w::small_button("Clone project on destination", w::secondary_style, (!state.loading).then(|| handoff_action("clone", String::new()))),
+                ].spacing(XS));
+            }
+            if !state.permissions.is_empty() { fields = fields.push(w::muted(format!("Permissions: {}", state.permissions), TEXT_SMALL)); }
+            fields = fields.push(w::input("Continuation instructions (optional)", &state.prompt).on_input(|s| handoff_action("prompt", s)));
+        }
+        if state.loading { fields = fields.push(w::muted("Waiting for the server…", TEXT_SMALL)); }
+        fields = fields.push(row![
+            w::small_button("Move thread", w::primary_style, state.can_confirm.then(|| handoff_action("confirm", String::new()))),
+            w::small_button("Close", w::ghost_style, Some(handoff_action("close", String::new()))),
+        ].spacing(XS));
+    }
+    container(fields).padding(BANNER_PAD).width(Length::Fill).style(w::banner_style(|c| c.info)).into()
 }
 
 fn find_bar<'a>(app: &'a App, find: &'a domovoi_core::view::FindView) -> Element<'a, Message> {

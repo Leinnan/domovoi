@@ -58,7 +58,7 @@ Two switches belong to each instance, under `providerInstances.<id>` in
 | Setting | Default | Off means |
 | --- | --- | --- |
 | `enabled` | `true` (`false` for `grok`, `kiro`, `fx`) | The server leaves the provider alone: it does not run or look for its CLI, runs no turn on it (a thread of that provider is told it is disabled), never picks it for failover or text generation, does not import its sessions and does not read its usage logs. A turn already running finishes; the provider's idle processes are stopped. |
-| `importSessions` | `true` | Only the import stops: sessions you make in the provider's terminal CLI are no longer added as threads or kept in step. The provider still runs turns, and its usage still counts in the usage summary. Applies to `claudeAgent`, `codex` and `pi`, the three whose sessions are imported. |
+| `importSessions` | `true` | Turns off session import and sync for `claudeAgent`, `codex`, `opencode`, or `pi`. The provider still runs turns and reports usage. |
 
 ```json
 {
@@ -72,7 +72,7 @@ Two switches belong to each instance, under `providerInstances.<id>` in
 There are three ways to set them.
 
 **In an app.** **Settings > Providers**: each provider has an **Enabled**
-switch, and Claude, Codex and Pi have **Import Terminal Sessions**.
+switch. Claude Code, Codex, OpenCode, and Pi also have **Import Terminal Sessions**.
 
 **From a terminal.** These reach the server that uses the same `--home-dir`
 and `--port`; with none running they change `settings.json` for the next start.
@@ -108,9 +108,8 @@ domovoi-server providers remove-imported codex --yes --include-continued
 or **Remove Imported Sessions** under the provider in an app. Imported threads
 that you continued in Domovoi are kept unless you include them. Removed
 sessions do not come back when import runs again; sessions made in the
-terminal afterwards are imported as usual. The files of the provider's own CLI
-(`~/.claude/projects`, `~/.codex/sessions`, pi's sessions folder) are never
-touched.
+terminal afterwards are imported as usual. Removing imported threads in
+Domovoi leaves the original sessions available in the provider's CLI.
 
 `--no-session-import` (or `DOMOVOI_NO_SESSION_IMPORT=1`) is the switch for all
 providers at once: no automatic import and no following of terminal work for

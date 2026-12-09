@@ -66,6 +66,9 @@ impl Orchestrator {
     pub(super) fn fork(&self, fork: Fork<'_>) -> Result<DispatchResult, Refusal> {
         let (source_id, target_id) = (fork.source_thread_id, fork.target_thread_id);
         let source = self.thread(source_id)?;
+        if source.machine_handoff.as_ref().is_some_and(|handoff| handoff.locked()) {
+            return Err(crate::store::StoreError::Invalid("This thread is read-only while moving or after it has moved.".into()).into());
+        }
         if fork.new_thread.as_ref().is_some_and(|new| new.side_chat) {
             if source.lineage.side_chat == Some(true) {
                 return Err(Refusal::SideChatNotAllowed("A side chat cannot start another side chat."));
@@ -99,6 +102,7 @@ impl Orchestrator {
                 let guest_share = if side { Some(None) } else { source.guest_share.clone() };
                 let limit_recovery = if side { Some(None) } else { source.limit_recovery.clone() };
                 let created = AppThread {
+                    machine_handoff: None,
                     id: target_id.clone(),
                     title: new.title.map_or_else(|| format!("{} fork", source.title), str::to_owned),
                     created_by: fork.created_by.clone(),

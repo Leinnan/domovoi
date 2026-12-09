@@ -32,6 +32,34 @@ pub struct ViewModel {
     pub diagrams: Vec<DiagramView>,
 }
 
+/// The cross-machine handoff status and destination picker.
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct MachineHandoffView {
+    pub picker: bool,
+    pub status: String,
+    pub error: Option<String>,
+    pub can_open: bool,
+    pub can_decline: bool,
+    pub departed: bool,
+    pub destination_connected: bool,
+    pub locked: bool,
+    pub linked_enabled: bool,
+    pub loading: bool,
+    pub repository: String,
+    pub clone_url: String,
+    pub peers: Vec<ChoiceView>,
+    pub environment: String,
+    pub projects: Vec<ChoiceView>,
+    pub project: String,
+    pub models: Vec<ChoiceView>,
+    pub model: String,
+    pub permissions: String,
+    pub prompt: String,
+    pub pairing: String,
+    pub can_clone: bool,
+    pub can_confirm: bool,
+}
+
 /// A Mermaid diagram the server draws.
 #[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct DiagramView {
@@ -381,6 +409,7 @@ pub struct SearchHitView {
 
 #[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct ThreadPageView {
+    pub machine_handoff: Option<MachineHandoffView>,
     pub can_create_pull_request: bool,
     pub pull_request_sheet: Option<PullRequestSheetView>,
     pub pull_request_status: Option<PullRequestStatusView>,
@@ -700,6 +729,19 @@ pub struct SessionUsageView {
     pub limits_notice: String,
     /// When the limits were read (`5m`, `now`); empty when not known.
     pub limits_checked: String,
+    #[serde(default)]
+    pub can_inspect_context: bool,
+    #[serde(default)]
+    pub context_inspection: Option<ContextInspectionView>,
+}
+
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ContextInspectionView {
+    pub loading: bool,
+    pub error: String,
+    pub usage: Vec<StatLineView>,
+    pub history: Vec<StatLineView>,
+    pub truncated: bool,
 }
 
 /// A provider's usage windows.
@@ -1076,7 +1118,7 @@ pub struct ComposerView {
     /// A turn is under way that can take the message now (`Steer`), rather
     /// than after it (`Send` queues it).
     pub can_steer: bool,
-    /// The selected provider has plan mode (OpenCode doesn't).
+    /// The selected provider has plan mode.
     pub shows_interaction_mode: bool,
     pub sending: bool,
     /// Why the selected provider can't run on the server (not installed, not

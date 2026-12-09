@@ -290,7 +290,7 @@ fn doctor_reports_a_temp_home() {
     // As the server makes a home: readable by nobody else (one that is gets a warning).
     std::fs::set_permissions(&home, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
     // Stand-ins for the tools doctor asks; nothing else is on PATH.
-    script(&bin, "git", r#"case "$1" in --version) echo "git version 2.50.0";; lfs) echo "git-lfs/3.7.0 (GitHub; darwin arm64; go 1.24)";; esac"#);
+    script(&bin, "git", r#"while [ "$1" = "-c" ]; do shift 2; done; case "$1" in --version) echo "git version 2.50.0";; lfs) echo "git-lfs/3.7.0 (GitHub; darwin arm64; go 1.24)";; esac"#);
     script(&bin, "gh", r#"case "$1" in --version) echo "gh version 2.80.0 (2025-09-01)";; auth) echo "not logged in" >&2; exit 1;; esac"#);
     script(&bin, "claude", r#"echo "2.1.0 (Claude Code)""#);
     script(&bin, "claude-agent-acp", r#"echo "0.113.0""#);

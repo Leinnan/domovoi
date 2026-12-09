@@ -64,7 +64,7 @@ Networking and integration highlights:
 | `apps/server/tests/cases/` | The RPC test cases: every method called for the answers and failures it can give |
 | `fixtures/` | A recorded session of the server (`native/`) and of provider CLIs (`provider/`), for tests and benchmarks |
 | `tools/` | Icon generator, binary size report, performance comparison (`perf.py`), parity checker (`parity.py`), cross-build and Linux deployment scripts |
-| `docs/` | [Remote access](remote-access.md), [Windows guide](windows.md), [upgrading from T3 Code's protocol](upgrading.md), [verification](verification.md), [performance](performance.md), [TestFlight](testflight.md), [Windows hardening](windows-hardening.md) |
+| `docs/` | [Remote access](remote-access.md), [Windows guide](windows.md), [upgrading from T3 Code's protocol](upgrading.md), [upstream T3 Code since the pin](upstream-t3code.md), [verification](verification.md), [performance](performance.md), [TestFlight](testflight.md), [Windows hardening](windows-hardening.md) |
 
 ## Requirements
 

@@ -200,7 +200,7 @@ impl Orchestrator {
     pub(super) fn start_queued_locked(&self, thread_id: &str) -> Result<Option<String>, StoreError> {
         let outline = self.store.thread_outline(thread_id)?;
         let Some(thread) = self.store.app_thread(thread_id)? else { return Ok(None) };
-        if thread.deleted_at.is_some() || outline.runs.iter().any(|run| is_active(&run.status)) {
+        if thread.deleted_at.is_some() || thread.machine_handoff.as_ref().is_some_and(|h| h.locked()) || outline.runs.iter().any(|run| is_active(&run.status)) {
             return Ok(None);
         }
         let waiting = outline.runs.iter().filter(|run| run.status == RunStatus::Queued && run.queue_held != Some(true));

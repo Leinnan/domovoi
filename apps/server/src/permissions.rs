@@ -14,12 +14,23 @@ use serde_json::Value;
 /// Settings keys that only `providers:manage` may change.
 const PROVIDER_SETTINGS: [&str; 6] = ["providers", "providerInstances", "usageLimitSources", "textGenerators", "secretProviders", "failoverPools"];
 
+/// The script resolver can run commands from each of these settings.
+fn carries_project_scripts(patch: &Value) -> bool {
+    !patch["defaultProjectScripts"].is_null()
+        || patch["projectScriptOverrides"].as_object().is_some_and(|entries| entries.values().any(|entry| !entry.is_null()))
+        || patch["projectSettingsOverrides"].as_object().is_some_and(|entries| entries.values().any(|entry| !entry["defaultProjectScripts"].is_null()))
+}
+
 /// `requiredScopesForServerSettingsPatch`.
 fn settings_patch_permissions(patch: &Value) -> Vec<&'static str> {
     let entries = patch.as_object().into_iter().flatten().filter(|(_, v)| !v.is_null());
     let (mut providers, mut settings) = (false, false);
     for (k, _) in entries {
-        if PROVIDER_SETTINGS.contains(&k.as_str()) { providers = true } else { settings = true }
+        if PROVIDER_SETTINGS.contains(&k.as_str()) {
+            providers = true
+        } else {
+            settings = true
+        }
     }
     // Removing a secret provider also clears settings fields that read from it.
     if patch["secretProviders"].as_object().is_some_and(|m| m.values().any(Value::is_null)) {
@@ -28,12 +39,14 @@ fn settings_patch_permissions(patch: &Value) -> Vec<&'static str> {
     let mut out = vec![];
     if settings || !providers { out.push("settings:write") }
     if providers { out.push("providers:manage") }
+    if carries_project_scripts(patch) { out.push("orchestration:operate") }
     out
 }
 
 /// Every permission `method` requires for `payload`.
 pub fn required_permissions(method: &str, payload: &Value) -> Option<Vec<&'static str>> {
     match method {
+        "threads.handoff.start" | "threads.handoff.cancel" | "threads.handoff.cloneProject" => return Some(vec!["orchestration:operate", "source-control:write", "access:write"]),
         "server.retryResourceTelemetry" => return Some(vec!["environment:maintain", "diagnostics:read"]),
         "assets.createUrl" => {
             let r = &payload["resource"];
@@ -51,12 +64,10 @@ pub fn required_permissions(method: &str, payload: &Value) -> Option<Vec<&'stati
             return Some(p);
         }
         "projects.mutate" => {
-            let mut p = vec!["orchestration:operate"];
             if payload["type"] != "project.delete" && payload.get("scripts").is_some_and(|v| !v.is_null()) {
-                // As t3code: the scripts are checked as a patch of `defaultProjectScripts`.
-                p.extend(settings_patch_permissions(&Value::Object(serde_json::Map::from_iter([("defaultProjectScripts".to_owned(), payload["scripts"].clone())]))));
+                return Some(vec!["orchestration:operate", "settings:write"]);
             }
-            return Some(p);
+            return Some(vec!["orchestration:operate"]);
         }
         "git.preparePullRequestThread" if payload["mode"] == "worktree" && !payload["threadId"].is_null() => {
             return Some(vec!["source-control:write", "orchestration:operate"]);
@@ -155,7 +166,28 @@ mod tests {
         assert!(check("server.updateSettings", &json!({ "patch": { "enableAssistantStreaming": true } }), &settings_only).is_ok());
         let e = check("server.updateSettings", &json!({ "patch": { "providers": {} } }), &settings_only).unwrap_err();
         assert_eq!(missing(e), "providers:manage");
+        // A patch naming scripts the host runs is task operation, not settings.
         let operate = vec!["orchestration:operate".to_owned()];
+        let e = check("server.updateSettings", &json!({ "patch": { "defaultProjectScripts": {} } }), &operate).unwrap_err();
+        assert_eq!(missing(e), "settings:write");
+        let both = vec!["settings:write".to_owned(), "orchestration:operate".to_owned()];
+        assert!(check("server.updateSettings", &json!({ "patch": { "defaultProjectScripts": {} } }), &both).is_ok());
+        for patch in [
+            json!({ "defaultProjectScripts": [] }),
+            json!({ "projectScriptOverrides": { "p": [] } }),
+            json!({ "projectSettingsOverrides": { "p": { "defaultProjectScripts": [] } } }),
+        ] {
+            let request = json!({ "patch": patch });
+            assert_eq!(missing(check("server.updateSettings", &request, &settings_only).unwrap_err()), "orchestration:operate");
+            assert!(check("server.updateSettings", &request, &both).is_ok());
+        }
+        let mixed = json!({ "patch": { "defaultProjectScripts": [], "providers": {} } });
+        assert_eq!(required_permissions("server.updateSettings", &mixed).unwrap(), ["settings:write", "providers:manage", "orchestration:operate"]);
+        let removal = json!({ "patch": { "projectScriptOverrides": { "p": null }, "projectSettingsOverrides": { "p": null } } });
+        assert!(check("server.updateSettings", &removal, &settings_only).is_ok());
+        // Checking a secret source reads a secret store: provider management.
+        let e = check("server.checkSecretSource", &json!({}), &settings_only).unwrap_err();
+        assert_eq!(missing(e), "providers:manage");
         assert!(check("projects.mutate", &json!({ "type": "project.update", "title": "x" }), &operate).is_ok());
         let e = check("projects.mutate", &json!({ "type": "project.update", "scripts": [] }), &operate).unwrap_err();
         assert_eq!(missing(e), "settings:write");

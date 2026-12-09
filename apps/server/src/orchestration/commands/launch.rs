@@ -37,7 +37,7 @@ impl Orchestrator {
 
     pub async fn launch_thread_with_selection(&self, input: ThreadLaunchInput, issue: Option<MessageIssue>, attended: bool, restore_options: bool) -> Result<LaunchResult, LaunchFailure> {
         let (command_id, project_id) = (input.command_id.clone(), input.project_id.clone());
-        self.launch(input, issue, attended, restore_options).await.map_err(|refusal| LaunchFailure { command_id: Some(command_id), project_id: Some(project_id), refusal })
+        self.launch(input, issue, attended, restore_options, None).await.map_err(|refusal| LaunchFailure { command_id: Some(command_id), project_id: Some(project_id), refusal })
     }
 
     /// What a launch was answered with, if it was carried out already: a
@@ -46,7 +46,17 @@ impl Orchestrator {
         Ok(self.store.command_receipt::<LaunchResult>(command_id)?)
     }
 
-    async fn launch(&self, input: ThreadLaunchInput, issue: Option<MessageIssue>, attended: bool, restore_options: bool) -> Result<LaunchResult, LaunchRefusal> {
+    /// Import the timeline and queue the first turn in the same commit as the launch receipt.
+    pub(crate) async fn launch_machine_handoff(
+        &self, input: ThreadLaunchInput, messages: &[crate::agent_sessions::ThreadMessage], truncated: bool,
+    ) -> Result<LaunchResult, LaunchRefusal> {
+        self.launch(input, None, true, false, Some((messages, truncated))).await
+    }
+
+    async fn launch(
+        &self, input: ThreadLaunchInput, issue: Option<MessageIssue>, attended: bool, restore_options: bool,
+        machine_history: Option<(&[crate::agent_sessions::ThreadMessage], bool)>,
+    ) -> Result<LaunchResult, LaunchRefusal> {
         let command_id = input.command_id.as_str();
         // Keyed by the thread, or by the command when the id is generated
         // here: a launch sent twice still makes one thread. Provisioning a
@@ -155,7 +165,8 @@ impl Orchestrator {
             }),
             branch_pull_request: None,
             active_provider_thread_id: None,
-            history_origin: None,
+            history_origin: machine_history.map(|_| domovoi_model::typed::HistoryOrigin::MachineHandoff),
+            machine_handoff: None,
             link_origin: None,
             // A task an agent delegated (`delegate_task`): its completion goes back there.
             delegated_from: input.delegated_from.clone().map(Some),
@@ -193,18 +204,26 @@ impl Orchestrator {
             if let Some(catalog) = catalog.as_ref() {
                 thread.model_selection = self.restore_model_options(&thread.model_selection, None, Some(catalog))?;
             }
-            self.launch_records(&input, thread, issue, attended)
+            self.launch_records(&input, thread, issue, attended, machine_history)
         })
     }
 
     /// The writes of a launch, after the workspace is ready (inside a batch).
-    fn launch_records(&self, input: &ThreadLaunchInput, thread: AppThread, issue: Option<MessageIssue>, attended: bool) -> Result<LaunchResult, LaunchRefusal> {
+    fn launch_records(
+        &self, input: &ThreadLaunchInput, thread: AppThread, issue: Option<MessageIssue>, attended: bool,
+        machine_history: Option<(&[crate::agent_sessions::ThreadMessage], bool)>,
+    ) -> Result<LaunchResult, LaunchRefusal> {
         let (command_id, thread_id) = (&input.command_id, thread.id.clone());
         let created_by = thread.created_by.clone();
         let creation_source = thread.creation_source.clone();
         let selection = thread.model_selection.clone();
         let origin = Self::origin(command_id, Some(&thread.provider_instance_id));
         self.store.append_event(thread_id.as_str(), EventBody::Thread { change: ThreadChange::Created, thread: Box::new(thread) }, &origin)?;
+        if let Some((messages, truncated)) = machine_history {
+            let history = crate::agent_sessions::handoff_history(thread_id.as_str(), messages, truncated, &now())
+                .into_iter().map(|event| (event, origin.clone())).collect();
+            self.store.append_events(thread_id.as_str(), history)?;
+        }
         let mut sequence = None;
         // A thread started on an issue always has a first message: the issue is what it says.
         let unworded = issue.as_ref().map(|_| InitialMessage { message_id: None, text: String::new(), context: None, attachments: vec![] });
@@ -221,7 +240,12 @@ impl Orchestrator {
             first.title_seed = (input.generate_title == Some(true) && issue.is_none()).then(|| input.title.clone());
             first.issue = issue;
             first.model_selection = Some(selection);
-            sequence = Some(self.message_dispatch(&first, None).map_err(LaunchRefusal::InitialMessage)?.sequence);
+            let result = if machine_history.is_some() {
+                self.message_dispatch_inner(&first, false, false, None, true)
+            } else {
+                self.message_dispatch(&first, None)
+            };
+            sequence = Some(result.map_err(LaunchRefusal::InitialMessage)?.sequence);
         }
         // A worktree made on a branch nobody named gets its name from the first message.
         // One started on an issue was named for the issue already.

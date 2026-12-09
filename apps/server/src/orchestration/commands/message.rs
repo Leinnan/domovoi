@@ -303,10 +303,10 @@ pub(super) fn remembers_model(c: &MessageDispatch) -> bool {
 
 impl Orchestrator {
     pub(super) fn message_dispatch(&self, c: &MessageDispatch, catalog: Option<&ServerProvider>) -> Result<DispatchResult, Refusal> {
-        self.message_dispatch_inner(c, false, remembers_model(c), catalog)
+        self.message_dispatch_inner(c, false, remembers_model(c), catalog, false)
     }
 
-    pub(super) fn message_dispatch_inner(&self, c: &MessageDispatch, answering_question: bool, remember_model: bool, catalog: Option<&ServerProvider>) -> Result<DispatchResult, Refusal> {
+    pub(super) fn message_dispatch_inner(&self, c: &MessageDispatch, answering_question: bool, remember_model: bool, catalog: Option<&ServerProvider>, force_queue: bool) -> Result<DispatchResult, Refusal> {
         let (thread_id, command_id) = (&c.thread_id, &c.command_id);
         let tid = thread_id.as_str();
         let mut thread = self.thread(thread_id)?;
@@ -325,6 +325,12 @@ impl Orchestrator {
             Ok(())
         };
         let thread_event = |change: ThreadChange, thread: &AppThread| EventBody::Thread { change, thread: Box::new(thread.clone()) };
+        if c.created_by == Actor::User && matches!(c.creation_source, CreationSource::Web | CreationSource::Mobile)
+            && thread.machine_handoff.as_ref().is_some_and(|h| h.phase == domovoi_model::typed::MachineHandoffPhase::Pending)
+        {
+            thread.machine_handoff = None;
+            emit(thread_event(ThreadChange::MetadataUpdated, &thread))?;
+        }
 
         // "Implement this plan": the proposal must still be active; it is
         // completed by this message (t3code Orchestrator).
@@ -435,7 +441,7 @@ impl Orchestrator {
         let rid = run_id(tid, ordinal);
         let attempt = attempt_id(&rid, 1);
         let node = root_node_id(&rid);
-        let active = runs.iter().any(|run| is_active(&run.status) || run.status == RunStatus::Queued);
+        let active = force_queue || runs.iter().any(|run| is_active(&run.status) || run.status == RunStatus::Queued);
 
         // Provider thread: the conversation's for this instance, otherwise a new not-yet-loaded one.
         let reusable = if fresh { None } else { conversation_provider_thread(&self.store, tid, &outline, &thread, &instance) };
@@ -663,7 +669,7 @@ impl Orchestrator {
             MessageDispatch::new(format!("steer-requeue:{message_id}"), thread_id, message_id, message.text, message.created_by, message.creation_source);
         queued.attachments = message.attachments;
         queued.attended = attended.then_some(true);
-        if let Err(refusal) = self.message_dispatch_inner(&queued, false, false, None) {
+        if let Err(refusal) = self.message_dispatch_inner(&queued, false, false, None, false) {
             tracing::warn!(%thread_id, "could not queue a steer the provider refused: {refusal}");
         }
     }

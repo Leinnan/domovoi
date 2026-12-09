@@ -248,7 +248,7 @@ pub async fn providers(base: &Base, userdata: &std::path::Path, host: &str, port
         ProvidersCmd::Import { id, state } => (id, None, Some(state == "on")),
     };
     if import_sessions.is_some() && !provider_switch::has_session_import(id) {
-        return Err(format!("{id} has no terminal sessions to import; only claudeAgent, codex and pi do").into());
+        return Err(format!("Choose claudeAgent, codex, opencode, or pi for terminal session import (received {id}).").into());
     }
     let row: Option<Row> = match &local {
         Some(local) => local.post("/api/domovoi/providers/switch", &crate::http::ProviderSwitchRequest { instance_id: id.clone(), enabled, import_sessions }).await?,

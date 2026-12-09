@@ -22,7 +22,7 @@ use serde_json::Number;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
-use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 use crate::time_fmt::{iso_from_millis, now_millis};
 use domovoi_model::typed::{
     HostResourcesSnapshot, ServerProcessDiagnosticsEntry, ServerProcessDiagnosticsError, ServerProcessDiagnosticsResult, TaggedOption, Timestamp,
@@ -394,19 +394,21 @@ impl Model {
 }
 
 fn read_processes(sys: &mut System) -> Vec<RawProcess> {
-    let kind = ProcessRefreshKind::nothing().with_memory().with_cpu().with_disk_usage().with_cmd(UpdateKind::OnlyIfNotSet);
+    let kind = ProcessRefreshKind::nothing().with_memory().with_cpu().with_disk_usage();
     sys.refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
     sys.processes()
         .values()
         .map(|p| {
             let disk = p.disk_usage();
-            let cmd = p.cmd().iter().map(|a| a.to_string_lossy()).collect::<Vec<_>>().join(" ");
+            // The program's name, never its arguments: an argument can carry a
+            // token or a path a client has no business reading (t3code #49200).
+            let command = p.name().to_string_lossy().into_owned();
             RawProcess {
                 pid: p.pid().as_u32(),
                 ppid: p.parent().map_or(0, Pid::as_u32),
                 start_time_ms: p.start_time() as i64 * 1000,
                 name: p.name().to_string_lossy().into_owned(),
-                command: cmd,
+                command,
                 status: p.status().to_string(),
                 cpu_percent: f64::from(p.cpu_usage()),
                 cpu_time_ms: p.accumulated_cpu_time() as i64,
@@ -1062,6 +1064,27 @@ mod tests {
         let signal = |sent: Value| serde_json::from_value::<Signal>(sent).unwrap();
         assert_eq!((signal(json!("SIGINT")), signal(json!("SIGKILL")), signal(json!("SIGHUP"))), (Signal::Interrupt, Signal::Kill, Signal::Other("SIGHUP".into())));
         assert_eq!(json!(Signal::Other("SIGHUP".into())), json!("SIGHUP"));
+    }
+
+    /// t3code #49200: an argument never reaches a client, whatever it carries.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_process_argument_never_reaches_a_client() {
+        // `sh -c` takes the marker as `$0`: a valid command line whose argv
+        // carries it, which is the case a client must never see.
+        let mut child = crate::process::command("sh").args(["-c", "sleep 5; :", "domovoi-argv-marker"]).kill_on_drop(true).spawn().expect("sh starts");
+        let pid = child.id().expect("a live child");
+        let mut sys = System::new().expect("a system");
+        let observed = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Some(process) = read_processes(&mut sys).into_iter().find(|p| p.pid == pid && p.name == "sh") {
+                    break process;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("the shell was sampled");
+        let _ = child.kill().await;
+        assert!(!observed.command.contains("domovoi-argv-marker"), "argv stays on the server");
     }
 
     /// A process with every measure given, and a run time of 01:02:05.

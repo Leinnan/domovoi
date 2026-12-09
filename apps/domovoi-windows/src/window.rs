@@ -1618,7 +1618,8 @@ impl Component for MainWindow {
                 }
                 let toasts = right.len() as i32;
                 right.push(Border::new().grid_row(toasts).content(main).into());
-                let composer: View = if beside_threads {
+                let moved = self.store.thread.as_ref().and_then(|thread| thread.page.machine_handoff.as_ref()).is_some_and(|handoff| handoff.locked);
+                let composer: View = if beside_threads || moved {
                     Border::new().into()
                 } else {
                     composer::composer(

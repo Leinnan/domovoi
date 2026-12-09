@@ -4,6 +4,7 @@
 //! and import a project's recent sessions as resumable threads. After t3code's
 //! `AgentSessionScanner` and `AgentSessionImporter`. An imported Pi thread
 //! resumes its session file (its native id), keeping only the active branch.
+//! OpenCode sessions use the v2 HTTP API and the same project and import rules.
 //!
 //! Reads are read-only and bounded. Differences from t3code:
 //! - a rewound Codex rollout is imported on its own, without the history it
@@ -30,6 +31,8 @@ use domovoi_model::typed::{
     ConversationMessage, CreationSource, EventBody, HistoryOrigin, InputIntent, InteractionMode, MessageId, MessageRole, ModelSelection, NativeRefStrength,
     ProviderRef, ProviderThread, ProviderThreadStatus, Run, RuntimeMode, SettledOverride, ThreadChange, ThreadLineage, Timestamp, TurnItemStatus,
 };
+
+pub(crate) mod opencode;
 
 /// A pattern compiled once, on first use (not on every call).
 macro_rules! regex {
@@ -63,6 +66,7 @@ pub enum Source {
     Claude,
     Codex,
     Pi,
+    OpenCode,
 }
 
 impl Source {
@@ -71,6 +75,7 @@ impl Source {
             Source::Claude => "claudeAgent",
             Source::Codex => "codex",
             Source::Pi => "pi",
+            Source::OpenCode => "opencode",
         }
     }
 
@@ -80,6 +85,7 @@ impl Source {
             Source::Claude => AgentSessionSource::ClaudeAgent,
             Source::Codex => AgentSessionSource::Codex,
             Source::Pi => AgentSessionSource::Pi,
+            Source::OpenCode => AgentSessionSource::OpenCode,
         }
     }
 }
@@ -572,7 +578,7 @@ fn derive_title(source: Source, text: &str) -> Option<String> {
     (!t.is_empty()).then_some(t)
 }
 
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ThreadMessage {
     pub role: String,
     pub text: String,
@@ -627,7 +633,7 @@ struct Kept {
 fn parse_records(meta: &TranscriptMeta<'_>, records: &[Record], fields: &ClaudeFields, dropped: usize) -> Option<ParsedThread> {
     let fallback = iso_from_millis(meta.last_active_ms);
     let mut session_id = match meta.source {
-        Source::Codex | Source::Pi => String::new(),
+        Source::Codex | Source::Pi | Source::OpenCode => String::new(),
         Source::Claude => fields.session_id.clone().unwrap_or_else(|| meta.fallback_session_id.to_owned()),
     };
     let mut model = fields.model.clone();
@@ -811,7 +817,7 @@ fn should_retain(source: Source, r: &Record) -> bool {
             }
             !extract_text(r.message.as_ref().and_then(|m| m.content.as_ref())).is_empty()
         }
-        Source::Pi => false,
+        Source::Pi | Source::OpenCode => false,
         Source::Codex => {
             r.cwd().is_some()
                 || matches!(r.kind(), "session_meta" | "turn_context")
@@ -1299,6 +1305,9 @@ fn record_import(store: &Store, thread_id: &str, cwd: &str, source: &ImportSourc
         let existing: Option<String> =
             c.query_row("SELECT sources FROM agent_session_imports WHERE thread_id = ?1", params![thread_id], |r| r.get(0)).optional()?;
         let mut sources: Vec<ImportSource> = existing.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        if source.provider == "opencode" {
+            sources.retain(|held| held.provider_session_id != source.provider_session_id || held.provider_instance_id != source.provider_instance_id);
+        }
         if !sources.iter().any(|s| s == source) {
             sources.push(source.clone());
         }
@@ -1337,6 +1346,7 @@ fn collect_candidates(env: &ScanEnv, store: &Store) -> Result<Collected, Failure
                 Source::Claude => discover_claude(home, instance, ops),
                 Source::Codex => discover_codex(home, instance, ops),
                 Source::Pi => discover_pi(home, instance, ops),
+                Source::OpenCode => unreachable!("OpenCode history is read over HTTP"),
             };
             truncated |= cut;
             transcripts.extend(found);
@@ -1613,35 +1623,42 @@ fn session_project(env: &ScanEnv, resolved: &Path) -> Option<(String, PathBuf, O
 
 /// `scan`: candidate projects, newest activity first.
 pub fn scan(env: &ScanEnv, store: &Store) -> Result<AgentSessionScanResult, Failure> {
+    scan_with_opencode(env, store, None)
+}
+
+pub(crate) fn scan_with_opencode(env: &ScanEnv, store: &Store, opencode: Option<&opencode::Snapshot>) -> Result<AgentSessionScanResult, Failure> {
     let Collected { candidates: raw, truncated } = collect_candidates(env, store)?;
+    let truncated = truncated || opencode.is_some_and(|snapshot| snapshot.truncated);
     // Counted as import takes them: the last 30 days, at the project root
     // itself (sessions in a linked worktree show the project but are not imported).
     let now = crate::time_fmt::now_millis();
     let cutoff = now - RECENT_THREAD_WINDOW_MS;
     let mut merged: Vec<(String, Merged)> = vec![];
     let mut projects: HashMap<PathBuf, Option<(String, PathBuf, Option<AgentSessionProjectGit>)>> = HashMap::new();
-    for c in &raw {
-        let expanded = expand_home(c.cwd.trim(), &env.home);
+    let file_activity = raw.iter().map(|candidate| (
+        candidate.cwd.as_str(), candidate.source, candidate.last_active_ms,
+        candidate.transcripts.iter().filter(|t| t.mtime_ms >= cutoff && t.mtime_ms <= now).count(),
+    ));
+    let open_code_activity = opencode.into_iter().flat_map(|snapshot| &snapshot.sessions)
+        .map(|session| (session.location.directory.as_str(), Source::OpenCode, session.time.updated, usize::from(session.time.updated <= now)));
+    for (cwd, source, last_active_ms, count) in file_activity.chain(open_code_activity) {
+        let expanded = expand_home(cwd.trim(), &env.home);
         if !Path::new(&expanded).is_absolute() {
             continue;
         }
         let resolved = resolve(&expanded);
         let project = projects.entry(resolved.clone()).or_insert_with(|| session_project(env, &resolved)).clone();
         let Some((key, path, git)) = project else { continue };
-        let importable = if directory_identity(&resolved) == key {
-            c.transcripts.iter().filter(|t| t.mtime_ms >= cutoff && t.mtime_ms <= now).count().min(MAX_IMPORT_TRANSCRIPTS)
-        } else {
-            0
-        };
+        let importable = if directory_identity(&resolved) == key { count.min(MAX_IMPORT_TRANSCRIPTS) } else { 0 };
         match merged.iter_mut().find(|(k, _)| *k == key) {
             Some((_, m)) => {
-                if !m.sources.contains(&c.source) {
-                    m.sources.push(c.source);
+                if !m.sources.contains(&source) {
+                    m.sources.push(source);
                 }
                 m.thread_count = (m.thread_count + importable).min(MAX_IMPORT_TRANSCRIPTS);
-                m.last_active_ms = m.last_active_ms.max(c.last_active_ms);
+                m.last_active_ms = m.last_active_ms.max(last_active_ms);
             }
-            None => merged.push((key, Merged { path, sources: vec![c.source], thread_count: importable, last_active_ms: c.last_active_ms, git })),
+            None => merged.push((key, Merged { path, sources: vec![source], thread_count: importable, last_active_ms, git })),
         }
     }
     // Persisted roots may use other symlinks to the same directory.
@@ -1823,6 +1840,7 @@ fn default_model(source: Source) -> &'static str {
         Source::Claude => "claude-opus-5-5",
         Source::Codex => "gpt-6-astra",
         Source::Pi => crate::providers::PI_DEFAULT_MODEL,
+        Source::OpenCode => "default",
     }
 }
 
@@ -1848,7 +1866,11 @@ fn imported_item(id: String, thread_id: &str, ordinal: u64, at: &Timestamp) -> S
 
 /// `messageEvents`: a message of the transcript and the run-less history item that shows it.
 fn message_events(thread_id: &str, index: usize, m: &ThreadMessage) -> [EventBody; 2] {
-    let suffix = format!("{index:06}");
+    identified_message_events(thread_id, index, m, None)
+}
+
+fn identified_message_events(thread_id: &str, index: usize, m: &ThreadMessage, native: Option<&str>) -> [EventBody; 2] {
+    let suffix = native.map_or_else(|| format!("{index:06}"), |id| format!("native:{id}"));
     let message_id = MessageId::from(format!("{thread_id}:{suffix}"));
     let at = Timestamp::from(m.created_at.as_str());
     let user = m.role == "user";
@@ -1906,6 +1928,20 @@ fn message_events(thread_id: &str, index: usize, m: &ThreadMessage) -> [EventBod
         delegated_completion: None,
     };
     [EventBody::MessageUpdated(Box::new(message)), EventBody::TurnItemUpdated(item)]
+}
+
+pub(crate) fn handoff_history(thread_id: &str, messages: &[ThreadMessage], truncated: bool, at: &Timestamp) -> Vec<EventBody> {
+    let mut events = Vec::new();
+    if truncated {
+        let shared = imported_item(format!("{thread_id}:handoff-truncated"), thread_id, 0, at);
+        events.push(EventBody::TurnItemUpdated(turn_item!(SystemNotice(SystemNoticeItem), shared, {
+            message: "Earlier messages exceeded the handoff limit. The complete transcript is on the source thread.".to_owned(),
+        })));
+    }
+    for (index, message) in messages.iter().enumerate() {
+        events.extend(message_events(thread_id, index, message));
+    }
+    events
 }
 
 /// Whether another thread already holds this native session.
@@ -1975,7 +2011,10 @@ fn append_new_messages(store: &Store, thread_id: &str, mut record: AppThread, th
 
 /// Writes one imported thread. `Ok(Some(counted))`, or `Ok(None)` when
 /// another thread already owns the session.
-fn write_thread(store: &Store, project_id: &str, cwd: &str, thread: &ParsedThread, source: &ImportSource, runtime_mode: RuntimeMode) -> Result<Option<bool>, String> {
+fn write_thread(
+    store: &Store, project_id: &str, cwd: &str, thread: &ParsedThread, source: &ImportSource, runtime_mode: RuntimeMode,
+    open_code: Option<&opencode::TranscriptDetails>,
+) -> Result<Option<bool>, String> {
     if thread.source == Source::Claude && !is_claude_session_id(&thread.provider_session_id) {
         return Err(format!("Session '{}' from '{}' cannot be resumed.", thread.provider_session_id, thread.source.as_str()));
     }
@@ -2001,8 +2040,15 @@ fn write_thread(store: &Store, project_id: &str, cwd: &str, thread: &ParsedThrea
         // transcript and the Domovoi copy is the live one.
         let recorded: Vec<ImportSource> =
             recorded_imports(store).map_err(|e| e.to_string())?.into_iter().filter(|(t, _, _)| *t == thread_id).map(|(_, _, s)| s).collect();
-        if !recorded.is_empty() && !recorded.iter().any(|s| s.identity == source.identity) {
-            if !append_new_messages(store, &thread_id, existing, thread)? {
+        if !recorded.iter().any(|s| s.identity == source.identity) {
+            let appended = if let Some(details) = open_code {
+                opencode::append_messages(store, &thread_id, existing, thread, &details.message_ids)?
+            } else if recorded.is_empty() {
+                true
+            } else {
+                append_new_messages(store, &thread_id, existing, thread)?
+            };
+            if !appended {
                 return Ok(Some(false));
             }
         }
@@ -2025,9 +2071,9 @@ fn write_thread(store: &Store, project_id: &str, cwd: &str, thread: &ParsedThrea
         project_id: project_id.into(),
         title: title.to_owned(),
         provider_instance_id: instance.as_str().into(),
-        model_selection: ModelSelection { instance_id: instance.as_str().into(), model, options: None },
+        model_selection: ModelSelection { instance_id: instance.as_str().into(), model, options: open_code.map(|details| details.options.clone()) },
         runtime_mode,
-        interaction_mode: InteractionMode::Default,
+        interaction_mode: if open_code.is_some_and(|details| details.plan) { InteractionMode::Plan } else { InteractionMode::Default },
         branch: None,
         worktree_path: None,
         base_branch: None,
@@ -2037,6 +2083,7 @@ fn write_thread(store: &Store, project_id: &str, cwd: &str, thread: &ParsedThrea
         branch_pull_request: None,
         active_provider_thread_id: Some(pt_id.as_str().into()),
         history_origin: Some(HistoryOrigin::V1Import),
+        machine_handoff: None,
         link_origin: None,
         delegated_from: None,
         lineage: ThreadLineage { parent_thread_id: None, relationship_to_parent: None, root_thread_id: thread_id.as_str().into(), side_chat: None },
@@ -2092,12 +2139,15 @@ fn write_thread(store: &Store, project_id: &str, cwd: &str, thread: &ParsedThrea
     if omitted > 0 {
         let what = if omitted == 1 { "message was" } else { "messages were" };
         let shared = imported_item(format!("{IMPORT_EVENT_PREFIX}:history-truncated:{thread_id}"), &thread_id, 0, &created);
-        events.push(EventBody::TurnItemUpdated(turn_item!(SystemNotice(SystemNoticeItem), shared, {
-            message: format!("{omitted} earlier {what} not imported. This thread keeps the first user message and the most recent history. The original session transcript is unchanged."),
-        })));
+        let message = if open_code.is_some() {
+            "The transcript preview was shortened. The original session keeps the full history.".to_owned()
+        } else {
+            format!("{omitted} earlier {what} not imported. This thread keeps the first user message and the most recent history. The original session transcript is unchanged.")
+        };
+        events.push(EventBody::TurnItemUpdated(turn_item!(SystemNotice(SystemNoticeItem), shared, { message: message })));
     }
     for (i, m) in thread.messages.iter().enumerate() {
-        events.extend(message_events(&thread_id, i, m));
+        events.extend(identified_message_events(&thread_id, i, m, open_code.map(|details| details.message_ids[i].as_str())));
     }
     events.push(EventBody::ProviderThreadUpdated(Box::new(provider_thread)));
     // The provider thread's event is the provider's; the history is nobody's.
@@ -2161,7 +2211,7 @@ pub fn import_recent(env: &ScanEnv, store: &Store, project_id: &str, expected_ro
                 }
             }
             // Imports run in full access (t3code's default without a policy ceiling).
-            Recent::Importable(thread, s) => match write_thread(store, project_id, root, &thread, &s, RuntimeMode::FullAccess) {
+            Recent::Importable(thread, s) => match write_thread(store, project_id, root, &thread, &s, RuntimeMode::FullAccess, None) {
                 Ok(Some(true)) => {
                     imported_threads.insert(thread_id_of(&s));
                     imported += 1;

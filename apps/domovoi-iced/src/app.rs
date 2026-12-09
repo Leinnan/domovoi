@@ -866,7 +866,9 @@ impl App {
                 }
             }
             Message::Core(ev) => {
-                if matches!(*ev, Event::OpenIssuePicker { .. } | Event::OpenSideChat { .. }) {
+                if matches!(*ev, Event::OpenIssuePicker { .. } | Event::OpenSideChat { .. })
+                    || matches!(&*ev, Event::ThreadHandoff { action, .. } if action == "open")
+                {
                     self.overlay = None;
                 }
                 if matches!(*ev, Event::SelectIssue { .. } | Event::SelectPullRequest { .. }) {
@@ -1646,6 +1648,9 @@ impl App {
             }
             // Overlays
             Message::Overlay(ov) => {
+                if matches!(self.overlay, Some(Overlay::ContextPopover)) && !matches!(ov, Some(Overlay::ContextPopover)) {
+                    self.send_core(Event::CloseOpenCodeContext);
+                }
                 if ov.is_some() {
                     self.hovered_thread = None;
                     self.hovered_project = None;

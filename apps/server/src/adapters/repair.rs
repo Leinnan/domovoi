@@ -595,6 +595,7 @@ fn repair_antigravity_subagents_in_thread(store: &Store, userdata: &Path, thread
         store.db().batch(|| -> Result<(), crate::store::StoreError> {
             if !child_exists {
                 let child_thread = AppThread {
+                    machine_handoff: None,
                     id: child_id.clone(),
                     title: super::subagents::child_title(&thread.record.title, Some(&title), &prompt, idx + 1),
                     created_by: Actor::Agent,

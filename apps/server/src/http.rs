@@ -86,6 +86,9 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/domovoi/push/activities", post(activity_register).delete(activity_unregister))
         .merge(crate::push_web::routes())
         .route("/api/orchestration/shell", get(shell_snapshot))
+        .route(&format!("{}/options", crate::machine_handoff::PEER_ROOT), get(peer_handoff_options))
+        .route(&format!("{}/clone", crate::machine_handoff::PEER_ROOT), post(peer_handoff_clone))
+        .route(&format!("{}/{{id}}", crate::machine_handoff::PEER_ROOT), get(peer_handoff_status).put(peer_handoff_import))
         .route("/mcp", post(mcp_post).get(|| async { StatusCode::METHOD_NOT_ALLOWED }).delete(|| async { StatusCode::METHOD_NOT_ALLOWED }))
         .route("/api/assets/attachment/{token}", get(attachment_asset))
         .route(&format!("{}/{{token}}", crate::file_images::ROUTE_PREFIX), get(project_image))
@@ -1222,6 +1225,68 @@ async fn shell_snapshot(State(state): State<SharedState>, headers: HeaderMap, pe
     match rpc::shell_snapshot(state.clone()).await {
         Ok(snap) => Json(snap).into_response(),
         Err(e) => internal(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct PeerHandoffQuery {
+    repository: String,
+}
+
+async fn handoff_peer(state: &SharedState, headers: &HeaderMap, peer: &Peer) -> Result<String, Response> {
+    let Some(endpoint) = peer_id(peer) else { return Err(forbidden("handoff_requires_iroh")); };
+    let session = require_permission(state, headers, peer, "orchestration:operate")?;
+    for permission in ["orchestration:read", "source-control:write"] {
+        if !session.permissions.iter().any(|granted| granted == permission) {
+            return Err(scope_required(permission));
+        }
+    }
+    crate::machine_handoff::allowed(state).await.map_err(|message| (StatusCode::FORBIDDEN, message).into_response())?;
+    Ok(endpoint)
+}
+
+async fn peer_handoff_options(State(state): State<SharedState>, headers: HeaderMap, peer: Peer, Query(input): Query<PeerHandoffQuery>) -> Response {
+    if let Err(response) = handoff_peer(&state, &headers, &peer).await {
+        return response;
+    }
+    match crate::machine_handoff::project_options(&state, &input.repository).await {
+        Ok(options) => Json(options).into_response(),
+        Err(error) => internal(error),
+    }
+}
+
+async fn peer_handoff_clone(State(state): State<SharedState>, headers: HeaderMap, peer: Peer, Json(input): Json<crate::machine_handoff::CloneProject>) -> Response {
+    if let Err(response) = handoff_peer(&state, &headers, &peer).await {
+        return response;
+    }
+    match crate::machine_handoff::clone_project(&state, input).await {
+        Ok(project) => Json(project).into_response(),
+        Err(error) => (StatusCode::UNPROCESSABLE_ENTITY, error).into_response(),
+    }
+}
+
+async fn peer_handoff_status(State(state): State<SharedState>, headers: HeaderMap, peer: Peer, axum::extract::Path(id): axum::extract::Path<String>) -> Response {
+    let endpoint = match handoff_peer(&state, &headers, &peer).await {
+        Ok(endpoint) => endpoint,
+        Err(response) => return response,
+    };
+    match crate::machine_handoff::receipt(&state, &endpoint, &id) {
+        Ok(receipt) => Json(receipt).into_response(),
+        Err(error) => internal(error),
+    }
+}
+
+async fn peer_handoff_import(State(state): State<SharedState>, headers: HeaderMap, peer: Peer, axum::extract::Path(id): axum::extract::Path<String>, body: axum::body::Body) -> Response {
+    let endpoint = match handoff_peer(&state, &headers, &peer).await {
+        Ok(endpoint) => endpoint,
+        Err(response) => return response,
+    };
+    let Ok(Ok(bytes)) = tokio::time::timeout(std::time::Duration::from_secs(60), axum::body::to_bytes(body, crate::machine_handoff::MAX_PACKAGE)).await else {
+        return invalid_request("invalid_handoff_package");
+    };
+    match crate::machine_handoff::receive(&state, &endpoint, &id, &bytes).await {
+        Ok(receipt) => Json(receipt).into_response(),
+        Err(error) => internal(error),
     }
 }
 

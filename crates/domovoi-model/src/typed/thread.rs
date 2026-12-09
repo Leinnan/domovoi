@@ -45,6 +45,8 @@ pub struct AppThread {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history_origin: Option<HistoryOrigin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_handoff: Option<super::MachineHandoff>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link_origin: Option<LinkOrigin>,
     // Optional in the schema, but t3code stores `null` on threads launched over MCP.
     #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
@@ -100,6 +102,7 @@ string_enum! {
     HistoryOrigin {
         Native = "native",
         V1Import = "v1_import",
+        MachineHandoff = "machine_handoff",
     }
 }
 

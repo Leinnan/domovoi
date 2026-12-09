@@ -1198,3 +1198,20 @@ async fn a_secret_card_is_asked_under_the_run_root_and_ends_once() {
     let refused = crate::rpc::shell::dispatch_command(&o, sent).await.unwrap_err();
     assert!(refused.to_string().contains("not supported"), "{refused}");
 }
+
+#[tokio::test]
+async fn a_user_message_cancels_a_handoff_waiting_for_its_turn() {
+    use domovoi_model::typed::{MachineHandoff, MachineHandoffPhase, ThreadChange};
+    let (orch, _effects) = setup();
+    orch.launch_thread(launch("t1")).await.unwrap();
+    let mut record = held(&orch, "t1").record;
+    record.machine_handoff = Some(MachineHandoff {
+        id: "move-1".into(), phase: MachineHandoffPhase::Pending, environment_id: Some("other".into()),
+        continuation_prompt: None, destination: None, destination_thread_id: None, error: None,
+    });
+    orch.store.append_event("t1", EventBody::Thread { change: ThreadChange::MetadataUpdated, thread: Box::new(record) }, &Origin::default()).unwrap();
+    orch.dispatch(message("stay", "Keep working here", DispatchMode::QueueAfterActive)).await.unwrap();
+    let thread = held(&orch, "t1");
+    assert!(thread.record.machine_handoff.is_none());
+    assert!(thread.messages.iter().any(|message| message.text == "Keep working here"));
+}

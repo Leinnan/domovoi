@@ -10,7 +10,7 @@
 use domovoi_core::Event;
 use domovoi_core::view::{SidebarView, ThreadPageView, ThreadRowView};
 use windows_reactor::{
-    Border, Button, ButtonStyle, Callback, ElementRef, FontWeight, Grid, GridLength, HorizontalAlignment, Key, Menu, MenuExt as _, MenuItem, Orientation, ProgressBar, ProgressRing,
+    Border, Button, ButtonStyle, Callback, ComboBox, PasswordBox, ElementRef, FontWeight, Grid, GridLength, HorizontalAlignment, Key, Menu, MenuExt as _, MenuItem, Orientation, ProgressBar, ProgressRing,
     ScrollBarVisibility, ScrollViewer, StackPanel, TextBlock, TextBox, TextTrimming, TextWrapping, Thickness, TooltipExt as _, VerticalAlignment, View,
 };
 
@@ -58,9 +58,94 @@ fn banner(glyph: &str, cells: Vec<View>) -> View {
         .into()
 }
 
+fn handoff_event(action: &str, value: String) -> Event {
+    Event::ThreadHandoff { action: action.to_owned(), value }
+}
+
+fn machine_handoff(core: &CoreLink, state: &domovoi_core::view::MachineHandoffView) -> View {
+    let button = |label, action, enabled| tell(core, label, handoff_event(action, String::new())).is_enabled(enabled);
+    let picker = |label: &str, action: &'static str, items: &[domovoi_core::view::ChoiceView], selected: &str| {
+        let selected = items.iter().position(|choice| choice.value == selected);
+        let held = items.to_vec();
+        let core = core.clone();
+        ComboBox::new().automation_name(label).placeholder_text(label).selected_index(selected)
+            .items_source(items.iter().map(|choice| choice.label.clone())).on_selection_changed(move |index: Option<usize>| {
+                if let Some(choice) = index.filter(|i| Some(*i) != selected).and_then(|i| held.get(i)) {
+                    core.send(handoff_event(action, choice.value.clone()));
+                }
+            })
+    };
+    let pairing = || {
+        let core = core.clone();
+        let current = state.pairing.clone();
+        PasswordBox::new().automation_name("Destination pairing link").placeholder_text("Destination pairing link")
+            .password(&state.pairing).on_password_changed(move |text: std::rc::Rc<str>| {
+                if text.as_ref() != current.as_str() {
+                    core.send(handoff_event("pairing", text.to_string()));
+                }
+            })
+    };
+    let mut fields: Vec<View> = Vec::new();
+    if !state.status.is_empty() { fields.push(caption(&state.status).into()); }
+    if let Some(error) = &state.error { fields.push(caption(error).text_wrapping(TextWrapping::Wrap).into()); }
+    if state.can_decline {
+        if state.can_open { fields.push(button("Review move", "open", true).into()); }
+        fields.push(button("Cancel move", "cancel", true).into());
+    }
+    if state.locked && state.can_open { fields.push(button("Repair destination link", "open", true).into()); }
+    if state.departed {
+        if !state.destination_connected { fields.push(pairing().into()); }
+        fields.push(button("Open destination thread", "openDestination", state.destination_connected || !state.pairing.is_empty()).into());
+    }
+    if state.picker {
+        fields.push(caption("Continue on another machine").into());
+        if !state.linked_enabled {
+            fields.push(button("Enable Linked Environments", "enable", !state.loading).into());
+        } else {
+            if !state.repository.is_empty() { fields.push(caption(&state.repository).into()); }
+            if !state.peers.is_empty() { fields.push(picker("Choose machine", "environment", &state.peers, &state.environment).into()); }
+            fields.push(StackPanel::new().orientation(Orientation::Horizontal).spacing(8.0).children(vec![
+                pairing().min_width(220.0).into(),
+                button("Link machine with full access", "link", !state.loading && !state.pairing.is_empty()).into(),
+            ]).into());
+            if !state.projects.is_empty() { fields.push(picker("Choose project", "project", &state.projects, &state.project).into()); }
+            if !state.models.is_empty() { fields.push(picker("Choose model", "model", &state.models, &state.model).into()); }
+            if state.can_clone {
+                fields.push(caption(&state.clone_url).into());
+                fields.push(button("Clone project on destination", "clone", !state.loading).into());
+            }
+            if !state.permissions.is_empty() { fields.push(caption(&format!("Permissions: {}", state.permissions)).into()); }
+            // The input owns its contents so core echoes do not move the caret.
+            let continuation = if state.prompt.is_empty() {
+                "The agent will continue where it left off."
+            } else {
+                &state.prompt
+            };
+            fields.push(caption(continuation).text_wrapping(TextWrapping::Wrap).into());
+            let core = core.clone();
+            fields.push(TextBox::new().automation_name("Continuation instructions").placeholder_text("Edit continuation instructions (optional)")
+                .on_text_changed(move |text: std::rc::Rc<str>| core.send(handoff_event("prompt", text.to_string()))).into());
+        }
+        if state.loading { fields.push(caption("Waiting for the server…").into()); }
+        fields.push(StackPanel::new().orientation(Orientation::Horizontal).spacing(8.0).children(vec![
+            button("Move thread", "confirm", state.can_confirm).into(), button("Close", "close", true).into(),
+        ]).into());
+    }
+    Border::new().background(theme::code()).padding(Thickness::xy(12.0, 8.0))
+        .content(StackPanel::new().orientation(Orientation::Vertical).spacing(6.0).children(fields)).into()
+}
+
 pub fn thread(core: &CoreLink, thread: &Thread, sidebar: &SidebarView, icons: Icons<'_>, waiting: &pending::State, draw: &Draw<'_>, hooks: Hooks<'_>) -> View {
     let page = &*thread.page;
     let mut top: Vec<View> = vec![header(core, page, sidebar, icons, draw, &hooks.on_menu)];
+    if let Some(handoff) = &page.machine_handoff
+        && (handoff.picker || !handoff.status.is_empty())
+    {
+        top.push(machine_handoff(core, handoff));
+    }
+    if let Some(inspection) = page.usage.as_ref().and_then(|usage| usage.context_inspection.as_ref()) {
+        top.push(context_inspector(core, inspection));
+    }
     if let Some(find) = &page.find {
         let count = if find.query.is_empty() {
             String::new()
@@ -416,7 +501,43 @@ fn usage(core: &CoreLink, page: &ThreadPageView) -> Option<View> {
     if context.is_some_and(|c| c.can_compact) {
         cells.push(tell(core, "Compact", Event::Compact).style(ButtonStyle::Subtle).tooltip("Have the agent compact its context now"));
     }
+    if session.is_some_and(|usage| usage.can_inspect_context && usage.context_inspection.is_none()) {
+        cells.push(tell(core, "Inspect Context", Event::InspectOpenCodeContext).style(ButtonStyle::Subtle).into());
+    }
     Some(StackPanel::new().orientation(Orientation::Horizontal).spacing(2.0).margin(Thickness::new(0.0, 0.0, 6.0, 0.0)).children(cells).into())
+}
+
+fn context_inspector(core: &CoreLink, inspection: &domovoi_core::view::ContextInspectionView) -> View {
+    let actions = StackPanel::new().orientation(Orientation::Horizontal).spacing(8.0).children(vec![
+        TextBlock::new().text("OpenCode context").font_weight(FontWeight::SEMI_BOLD).into(),
+        tell(core, "Refresh", Event::InspectOpenCodeContext).is_enabled(!inspection.loading).into(),
+        tell(core, "Close", Event::CloseOpenCodeContext).into(),
+    ]);
+    let mut rows: Vec<View> = Vec::new();
+    if inspection.loading {
+        rows.push(caption("Reading active context…").into());
+    }
+    if !inspection.error.is_empty() {
+        rows.push(caption(&inspection.error).text_wrapping(TextWrapping::Wrap).into());
+    }
+    rows.extend(inspection.usage.iter().map(|line| caption(&format!("{} · {}", line.label, line.value)).into()));
+    if !inspection.history.is_empty() {
+        rows.push(TextBlock::new().text("Active history").font_weight(FontWeight::SEMI_BOLD).into());
+        for entry in &inspection.history {
+            rows.push(caption(&entry.label).into());
+            rows.push(TextBlock::new().text(&entry.value).text_wrapping(TextWrapping::Wrap).into());
+        }
+    } else if !inspection.loading && inspection.error.is_empty() {
+        rows.push(caption("No conversation entries in the active context.").into());
+    }
+    if inspection.truncated {
+        rows.push(caption("Some context previews were shortened.").into());
+    }
+    let history = ScrollViewer::new().max_height(240.0)
+        .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
+        .content(StackPanel::new().spacing(5.0).children(rows));
+    Border::new().padding(Thickness::xy(12.0, 8.0)).background(theme::code()).corner_radius(6.0)
+        .content(StackPanel::new().spacing(8.0).children(vec![actions.into(), history.into()])).into()
 }
 
 /// That the agent is at work and for how long, and what runs in the background.

@@ -307,6 +307,10 @@ impl Orchestrator {
         Ok(thread)
     }
 
+    pub(crate) async fn lock_thread(&self, thread_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        self.threads.lock(thread_id).await
+    }
+
     /// `orchestration.dispatchCommand`: carries the command out once, however
     /// often it is sent, and answers with the sequence of its last event.
     pub async fn dispatch(&self, command: Command) -> Result<DispatchResult, DispatchFailure> {
@@ -344,6 +348,12 @@ impl Orchestrator {
     /// Applies one command (inside `dispatch`'s batch).
     fn handle(&self, command: &Command, catalog: Option<&domovoi_model::typed::ServerProvider>) -> Result<DispatchResult, Refusal> {
         use domovoi_model::typed::ThreadChange as Change;
+        if !matches!(command, Command::ThreadVisit(_))
+            && let Some(id) = command.thread_id()
+            && self.store.app_thread(id.as_str())?.and_then(|thread| thread.machine_handoff).is_some_and(|h| h.locked())
+        {
+            return Err(StoreError::Invalid("This thread is read-only while moving or after it has moved.".into()).into());
+        }
         match command {
             Command::MessageDispatch(c) => self.message_dispatch(c, catalog),
             Command::ThreadVisit(c) => self.thread_visit(c),

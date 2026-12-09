@@ -46,7 +46,9 @@ struct ThreadScreen: View {
     private var toolbarContent: some ToolbarContent {
         if let usage = thread?.usage {
             ToolbarItem(placement: .topBarTrailing) {
-                UsageMeter(usage: usage, showsLabel: true, compact: { core.update(.compact) }, showAll: { open(.usage) })
+                UsageMeter(usage: usage, showsLabel: true, compact: { core.update(.compact) },
+                           inspectContext: { core.update(.inspectOpenCodeContext) }, closeContext: { core.update(.closeOpenCodeContext) },
+                           showAll: { open(.usage) })
             }
         }
         if let thread, thread.artifactCount > 0 {
@@ -96,6 +98,9 @@ struct ThreadScreen: View {
                             newTitle = thread.title
                             renaming = true
                         } label: { Label("Rename", systemImage: "pencil") }
+                        if thread.machineHandoff?.canOpen == true, thread.machineHandoff?.locked == false {
+                            Button("Continue on Another Machine…") { core.update(.threadHandoff(action: "open", value: "")) }
+                        }
                         Button(thread.pinned ? "Unpin" : "Pin") { core.update(.pinThread(threadId: thread.id, pinned: !thread.pinned)) }
                         Button(thread.settled ? "Unsettle" : "Settle") { core.update(.settleThread(threadId: thread.id, settled: !thread.settled)) }
                         Button(thread.archived ? "Unarchive" : "Archive") {
@@ -245,7 +250,12 @@ struct ThreadScreen: View {
                     .padding(.bottom, Space.xs)
                     .frame(maxWidth: Space.column)
                 }
-                MobileComposer(core: core).frame(maxWidth: Space.column)
+                if let move = thread?.machineHandoff {
+                    MachineHandoffCard(move: move, send: { core.update($0) }).padding(.horizontal, Space.gutter)
+                }
+                if thread?.machineHandoff?.locked != true {
+                    MobileComposer(core: core).frame(maxWidth: Space.column)
+                }
             }
             .animation(.snappy, value: thread?.pendingRequests.map(\.id))
             .animation(.snappy, value: thread?.secretRequests.map(\.itemId))

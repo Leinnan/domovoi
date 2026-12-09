@@ -1157,6 +1157,7 @@ fn thread_page_body(model: &Model) -> Option<(ThreadPageView, Vec<crate::artifac
             page.working_activity = Some(WorkingActivityView { kind: Some("starting".into()), step_item_id: None });
         }
     }
+    page.machine_handoff = crate::handoff::view(model, tid);
     page.links = shell.map(work_links).unwrap_or_default();
     page.scheduled_tasks = thread_scheduled_tasks(model, tid);
     page.parent = shell.and_then(|shell| Some((shell, shell.lineage.parent_thread_id.as_ref()?))).map(|(shell, parent)| ThreadLinkView {
@@ -1332,8 +1333,12 @@ fn thread_page_body(model: &Model) -> Option<(ThreadPageView, Vec<crate::artifac
     });
     (page.plan, page.tasks) = work_progress(thread, &shown, &page.items, page.working, active_run);
     page.context = context_usage(thread);
+    let open_code_context = crate::opencode::can_inspect(model);
+    if open_code_context && page.context.is_none() {
+        page.context = Some(ContextUsageView { label: "OpenCode context".into(), ..Default::default() });
+    }
     if let Some(context) = page.context.as_mut() {
-        context.can_compact = !page.working && provider_has_command(model, &page.provider_instance_id, "compact");
+        context.can_compact = !page.working && (open_code_context || provider_has_command(model, &page.provider_instance_id, "compact"));
     }
     page.background = background_label(thread);
     page.background_tasks = background_tasks(thread);
@@ -2047,7 +2052,11 @@ fn session_usage(model: &Model, page: &ThreadPageView) -> Option<SessionUsageVie
         _ => "",
     };
     let limits_checked = reported.filter(|_| limits.is_some()).map(|l| age_label(model.shown_ms, l.checked_at.as_str())).unwrap_or_default();
-    Some(SessionUsageView { context: page.context.clone(), limits, fullest, limit_alert: limit_alert.into(), limits_notice, limits_checked })
+    let can_inspect_context = crate::opencode::can_inspect(model);
+    Some(SessionUsageView {
+        context: page.context.clone(), limits, fullest, limit_alert: limit_alert.into(), limits_notice, limits_checked,
+        can_inspect_context, context_inspection: can_inspect_context.then(|| crate::opencode::inspection(model)).flatten(),
+    })
 }
 
 /// `950`, `48k`, `1.2M`.
@@ -2090,7 +2099,11 @@ fn slash_commands(model: &Model, instance_id: &str, draft: &str) -> Vec<SlashCom
             _ => true,
         })
         .map(|(name, hint, description)| SlashCommandView { name: (*name).into(), description: (*description).into(), kind: "builtin".into(), hint: (*hint).into() });
-    let taken = |name: &str| crate::update::BUILTIN_COMMANDS.iter().any(|(n, _, _)| *n == name);
+    let has_open_code_compact = instance_id == "opencode" && crate::opencode::can_inspect(model);
+    let open_code_compact = has_open_code_compact.then(|| SlashCommandView {
+        name: "compact".into(), description: "Compact this conversation's context".into(), kind: "command".into(), hint: String::new(),
+    });
+    let taken = |name: &str| (name == "compact" && has_open_code_compact) || crate::update::BUILTIN_COMMANDS.iter().any(|(n, _, _)| *n == name);
     let provided = provider
         .and_then(|p| p.slash_commands.as_ref())
         .into_iter()
@@ -2102,7 +2115,7 @@ fn slash_commands(model: &Model, instance_id: &str, draft: &str) -> Vec<SlashCom
             kind: "command".into(),
             hint: c.input.as_ref().map(|i| i.hint.clone()).unwrap_or_default(),
         });
-    let all: Vec<SlashCommandView> = builtins.chain(provided).collect();
+    let all: Vec<SlashCommandView> = builtins.chain(provided).chain(open_code_compact).collect();
     if all.iter().any(|c| c.name.to_lowercase() == query) {
         return vec![]; // typed in full
     }
@@ -2416,6 +2429,7 @@ pub(crate) fn composer(model: &Model) -> ComposerView {
         }),
         // Not connected but on the way back: what's sent waits in the outbox.
         can_send: can_queue(model)
+            && model.selected_thread.as_deref().is_none_or(|id| !crate::handoff::locked(model, id))
             && !workspace_required
             && has_content
             && !model.composer.sending
@@ -2852,6 +2866,7 @@ fn setting_groups(model: &Model) -> Vec<SettingGroupView> {
             fields: vec![
                 field_bool(model, "autoResumeLimitedThreads", "Resume after usage limits", "A thread stopped by a usage limit continues on its own when the limit resets."),
                 field_bool(model, "snoozeLimitedThreads", "Snooze threads stopped by limits", "Hide a limited thread until its limit resets."),
+                field_bool(model, "linkedEnvironmentsEnabled", "Linked environments", "Let this server move threads to or from another Domovoi server."),
                 field_text(model, "threadTitleInstructions", "Title instructions", "How the server should name new threads. Empty uses its default."),
             ],
         },
@@ -2998,7 +3013,8 @@ fn settings(model: &Model) -> SettingsView {
                 install: install_view(pages.provider_install.get(p.instance_id.as_str())),
                 config: provider_config_view(model, p),
                 can_switch: p.availability != Some(domovoi_model::typed::ServerProviderAvailability::Unavailable),
-                has_session_import: matches!(p.instance_id.as_str(), "claudeAgent" | "codex" | "pi"),
+                has_session_import: matches!(p.instance_id.as_str(), "claudeAgent" | "codex" | "pi")
+                    || (p.instance_id.as_str() == "opencode" && crate::opencode::supported(model)),
                 imports_sessions: p.enabled
                     && model.settings.as_ref().and_then(|s| s.provider_instances.as_ref()).and_then(|i| i.get(&p.instance_id)).and_then(|c| c.import_sessions).unwrap_or(true),
                 imported: pages.provider_imported.get(p.instance_id.as_str()).map(|i| ImportedSessionsView {

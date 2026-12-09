@@ -115,7 +115,11 @@ fn once_read<T: Send + 'static>(open: impl FnOnce() -> BoxStream<'static, T> + S
 
 fn attach(ctx: Arc<ConnCtx>, input: OpenInput) -> BoxStream<'static, Result<TerminalAttachEvent, Failure>> {
     let terminals = ctx.state.terminals.clone();
-    once_read(move || {
+    futures::stream::once(async move {
+        let _lock = ctx.state.orchestrator.lock_thread(&input.thread_id).await;
+        if handoff_locked(&ctx, &input.thread_id) {
+            return futures::stream::iter([Err(open_error(&input, crate::terminal::TerminalError("This thread is read-only while moving or after it has moved.".into())))]).boxed();
+        }
         let attached = Grid::new(input.cols, input.rows).and_then(|grid| {
             let attachment = terminals.open_sized(&input.thread_id, &input.terminal_id, &input.cwd, &input.env, grid)?;
             terminals.attach_viewer(attachment, ctx.connection_id, grid)
@@ -124,7 +128,7 @@ fn attach(ctx: Arc<ConnCtx>, input: OpenInput) -> BoxStream<'static, Result<Term
             Ok((attachment, viewer)) => follow(terminals, attachment, Some(viewer)),
             Err(e) => futures::stream::iter([Err(open_error(&input, e))]).boxed(),
         }
-    })
+    }).flatten().boxed()
 }
 
 /// `terminal.observe`: a running terminal's snapshot and output, read-only.
@@ -164,8 +168,16 @@ fn details(ctx: Arc<ConnCtx>) -> BoxStream<'static, Result<Vec<crate::terminal::
     .boxed()
 }
 
+fn handoff_locked(ctx: &ConnCtx, thread_id: &str) -> bool {
+    ctx.state.store.app_thread(thread_id).ok().flatten().and_then(|thread| thread.machine_handoff).is_some_and(|handoff| handoff.locked())
+}
+
 pub fn register(r: Router<ConnCtx>) -> Router<ConnCtx> {
     r.unary("terminal.open", |ctx: Arc<ConnCtx>, i: OpenInput| async move {
+        let _lock = ctx.state.orchestrator.lock_thread(&i.thread_id).await;
+        if handoff_locked(&ctx, &i.thread_id) {
+            return Err(open_error(&i, crate::terminal::TerminalError("This thread is read-only while moving or after it has moved.".into())));
+        }
         Grid::new(i.cols, i.rows)
             .and_then(|grid| ctx.state.terminals.open_sized(&i.thread_id, &i.terminal_id, &i.cwd, &i.env, grid))
             .map(|(snapshot, _)| snapshot).map_err(|e| open_error(&i, e))
@@ -173,6 +185,10 @@ pub fn register(r: Router<ConnCtx>) -> Router<ConnCtx> {
     .stream("terminal.attach", attach)
     .stream("terminal.observe", observe)
     .unary("domovoi.terminals.reopen", |ctx: Arc<ConnCtx>, input: ReopenInput| async move {
+        let _lock = ctx.state.orchestrator.lock_thread(&input.thread_id).await;
+        if handoff_locked(&ctx, &input.thread_id) {
+            return Err(TerminalActionError { message: "This thread is read-only while moving or after it has moved.".into() });
+        }
         ctx.state.terminals.reopen(&input.thread_id, &input.terminal_id, &input.new_terminal_id)
             .map_err(|error| TerminalActionError { message: error.0 })
     })
@@ -186,7 +202,11 @@ pub fn register(r: Router<ConnCtx>) -> Router<ConnCtx> {
     // connection calls in arrival order; inside the spawned future, two writes
     // (a paste, then Enter) could reach the PTY reordered.
     .unary("terminal.write", |ctx: Arc<ConnCtx>, i: WriteInput| {
-        let r = ctx.state.terminals.write(&i.thread_id, &i.terminal_id, &i.data).map_err(|_| lookup_error(&i.thread_id, &i.terminal_id));
+        let r = if handoff_locked(&ctx, &i.thread_id) {
+            Err(lookup_error(&i.thread_id, &i.terminal_id))
+        } else {
+            ctx.state.terminals.write(&i.thread_id, &i.terminal_id, &i.data).map_err(|_| lookup_error(&i.thread_id, &i.terminal_id))
+        };
         async move { r }
     })
     .unary("terminal.resize", |ctx: Arc<ConnCtx>, i: ResizeInput| {

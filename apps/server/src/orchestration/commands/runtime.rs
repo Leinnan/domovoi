@@ -151,7 +151,7 @@ impl Orchestrator {
                     if let Some(attachments) = response.and_then(|response| response.attachments_by_question_id.as_ref()) {
                         reply.attachments.extend(attachments.values().flatten().cloned());
                     }
-                    return self.message_dispatch_inner(&reply, true, false, None);
+                    return self.message_dispatch_inner(&reply, true, false, None, false);
                 }
                 answers = Some(normalized);
             }

@@ -362,6 +362,14 @@ const MIGRATIONS: &[&str] = &[
         provider_instance_id TEXT NOT NULL, model TEXT NOT NULL, sequence INTEGER NOT NULL, selection TEXT NOT NULL,
         PRIMARY KEY (provider_instance_id, model)
     );",
+    // 23: persistent identity and recovery journal for accepted peer imports.
+    "CREATE TABLE machine_handoff_imports (
+        command_id TEXT PRIMARY KEY, digest TEXT NOT NULL, workspace TEXT NOT NULL, error TEXT
+    );
+    CREATE INDEX machine_handoff_pending ON threads(id)
+        WHERE deleted = 0 AND json_extract(record, '$.machineHandoff.phase') IN ('pending', 'preparing', 'transferring');
+    CREATE INDEX machine_handoff_continuation ON thread_entities(thread_id)
+        WHERE kind = 'runs' AND json_extract(record, '$.ordinal') = 1 AND json_extract(record, '$.status') = 'queued';",
 ];
 
 impl Db {

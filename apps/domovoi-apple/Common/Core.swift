@@ -1226,6 +1226,7 @@ final class LiveView {
 
 /// The open thread without its rows: what titles, toolbars and menus show.
 struct ThreadHeader: Equatable {
+    let machineHandoff: MachineHandoffView?
     let id: String
     let title: String
     let projectTitle: String
@@ -1258,6 +1259,7 @@ struct ThreadHeader: Equatable {
     let sideChats: [ThreadLinkView]
 
     init(_ thread: ThreadPageView) {
+        machineHandoff = thread.machineHandoff
         id = thread.id
         title = thread.title
         projectTitle = thread.projectTitle

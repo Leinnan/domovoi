@@ -11,6 +11,7 @@ pub(crate) mod issues;
 pub(crate) mod orchestration;
 pub(crate) mod projects;
 mod local_servers;
+mod opencode;
 pub(crate) mod preview;
 mod provider;
 mod scheduled_tasks;
@@ -48,10 +49,12 @@ pub fn router() -> Router<ConnCtx> {
     let r = server_admin::register(r);
     let r = scheduled_tasks::register(r);
     let r = provider::register(r);
+    let r = opencode::register(r);
     let r = agent_sessions::register(r);
     let r = source_control::register(r);
     let r = artifacts::register(r);
     let r = issues::register(r);
+    let r = crate::machine_handoff::register(r);
     vcs::register(r)
 }
 

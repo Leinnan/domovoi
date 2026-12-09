@@ -160,7 +160,7 @@ fn same_apart_from_updated_at(a: &ThreadShell, b: &ThreadShell) -> bool {
     same!(
         created_by, creation_source, id, project_id, title, provider_instance_id, model_selection, runtime_mode, interaction_mode,
         branch, worktree_path, linked_pull_request, pull_requests, issues, branch_pull_request, lineage, forked_from,
-        active_provider_thread_id, history_origin, link_origin, delegated_from, latest_run_id, latest_run_requested_at,
+        active_provider_thread_id, history_origin, machine_handoff, link_origin, delegated_from, latest_run_id, latest_run_requested_at,
         latest_run_started_at, latest_run_completed_at, latest_run_stop_requested, latest_run_background_wake, active_run_id,
         activity_run_started_at, activity_run_status, blocked_on_thread_wait, status, last_error, last_error_class, last_error_code,
         usage_limit_reset_at, pending_runtime_request, pending_guest_message_count, latest_visible_message, latest_user_message_at,

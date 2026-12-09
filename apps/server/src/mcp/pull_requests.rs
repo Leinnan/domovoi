@@ -284,14 +284,24 @@ fn position(link: &PullRequestLink) -> String {
     format!("{} {} {} {:010}", link.linked_at.as_str(), link.host, link.repository, link.number)
 }
 
+/// A `states` list of the snapshots to include; absent or empty means every one
+/// (an empty list is what a form that cleared its filter sends, not "nothing").
+fn in_states(wanted: Option<&[&str]>, state: &str) -> bool {
+    wanted.is_none_or(|w| w.is_empty() || w.contains(&state))
+}
+
 fn list(c: &Call<'_>) -> Result<Value, String> {
     let (_, thread) = c.thread()?;
-    let wanted: Option<Vec<&str>> = c.args["states"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect());
+    let wanted = c.args.get("states").map(|value| {
+        value.as_array().ok_or("states must be an array.")?.iter()
+            .map(|state| state.as_str().filter(|s| STATES.contains(s)).ok_or("states contains an unknown pull request state."))
+            .collect::<Result<Vec<_>, _>>()
+    }).transpose()?;
     let cursor = c.str("cursor");
     let mut after: Vec<(String, PullRequestLink)> = links_of(&thread)
         .into_iter()
         .filter(is_visible)
-        .filter(|link| wanted.as_ref().is_none_or(|w| w.contains(&link.snapshot.as_ref().map_or("open", |s| s.state.as_str()))))
+        .filter(|link| in_states(wanted.as_deref(), link.snapshot.as_ref().map_or("open", |s| s.state.as_str())))
         .map(|link| (position(&link), link))
         .filter(|(p, _)| cursor.as_ref().is_none_or(|c| p > c))
         .collect();
@@ -537,6 +547,14 @@ async fn context_graph(c: &Call<'_>) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_empty_states_list_filters_nothing() {
+        assert!(in_states(None, "open"));
+        assert!(in_states(Some(&[]), "merged"), "a cleared filter lists every state");
+        assert!(in_states(Some(&["open", "merged"]), "merged"));
+        assert!(!in_states(Some(&["open"]), "merged"));
+    }
 
     #[test]
     fn open_review_conversations_reach_the_agent_as_untrusted_data() {

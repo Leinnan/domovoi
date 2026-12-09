@@ -65,6 +65,7 @@ mod run;
 mod shell;
 mod state;
 mod stream;
+mod machine_handoff;
 mod thread;
 mod turn_item;
 
@@ -104,6 +105,7 @@ pub use run::*;
 pub use shell::*;
 pub use state::*;
 pub use stream::*;
+pub use machine_handoff::*;
 pub use thread::*;
 pub use issue::*;
 pub use turn_item::*;

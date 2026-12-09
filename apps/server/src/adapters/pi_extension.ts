@@ -19,7 +19,9 @@
 import { stripFrontmatter, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
+import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import * as NodeURL from "node:url";
 import { Type } from "typebox";
 
 const URL_ENV = "DOMOVOI_MCP_URL";
@@ -82,6 +84,64 @@ function runtimeMode(): RuntimeMode {
   return value === "approval-required" || value === "auto-accept-edits" || value === "auto" || value === "full-access"
     ? value
     : "full-access";
+}
+
+function isInside(root: string, target: string): boolean {
+  return target.startsWith(root.endsWith(NodePath.sep) ? root : root + NodePath.sep) && target !== root;
+}
+
+// Pi's built-in edit/write normalize these forms before resolving against cwd.
+// Windows shell aliases, device paths and ambiguous names are left to confirmation.
+function resolveEditPath(input: string, cwd: string): string | undefined {
+  let path = input.replace(/[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g, " ");
+  if (path.startsWith("@")) path = path.slice(1);
+  if (path === "~") path = NodeOS.homedir();
+  else if (path.startsWith("~/") || (process.platform === "win32" && path.startsWith("~\\"))) {
+    path = NodePath.join(NodeOS.homedir(), path.slice(2));
+  }
+  if (path.startsWith("file://")) path = NodeURL.fileURLToPath(path);
+  if (path.length === 0 || path.includes("\0")) return undefined;
+  if (process.platform === "win32") {
+    if (path.startsWith("/") || path.startsWith("\\") || /^[a-z]:(?![\\/])/i.test(path)) return undefined;
+    const segments = path.replace(/^[a-z]:/i, "").split(/[\\/]/);
+    if (segments.some((segment) => segment !== "." && segment !== ".." &&
+      (/[. ]$/.test(segment) || /[:<>"|?*]/.test(segment) ||
+        /^(con|conin\$|conout\$|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³]) *(?:\.|$)/i.test(segment)))) return undefined;
+  }
+  return NodePath.resolve(cwd, path);
+}
+
+// Auto-accept an edit only when it stays inside the thread's folder, after
+// symlinks: a link leading out of the folder is a path the person did not put
+// the edit on, so it is asked about like any other (t3code #49258).
+async function isWorkspaceEdit(toolName: string, input: unknown, cwd: string): Promise<boolean> {
+  if (typeof input !== "object" || input === null || !("path" in input) ||
+    typeof input.path !== "string" || !NodePath.isAbsolute(cwd)) return false;
+  try {
+    const root = await NodeFSP.realpath(process.cwd());
+    if (await NodeFSP.realpath(cwd) !== root) return false;
+    const target = resolveEditPath(input.path, cwd);
+    if (target === undefined || (!isInside(cwd, target) && !isInside(root, target))) return false;
+
+    // Missing entries are allowed for writes, but an existing dangling link
+    // or an entry that couldn't be inspected still needs confirmation.
+    const ifMissing = (error: NodeJS.ErrnoException) => {
+      if (toolName === "write" && error.code === "ENOENT") return undefined;
+      throw error;
+    };
+    for (let candidate = target; ; candidate = NodePath.dirname(candidate)) {
+      const real = await NodeFSP.realpath(candidate).catch(ifMissing);
+      if (real !== undefined) {
+        const stat = await NodeFSP.stat(real);
+        return candidate === target
+          ? isInside(root, real) && stat.isFile() && stat.nlink === 1
+          : (real === root || isInside(root, real)) && stat.isDirectory();
+      }
+      if (await NodeFSP.lstat(candidate).catch(ifMissing) || NodePath.dirname(candidate) === candidate) return false;
+    }
+  } catch {
+    return false;
+  }
 }
 
 // Domovoi keys "accept for session" on this text, so a cut summary ends with
@@ -341,7 +401,7 @@ export default async function domovoiExtension(pi: ExtensionAPI) {
   // it keeps the name, and cannot find deferred tools either.
   const hasBuiltinToolSearch = () =>
     typeof pi.getAllTools === "function" &&
-    pi.getAllTools().some((tool) => tool.name === "tool_search" && tool.sourceInfo?.path === "builtin:tool-search");
+    pi.getAllTools().some((tool) => tool.name === "tool_search" && tool.sourceInfo?.source === "builtin" && tool.sourceInfo.path === "builtin:tool-search");
 
   const readOnlyMcpTools = new Set<string>();
   const isReadOnlyMcpTool = (name: string) => {
@@ -357,8 +417,13 @@ export default async function domovoiExtension(pi: ExtensionAPI) {
   pi.on("tool_call", async (event, ctx) => {
     const mode = runtimeMode();
     if (mode === "full-access") return;
-    if ((event.toolName === "tool_search" ? hasBuiltinToolSearch() : READ_ONLY_TOOLS.has(event.toolName)) || isReadOnlyMcpTool(event.toolName)) return;
-    if (mode === "auto-accept-edits" && FILE_CHANGE_TOOLS.has(event.toolName)) return;
+    const { toolName } = event;
+    if ((toolName === "tool_search" && hasBuiltinToolSearch()) || isReadOnlyMcpTool(toolName)) return;
+    const builtin = (pi.getAllTools?.() ?? []).some((tool) => tool.name === toolName && tool.sourceInfo?.source === "builtin" &&
+      (tool.sourceInfo.path === "builtin:" + toolName || tool.sourceInfo.path === "<builtin:" + toolName + ">"));
+    if (builtin && READ_ONLY_TOOLS.has(toolName)) return;
+    if (builtin && mode === "auto-accept-edits" && FILE_CHANGE_TOOLS.has(toolName)
+      && await isWorkspaceEdit(toolName, event.input, ctx.cwd)) return;
     const approved = await ctx.ui.confirm(`Allow ${event.toolName}?`, toolInputSummary(event.input), { signal: ctx.signal });
     if (!approved) return { block: true, reason: `${event.toolName} was declined in Domovoi.` };
   });

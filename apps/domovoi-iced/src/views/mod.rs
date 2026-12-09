@@ -457,6 +457,10 @@ fn render_overlay<'a>(app: &'a App, ov: &'a Overlay) -> Element<'a, Message> {
             // Details only the open thread's page carries.
             let page = app.vm.thread.as_ref().filter(|t| t.id == *tid);
             let mut extra = Column::new().spacing(XXS);
+            if page.and_then(|p| p.machine_handoff.as_ref()).is_some_and(|move_state| move_state.can_open && !move_state.locked) {
+                extra = extra.push(w::menu_item(Icon::GitBranch, "Continue on Another Machine…",
+                    core(Event::ThreadHandoff { action: "open".into(), value: String::new() }), false));
+            }
             if let Some(p) = page.filter(|p| p.worktree_path.is_some() && p.project_title == "No project") {
                 extra = extra.push(w::menu_item(Icon::FolderPlus, "Make This Folder a Project", core(Event::PromoteScratchThread { thread_id: p.id.clone() }), false));
             }
@@ -808,7 +812,7 @@ fn render_overlay<'a>(app: &'a App, ov: &'a Overlay) -> Element<'a, Message> {
             w::dialog(
                 column![
                     w::dialog_header(Some((Icon::Download, |c| c.accent)), "Import Agent Sessions", Some(close.clone())),
-                    w::muted("Import folders from Claude Code, Codex, or Pi on the server.", TEXT_SMALL),
+                    w::muted("Import folders from Claude Code, Codex, OpenCode, or Pi on the server.", TEXT_SMALL),
                     if ag.scanning {
                         Element::from(w::muted("Scanning server…", TEXT_UI))
                     } else if ag.importing && ag.total > 0 {
@@ -957,6 +961,35 @@ fn render_overlay<'a>(app: &'a App, ov: &'a Overlay) -> Element<'a, Message> {
                 if ctx.can_compact {
                     col = col.push(w::small_button("Compact Context (/compact)", w::primary_style, Some(core(Event::Compact))));
                 }
+            }
+            if let Some(usage) = usage.filter(|usage| usage.can_inspect_context) {
+                let ready = usage.context_inspection.as_ref();
+                if let Some(inspection) = ready {
+                    if inspection.loading {
+                        col = col.push(w::muted("Reading active context…", TEXT_SMALL));
+                    }
+                    if !inspection.error.is_empty() {
+                        col = col.push(w::muted(&inspection.error, TEXT_SMALL));
+                    }
+                    for line in &inspection.usage {
+                        col = col.push(row![w::muted(&line.label, TEXT_SMALL).width(Length::Fill), text(&line.value).size(TEXT_SMALL)]);
+                    }
+                    if !inspection.history.is_empty() {
+                        let history = inspection.history.iter().fold(Column::new().spacing(S), |rows, entry| {
+                            rows.push(w::muted(&entry.label, TEXT_CAPTION)).push(text(&entry.value).size(TEXT_SMALL))
+                        });
+                        col = col.push(text("Active history").font(fonts::semibold()).size(TEXT_UI))
+                            .push(iced::widget::scrollable(history).height(Length::Fixed(200.0)));
+                    } else if !inspection.loading && inspection.error.is_empty() {
+                        col = col.push(w::muted("No conversation entries in the active context.", TEXT_SMALL));
+                    }
+                    if inspection.truncated {
+                        col = col.push(w::muted("Some context previews were shortened.", TEXT_CAPTION));
+                    }
+                }
+                let label = if ready.is_some() { "Refresh Context" } else { "Inspect OpenCode Context" };
+                let action = (!ready.is_some_and(|inspection| inspection.loading)).then(|| core(Event::InspectOpenCodeContext));
+                col = col.push(w::small_button(label, w::secondary_style, action));
             }
             if let Some((u, lim)) = usage.and_then(|u| u.limits.as_ref().map(|l| (u, l))) {
                 if u.context.is_some() {

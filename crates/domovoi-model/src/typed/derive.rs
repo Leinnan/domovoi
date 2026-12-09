@@ -208,6 +208,7 @@ impl Thread {
             forked_from: thread.forked_from.clone(),
             active_provider_thread_id: thread.active_provider_thread_id.clone(),
             history_origin: None,
+            machine_handoff: thread.machine_handoff.clone(),
             link_origin: None,
             delegated_from: None,
             latest_run_id: latest.map(|run| run.id.clone()),

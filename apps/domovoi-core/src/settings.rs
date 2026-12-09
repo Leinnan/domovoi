@@ -75,6 +75,7 @@ plain_settings! {
         "ghqCloneLayout" => ghq_clone_layout,
         "keepAwakeWhileAgentsWork" => keep_awake_while_agents_work,
         "enableAgentBrowserAccess" => enable_agent_browser_access,
+        "linkedEnvironmentsEnabled" => linked_environments_enabled,
         "enableProviderUpdateChecks" => enable_provider_update_checks,
         "continueThreadsAfterServerUpdate" => continue_threads_after_server_update,
         "saveTerminalScreens" => save_terminal_screens,

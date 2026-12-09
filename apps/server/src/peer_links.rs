@@ -55,7 +55,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-pub const LINKED_ENVIRONMENTS_OFF: &str = "Linked environments is off on this machine. Turn it on in Settings → Labs.";
+pub const LINKED_ENVIRONMENTS_OFF: &str = "Linked environments is off on this machine. Turn it on in the server’s Threads settings.";
 /// How long dialling a peer and reading its descriptor may take before it counts as unreachable.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long a listing waits on each link.
@@ -233,6 +233,23 @@ pub async fn enabled(state: &AppState) -> bool {
     state.settings.read().await.linked_environments_enabled == Some(true)
 }
 
+pub fn disabled_message() -> String {
+    let policy = crate::policy::current();
+    if policy.locked_paths().iter().any(|key| key == "linkedEnvironmentsEnabled")
+        && let Some(org) = policy.organization()
+    {
+        return crate::policy::denied_message(org, "linked environments");
+    }
+    LINKED_ENVIRONMENTS_OFF.to_owned()
+}
+
+/// A link as listed while Linked environments is off: nothing probed it, and
+/// it says why it cannot be used (t3code #48016). An expired one stays expired.
+fn summary_when_disabled(row: Stored) -> Summary {
+    let status = if row.link.expired() { Status::Expired } else { Status::Unreachable };
+    Summary { link: PeerLink { last_error: Some(disabled_message()), ..row.link }, status }
+}
+
 impl PeerLinks {
     fn read(&self) -> Result<Vec<Stored>, Failure> {
         match std::fs::read(&self.file) {
@@ -309,7 +326,7 @@ impl PeerLinks {
     /// is left as it is, its code unused (`linkUnlessLinked`).
     pub async fn link(&self, state: &AppState, input: CreateInput, keep_linked: bool) -> Result<(PeerLink, bool), Failure> {
         if !enabled(state).await {
-            return Err(error(PeerLinkReason::Disabled, LINKED_ENVIRONMENTS_OFF));
+            return Err(error(PeerLinkReason::Disabled, disabled_message()));
         }
         let Some(scope) = input.access.scope() else {
             return Err(error(
@@ -506,11 +523,20 @@ impl PeerLinks {
     /// `PeerLinks.list`: every link with whether it can be used now.
     pub async fn list(&self, state: &AppState) -> Result<Vec<Summary>, Failure> {
         let rows = self.read()?;
+        // Off here (or locked off by managed policy): nothing probes a peer,
+        // and every link says why it cannot be used (t3code #48016). The rows
+        // stay listed so a person can unlink one.
+        if !enabled(state).await {
+            return Ok(rows.into_iter().map(summary_when_disabled).collect());
+        }
         Ok(futures::future::join_all(rows.into_iter().map(|row| self.status_of(state, row))).await)
     }
 
     /// An address that answers as the linked peer, with its token (`resolve`).
     pub async fn resolve(&self, state: &AppState, environment_id: &str) -> Result<(PeerLink, String, String), Failure> {
+        if !enabled(state).await {
+            return Err(error(PeerLinkReason::Disabled, disabled_message()));
+        }
         let not_linked = || error(PeerLinkReason::UnknownLink, format!("This environment is not linked to {environment_id}. environment_links lists the linked ones."));
         let stored = self.stored(environment_id)?.ok_or_else(not_linked)?;
         let link = stored.link;
@@ -589,9 +615,9 @@ impl PeerLinks {
 }
 
 /// A client that follows no redirect: only the peer the ticket names may receive a code or token.
-fn http() -> reqwest::Client {
+pub(crate) fn http() -> reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap_or_default()).clone()
+    CLIENT.get_or_init(|| reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().expect("a redirect-free peer client")).clone()
 }
 
 /// An endpoint id short enough for a message.
@@ -632,6 +658,22 @@ mod tests {
         .unwrap();
         assert_eq!((stored.secret_name.as_str(), stored.link.access, stored.link.last_error.as_deref()), ("peer-link-1", Access::FullAccess, Some("gone")));
         assert!(file_in(std::path::Path::new("/u")).ends_with("peer-links.json"));
+    }
+
+    #[test]
+    fn a_link_listed_while_the_feature_is_off_says_why() {
+        let stored = |expires: &str| -> Stored {
+            serde_json::from_value(json!({ "secretName": "peer-link-1", "environmentId": "env-b", "label": "Box", "urls": [],
+                "access": "read-only", "linkedAt": "2026-11-24T10:00:00.000Z", "expiresAt": expires,
+                "lastReachedAt": null, "lastError": null }))
+            .unwrap()
+        };
+        // Nothing was probed: the row stays, saying why it cannot be used.
+        let live = summary_when_disabled(stored("2099-01-01T00:00:00.000Z"));
+        assert_eq!((live.status, live.link.last_error.as_deref()), (Status::Unreachable, Some(LINKED_ENVIRONMENTS_OFF)));
+        assert_eq!(live.link.environment_id, "env-b");
+        // An expired link is still expired, not merely off.
+        assert_eq!(summary_when_disabled(stored("2020-01-01T00:00:00.000Z")).status, Status::Expired);
     }
 
     #[test]
