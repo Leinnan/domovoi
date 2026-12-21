@@ -209,3 +209,49 @@ reason = "A reaction for the companion, which Raven does not draw."
 [fields."ActivityView.beat_seq"]
 missing = ["desktop"]
 reason = "A reaction for the companion, which Raven does not draw."
+
+# ---- Hidden projects & project settings metadata (implemented on macOS & iOS first) ----
+
+[events.SetProjectHidden]
+missing = ["android", "desktop"]
+reason = "Hidden project toggling is wired on macOS and iOS; Android and Raven shells have not adopted it yet."
+
+[events.SetProjectsHidden]
+missing = ["android", "desktop"]
+reason = "Bulk hidden project toggling is wired on macOS and iOS; Android and Raven shells have not adopted it yet."
+
+[events.SetProjectPinned]
+missing = ["android", "desktop"]
+reason = "Project pinning in settings/sidebar is wired on macOS and iOS; Android and Raven shells have not adopted it yet."
+
+[events.SetShowHiddenProjects]
+missing = ["android", "desktop"]
+reason = "Show Hidden Projects sidebar toggle is wired on macOS and iOS; Android and Raven shells have not adopted it yet."
+
+[fields."SidebarView.hidden_projects"]
+missing = ["android", "desktop"]
+reason = "Used by macOS and iOS pickers and lookup helpers; Android and Raven shells have not adopted hidden projects yet."
+
+[fields."SidebarView.show_hidden_projects"]
+missing = ["android", "desktop"]
+reason = "Used by macOS and iOS sidebar filter menus; Android and Raven shells have not adopted hidden projects yet."
+
+[fields."SidebarView.hidden_project_count"]
+missing = ["android", "desktop"]
+reason = "Used by macOS and iOS sidebar filter menus; Android and Raven shells have not adopted hidden projects yet."
+
+[fields."SidebarProjectView.last_active"]
+missing = ["android", "desktop"]
+reason = "Displayed in macOS and iOS project pickers; Android and Raven shells have not adopted it yet."
+
+[fields."SidebarProjectView.last_active_ms"]
+missing = ["android", "desktop"]
+reason = "Used to sort macOS and iOS project pickers; Android and Raven shells have not adopted it yet."
+
+[fields."ProjectSettingsView.last_active"]
+missing = ["android", "desktop"]
+reason = "Displayed in macOS and iOS project settings; Android and Raven shells have not adopted it yet."
+
+[fields."ProjectSettingsView.last_active_ms"]
+missing = ["android", "desktop"]
+reason = "Used to sort macOS and iOS project settings; Android and Raven shells have not adopted it yet."
