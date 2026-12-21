@@ -70,10 +70,12 @@ enum MacTranscriptEntry: Identifiable {
     }
 
     /// Whether this entry qualifies for the fast native AppKit `NSTextView` prose cell.
+    /// Pure-prose streaming assistant replies also use this path (with an inline caret),
+    /// avoiding `NSHostingController` diffing during streaming and cell-swap reloads on completion.
     var isNativeProseEligible: Bool {
         guard case .line(.item(let prepared)) = self else { return false }
         let item = prepared.item
-        guard item.kind == "assistant", !item.streaming, item.findMatches == 0, prepared.isPureProseAssistant else {
+        guard item.kind == "assistant", item.findMatches == 0, prepared.isPureProseAssistant else {
             return false
         }
         return item.blocks.allSatisfy { block in
@@ -182,8 +184,14 @@ enum MacTranscriptTypography {
     }
 
     /// Converts a pure-prose `PreparedItem` into a single `NSAttributedString` for fast
-    /// TextKit layout and native macOS selection.
+    /// TextKit layout and native macOS selection (cached per `PreparedItem` & scale).
     static func attributedString(for prepared: PreparedItem, scale: CGFloat) -> NSAttributedString {
+        prepared.macTextCache.attributed(scale: scale) {
+            buildAttributedString(for: prepared, scale: scale)
+        }
+    }
+
+    private static func buildAttributedString(for prepared: PreparedItem, scale: CGFloat) -> NSAttributedString {
         let result = NSMutableAttributedString()
         let body = bodyFont(scale: scale)
         let mono = monoFont(scale: scale)
@@ -259,6 +267,12 @@ enum MacTranscriptTypography {
                     .paragraphStyle: paragraph,
                 ]))
             }
+        }
+        if prepared.item.streaming {
+            result.append(NSAttributedString(string: " ▍", attributes: [
+                .font: body,
+                .foregroundColor: NSColor.controlAccentColor,
+            ]))
         }
         return result
     }
@@ -664,16 +678,22 @@ final class NativeProseCellView: NSTableCellView {
     @objc private func contextAsk() { onAsk?(boundItemId, textView.selectedText ?? "") }
 
     /// Exact synchronous height measurement for `NSTableViewDelegate.heightOfRow`,
-    /// at a content width from `MacTranscriptColumn.contentWidth`.
+    /// cached on `prepared.macTextCache` so layout & re-queries skip TextKit re-layout.
     static func measureHeight(prepared: PreparedItem, contentWidth: CGFloat, scale: CGFloat) -> CGFloat {
         let proseWidth = min(contentWidth, Space.readable)
+        let bucket = Int(proseWidth.rounded())
+        if let hit = prepared.macTextCache.height(widthBucket: bucket, scale: scale) {
+            return hit
+        }
         let attr = MacTranscriptTypography.attributedString(for: prepared, scale: scale)
         var height = MacTranscriptMeasure.height(for: attr, width: proseWidth)
         if prepared.turnFooter != nil {
             let footerFont = MacTranscriptTypography.metaSmallFont(scale: scale)
             height += Space.xs + ceil(footerFont.ascender - footerFont.descender + footerFont.leading + 2)
         }
-        return max(20, height) + MacMessageActionsView.rowHeight
+        let total = max(20, height) + MacMessageActionsView.rowHeight
+        prepared.macTextCache.storeHeight(total, widthBucket: bucket, scale: scale)
+        return total
     }
 }
 
@@ -737,7 +757,11 @@ final class NativeUserBubbleCellView: NSTableCellView {
             boundItemId = prepared.id
             boundVersion = prepared.renderVersion
             boundScale = scale
-            textView.textStorage?.setAttributedString(MacTranscriptTypography.userAttributedString(for: prepared.item.text, scale: scale))
+            textView.textStorage?.setAttributedString(
+                prepared.macTextCache.attributed(scale: scale) {
+                    MacTranscriptTypography.userAttributedString(for: prepared.item.text, scale: scale)
+                }
+            )
             needsLayout = true
         }
     }
@@ -810,10 +834,18 @@ final class NativeUserBubbleCellView: NSTableCellView {
     static func measureHeight(prepared: PreparedItem, contentWidth: CGFloat, scale: CGFloat) -> CGFloat {
         let maxBubbleWidth = max(120, contentWidth - Space.xxl * 1.5)
         let maxTextWidth = max(40, maxBubbleWidth - Space.l * 2)
-        let attr = MacTranscriptTypography.userAttributedString(for: prepared.item.text, scale: scale)
+        let bucket = Int(maxTextWidth.rounded())
+        if let hit = prepared.macTextCache.height(widthBucket: bucket, scale: scale) {
+            return hit
+        }
+        let attr = prepared.macTextCache.attributed(scale: scale) {
+            MacTranscriptTypography.userAttributedString(for: prepared.item.text, scale: scale)
+        }
         let textHeight = MacTranscriptMeasure.height(for: attr, width: maxTextWidth)
         // Includes top turn gap `Space.m` + bubble vertical padding `Space.m * 2`.
-        return max(36, textHeight + Space.m * 3) + MacMessageActionsView.rowHeight
+        let total = max(36, textHeight + Space.m * 3) + MacMessageActionsView.rowHeight
+        prepared.macTextCache.storeHeight(total, widthBucket: bucket, scale: scale)
+        return total
     }
 }
 

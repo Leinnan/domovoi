@@ -7,8 +7,9 @@ use crate::orchestration::context;
 use crate::orchestration::events::enc;
 use domovoi_model::typed::command::{ThreadFork, ThreadMergeBack};
 use domovoi_model::typed::{
-    Actor, AppThread, CommandId, ContextTransfer, ContextTransferStatus, ContextTransferType, CreationSource, EventBody, ForkSource, ForkSourcePoint,
-    InteractionMode, NativeRefStrength, ParentRelationship, ThreadChange, ThreadId, ThreadLineage, Timestamp,
+    Actor, AppThread, CommandId, ContextTransfer, ContextTransferStatus, ContextTransferType,
+    CreationSource, EventBody, ForkSource, ForkSourcePoint, InteractionMode, NativeRefStrength,
+    ParentRelationship, ThreadChange, ThreadId, ThreadLineage, Timestamp,
 };
 
 /// A fork, or the reverse: a fork's work going back into its parent.
@@ -40,7 +41,11 @@ impl<'a> Fork<'a> {
             created_by: &c.created_by,
             creation_source: &c.creation_source,
             created_at: c.created_at.as_ref(),
-            new_thread: Some(NewThread { title: c.title.as_deref(), side_chat: c.side_chat == Some(true), interaction_mode: c.interaction_mode.as_ref() }),
+            new_thread: Some(NewThread {
+                title: c.title.as_deref(),
+                side_chat: c.side_chat == Some(true),
+                interaction_mode: c.interaction_mode.as_ref(),
+            }),
         }
     }
 
@@ -66,20 +71,39 @@ impl Orchestrator {
     pub(super) fn fork(&self, fork: Fork<'_>) -> Result<DispatchResult, Refusal> {
         let (source_id, target_id) = (fork.source_thread_id, fork.target_thread_id);
         let source = self.thread(source_id)?;
-        if source.machine_handoff.as_ref().is_some_and(|handoff| handoff.locked()) {
-            return Err(crate::store::StoreError::Invalid("This thread is read-only while moving or after it has moved.".into()).into());
+        if source
+            .machine_handoff
+            .as_ref()
+            .is_some_and(|handoff| handoff.locked())
+        {
+            return Err(crate::store::StoreError::Invalid(
+                "This thread is read-only while moving or after it has moved.".into(),
+            )
+            .into());
         }
         if fork.new_thread.as_ref().is_some_and(|new| new.side_chat) {
             if source.lineage.side_chat == Some(true) {
-                return Err(Refusal::SideChatNotAllowed("A side chat cannot start another side chat."));
+                return Err(Refusal::SideChatNotAllowed(
+                    "A side chat cannot start another side chat.",
+                ));
             }
-            if source.lineage.relationship_to_parent == Some(ParentRelationship::Subagent) || source.delegated_from.clone().flatten().is_some() {
-                return Err(Refusal::SideChatNotAllowed("A subagent cannot start a side chat."));
+            if source.lineage.relationship_to_parent == Some(ParentRelationship::Subagent)
+                || source.delegated_from.clone().flatten().is_some()
+            {
+                return Err(Refusal::SideChatNotAllowed(
+                    "A subagent cannot start a side chat.",
+                ));
             }
         }
         let outline = self.store.thread_outline(source_id.as_str())?;
         let run = context::source_run(&outline.runs, fork.source_point)?;
-        let point = context::source_point(source_id, &outline.provider_threads, &outline.attempts, &outline.provider_turns, run);
+        let point = context::source_point(
+            source_id,
+            &outline.provider_threads,
+            &outline.attempts,
+            &outline.provider_turns,
+            run,
+        );
         let at = fork.created_at.cloned().unwrap_or_else(now);
         let origin = Self::origin(fork.command_id, Some(&run.provider_instance_id));
         match &fork.new_thread {
@@ -97,14 +121,31 @@ impl Orchestrator {
                 // requests (and their watches, which would wake it), shares
                 // and limit recovery stay the parent's.
                 let side = new.side_chat;
-                let interaction_mode = new.interaction_mode.cloned().unwrap_or_else(|| source.interaction_mode.clone());
-                let pull_requests = if side { None } else { source.pull_requests.clone() };
-                let guest_share = if side { Some(None) } else { source.guest_share.clone() };
-                let limit_recovery = if side { Some(None) } else { source.limit_recovery.clone() };
+                let interaction_mode = new
+                    .interaction_mode
+                    .cloned()
+                    .unwrap_or_else(|| source.interaction_mode.clone());
+                let pull_requests = if side {
+                    None
+                } else {
+                    source.pull_requests.clone()
+                };
+                let guest_share = if side {
+                    Some(None)
+                } else {
+                    source.guest_share.clone()
+                };
+                let limit_recovery = if side {
+                    Some(None)
+                } else {
+                    source.limit_recovery.clone()
+                };
                 let created = AppThread {
                     machine_handoff: None,
                     id: target_id.clone(),
-                    title: new.title.map_or_else(|| format!("{} fork", source.title), str::to_owned),
+                    title: new
+                        .title
+                        .map_or_else(|| format!("{} fork", source.title), str::to_owned),
                     created_by: fork.created_by.clone(),
                     creation_source: fork.creation_source.clone(),
                     lineage: ThreadLineage {
@@ -113,7 +154,10 @@ impl Orchestrator {
                         root_thread_id: source.lineage.root_thread_id.clone(),
                         side_chat: new.side_chat.then_some(true),
                     },
-                    forked_from: Some(ForkSource::Run { thread_id: source_id.clone(), run_id: run.id.clone() }),
+                    forked_from: Some(ForkSource::Run {
+                        thread_id: source_id.clone(),
+                        run_id: run.id.clone(),
+                    }),
                     created_at: at.clone(),
                     updated_at: at.clone(),
                     // What the source was doing, and how it was shown, is not the fork's.
@@ -141,20 +185,38 @@ impl Orchestrator {
                     // Its settings and workspace are.
                     ..source
                 };
-                self.store.append_event(target_id.as_str(), EventBody::Thread { change: ThreadChange::Created, thread: Box::new(created) }, &origin)?;
+                self.store.append_event(
+                    target_id.as_str(),
+                    EventBody::Thread {
+                        change: ThreadChange::Created,
+                        thread: Box::new(created),
+                    },
+                    &origin,
+                )?;
             }
         }
         let merge_back = fork.new_thread.is_none();
-        let strong = point.provider_thread_ref.as_ref().is_some_and(|native| native.strength == NativeRefStrength::Strong);
+        let strong = point
+            .provider_thread_ref
+            .as_ref()
+            .is_some_and(|native| native.strength == NativeRefStrength::Strong);
         let name = if merge_back { "merge-back" } else { "fork" };
-        let mut id = format!("context-transfer:{name}:{}:{}", enc(source_id.as_str()), enc(target_id.as_str()));
+        let mut id = format!(
+            "context-transfer:{name}:{}:{}",
+            enc(source_id.as_str()),
+            enc(target_id.as_str())
+        );
         if merge_back {
             // A fork can be merged back more than once.
             id = format!("{id}:{}", crate::util::new_uuid());
         }
         let transfer = ContextTransfer {
             id: id.into(),
-            kind: if merge_back { ContextTransferType::MergeBack } else { ContextTransferType::Fork },
+            kind: if merge_back {
+                ContextTransferType::MergeBack
+            } else {
+                ContextTransferType::Fork
+            },
             source_thread_id: source_id.clone(),
             target_thread_id: target_id.clone(),
             source_point: point,
@@ -164,19 +226,29 @@ impl Orchestrator {
             source_token_usage: if merge_back {
                 None
             } else {
-                context::provider_turn_of(&outline.attempts, &outline.provider_turns, run).and_then(|turn| turn.token_usage.clone())
+                context::provider_turn_of(&outline.attempts, &outline.provider_turns, run)
+                    .and_then(|turn| turn.token_usage.clone())
             },
             target_provider_instance_id: None,
             target_run_id: None,
             status: ContextTransferStatus::Pending,
             resolution: None,
             created_by: fork.created_by.clone(),
-            error: (!strong && !merge_back).then(|| "Source provider thread does not expose a strong native thread ref.".to_owned()),
+            error: (!strong && !merge_back).then(|| {
+                "Source provider thread does not expose a strong native thread ref.".to_owned()
+            }),
             created_at: at.clone(),
             updated_at: at,
             consumed_at: None,
         };
-        let sequence = self.store.append_event(target_id.as_str(), EventBody::ContextTransferCreated(Box::new(transfer)), &origin)?.sequence;
+        let sequence = self
+            .store
+            .append_event(
+                target_id.as_str(),
+                EventBody::ContextTransferCreated(Box::new(transfer)),
+                &origin,
+            )?
+            .sequence;
         self.answer(Some(sequence))
     }
 }

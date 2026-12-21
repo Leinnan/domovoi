@@ -12,7 +12,13 @@
 //! PATH as they are now (in the registry) go after it, so a CLI installed
 //! since sign-in is found without signing out.
 
-#![cfg_attr(windows, allow(dead_code, reason = "the login shell is only asked on macOS and Linux; Windows reads the registry"))]
+#![cfg_attr(
+    windows,
+    allow(
+        dead_code,
+        reason = "the login shell is only asked on macOS and Linux; Windows reads the registry"
+    )
+)]
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -77,7 +83,11 @@ pub fn hydrate() -> Report {
 /// `%VARIABLES%` expanded.
 #[cfg(windows)]
 fn registry_paths() -> (String, String) {
-    let user = crate::win::registry_string(windows_sys::Win32::System::Registry::HKEY_CURRENT_USER, "Environment", "Path");
+    let user = crate::win::registry_string(
+        windows_sys::Win32::System::Registry::HKEY_CURRENT_USER,
+        "Environment",
+        "Path",
+    );
     let machine = crate::win::registry_string(
         windows_sys::Win32::System::Registry::HKEY_LOCAL_MACHINE,
         r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
@@ -95,13 +105,20 @@ fn hydrate_from_login_shell(mut report: Report) -> Report {
             Ok(values) => found = values,
             Err(Failure::TimedOut) if !waited => {
                 waited = true;
-                report.warnings.push(format!("{shell} took over {}s to start; waiting longer", TIMEOUT.as_secs()));
+                report.warnings.push(format!(
+                    "{shell} took over {}s to start; waiting longer",
+                    TIMEOUT.as_secs()
+                ));
                 match read_login_shell(&shell, SLOW_TIMEOUT) {
                     Ok(values) => found = values,
-                    Err(e) => report.warnings.push(format!("could not read PATH from {shell}: {e}")),
+                    Err(e) => report
+                        .warnings
+                        .push(format!("could not read PATH from {shell}: {e}")),
                 }
             }
-            Err(e) => report.warnings.push(format!("could not read PATH from {shell}: {e}")),
+            Err(e) => report
+                .warnings
+                .push(format!("could not read PATH from {shell}: {e}")),
         }
         if value(&found, "PATH").is_some() {
             report.source = Some(shell);
@@ -119,7 +136,9 @@ fn hydrate_from_login_shell(mut report: Report) -> Report {
                 report.source = Some(format!("{shell} (login only)"));
             }
             Ok(_) => {}
-            Err(e) => report.warnings.push(format!("could not read PATH from {shell} -l: {e}")),
+            Err(e) => report
+                .warnings
+                .push(format!("could not read PATH from {shell} -l: {e}")),
         }
     }
     let mut shell_path = value(&found, "PATH").map(str::to_owned);
@@ -131,7 +150,11 @@ fn hydrate_from_login_shell(mut report: Report) -> Report {
     }
     let inherited = std::env::var("PATH").unwrap_or_default();
     let known = well_known_dirs(&crate::util::home_dir());
-    let merged = merge(&[shell_path.as_deref().unwrap_or(""), &inherited, &known.join(SEPARATOR)]);
+    let merged = merge(&[
+        shell_path.as_deref().unwrap_or(""),
+        &inherited,
+        &known.join(SEPARATOR),
+    ]);
     report.entries = split(&merged).len();
     // SAFETY: called from `main` before the runtime, the log writer or any
     // other thread exists, so nothing reads the environment concurrently.
@@ -168,9 +191,20 @@ impl std::fmt::Display for Failure {
 
 /// `$SHELL`, the account's login shell, then the platform default.
 fn shell_candidates() -> Vec<String> {
-    let fallback = if cfg!(target_os = "macos") { "/bin/zsh" } else { "/bin/bash" };
+    let fallback = if cfg!(target_os = "macos") {
+        "/bin/zsh"
+    } else {
+        "/bin/bash"
+    };
     let mut out: Vec<String> = Vec::new();
-    for s in [std::env::var("SHELL").ok(), account_shell(), Some(fallback.to_owned())].into_iter().flatten() {
+    for s in [
+        std::env::var("SHELL").ok(),
+        account_shell(),
+        Some(fallback.to_owned()),
+    ]
+    .into_iter()
+    .flatten()
+    {
         let s = s.trim().to_owned();
         if !s.is_empty() && !out.contains(&s) {
             out.push(s);
@@ -188,7 +222,11 @@ fn account_shell() -> Option<String> {
         if pw.is_null() || (*pw).pw_shell.is_null() {
             return None;
         }
-        Some(std::ffi::CStr::from_ptr((*pw).pw_shell).to_string_lossy().into_owned())
+        Some(
+            std::ffi::CStr::from_ptr((*pw).pw_shell)
+                .to_string_lossy()
+                .into_owned(),
+        )
     }
 }
 
@@ -211,20 +249,35 @@ fn capture_command(shell: &str) -> String {
         .iter()
         // `env printf`, not the shell's own: a shell may buffer what its
         // builtins print until it exits, and a lingering one never does.
-        .map(|n| format!("env printf '%s\\n' '{}'; printenv {n} || true; env printf '%s\\n' '{}'", start_marker(n), end_marker(n)))
+        .map(|n| {
+            format!(
+                "env printf '%s\\n' '{}'; printenv {n} || true; env printf '%s\\n' '{}'",
+                start_marker(n),
+                end_marker(n)
+            )
+        })
         .collect::<Vec<_>>()
         .join("; ");
     // A DEBUG trap that echoes commands (into a terminal title, say) would
     // print the markers too.
-    let name = Path::new(shell).file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
-    if matches!(name.as_str(), "bash" | "ksh" | "zsh" | "sh") { format!("(trap - DEBUG) 2>/dev/null && trap - DEBUG; {capture}") } else { capture }
+    let name = Path::new(shell)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if matches!(name.as_str(), "bash" | "ksh" | "zsh" | "sh") {
+        format!("(trap - DEBUG) 2>/dev/null && trap - DEBUG; {capture}")
+    } else {
+        capture
+    }
 }
 
 fn parse(output: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for name in NAMES {
         let (start, end) = (start_marker(name), end_marker(name));
-        let Some(from) = output.find(&start) else { continue };
+        let Some(from) = output.find(&start) else {
+            continue;
+        };
         let rest = &output[from + start.len()..];
         let Some(to) = rest.find(&end) else { continue };
         let value = rest[..to].trim();
@@ -236,7 +289,10 @@ fn parse(output: &str) -> Vec<(String, String)> {
 }
 
 fn value<'a>(values: &'a [(String, String)], name: &str) -> Option<&'a str> {
-    values.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
+    values
+        .iter()
+        .find(|(n, _)| n == name)
+        .map(|(_, v)| v.as_str())
 }
 
 fn read_login_shell(shell: &str, timeout: Duration) -> Result<Vec<(String, String)>, Failure> {
@@ -246,7 +302,11 @@ fn read_login_shell(shell: &str, timeout: Duration) -> Result<Vec<(String, Strin
 /// Runs `<shell> <flags> <capture>` and returns once the last marker is
 /// printed: what a profile does after that (exit hooks, history sync, a
 /// background job holding stdout) is not waited for; the shell is killed.
-fn read_shell(shell: &str, flags: &str, timeout: Duration) -> Result<Vec<(String, String)>, Failure> {
+fn read_shell(
+    shell: &str,
+    flags: &str,
+    timeout: Duration,
+) -> Result<Vec<(String, String)>, Failure> {
     let mut child = crate::process::blocking_command(shell)
         .args([flags, &capture_command(shell)])
         .stdin(Stdio::null())
@@ -255,7 +315,10 @@ fn read_shell(shell: &str, flags: &str, timeout: Duration) -> Result<Vec<(String
         .spawn()
         .map_err(|e| Failure::Other(e.to_string()))?;
     // Read on a thread, chunk by chunk, so the markers are seen as they come.
-    let mut stdout = child.stdout.take().ok_or_else(|| Failure::Other("no stdout".into()))?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| Failure::Other("no stdout".into()))?;
     let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
     std::thread::spawn(move || {
         let mut chunk = [0u8; 4096];
@@ -301,7 +364,11 @@ fn read_shell(shell: &str, flags: &str, timeout: Duration) -> Result<Vec<(String
 }
 
 fn launchctl_path() -> Option<String> {
-    let out = crate::process::output_blocking(crate::process::blocking_command("/bin/launchctl").args(["getenv", "PATH"]), crate::process::QUICK).ok()?;
+    let out = crate::process::output_blocking(
+        crate::process::blocking_command("/bin/launchctl").args(["getenv", "PATH"]),
+        crate::process::QUICK,
+    )
+    .ok()?;
     let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
     (!s.is_empty()).then_some(s)
 }
@@ -336,7 +403,11 @@ pub fn well_known_dirs(home: &Path) -> Vec<String> {
         candidates.push(files.join("nodejs"));
         candidates.push(files.join(r"Git\cmd"));
     }
-    candidates.into_iter().filter(|p| p.is_dir()).map(|p| p.to_string_lossy().into_owned()).collect()
+    candidates
+        .into_iter()
+        .filter(|p| p.is_dir())
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect()
 }
 
 /// Where CLIs usually live, for a profile that sets no PATH or failed.
@@ -355,14 +426,21 @@ pub fn well_known_dirs(home: &Path) -> Vec<String> {
         "/home/linuxbrew/.linuxbrew/bin".into(),
         "/snap/bin".into(),
     ];
-    candidates.into_iter().filter(|p| p.is_dir()).map(|p| p.to_string_lossy().into_owned()).collect()
+    candidates
+        .into_iter()
+        .filter(|p| p.is_dir())
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect()
 }
 
 /// Between the folders of a PATH value.
 pub const SEPARATOR: &str = if cfg!(windows) { ";" } else { ":" };
 
 fn split(path: &str) -> Vec<&str> {
-    path.split(SEPARATOR).map(str::trim).filter(|e| !e.is_empty()).collect()
+    path.split(SEPARATOR)
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .collect()
 }
 
 /// Joins PATH values in order, each folder once.
@@ -404,13 +482,24 @@ mod tests {
     #[test]
     #[cfg(not(windows))]
     fn merge_keeps_order_and_drops_repeats() {
-        assert_eq!(merge(&["/opt/homebrew/bin:/usr/bin", "/usr/bin:/bin: ", "", "/home/u/.local/bin:/bin"]), "/opt/homebrew/bin:/usr/bin:/bin:/home/u/.local/bin");
+        assert_eq!(
+            merge(&[
+                "/opt/homebrew/bin:/usr/bin",
+                "/usr/bin:/bin: ",
+                "",
+                "/home/u/.local/bin:/bin"
+            ]),
+            "/opt/homebrew/bin:/usr/bin:/bin:/home/u/.local/bin"
+        );
     }
 
     #[test]
     #[cfg(windows)]
     fn merge_splits_on_semicolons_not_drive_colons() {
-        assert_eq!(merge(&[r"C:\a;C:\Program Files\b", r"C:\b; ;C:\a", ""]), r"C:\a;C:\Program Files\b;C:\b");
+        assert_eq!(
+            merge(&[r"C:\a;C:\Program Files\b", r"C:\b; ;C:\a", ""]),
+            r"C:\a;C:\Program Files\b;C:\b"
+        );
     }
 
     #[test]
@@ -424,7 +513,8 @@ mod tests {
     #[cfg(unix)]
     fn a_shell_that_lingers_after_printing_is_not_waited_for() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("domovoi-shellenv-{}", crate::util::new_uuid()));
+        let dir =
+            std::env::temp_dir().join(format!("domovoi-shellenv-{}", crate::util::new_uuid()));
         std::fs::create_dir_all(&dir).unwrap();
         // Prints like a shell, then hangs the way a slow exit hook would.
         let shell = dir.join("sh");
@@ -434,16 +524,25 @@ mod tests {
         let v = read_shell(&shell.to_string_lossy(), "-ilc", TIMEOUT);
         let _ = std::fs::remove_dir_all(&dir);
         assert!(value(&v.unwrap(), "PATH").is_some());
-        assert!(started.elapsed() < Duration::from_secs(3), "took {:?}", started.elapsed());
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "took {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
     fn well_known_dirs_only_lists_folders_that_exist() {
-        let home = std::env::temp_dir().join(format!("domovoi-shellenv-{}", crate::util::new_uuid()));
+        let home =
+            std::env::temp_dir().join(format!("domovoi-shellenv-{}", crate::util::new_uuid()));
         std::fs::create_dir_all(home.join(".local/bin")).unwrap();
         let dirs = well_known_dirs(&home);
         let _ = std::fs::remove_dir_all(&home);
         assert!(std::path::Path::new(&dirs[0]).ends_with(".local/bin"));
-        assert!(!dirs.iter().any(|d| std::path::Path::new(d).ends_with(".bun/bin")));
+        assert!(
+            !dirs
+                .iter()
+                .any(|d| std::path::Path::new(d).ends_with(".bun/bin"))
+        );
     }
 }

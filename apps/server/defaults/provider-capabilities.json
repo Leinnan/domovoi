@@ -63,7 +63,7 @@
    "exposesSubagentThreadIds": true,
    "emitsSubagentLifecycle": true,
    "canWaitForSubagents": true,
-   "canCloseSubagents": true,
+   "canCloseSubagents": false,
    "canForkSubagentThread": true
   },
   "context": {
@@ -116,7 +116,7 @@
    "emitsTurnCompleted": true,
    "supportsInterrupt": true,
    "supportsActiveSteering": true,
-   "activeSteeringInterruptsTools": true,
+   "activeSteeringInterruptsTools": false,
    "supportsSteeringByInterruptRestart": false,
    "supportsQueuedMessages": true,
    "terminalStatusQuality": "strong"
@@ -143,7 +143,7 @@
    "supportsApplyPatchApproval": false,
    "approvalsHaveNativeRequestIds": true,
    "approvalCallbacksAreLiveOnly": true,
-   "approvalsCanOriginateFromSubagents": false
+   "approvalsCanOriginateFromSubagents": true
   },
   "planning": {
    "emitsPlanUpdated": true,
@@ -157,7 +157,7 @@
    "exposesSubagentThreadIds": false,
    "emitsSubagentLifecycle": true,
    "canWaitForSubagents": false,
-   "canCloseSubagents": false,
+   "canCloseSubagents": true,
    "canForkSubagentThread": false
   },
   "context": {
@@ -527,8 +527,8 @@
   },
   "subagents": {
    "supportsSubagents": true,
-   "exposesSubagentThreadIds": true,
-   "emitsSubagentLifecycle": true,
+   "exposesSubagentThreadIds": false,
+   "emitsSubagentLifecycle": false,
    "canWaitForSubagents": false,
    "canCloseSubagents": false,
    "canForkSubagentThread": false
@@ -546,8 +546,8 @@
   "checkpointing": {
    "appCanCheckpointFilesystem": true,
    "supportsNestedCheckpointScopes": true,
-   "providerCanRollbackConversation": true,
-   "providerRollbackReturnsSnapshot": true,
+   "providerCanRollbackConversation": false,
+   "providerRollbackReturnsSnapshot": false,
    "providerCanReadConversationSnapshot": false
   },
   "identity": {

@@ -9,8 +9,13 @@
 //!
 //! Limits: no typed protocol: callers read the fields they need.
 
-#![expect(clippy::disallowed_types, clippy::disallowed_macros, reason = "the DevTools protocol: JSON commands, results and events")]
+#![expect(
+    clippy::disallowed_types,
+    clippy::disallowed_macros,
+    reason = "the DevTools protocol: JSON commands, results and events"
+)]
 
+use cdp_tungstenite::tungstenite::Message;
 use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -18,7 +23,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
-use cdp_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 
 /// How long a command may take before its caller stops waiting.
@@ -61,13 +65,17 @@ pub struct Cdp {
 impl Cdp {
     /// Connects to `ws://127.0.0.1:<port><path>`, the browser's DevTools endpoint.
     pub async fn connect(port: u16, path: &str) -> Result<Arc<Cdp>, CdpError> {
-        let stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.map_err(|e| CdpError::Connect(e.to_string()))?;
+        let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .map_err(|e| CdpError::Connect(e.to_string()))?;
         let url = format!("ws://127.0.0.1:{port}{path}");
         let mut config = cdp_tungstenite::tungstenite::protocol::WebSocketConfig::default();
         // Full-page screenshots of a large page arrive as one message.
         config.max_message_size = Some(256 << 20);
         config.max_frame_size = Some(256 << 20);
-        let (socket, _) = cdp_tungstenite::client_async_with_config(url, stream, Some(config)).await.map_err(|e| CdpError::Connect(e.to_string()))?;
+        let (socket, _) = cdp_tungstenite::client_async_with_config(url, stream, Some(config))
+            .await
+            .map_err(|e| CdpError::Connect(e.to_string()))?;
         let (mut sink, mut source) = socket.split();
         let (out, mut outgoing) = mpsc::channel::<String>(OUTGOING_QUEUE);
         let cdp = Arc::new(Cdp {
@@ -103,24 +111,49 @@ impl Cdp {
                 };
                 let text = match message {
                     Some(Ok(Message::Text(text))) => text.to_string(),
-                    Some(Ok(Message::Binary(bytes))) => String::from_utf8_lossy(&bytes).into_owned(),
+                    Some(Ok(Message::Binary(bytes))) => {
+                        String::from_utf8_lossy(&bytes).into_owned()
+                    }
                     Some(Ok(_)) => continue,
                     Some(Err(_)) | None => break,
                 };
-                let Ok(mut message) = serde_json::from_str::<Value>(&text) else { continue };
+                let Ok(mut message) = serde_json::from_str::<Value>(&text) else {
+                    continue;
+                };
                 if let Some(id) = message.get("id").and_then(Value::as_u64) {
                     let answer = match message.get_mut("error") {
-                        Some(error) => Err(CdpError::Protocol(error["message"].as_str().unwrap_or("protocol error").to_owned())),
-                        None => Ok(message.get_mut("result").map(Value::take).unwrap_or(Value::Null)),
+                        Some(error) => Err(CdpError::Protocol(
+                            error["message"]
+                                .as_str()
+                                .unwrap_or("protocol error")
+                                .to_owned(),
+                        )),
+                        None => Ok(message
+                            .get_mut("result")
+                            .map(Value::take)
+                            .unwrap_or(Value::Null)),
                     };
                     if let Some(waiting) = crate::util::locked(&pending).remove(&id) {
                         let _ = waiting.send(answer);
                     }
                     continue;
                 }
-                let Some(method) = message.get("method").and_then(Value::as_str).map(str::to_owned) else { continue };
-                let session = message.get("sessionId").and_then(Value::as_str).unwrap_or("").to_owned();
-                let params = message.get_mut("params").map(Value::take).unwrap_or(Value::Null);
+                let Some(method) = message
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                else {
+                    continue;
+                };
+                let session = message
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let params = message
+                    .get_mut("params")
+                    .map(Value::take)
+                    .unwrap_or(Value::Null);
                 let queue = crate::util::locked(&sessions).get(&session).cloned();
                 if let Some(queue) = queue {
                     // Full: dropped (see the module header).
@@ -138,7 +171,12 @@ impl Cdp {
     }
 
     /// Sends `method` to the browser (`session` `None`) or to a target session.
-    pub async fn call(&self, session: Option<&str>, method: &str, params: Value) -> Result<Value, CdpError> {
+    pub async fn call(
+        &self,
+        session: Option<&str>,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, CdpError> {
         if self.closed.is_cancelled() {
             return Err(CdpError::Closed);
         }
@@ -175,11 +213,29 @@ impl Cdp {
     }
 
     /// Attaches to a page target: a flattened session for it, and its events.
-    pub async fn attach(self: &Arc<Self>, target_id: &str) -> Result<(Session, mpsc::Receiver<Event>), CdpError> {
-        let attached = self.call(None, "Target.attachToTarget", json!({ "targetId": target_id, "flatten": true })).await?;
-        let id = attached["sessionId"].as_str().ok_or_else(|| CdpError::Protocol("no session id".into()))?.to_owned();
+    pub async fn attach(
+        self: &Arc<Self>,
+        target_id: &str,
+    ) -> Result<(Session, mpsc::Receiver<Event>), CdpError> {
+        let attached = self
+            .call(
+                None,
+                "Target.attachToTarget",
+                json!({ "targetId": target_id, "flatten": true }),
+            )
+            .await?;
+        let id = attached["sessionId"]
+            .as_str()
+            .ok_or_else(|| CdpError::Protocol("no session id".into()))?
+            .to_owned();
         let events = self.subscribe(&id);
-        Ok((Session { cdp: self.clone(), id }, events))
+        Ok((
+            Session {
+                cdp: self.clone(),
+                id,
+            },
+            events,
+        ))
     }
 }
 
@@ -198,6 +254,13 @@ impl Session {
     /// Detaches; its events stop.
     pub async fn detach(&self) {
         self.cdp.unsubscribe(&self.id);
-        let _ = self.cdp.call(None, "Target.detachFromTarget", json!({ "sessionId": self.id })).await;
+        let _ = self
+            .cdp
+            .call(
+                None,
+                "Target.detachFromTarget",
+                json!({ "sessionId": self.id }),
+            )
+            .await;
     }
 }

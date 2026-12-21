@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn fixture(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/documents").join(name)
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/documents")
+        .join(name)
 }
 
 /// The worker's exit code and stdout for a document.
@@ -20,19 +22,34 @@ fn extract(name: &str, extension: &str) -> (i32, String) {
         .output()
         .unwrap();
     assert!(!home.exists(), "the worker made a home directory");
-    (out.status.code().unwrap_or(-1), String::from_utf8(out.stdout).unwrap())
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8(out.stdout).unwrap(),
+    )
 }
 
 #[test]
 fn extracts_each_kind_of_document() {
     let (code, text) = extract("report.docx", ".docx");
-    assert_eq!((code, text.as_str()), (0, "# Quarterly report\nRevenue grew\tby 12%.\nRegion\tSales\nNorth\t1 200\nSouth\t900\nThe end."));
+    assert_eq!(
+        (code, text.as_str()),
+        (
+            0,
+            "# Quarterly report\nRevenue grew\tby 12%.\nRegion\tSales\nNorth\t1 200\nSouth\t900\nThe end."
+        )
+    );
     let (code, text) = extract("deck.pptx", ".pptx");
     assert_eq!(code, 0);
-    assert!(text.starts_with("## Slide 1\nWelcome") && text.contains("Notes:\nSay hello first"), "{text:?}");
+    assert!(
+        text.starts_with("## Slide 1\nWelcome") && text.contains("Notes:\nSay hello first"),
+        "{text:?}"
+    );
     let (code, text) = extract("budget.xlsx", ".xlsx");
     assert_eq!(code, 0);
-    assert!(text.starts_with("## Sheet: Budget\nItem\tCost\tPaid\n"), "{text:?}");
+    assert!(
+        text.starts_with("## Sheet: Budget\nItem\tCost\tPaid\n"),
+        "{text:?}"
+    );
     let (code, text) = extract("letter.pdf", ".pdf");
     assert_eq!(code, 0);
     assert!(text.contains("Hello from a PDF"), "{text:?}");
@@ -46,5 +63,8 @@ fn rejects_malformed_documents_with_exit_2() {
     // A zip bomb stops at the expansion limit with a note, not a crash.
     let (code, text) = extract("bomb.docx", ".docx");
     assert_eq!(code, 0);
-    assert!(text.ends_with("[Extracted text truncated at document extraction limits.]"), "{text:?}");
+    assert!(
+        text.ends_with("[Extracted text truncated at document extraction limits.]"),
+        "{text:?}"
+    );
 }

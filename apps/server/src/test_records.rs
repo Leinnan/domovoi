@@ -8,14 +8,15 @@
 
 use crate::orchestration::events::Origin;
 use crate::store::{Store, StoreError, StoredEvent};
+use domovoi_model::typed::{
+    AppThread, ConversationMessage, CreationSource, DomainEvent, EventBody, ExecutionNode,
+    InitialMessage, InteractionMode, ModelSelection, RecordKind, Run, RunAttempt, RuntimeMode,
+    RuntimeRequest, ThreadLaunchInput, TurnItem, WorkspaceStrategy,
+};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::sync::Arc;
-use domovoi_model::typed::{
-    AppThread, ConversationMessage, CreationSource, DomainEvent, EventBody, ExecutionNode, InitialMessage, InteractionMode, ModelSelection, RecordKind,
-    Run, RunAttempt, RuntimeMode, RuntimeRequest, ThreadLaunchInput, TurnItem, WorkspaceStrategy,
-};
 
 /// When every record here was made.
 pub const AT: &str = "2026-11-16T00:00:00.000Z";
@@ -29,14 +30,28 @@ pub fn written_as<T: Serialize + DeserializeOwned>(record: Value) -> Value {
 /// schema has no such event, or `payload` is not what it carries: the test's data is wrong.
 pub fn event_body(thread_id: &str, event_type: &str, payload: Value) -> EventBody {
     let event = json!({ "id": "test", "threadId": thread_id, "occurredAt": AT, "type": event_type, "payload": payload });
-    let event = DomainEvent::from_value(event).unwrap_or_else(|e| panic!("the test's `{event_type}` event does not fit the schema: {e}"));
-    assert!(!matches!(event.body, EventBody::Unknown(_)), "the schema has no `{event_type}` event");
+    let event = DomainEvent::from_value(event)
+        .unwrap_or_else(|e| panic!("the test's `{event_type}` event does not fit the schema: {e}"));
+    assert!(
+        !matches!(event.body, EventBody::Unknown(_)),
+        "the schema has no `{event_type}` event"
+    );
     event.body
 }
 
 /// Appends to `thread_id` the event of type `event_type` whose record is given as JSON.
-pub fn append(store: &Store, thread_id: &str, event_type: &str, payload: Value, origin: &Origin) -> Result<Arc<StoredEvent>, StoreError> {
-    store.append_event(thread_id, event_body(thread_id, event_type, payload), origin)
+pub fn append(
+    store: &Store,
+    thread_id: &str,
+    event_type: &str,
+    payload: Value,
+    origin: &Origin,
+) -> Result<Arc<StoredEvent>, StoreError> {
+    store.append_event(
+        thread_id,
+        event_body(thread_id, event_type, payload),
+        origin,
+    )
 }
 
 /// A stored record of the thread as the JSON it is kept as. Panics if there is none.
@@ -66,7 +81,17 @@ pub fn stored_of_kind(store: &Store, thread_id: &str, kind: RecordKind) -> Vec<V
 /// The thread's own record as the JSON it is kept as, if it has one.
 pub fn stored_thread(store: &Store, thread_id: &str) -> Option<Value> {
     use rusqlite::OptionalExtension;
-    let text: Option<String> = store.db().read(|c| c.query_row("SELECT record FROM threads WHERE id = ?1", [thread_id], |r| r.get(0)).optional()).expect("thread");
+    let text: Option<String> = store
+        .db()
+        .read(|c| {
+            c.query_row(
+                "SELECT record FROM threads WHERE id = ?1",
+                [thread_id],
+                |r| r.get(0),
+            )
+            .optional()
+        })
+        .expect("thread");
     text.map(|text| serde_json::from_str(&text).expect("a stored record is JSON"))
 }
 
@@ -80,7 +105,13 @@ pub fn with(mut record: Value, fields: Value) -> Value {
 
 /// The launch of thread `thread_id` in project `project_id`, in the project's
 /// folder, on provider instance `instance`; its first message `m1` says `text`.
-pub fn launch(command_id: &str, thread_id: &str, project_id: &str, instance: &str, text: &str) -> ThreadLaunchInput {
+pub fn launch(
+    command_id: &str,
+    thread_id: &str,
+    project_id: &str,
+    instance: &str,
+    text: &str,
+) -> ThreadLaunchInput {
     ThreadLaunchInput {
         command_id: command_id.into(),
         creation_source: Some(CreationSource::Web),
@@ -89,11 +120,22 @@ pub fn launch(command_id: &str, thread_id: &str, project_id: &str, instance: &st
         project_id: project_id.into(),
         title: "Thread".into(),
         generate_title: Some(false),
-        model_selection: ModelSelection { instance_id: instance.into(), model: "gpt-6-luna".into(), options: None },
+        model_selection: ModelSelection {
+            instance_id: instance.into(),
+            model: "gpt-6-luna".into(),
+            options: None,
+            model_service: None,
+        },
         runtime_mode: RuntimeMode::ApprovalRequired,
         interaction_mode: InteractionMode::Default,
         workspace_strategy: WorkspaceStrategy::Root { branch: None },
-        initial_message: Some(InitialMessage { message_id: Some("m1".into()), text: text.into(), context: None, attachments: vec![] }),
+        initial_message: Some(InitialMessage {
+            message_id: Some("m1".into()),
+            text: text.into(),
+            context: None,
+            attachments: vec![],
+            output_schema: None,
+        }),
         issue: None,
         created_by: None,
         delegated_from: None,
@@ -141,7 +183,14 @@ pub fn message(thread_id: &str, id: &str, role: &str, text: &str, streaming: boo
 }
 
 /// The turn item that shows the assistant message `message_id`.
-pub fn assistant_item(thread_id: &str, id: &str, message_id: &str, ordinal: u64, text: &str, streaming: bool) -> Value {
+pub fn assistant_item(
+    thread_id: &str,
+    id: &str,
+    message_id: &str,
+    ordinal: u64,
+    text: &str,
+    streaming: bool,
+) -> Value {
     written_as::<TurnItem>(json!({
         "id": id, "threadId": thread_id, "ordinal": ordinal, "status": if streaming { "running" } else { "completed" }, "startedAt": AT, "updatedAt": AT,
         "type": "assistant_message", "messageId": message_id, "text": text, "streaming": streaming,

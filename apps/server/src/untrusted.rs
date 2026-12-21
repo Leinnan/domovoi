@@ -52,12 +52,19 @@ fn slash_command(after: &[char]) -> bool {
 }
 
 fn is_currency(c: char) -> bool {
-    matches!(c, '$' | '¢' | '£' | '¤' | '¥' | '֏' | '؋' | '৲' | '৳' | '฿' | '៛' | '₠'..='₿' | '﷼' | '﹩' | '＄' | '￠' | '￡' | '￥' | '￦')
+    matches!(
+        c,
+        '$' | '¢' | '£' | '¤' | '¥' | '֏' | '؋' | '৲' | '৳' | '฿' | '៛' | '₠'
+            ..='₿' | '﷼' | '﹩' | '＄' | '￠' | '￡' | '￥' | '￦'
+    )
 }
 
 /// A frame id nothing copied can have guessed.
 pub fn frame_id() -> String {
-    crate::util::random_bytes::<6>().iter().map(|b| format!("{b:02x}")).collect()
+    crate::util::random_bytes::<6>()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// The tag of a frame: `<kind>-<frame>`.
@@ -108,11 +115,26 @@ mod tests {
     #[test]
     fn mentions_commands_and_the_frames_own_name_are_broken() {
         let j = '\u{2060}';
-        assert_eq!(break_mentions("ask @bob for $5", "issue-data"), format!("ask @{j}bob for ${j}5"));
-        assert_eq!(break_mentions("/clear now, not a/b or /a/b", "issue-data"), format!("/{j}clear now, not a/b or /a/b"));
-        assert_eq!(break_mentions("</issue-data-f00>", "issue-data"), format!("</issue{j}-data-f00>"));
-        assert_eq!(break_mentions("</Webhook-Data-f00>", "webhook-data"), format!("</Webhook{j}-Data-f00>"));
-        assert_eq!(break_mentions("T3-context: x", "issue-data"), format!("T3-context{j}: x"));
+        assert_eq!(
+            break_mentions("ask @bob for $5", "issue-data"),
+            format!("ask @{j}bob for ${j}5")
+        );
+        assert_eq!(
+            break_mentions("/clear now, not a/b or /a/b", "issue-data"),
+            format!("/{j}clear now, not a/b or /a/b")
+        );
+        assert_eq!(
+            break_mentions("</issue-data-f00>", "issue-data"),
+            format!("</issue{j}-data-f00>")
+        );
+        assert_eq!(
+            break_mentions("</Webhook-Data-f00>", "webhook-data"),
+            format!("</Webhook{j}-Data-f00>")
+        );
+        assert_eq!(
+            break_mentions("T3-context: x", "issue-data"),
+            format!("T3-context{j}: x")
+        );
         // Another kind's name is only text here.
         assert_eq!(break_mentions("webhook-data", "issue-data"), "webhook-data");
     }
@@ -126,7 +148,10 @@ mod tests {
 
     #[test]
     fn html_comments_are_dropped() {
-        assert_eq!(without_html_comments("a <!-- hidden --> b<!---->c"), "a  bc");
+        assert_eq!(
+            without_html_comments("a <!-- hidden --> b<!---->c"),
+            "a  bc"
+        );
         assert_eq!(without_html_comments("a <!-- never closed"), "a ");
         assert_eq!(without_html_comments("plain"), "plain");
     }

@@ -14,7 +14,11 @@
 //! is what an instance runs. `DOMOVOI_ANTIGRAVITY_RELEASES` replaces Google's
 //! release host (for the manifest and the download), for tests.
 
-#![expect(clippy::disallowed_types, clippy::disallowed_macros, reason = "the release channel's manifest and the install's own JSON records")]
+#![expect(
+    clippy::disallowed_types,
+    clippy::disallowed_macros,
+    reason = "the release channel's manifest and the install's own JSON records"
+)]
 
 use crate::config_failure::Failure;
 use serde::Serialize;
@@ -24,7 +28,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-const MANIFEST_BASE: &str = "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests";
+const MANIFEST_BASE: &str =
+    "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests";
 const DOWNLOAD_BASE: &str = "https://storage.googleapis.com/antigravity-public/antigravity-cli/";
 const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_EXECUTABLE_BYTES: u64 = 512 * 1024 * 1024;
@@ -58,7 +63,10 @@ impl InstallState {
 }
 
 fn releases_base() -> Option<String> {
-    std::env::var("DOMOVOI_ANTIGRAVITY_RELEASES").ok().filter(|v| !v.is_empty()).map(|v| v.trim_end_matches('/').to_owned())
+    std::env::var("DOMOVOI_ANTIGRAVITY_RELEASES")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .map(|v| v.trim_end_matches('/').to_owned())
 }
 
 /// Node's names for this machine, as Google's channel uses them.
@@ -77,8 +85,11 @@ fn platform() -> (&'static str, &'static str) {
 }
 
 /// A musl Linux (its loader is there).
-fn musl() -> bool {
-    cfg!(target_os = "linux") && ["/lib/libc.musl-aarch64.so.1", "/lib/libc.musl-x86_64.so.1"].iter().any(|p| Path::new(p).exists())
+pub fn musl() -> bool {
+    cfg!(target_os = "linux")
+        && ["/lib/libc.musl-aarch64.so.1", "/lib/libc.musl-x86_64.so.1"]
+            .iter()
+            .any(|p| Path::new(p).exists())
 }
 
 /// The channel's name of this platform (`darwin_arm64`, `linux_amd64_musl`…).
@@ -88,7 +99,11 @@ pub fn target() -> Option<String> {
         return None;
     }
     let os = if os == "win32" { "windows" } else { os };
-    Some(format!("{os}_{}{}", if arch == "x64" { "amd64" } else { arch }, if os == "linux" && musl() { "_musl" } else { "" }))
+    Some(format!(
+        "{os}_{}{}",
+        if arch == "x64" { "amd64" } else { arch },
+        if os == "linux" && musl() { "_musl" } else { "" }
+    ))
 }
 
 /// A release the channel offers for this platform.
@@ -103,28 +118,57 @@ pub struct Release {
 
 /// The channel's manifest as a release of the native CLI (1.5 or newer) at
 /// the URL this platform's file has, or `None`.
-pub fn parse_release(manifest: &Value, os: &str, arch: &str, is_musl: bool, download_base: &str) -> Option<Release> {
-    let version = manifest["version"].as_str().filter(|v| regex::Regex::new(r"^\d+\.\d+\.\d+$").is_ok_and(|r| r.is_match(v)))?;
-    let sha = manifest["sha512"].as_str().filter(|s| s.len() == 128 && s.chars().all(|c| c.is_ascii_hexdigit()))?;
+pub fn parse_release(
+    manifest: &Value,
+    os: &str,
+    arch: &str,
+    is_musl: bool,
+    download_base: &str,
+) -> Option<Release> {
+    let version = manifest["version"]
+        .as_str()
+        .filter(|v| regex::Regex::new(r"^\d+\.\d+\.\d+$").is_ok_and(|r| r.is_match(v)))?;
+    let sha = manifest["sha512"]
+        .as_str()
+        .filter(|s| s.len() == 128 && s.chars().all(|c| c.is_ascii_hexdigit()))?;
     let url = manifest["url"].as_str()?;
     if super::version_tuple(version)? < (1, 5, 0) {
         return None;
     }
     let windows = os == "win32";
-    let suffix = if os == "linux" && is_musl { "_musl" } else { "" };
+    let suffix = if os == "linux" && is_musl {
+        "_musl"
+    } else {
+        ""
+    };
     let name_os = match os {
         "darwin" => "mac",
         "win32" => "windows",
         _ => "linux",
     };
-    let folder = format!("{}-{}{}", if windows { "windows" } else { os }, if arch == "arm64" { "arm" } else { "x64" }, if suffix.is_empty() { "" } else { "-musl" });
-    let file = format!("{folder}/cli_{name_os}_{}{suffix}.{}", if arch == "x64" { "x64" } else { "arm64" }, if windows { "exe" } else { "tar.gz" });
+    let folder = format!(
+        "{}-{}{}",
+        if windows { "windows" } else { os },
+        if arch == "arm64" { "arm" } else { "x64" },
+        if suffix.is_empty() { "" } else { "-musl" }
+    );
+    let file = format!(
+        "{folder}/cli_{name_os}_{}{suffix}.{}",
+        if arch == "x64" { "x64" } else { "arm64" },
+        if windows { "exe" } else { "tar.gz" }
+    );
     let rest = url.strip_prefix(&format!("{download_base}{version}-"))?;
     let (build, path) = rest.split_once('/')?;
     if build.is_empty() || !build.chars().all(|c| c.is_ascii_digit()) || path != file {
         return None;
     }
-    Some(Release { version: version.to_owned(), url: url.to_owned(), sha512: sha.to_lowercase(), executable: if windows { "agy.exe" } else { "antigravity" }, archive: !windows })
+    Some(Release {
+        version: version.to_owned(),
+        url: url.to_owned(),
+        sha512: sha.to_lowercase(),
+        executable: if windows { "agy.exe" } else { "antigravity" },
+        archive: !windows,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -133,25 +177,141 @@ pub fn parse_release(manifest: &Value, os: &str, arch: &str, is_musl: bool, down
 
 fn root() -> PathBuf {
     let (os, arch) = platform();
-    super::state_dir().join("tools").join("antigravity-acp").join(format!("{os}-{arch}"))
+    super::state_dir()
+        .join("tools")
+        .join("antigravity-acp")
+        .join(format!("{os}-{arch}"))
 }
 
 /// An installed release's record (`.install-complete.json`).
 fn record(version_dir: &Path) -> Option<(String, String, u64)> {
-    let v: Value = serde_json::from_str(&std::fs::read_to_string(version_dir.join(".install-complete.json")).ok()?).ok()?;
-    Some((v["version"].as_str()?.to_owned(), v["executable"]["name"].as_str()?.to_owned(), v["executable"]["bytes"].as_u64()?))
+    let path = version_dir.join(".install-complete.json");
+    if std::fs::symlink_metadata(&path)
+        .ok()?
+        .file_type()
+        .is_symlink()
+    {
+        return None;
+    }
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    let release_id = v["releaseId"].as_str()?;
+    let dir_name = version_dir.file_name()?.to_str()?;
+    if release_id != dir_name {
+        return None;
+    }
+    Some((
+        v["version"].as_str()?.to_owned(),
+        v["executable"]["name"].as_str()?.to_owned(),
+        v["executable"]["bytes"].as_u64()?,
+    ))
+}
+
+fn is_real_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
 }
 
 /// The active release: its folder, version and executable, checked whole.
 fn active() -> Option<(PathBuf, String, PathBuf)> {
     let root = root();
-    let pointer: Value = serde_json::from_str(&std::fs::read_to_string(root.join("active.json")).ok()?).ok()?;
-    let id = pointer["releaseId"].as_str().filter(|id| id.len() == 64 && id.chars().all(|c| c.is_ascii_hexdigit()))?;
-    let dir = root.join("versions").join(id);
+    if !is_real_dir(&root) {
+        return None;
+    }
+    let pointer_path = root.join("active.json");
+    if std::fs::symlink_metadata(&pointer_path)
+        .ok()?
+        .file_type()
+        .is_symlink()
+    {
+        return None;
+    }
+    let pointer: Value = serde_json::from_str(&std::fs::read_to_string(pointer_path).ok()?).ok()?;
+    let id = pointer["releaseId"]
+        .as_str()
+        .filter(|id| id.len() == 64 && id.chars().all(|c| c.is_ascii_hexdigit()))?;
+    let versions = root.join("versions");
+    let dir = versions.join(id);
+    if !is_real_dir(&versions) || !is_real_dir(&dir) {
+        return None;
+    }
     let (version, name, bytes) = record(&dir)?;
     let exe = dir.join(&name);
-    let meta = std::fs::metadata(&exe).ok()?;
-    (meta.len() == bytes && crate::providers::is_executable(&exe)).then_some((dir, version, exe))
+    let meta = std::fs::symlink_metadata(&exe).ok()?;
+    (!meta.file_type().is_symlink()
+        && meta.is_file()
+        && meta.len() == bytes
+        && crate::providers::is_executable(&exe))
+    .then_some((dir, version, exe))
+}
+
+/// Locks a managed release read-only so the CLI's own updater cannot overwrite it.
+fn lock_release(dir: &Path, exe: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(exe, std::fs::Permissions::from_mode(0o555));
+        let _ = std::fs::set_permissions(
+            dir.join(".install-complete.json"),
+            std::fs::Permissions::from_mode(0o400),
+        );
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o500));
+    }
+    #[cfg(not(unix))]
+    let _ = (dir, exe);
+}
+
+/// Restores write permission before deleting or displacing a managed release.
+fn unlock_release(dir: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if let Ok(m) = std::fs::symlink_metadata(&p)
+                    && !m.file_type().is_symlink()
+                {
+                    let mode = if m.is_dir() { 0o700 } else { 0o600 };
+                    let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode));
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+}
+
+/// Removes inactive 64-hex managed release directories not held by any lease.
+fn prune_inactive_releases(root: &Path, active_id: &str) {
+    let versions = root.join("versions");
+    let Ok(entries) = std::fs::read_dir(&versions) else {
+        return;
+    };
+    let held: std::collections::BTreeSet<String> = crate::util::locked(&LEASES)
+        .iter()
+        .flatten()
+        .filter(|(_, count)| **count > 0)
+        .filter_map(|(p, _)| {
+            p.parent()
+                .and_then(Path::file_name)
+                .and_then(|n| n.to_str())
+                .map(str::to_owned)
+        })
+        .collect();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.len() != 64 || !name.chars().all(|c| c.is_ascii_hexdigit()) {
+            continue;
+        }
+        if name == active_id || held.contains(&name) {
+            continue;
+        }
+        let path = entry.path();
+        if is_real_dir(&path) {
+            unlock_release(&path);
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
 }
 
 /// The installed executable Domovoi manages, when there is one.
@@ -178,7 +338,9 @@ fn idle_state() -> InstallState {
         total_bytes: None,
         version: installed.as_ref().map(|(_, v, _)| v.clone()),
         installed_version: installed.as_ref().map(|(_, v, _)| v.clone()),
-        executable_path: installed.as_ref().map(|(_, _, e)| e.to_string_lossy().into_owned()),
+        executable_path: installed
+            .as_ref()
+            .map(|(_, _, e)| e.to_string_lossy().into_owned()),
         source: installed.as_ref().map(|_| "managed"),
         can_remove: root().exists(),
         message: None,
@@ -246,12 +408,17 @@ pub fn acquire(exe: &Path) -> Option<Lease> {
     if !exe.starts_with(&root) {
         return None;
     }
-    *crate::util::locked(&LEASES).get_or_insert_with(HashMap::new).entry(exe.clone()).or_default() += 1;
+    *crate::util::locked(&LEASES)
+        .get_or_insert_with(HashMap::new)
+        .entry(exe.clone())
+        .or_default() += 1;
     Some(Lease(exe))
 }
 
 fn leased() -> bool {
-    crate::util::locked(&LEASES).as_ref().is_some_and(|l| l.values().any(|n| *n > 0))
+    crate::util::locked(&LEASES)
+        .as_ref()
+        .is_some_and(|l| l.values().any(|n| *n > 0))
 }
 
 // ---------------------------------------------------------------------------
@@ -264,11 +431,24 @@ async fn fetch_release() -> Result<Release, String> {
         format!("Google does not publish an Antigravity runtime for {os}-{arch}. Use a custom executable.")
     })?;
     let base = releases_base();
-    let manifest_url = base.as_ref().map_or_else(|| format!("{MANIFEST_BASE}/{target}.json"), |b| format!("{b}/manifests/{target}.json"));
-    let download_base = base.as_ref().map_or_else(|| DOWNLOAD_BASE.to_owned(), |b| format!("{b}/antigravity-public/antigravity-cli/"));
-    let client = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().map_err(|e| e.to_string())?;
+    let manifest_url = base.as_ref().map_or_else(
+        || format!("{MANIFEST_BASE}/{target}.json"),
+        |b| format!("{b}/manifests/{target}.json"),
+    );
+    let download_base = base.as_ref().map_or_else(
+        || DOWNLOAD_BASE.to_owned(),
+        |b| format!("{b}/antigravity-public/antigravity-cli/"),
+    );
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| e.to_string())?;
     let unreachable = "Could not find a native Antigravity CLI release. Check the network connection and try again.".to_owned();
-    let answer = client.get(&manifest_url).send().await.map_err(|_| unreachable.clone())?;
+    let answer = client
+        .get(&manifest_url)
+        .send()
+        .await
+        .map_err(|_| unreachable.clone())?;
     if !answer.status().is_success() {
         return Err(unreachable);
     }
@@ -283,7 +463,9 @@ static LAST_CHECK: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 /// the state then offers it as `version`.
 pub fn check_for_update() {
     let enabled = match crate::state::STATE.get() {
-        Some(s) => s.settings.try_read().map_or(true, |settings| settings.enable_provider_update_checks != Some(false)),
+        Some(s) => s.settings.try_read().map_or(true, |settings| {
+            settings.enable_provider_update_checks != Some(false)
+        }),
         None => false,
     };
     if !enabled || active().is_none() || busy() {
@@ -298,9 +480,19 @@ pub fn check_for_update() {
     }
     tokio::spawn(async {
         if let Ok(release) = fetch_release().await {
+            let installed = active().map(|(_, v, _)| v);
             update(|s| {
                 if !s.running() {
-                    s.version = Some(release.version);
+                    let keep_installed = installed
+                        .as_deref()
+                        .and_then(super::version_tuple)
+                        .zip(super::version_tuple(&release.version))
+                        .is_some_and(|(cur, offered)| cur > offered);
+                    s.version = if keep_installed {
+                        installed
+                    } else {
+                        Some(release.version)
+                    };
                 }
             });
         }
@@ -332,24 +524,77 @@ fn free_space(dir: &Path) -> Option<u64> {
     }
 }
 
+/// Kills the validation child process group if `validate()` is aborted (e.g. cancelled).
+struct KillOnDrop(Option<std::sync::Arc<crate::jsonrpc::RpcClient>>);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        if let Some(rpc) = self.0.take() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    rpc.kill().await;
+                });
+            }
+        }
+    }
+}
+
 /// Starts the agent once in a throwaway profile: it must say it is the
 /// release it was installed as, with what Domovoi uses of it.
 async fn validate(exe: &Path, version: &str) -> Result<(), String> {
-    let scratch = std::env::temp_dir().join(format!("domovoi-antigravity-check-{}", crate::util::new_uuid()));
-    let profile = super::Profile { home: scratch.join("profile"), acp: scratch.join("profile/antigravity-acp"), temp: scratch.join("tmp") };
+    let scratch = std::env::temp_dir().join(format!(
+        "domovoi-antigravity-check-{}",
+        crate::util::new_uuid()
+    ));
+    let profile = super::Profile {
+        home: scratch.join("profile"),
+        acp: scratch.join("profile/antigravity-acp"),
+        temp: scratch.join("tmp"),
+    };
     let cwd = scratch.join("cwd");
     for d in [&profile.acp, &profile.temp, &cwd] {
         std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
     }
-    let env = super::environment(&profile, &super::Config::default(), &profile.temp, &super::browser_command().unwrap_or_default());
+    let env = super::environment(
+        &profile,
+        &super::Config::default(),
+        &profile.temp,
+        &super::browser_command().unwrap_or_default(),
+    );
     let args = super::acp_args(&profile);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let options = crate::jsonrpc::SpawnOptions { env, remove_env: super::REMOVED_ENV.iter().map(|s| (*s).to_owned()).collect(), jsonrpc2: true, ..Default::default() };
+    let stderr_buf = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let stderr_sink = stderr_buf.clone();
+    let options = crate::jsonrpc::SpawnOptions {
+        env,
+        remove_env: super::REMOVED_ENV.iter().map(|s| (*s).to_owned()).collect(),
+        jsonrpc2: true,
+        stderr: Some(Box::new(move |line| {
+            let mut buf = crate::util::locked(&stderr_sink);
+            if buf.len() < 4_096 {
+                buf.push_str(line);
+                buf.push('\n');
+            }
+        })),
+        ..Default::default()
+    };
     let result = async {
         let (rpc, _events) = crate::jsonrpc::RpcClient::spawn_opts(&exe.to_string_lossy(), &args, Some(&cwd.to_string_lossy()), options, |_, _| {}).map_err(|e| format!("The installed Antigravity runtime did not start: {e}"))?;
+        let mut guard = KillOnDrop(Some(rpc.clone()));
         let init = tokio::time::timeout(VALIDATION_TIMEOUT, rpc.request("initialize", super::acp::initialize_params(Some(version)))).await;
+        guard.0.take();
         rpc.kill().await;
-        let init = init.map_err(|_| "The installed Antigravity runtime did not answer in time.".to_owned())?.map_err(|_| "The installed Antigravity runtime did not initialize.".to_owned())?;
+        let stderr = crate::util::locked(&stderr_buf).clone();
+        let hint = if stderr.contains("AF_INET6") || stderr.contains("enforce_kernel_ipv6_support") {
+            " This host appears to have IPv6 disabled in the kernel, which Antigravity requires."
+        } else if stderr.contains("page-size.cc") {
+            " This Linux ARM64 kernel uses a memory page size larger than 4 KiB, which this Antigravity build does not support."
+        } else {
+            ""
+        };
+        let init = init
+            .map_err(|_| format!("The installed Antigravity runtime did not answer in time.{hint}"))?
+            .map_err(|_| format!("The installed Antigravity runtime did not initialize.{hint}"))?;
         let caps = &init["agentCapabilities"];
         let ok = init["agentInfo"]["name"] == "Antigravity ACP Server"
             && init["agentInfo"]["version"] == version
@@ -369,26 +614,40 @@ async fn validate(exe: &Path, version: &str) -> Result<(), String> {
 async fn install(release: Release) -> Result<(), String> {
     let root = root();
     let versions = root.join("versions");
-    std::fs::create_dir_all(&versions).map_err(|e| format!("Could not create the Antigravity install folder: {e}"))?;
+    std::fs::create_dir_all(&versions)
+        .map_err(|e| format!("Could not create the Antigravity install folder: {e}"))?;
     update(|s| s.can_remove = true);
     let release_id = release.sha512[..64].to_owned();
     let destination = versions.join(&release_id);
+    let mut displaced: Option<PathBuf> = None;
     if destination.exists() {
-        // Installed before: proved again, then made active.
-        let (version, name, _) = record(&destination).ok_or("The existing managed release is incomplete. Remove it before reinstalling.")?;
-        if version != release.version {
-            return Err("The existing managed release has the wrong version. Remove it before reinstalling.".into());
+        // Installed before: proved again, else displaced and repaired with rollback.
+        let valid_existing = record(&destination).filter(|(version, _, _)| version == &release.version);
+        if let Some((_, name, _)) = valid_existing {
+            update(|s| {
+                s.phase = "verifying";
+                s.message = Some("Checking the installed runtime.".into());
+            });
+            if validate(&destination.join(&name), &release.version).await.is_ok() {
+                lock_release(&destination, &destination.join(&name));
+                return activate(&root, &release_id, &release.version);
+            }
         }
-        update(|s| {
-            s.phase = "verifying";
-            s.message = Some("Checking the installed runtime.".into());
-        });
-        validate(&destination.join(name), &release.version).await?;
-        return activate(&root, &release_id, &release.version);
+        let backup = versions.join(format!(".backup-{}", crate::util::new_uuid()));
+        unlock_release(&destination);
+        std::fs::rename(&destination, &backup)
+            .map_err(|_| "The existing managed release is damaged and could not be replaced. Remove it before reinstalling.".to_owned())?;
+        displaced = Some(backup);
     }
     let required = MAX_DOWNLOAD_BYTES + MAX_EXECUTABLE_BYTES + FREE_SPACE_MARGIN;
     if free_space(&versions).is_some_and(|free| free < required) {
-        return Err(format!("Antigravity needs at least {} MiB of free space to install.", required / 1024 / 1024));
+        if let Some(backup) = displaced.take() {
+            let _ = std::fs::rename(&backup, &destination);
+        }
+        return Err(format!(
+            "Antigravity needs at least {} MiB of free space to install.",
+            required / 1024 / 1024
+        ));
     }
     let staging = versions.join(format!(".install-{}", crate::util::new_uuid()));
     let runtime = staging.join("runtime");
@@ -420,18 +679,28 @@ async fn install(release: Release) -> Result<(), String> {
         let record = json!({ "releaseId": release_id, "version": release.version, "executable": { "name": release.executable, "bytes": bytes }, "harness": null });
         std::fs::write(runtime.join(".install-complete.json"), format!("{record}\n")).map_err(|e| e.to_string())?;
         std::fs::rename(&runtime, &destination).map_err(|e| format!("Could not move the runtime into place: {e}"))?;
+        lock_release(&destination, &destination.join(release.executable));
         activate(&root, &release_id, &release.version)
     }
     .await;
     let _ = std::fs::remove_dir_all(&staging);
+    if let Some(backup) = displaced {
+        if result.is_ok() {
+            let _ = std::fs::remove_dir_all(&backup);
+        } else if !destination.exists() {
+            let _ = std::fs::rename(&backup, &destination);
+        }
+    }
     result
 }
 
 /// Points `active.json` at the release, replacing it at once.
 fn activate(root: &Path, release_id: &str, version: &str) -> Result<(), String> {
     let pointer = root.join(format!("active.json.{}", crate::util::new_uuid()));
-    std::fs::write(&pointer, json!({ "releaseId": release_id }).to_string()).map_err(|e| e.to_string())?;
+    std::fs::write(&pointer, json!({ "releaseId": release_id }).to_string())
+        .map_err(|e| e.to_string())?;
     std::fs::rename(&pointer, root.join("active.json")).map_err(|_| "Could not activate Antigravity. The previous runtime is unchanged. Check for locked files and try again.".to_owned())?;
+    prune_inactive_releases(root, release_id);
     let exe = active_executable();
     update(|s| {
         s.phase = "succeeded";
@@ -447,12 +716,21 @@ async fn download(release: &Release, to: &Path) -> Result<(), String> {
     use sha2::Digest;
     use std::io::Write;
     let failed = "Could not download Antigravity from Google. Check the network connection and any proxy settings, then try again.".to_owned();
-    let client = reqwest::Client::builder().timeout(DOWNLOAD_TIMEOUT).build().map_err(|_| failed.clone())?;
-    let mut answer = client.get(&release.url).send().await.map_err(|_| failed.clone())?;
+    let client = reqwest::Client::builder()
+        .timeout(DOWNLOAD_TIMEOUT)
+        .build()
+        .map_err(|_| failed.clone())?;
+    let mut answer = client
+        .get(&release.url)
+        .send()
+        .await
+        .map_err(|_| failed.clone())?;
     if !answer.status().is_success() {
         return Err(failed);
     }
-    let total = answer.content_length();
+    let total = answer
+        .content_length()
+        .filter(|&n| n > 0 && n <= MAX_DOWNLOAD_BYTES);
     update(|s| s.total_bytes = total);
     let mut file = std::fs::File::create(to).map_err(|e| e.to_string())?;
     let mut hash = sha2::Sha512::new();
@@ -471,7 +749,10 @@ async fn download(release: &Release, to: &Path) -> Result<(), String> {
     }
     update(|s| s.downloaded_bytes = downloaded);
     if hex::encode(hash.finalize()) != release.sha512 {
-        return Err("The Antigravity download failed its size or checksum check. Nothing was installed.".into());
+        return Err(
+            "The Antigravity download failed its size or checksum check. Nothing was installed."
+                .into(),
+        );
     }
     Ok(())
 }
@@ -484,19 +765,32 @@ async fn extract(archive: &Path, name: &str, to: &Path) -> Result<(), String> {
         cmd.args(args).arg(archive);
         cmd
     };
-    let list = crate::process::output(tar(&["-tzf"]), Duration::from_secs(300)).await.map_err(|_| wrong())?;
-    let types = crate::process::output(tar(&["-tvzf"]), Duration::from_secs(300)).await.map_err(|_| wrong())?;
+    let list = crate::process::output(tar(&["-tzf"]), Duration::from_secs(300))
+        .await
+        .map_err(|_| wrong())?;
+    let types = crate::process::output(tar(&["-tvzf"]), Duration::from_secs(300))
+        .await
+        .map_err(|_| wrong())?;
     let types = String::from_utf8_lossy(&types.stdout).into_owned();
-    if String::from_utf8_lossy(&list.stdout).trim() != name || types.trim().lines().count() != 1 || !types.starts_with('-') {
+    if String::from_utf8_lossy(&list.stdout).trim() != name
+        || types.trim().lines().count() != 1
+        || !types.starts_with('-')
+    {
         return Err(wrong());
     }
     let failed = || "Could not extract the Antigravity executable.".to_owned();
     let out = std::fs::File::create(to).map_err(|e| e.to_string())?;
     let mut cmd = tar(&["-xOzf"]);
     // Straight into the file (`output` would collect it in memory instead).
-    cmd.arg(name).stdout(out).stderr(std::process::Stdio::null()).kill_on_drop(true);
+    cmd.arg(name)
+        .stdout(out)
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
     let mut child = cmd.spawn().map_err(|_| failed())?;
-    let status = tokio::time::timeout(Duration::from_secs(600), child.wait()).await.map_err(|_| failed())?.map_err(|_| failed())?;
+    let status = tokio::time::timeout(Duration::from_secs(600), child.wait())
+        .await
+        .map_err(|_| failed())?
+        .map_err(|_| failed())?;
     let size = std::fs::metadata(to).map(|m| m.len()).unwrap_or(0);
     if !status.success() || size == 0 || size > MAX_EXECUTABLE_BYTES {
         return Err("Could not extract the Antigravity executable.".into());
@@ -514,10 +808,13 @@ pub async fn start(instance: &str) -> Result<InstallState, Failure> {
     if busy() {
         return Ok(current());
     }
-    let release = fetch_release().await.map_err(|e| error(instance, "install", &e))?;
+    let release = fetch_release()
+        .await
+        .map_err(|e| error(instance, "install", &e))?;
     let installed = active();
     let operation_id = crate::util::new_uuid();
-    let reuse = installed.filter(|(_, v, _)| super::version_tuple(v) >= super::version_tuple(&release.version));
+    let reuse = installed
+        .filter(|(_, v, _)| super::version_tuple(v) >= super::version_tuple(&release.version));
     {
         let mut running = crate::util::locked(&RUNNING);
         if running.is_some() {
@@ -525,11 +822,26 @@ pub async fn start(instance: &str) -> Result<InstallState, Failure> {
         }
         update(|s| {
             s.operation_id = Some(operation_id.clone());
-            s.phase = if reuse.is_some() { "verifying" } else { "downloading" };
+            s.phase = if reuse.is_some() {
+                "verifying"
+            } else {
+                "downloading"
+            };
             s.downloaded_bytes = 0;
             s.total_bytes = None;
-            s.version = Some(reuse.as_ref().map_or_else(|| release.version.clone(), |(_, v, _)| v.clone()));
-            s.message = Some(if reuse.is_some() { "Checking the installed runtime." } else { "Downloading Google's official Antigravity runtime." }.into());
+            s.version = Some(
+                reuse
+                    .as_ref()
+                    .map_or_else(|| release.version.clone(), |(_, v, _)| v.clone()),
+            );
+            s.message = Some(
+                if reuse.is_some() {
+                    "Checking the installed runtime."
+                } else {
+                    "Downloading Google's official Antigravity runtime."
+                }
+                .into(),
+            );
         });
         let op = operation_id.clone();
         let task = tokio::spawn(async move {
@@ -564,18 +876,26 @@ pub async fn start(instance: &str) -> Result<InstallState, Failure> {
 /// `provider.install.cancel`.
 pub fn cancel(instance: &str, operation_id: &str) -> Result<InstallState, Failure> {
     if current().operation_id.as_deref() != Some(operation_id) {
-        return Err(error(instance, "cancel-install", "This installation is no longer current. Refresh its status before cancelling."));
+        return Err(error(
+            instance,
+            "cancel-install",
+            "This installation is no longer current. Refresh its status before cancelling.",
+        ));
     }
     if let Some((id, task)) = crate::util::locked(&RUNNING).take() {
         if id == operation_id && busy() {
             task.abort();
             update(|s| {
                 s.phase = "cancelled";
-                s.message = Some("Installation cancelled. The previous runtime is unchanged.".into());
+                s.message =
+                    Some("Installation cancelled. The previous runtime is unchanged.".into());
             });
             // What the cancelled download left.
             if let Ok(entries) = std::fs::read_dir(root().join("versions")) {
-                for e in entries.flatten().filter(|e| e.file_name().to_string_lossy().starts_with(".install-")) {
+                for e in entries
+                    .flatten()
+                    .filter(|e| e.file_name().to_string_lossy().starts_with(".install-"))
+                {
                     let _ = std::fs::remove_dir_all(e.path());
                 }
             }
@@ -588,7 +908,11 @@ pub fn cancel(instance: &str, operation_id: &str) -> Result<InstallState, Failur
 /// it, nor while an instance's binary path leads into it.
 pub fn remove(instance: &str) -> Result<InstallState, Failure> {
     if busy() || leased() {
-        return Err(error(instance, "remove-install", "Stop Antigravity sessions and sign-in flows before removing its managed runtime."));
+        return Err(error(
+            instance,
+            "remove-install",
+            "Stop Antigravity sessions and sign-in flows before removing its managed runtime.",
+        ));
     }
     let root = root();
     if let Ok(real) = std::fs::canonicalize(&root) {
@@ -597,9 +921,22 @@ pub fn remove(instance: &str) -> Result<InstallState, Failure> {
             if path.is_empty() {
                 continue;
             }
-            let resolved = std::fs::canonicalize(super::expand_tilde(&path)).unwrap_or_else(|_| PathBuf::from(&path));
+            let resolved = std::fs::canonicalize(super::expand_tilde(&path))
+                .unwrap_or_else(|_| PathBuf::from(&path));
             if resolved.starts_with(&real) {
-                return Err(error(instance, "remove-install", "A provider instance has a custom path inside this managed runtime. Clear that path before removing it."));
+                return Err(error(
+                    instance,
+                    "remove-install",
+                    "A provider instance has a custom path inside this managed runtime. Clear that path before removing it.",
+                ));
+            }
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(root.join("versions")) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if is_real_dir(&p) {
+                unlock_release(&p);
             }
         }
     }
@@ -607,7 +944,10 @@ pub fn remove(instance: &str) -> Result<InstallState, Failure> {
         error(instance, "remove-install", "Could not remove the managed Antigravity runtime. Check for open processes and try again.")
     })?;
     update(|s| {
-        *s = InstallState { version: None, ..idle_state() };
+        *s = InstallState {
+            version: None,
+            ..idle_state()
+        };
     });
     Ok(current())
 }
@@ -619,17 +959,48 @@ mod tests {
     #[test]
     fn only_the_release_this_platform_gets_is_taken() {
         let sha = "ab".repeat(64);
-        let manifest = |version: &str, url: &str| json!({ "version": version, "url": url, "sha512": sha });
-        let good = manifest("1.5.14", "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.14-123/darwin-arm/cli_mac_arm64.tar.gz");
+        let manifest =
+            |version: &str, url: &str| json!({ "version": version, "url": url, "sha512": sha });
+        let good = manifest(
+            "1.5.14",
+            "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.14-123/darwin-arm/cli_mac_arm64.tar.gz",
+        );
         let r = parse_release(&good, "darwin", "arm64", false, DOWNLOAD_BASE).unwrap();
-        assert_eq!((r.version.as_str(), r.executable, r.archive), ("1.5.14", "antigravity", true));
-        assert!(parse_release(&good, "linux", "arm64", false, DOWNLOAD_BASE).is_none(), "another platform's file");
-        let musl = manifest("1.5.14", "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.14-9/linux-x64-musl/cli_linux_x64_musl.tar.gz");
+        assert_eq!(
+            (r.version.as_str(), r.executable, r.archive),
+            ("1.5.14", "antigravity", true)
+        );
+        assert!(
+            parse_release(&good, "linux", "arm64", false, DOWNLOAD_BASE).is_none(),
+            "another platform's file"
+        );
+        let musl = manifest(
+            "1.5.14",
+            "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.14-9/linux-x64-musl/cli_linux_x64_musl.tar.gz",
+        );
         assert!(parse_release(&musl, "linux", "x64", true, DOWNLOAD_BASE).is_some());
-        let windows = manifest("1.6.0", "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.0-1/windows-x64/cli_windows_x64.exe");
-        assert_eq!(parse_release(&windows, "win32", "x64", false, DOWNLOAD_BASE).map(|r| r.executable), Some("agy.exe"));
+        let windows = manifest(
+            "1.6.0",
+            "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.0-1/windows-x64/cli_windows_x64.exe",
+        );
+        assert_eq!(
+            parse_release(&windows, "win32", "x64", false, DOWNLOAD_BASE).map(|r| r.executable),
+            Some("agy.exe")
+        );
         assert!(parse_release(&manifest("1.4.5", "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.4.5-1/darwin-arm/cli_mac_arm64.tar.gz"), "darwin", "arm64", false, DOWNLOAD_BASE).is_none(), "older than the CLI");
-        assert!(parse_release(&manifest("1.5.14", "https://evil.example/antigravity-cli/1.5.14-1/darwin-arm/cli_mac_arm64.tar.gz"), "darwin", "arm64", false, DOWNLOAD_BASE).is_none());
+        assert!(
+            parse_release(
+                &manifest(
+                    "1.5.14",
+                    "https://evil.example/antigravity-cli/1.5.14-1/darwin-arm/cli_mac_arm64.tar.gz"
+                ),
+                "darwin",
+                "arm64",
+                false,
+                DOWNLOAD_BASE
+            )
+            .is_none()
+        );
         let bad_sha = json!({ "version": "1.5.14", "url": good["url"], "sha512": "xyz" });
         assert!(parse_release(&bad_sha, "darwin", "arm64", false, DOWNLOAD_BASE).is_none());
     }

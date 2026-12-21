@@ -4,16 +4,18 @@
 //! back to exactly the JSON it came from. So must the samples of what the
 //! recordings lack: what the Domovoi server sends, and the shapes no session used.
 
+use domovoi_model::typed::{
+    EditorId, ExecutionEnvironmentDescriptor, ExecutionEnvironmentPlatformOs, KeybindingCommand,
+    KeybindingWhenNode, ProviderOptionDescriptor, ResolvedKeybindingRule, ServerConfigIssue,
+    ServerConfigStreamEvent, ServerInstallation, ServerLifecycleStreamEvent, ServerPackageRunner,
+    ServerProvider, ServerProviderDelta, ServerProviderState, ServerProviderUpdatedPayload,
+    ServerUpsertKeybindingResult,
+};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
-use domovoi_model::typed::{
-    EditorId, ExecutionEnvironmentDescriptor, ExecutionEnvironmentPlatformOs, KeybindingCommand, KeybindingWhenNode, ProviderOptionDescriptor,
-    ResolvedKeybindingRule, ServerConfigIssue, ServerConfigStreamEvent, ServerInstallation, ServerLifecycleStreamEvent, ServerPackageRunner,
-    ServerProvider, ServerProviderDelta, ServerProviderState, ServerProviderUpdatedPayload, ServerUpsertKeybindingResult,
-};
 
 const FIXTURES: [&str; 1] = ["session1"];
 const ENVIRONMENT_ROUTE: &str = "/.well-known/domovoi/environment";
@@ -29,13 +31,23 @@ const KINDS_IN_FIXTURES: [&str; 5] = [
 ];
 
 fn fixture(name: &str) -> Vec<Value> {
-    let path = format!("{}/../../fixtures/native/{name}/wire.ndjson", env!("CARGO_MANIFEST_DIR"));
-    std::fs::read_to_string(&path).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+    let path = format!(
+        "{}/../../fixtures/native/{name}/wire.ndjson",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    std::fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
 }
 
 fn sample(name: &str) -> Value {
     let path = format!("{}/tests/samples/{name}", env!("CARGO_MANIFEST_DIR"));
-    serde_json::from_str(&std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{path}: {error}"))).unwrap()
+    serde_json::from_str(
+        &std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{path}: {error}")),
+    )
+    .unwrap()
 }
 
 /// What the recorded sessions hold of this family, by kind.
@@ -47,14 +59,19 @@ struct Recorded {
 }
 
 fn recorded() -> Recorded {
-    let mut recorded = Recorded { payloads: Vec::new(), unreadable_environment_bodies: 0 };
+    let mut recorded = Recorded {
+        payloads: Vec::new(),
+        unreadable_environment_bodies: 0,
+    };
     for name in FIXTURES {
         let mut requests: BTreeMap<(i64, String), String> = BTreeMap::new();
         for line in fixture(name) {
             if line["kind"] == "http" {
                 if line["path"] == ENVIRONMENT_ROUTE && line["method"] == "GET" {
                     match &line["res"] {
-                        body @ Value::Object(_) => recorded.payloads.push((format!("GET {ENVIRONMENT_ROUTE}"), body.clone())),
+                        body @ Value::Object(_) => recorded
+                            .payloads
+                            .push((format!("GET {ENVIRONMENT_ROUTE}"), body.clone())),
                         _ => recorded.unreadable_environment_bodies += 1,
                     }
                 }
@@ -66,20 +83,33 @@ fn recorded() -> Recorded {
             }
             let connection = line["conn"].as_i64().unwrap_or(0);
             if frame["_tag"] == "Request" {
-                requests.insert((connection, frame["id"].to_string()), frame["tag"].as_str().unwrap_or_default().to_owned());
+                requests.insert(
+                    (connection, frame["id"].to_string()),
+                    frame["tag"].as_str().unwrap_or_default().to_owned(),
+                );
                 continue;
             }
-            let Some(rpc) = requests.get(&(connection, frame["requestId"].to_string())) else { continue };
+            let Some(rpc) = requests.get(&(connection, frame["requestId"].to_string())) else {
+                continue;
+            };
             match (frame["_tag"].as_str(), rpc.as_str()) {
                 (Some("Chunk"), "subscribeServerConfig" | "subscribeServerLifecycle") => {
                     for item in frame["values"].as_array().unwrap() {
-                        recorded.payloads.push((format!("{rpc} {}", item["type"].as_str().unwrap_or("<no type>")), item.clone()));
+                        recorded.payloads.push((
+                            format!("{rpc} {}", item["type"].as_str().unwrap_or("<no type>")),
+                            item.clone(),
+                        ));
                     }
                 }
-                (Some("Exit"), "server.refreshProviders" | "server.upsertKeybinding" | "server.removeKeybinding")
-                    if frame["exit"]["_tag"] == "Success" =>
-                {
-                    recorded.payloads.push((rpc.clone(), frame["exit"]["value"].clone()));
+                (
+                    Some("Exit"),
+                    "server.refreshProviders"
+                    | "server.upsertKeybinding"
+                    | "server.removeKeybinding",
+                ) if frame["exit"]["_tag"] == "Success" => {
+                    recorded
+                        .payloads
+                        .push((rpc.clone(), frame["exit"]["value"].clone()));
                 }
                 _ => {}
             }
@@ -130,8 +160,15 @@ fn occurrences(record: &impl Debug, marker: &str) -> Vec<String> {
         } else if character == '"' {
             in_string = true;
         } else if text[at..].starts_with(marker) {
-            let from = text[..at].char_indices().rev().nth(40).map_or(0, |(start, _)| start);
-            let to = text[at..].char_indices().nth(60).map_or(text.len(), |(end, _)| at + end);
+            let from = text[..at]
+                .char_indices()
+                .rev()
+                .nth(40)
+                .map_or(0, |(start, _)| start);
+            let to = text[at..]
+                .char_indices()
+                .nth(60)
+                .map_or(text.len(), |(end, _)| at + end);
             found.push(format!("…{}…", &text[from..to]));
         }
     }
@@ -148,16 +185,24 @@ fn unread(record: &impl Debug) -> Vec<String> {
 
 /// Decodes `record` as `T` and encodes it again; `Err` says how the round trip failed.
 fn round_trip<T: DeserializeOwned + Serialize + Debug>(record: &Value) -> Result<(), String> {
-    let typed: T = serde_json::from_value(record.clone()).map_err(|error| format!("does not decode: {error}"))?;
+    let typed: T = serde_json::from_value(record.clone())
+        .map_err(|error| format!("does not decode: {error}"))?;
     let unknown = unread(&typed);
     if !unknown.is_empty() {
-        return Err(format!("holds what this build could not read:\n    {}", unknown.join("\n    ")));
+        return Err(format!(
+            "holds what this build could not read:\n    {}",
+            unknown.join("\n    ")
+        ));
     }
-    let encoded = serde_json::to_value(&typed).map_err(|error| format!("does not encode: {error}"))?;
+    let encoded =
+        serde_json::to_value(&typed).map_err(|error| format!("does not encode: {error}"))?;
     if encoded != *record {
         let mut lines = Vec::new();
         differences("", record, &encoded, &mut lines);
-        return Err(format!("encodes differently:\n    {}", lines.join("\n    ")));
+        return Err(format!(
+            "encodes differently:\n    {}",
+            lines.join("\n    ")
+        ));
     }
     Ok(())
 }
@@ -167,7 +212,9 @@ fn round_trip_as(kind: &str, payload: &Value) -> Result<(), String> {
         "subscribeServerConfig" => round_trip::<ServerConfigStreamEvent>(payload),
         "subscribeServerLifecycle" => round_trip::<ServerLifecycleStreamEvent>(payload),
         "server.refreshProviders" => round_trip::<ServerProviderUpdatedPayload>(payload),
-        "server.upsertKeybinding" | "server.removeKeybinding" => round_trip::<ServerUpsertKeybindingResult>(payload),
+        "server.upsertKeybinding" | "server.removeKeybinding" => {
+            round_trip::<ServerUpsertKeybindingResult>(payload)
+        }
         "GET" => round_trip::<ExecutionEnvironmentDescriptor>(payload),
         other => Err(format!("no typed record for `{other}`")),
     }
@@ -189,24 +236,62 @@ fn recorded_server_traffic_round_trips_through_its_types() {
     for (kind, count) in &checked {
         println!("{kind}: {count}");
     }
-    println!("GET {ENVIRONMENT_ROUTE} recorded as a compressed body (not checked): {}", recorded.unreadable_environment_bodies);
+    println!(
+        "GET {ENVIRONMENT_ROUTE} recorded as a compressed body (not checked): {}",
+        recorded.unreadable_environment_bodies
+    );
     for kind in KINDS_IN_FIXTURES {
-        assert!(checked.contains_key(kind), "the fixtures hold no `{kind}`: the walk over them is broken");
+        assert!(
+            checked.contains_key(kind),
+            "the fixtures hold no `{kind}`: the walk over them is broken"
+        );
     }
-    let report: Vec<String> = failures.iter().map(|(failure, count)| format!("{count}× {failure}")).collect();
-    assert!(failures.is_empty(), "{} kinds of failure:\n{}", failures.len(), report.join("\n"));
+    let report: Vec<String> = failures
+        .iter()
+        .map(|(failure, count)| format!("{count}× {failure}"))
+        .collect();
+    assert!(
+        failures.is_empty(),
+        "{} kinds of failure:\n{}",
+        failures.len(),
+        report.join("\n")
+    );
 }
 
 /// The samples of this family: each file, the type its items decode as, and
 /// whether it holds a list of stream items or one document.
 const SAMPLES: [(&str, &str, bool); 8] = [
-    ("subscribeServerConfig.domovoi-server.json", "subscribeServerConfig", true),
+    (
+        "subscribeServerConfig.domovoi-server.json",
+        "subscribeServerConfig",
+        true,
+    ),
     ("subscribeServerConfig.json", "subscribeServerConfig", true),
-    ("subscribeServerLifecycle.domovoi-server.json", "subscribeServerLifecycle", true),
-    ("subscribeServerLifecycle.json", "subscribeServerLifecycle", true),
-    ("server.refreshProviders.domovoi-server.json", "server.refreshProviders", false),
-    ("server.upsertKeybinding.json", "server.upsertKeybinding", false),
-    ("server.removeKeybinding.json", "server.removeKeybinding", false),
+    (
+        "subscribeServerLifecycle.domovoi-server.json",
+        "subscribeServerLifecycle",
+        true,
+    ),
+    (
+        "subscribeServerLifecycle.json",
+        "subscribeServerLifecycle",
+        true,
+    ),
+    (
+        "server.refreshProviders.domovoi-server.json",
+        "server.refreshProviders",
+        false,
+    ),
+    (
+        "server.upsertKeybinding.json",
+        "server.upsertKeybinding",
+        false,
+    ),
+    (
+        "server.removeKeybinding.json",
+        "server.removeKeybinding",
+        false,
+    ),
     ("environment.domovoi-server.json", "GET", false),
 ];
 
@@ -216,7 +301,14 @@ fn samples_round_trip_through_their_types() {
     let mut event_types: BTreeSet<String> = BTreeSet::new();
     for (file, kind, is_stream) in SAMPLES {
         let document = sample(file);
-        let items: Vec<Value> = if is_stream { document.as_array().unwrap_or_else(|| panic!("{file} is not a list")).clone() } else { vec![document] };
+        let items: Vec<Value> = if is_stream {
+            document
+                .as_array()
+                .unwrap_or_else(|| panic!("{file} is not a list"))
+                .clone()
+        } else {
+            vec![document]
+        };
         assert!(!items.is_empty(), "{file} is empty");
         for (index, item) in items.iter().enumerate() {
             if let Some(event_type) = item["type"].as_str().filter(|_| is_stream) {
@@ -243,34 +335,101 @@ fn samples_round_trip_through_their_types() {
         "subscribeServerLifecycle ready",
         "subscribeServerLifecycle legacyThreadMigration",
     ] {
-        assert!(event_types.contains(event_type), "no sample holds a `{event_type}`");
+        assert!(
+            event_types.contains(event_type),
+            "no sample holds a `{event_type}`"
+        );
     }
 }
 
 #[test]
 fn what_the_client_reads_is_there_to_read() {
-    let events: Vec<ServerConfigStreamEvent> = serde_json::from_value(sample("subscribeServerConfig.domovoi-server.json")).unwrap();
-    let ServerConfigStreamEvent::Snapshot(snapshot) = &events[0] else { panic!("the stream starts with a snapshot") };
+    let events: Vec<ServerConfigStreamEvent> =
+        serde_json::from_value(sample("subscribeServerConfig.domovoi-server.json")).unwrap();
+    let ServerConfigStreamEvent::Snapshot(snapshot) = &events[0] else {
+        panic!("the stream starts with a snapshot")
+    };
     let config = &snapshot.config;
-    assert_eq!(config.environment.environment_id.as_str(), "5f0c1c57-6f0e-4d0b-9a57-0e3f6f0a2b11");
-    assert_eq!((config.environment.platform.os.as_str(), config.environment.platform.arch.as_str()), ("darwin", "arm64"));
+    assert_eq!(
+        config.environment.environment_id.as_str(),
+        "5f0c1c57-6f0e-4d0b-9a57-0e3f6f0a2b11"
+    );
+    assert_eq!(
+        (
+            config.environment.platform.os.as_str(),
+            config.environment.platform.arch.as_str()
+        ),
+        ("darwin", "arm64")
+    );
     assert_eq!(config.environment.server_version, "0.1.9");
 
-    let claude = config.providers.iter().find(|provider| provider.instance_id.as_str() == "claudeAgent").unwrap();
-    assert_eq!((claude.driver.as_str(), claude.display_name.as_deref(), &claude.status), ("claudeAgent", Some("Claude"), &ServerProviderState::Ready));
-    assert_eq!(claude.auth.label.as_deref(), Some("Claude Max Subscription"));
+    let claude = config
+        .providers
+        .iter()
+        .find(|provider| provider.instance_id.as_str() == "claudeAgent")
+        .unwrap();
+    assert_eq!(
+        (
+            claude.driver.as_str(),
+            claude.display_name.as_deref(),
+            &claude.status
+        ),
+        ("claudeAgent", Some("Claude"), &ServerProviderState::Ready)
+    );
+    assert_eq!(
+        claude.auth.label.as_deref(),
+        Some("Claude Max Subscription")
+    );
     assert_eq!(claude.slash_commands.as_deref().unwrap()[0].name, "review");
-    let model = claude.models.iter().find(|model| model.is_default == Some(true)).unwrap();
-    let descriptors = model.capabilities.as_ref().unwrap().option_descriptors.as_deref().unwrap();
+    let model = claude
+        .models
+        .iter()
+        .find(|model| model.is_default == Some(true))
+        .unwrap();
+    let descriptors = model
+        .capabilities
+        .as_ref()
+        .unwrap()
+        .option_descriptors
+        .as_deref()
+        .unwrap();
     assert_eq!(descriptors[0].id(), Some("effort"));
-    assert!(descriptors[0].options().iter().any(|choice| choice.id == "medium" && choice.is_default == Some(true)));
-    assert_eq!((descriptors[1].id(), descriptors[1].options().len()), (Some("ultracode"), 0));
+    assert!(
+        descriptors[0]
+            .options()
+            .iter()
+            .any(|choice| choice.id == "medium" && choice.is_default == Some(true))
+    );
+    assert_eq!(
+        (descriptors[1].id(), descriptors[1].options().len()),
+        (Some("ultracode"), 0)
+    );
 
-    let ServerConfigStreamEvent::KeybindingsUpdated(updated) = events.last().unwrap() else { panic!("the stream ends with the keybindings") };
-    let rule = updated.payload.keybindings.iter().find(|rule| rule.command.script_id() == Some("dev")).unwrap();
-    assert_eq!((rule.command.as_str(), rule.shortcut.key.as_str(), rule.shortcut.mod_key, rule.shortcut.shift_key), ("script.dev.run", "d", true, true));
-    assert!(matches!(&rule.when_ast, Some(KeybindingWhenNode::Or { left, .. }) if **left == KeybindingWhenNode::Identifier { name: "terminalFocus".into() }));
-    assert!(matches!(updated.payload.issues[0], ServerConfigIssue::KeybindingsInvalidEntry(_)));
+    let ServerConfigStreamEvent::KeybindingsUpdated(updated) = events.last().unwrap() else {
+        panic!("the stream ends with the keybindings")
+    };
+    let rule = updated
+        .payload
+        .keybindings
+        .iter()
+        .find(|rule| rule.command.script_id() == Some("dev"))
+        .unwrap();
+    assert_eq!(
+        (
+            rule.command.as_str(),
+            rule.shortcut.key.as_str(),
+            rule.shortcut.mod_key,
+            rule.shortcut.shift_key
+        ),
+        ("script.dev.run", "d", true, true)
+    );
+    assert!(
+        matches!(&rule.when_ast, Some(KeybindingWhenNode::Or { left, .. }) if **left == KeybindingWhenNode::Identifier { name: "terminalFocus".into() })
+    );
+    assert!(matches!(
+        updated.payload.issues[0],
+        ServerConfigIssue::KeybindingsInvalidEntry(_)
+    ));
 }
 
 #[test]
@@ -280,19 +439,29 @@ fn an_unknown_enum_value_survives_a_round_trip() {
     descriptor["platform"] = json!({ "os": "win32", "arch": "riscv64", "machine": "mainframe" });
     descriptor["capabilities"]["serverSelfUpdate"] = json!("teleport");
     let typed: ExecutionEnvironmentDescriptor = serde_json::from_value(descriptor.clone()).unwrap();
-    assert_eq!(typed.platform.os, ExecutionEnvironmentPlatformOs::Other("win32".into()));
+    assert_eq!(
+        typed.platform.os,
+        ExecutionEnvironmentPlatformOs::Other("win32".into())
+    );
     assert_eq!(typed.platform.arch.as_str(), "riscv64");
     assert_eq!(serde_json::to_value(&typed).unwrap(), descriptor);
 
-    let mut provider = sample("server.refreshProviders.domovoi-server.json")["providers"][0].clone();
+    let mut provider =
+        sample("server.refreshProviders.domovoi-server.json")["providers"][0].clone();
     provider["status"] = json!("hibernating");
     provider["auth"]["status"] = json!("expired");
     let typed: ServerProvider = serde_json::from_value(provider.clone()).unwrap();
-    assert_eq!(typed.status, ServerProviderState::Other("hibernating".into()));
+    assert_eq!(
+        typed.status,
+        ServerProviderState::Other("hibernating".into())
+    );
     assert_eq!(serde_json::to_value(&typed).unwrap(), provider);
 
     let editor: EditorId = serde_json::from_value(json!("emacs")).unwrap();
-    assert_eq!((editor.as_str(), serde_json::to_value(&editor).unwrap()), ("emacs", json!("emacs")));
+    assert_eq!(
+        (editor.as_str(), serde_json::to_value(&editor).unwrap()),
+        ("emacs", json!("emacs"))
+    );
 }
 
 #[test]
@@ -300,24 +469,43 @@ fn a_keybinding_command_is_a_listed_one_a_script_run_or_kept_as_sent() {
     for (sent, expected) in [
         ("chat.new", KeybindingCommand::ChatNew),
         ("thread.jump.9", KeybindingCommand::ThreadJump9),
-        ("script.dev-server.run", KeybindingCommand::ScriptRun("script.dev-server.run".into())),
+        (
+            "script.dev-server.run",
+            KeybindingCommand::ScriptRun("script.dev-server.run".into()),
+        ),
         // Not a script id the schema allows: upper case, empty, and too long.
-        ("script.Dev.run", KeybindingCommand::Other("script.Dev.run".into())),
-        ("script..run", KeybindingCommand::Other("script..run".into())),
-        ("script.abcdefghijklmnopqrstuvwxy.run", KeybindingCommand::Other("script.abcdefghijklmnopqrstuvwxy.run".into())),
-        ("time.travel", KeybindingCommand::Other("time.travel".into())),
+        (
+            "script.Dev.run",
+            KeybindingCommand::Other("script.Dev.run".into()),
+        ),
+        (
+            "script..run",
+            KeybindingCommand::Other("script..run".into()),
+        ),
+        (
+            "script.abcdefghijklmnopqrstuvwxy.run",
+            KeybindingCommand::Other("script.abcdefghijklmnopqrstuvwxy.run".into()),
+        ),
+        (
+            "time.travel",
+            KeybindingCommand::Other("time.travel".into()),
+        ),
     ] {
         let command: KeybindingCommand = serde_json::from_value(json!(sent)).unwrap();
         assert_eq!(command, expected);
         assert_eq!(serde_json::to_value(&command).unwrap(), json!(sent));
     }
-    assert_eq!(KeybindingCommand::ScriptRun("script.dev-server.run".into()).script_id(), Some("dev-server"));
+    assert_eq!(
+        KeybindingCommand::ScriptRun("script.dev-server.run".into()).script_id(),
+        Some("dev-server")
+    );
     assert_eq!(KeybindingCommand::ChatNew.script_id(), None);
 }
 
 #[test]
 fn an_unknown_union_tag_survives_a_round_trip() {
-    let event = json!({ "version": 2, "type": "pluginsUpdated", "payload": { "plugins": ["a", "b"] } });
+    let event =
+        json!({ "version": 2, "type": "pluginsUpdated", "payload": { "plugins": ["a", "b"] } });
     let typed: ServerConfigStreamEvent = serde_json::from_value(event.clone()).unwrap();
     assert!(matches!(typed, ServerConfigStreamEvent::Other(_)));
     assert_eq!(serde_json::to_value(&typed).unwrap(), event);
@@ -335,12 +523,17 @@ fn an_unknown_union_tag_survives_a_round_trip() {
         "whenAst": { "type": "and", "left": { "type": "identifier", "name": "composerFocus" }, "right": { "type": "xor", "nodes": [1, 2] } },
     });
     let typed: ResolvedKeybindingRule = serde_json::from_value(rule.clone()).unwrap();
-    assert!(matches!(&typed.when_ast, Some(KeybindingWhenNode::And { right, .. }) if matches!(**right, KeybindingWhenNode::Other(_))));
+    assert!(
+        matches!(&typed.when_ast, Some(KeybindingWhenNode::And { right, .. }) if matches!(**right, KeybindingWhenNode::Other(_)))
+    );
     assert_eq!(serde_json::to_value(&typed).unwrap(), rule);
 
     let option = json!({ "id": "temperature", "label": "Temperature", "type": "number", "min": 0, "max": 2 });
     let typed: ProviderOptionDescriptor = serde_json::from_value(option.clone()).unwrap();
-    assert_eq!((typed.id(), typed.label(), typed.options().len()), (Some("temperature"), Some("Temperature"), 0));
+    assert_eq!(
+        (typed.id(), typed.label(), typed.options().len()),
+        (Some("temperature"), Some("Temperature"), 0)
+    );
     assert_eq!(serde_json::to_value(&typed).unwrap(), option);
 
     let issue = json!({ "kind": "settings.malformed-config", "message": "settings.json is not valid JSON" });
@@ -355,7 +548,10 @@ fn a_server_installation_this_build_cannot_read_is_kept_as_sent() {
         (json!({ "kind": "npx" }), true),
         (json!({ "kind": "pnpm-dlx" }), true),
         (json!({ "kind": "npm-global", "prefix": "/opt/node" }), true),
-        (json!({ "kind": "t3-launcher", "launcher": "/opt/bin/t3 ", "baseDir": " /data/t3" }), true),
+        (
+            json!({ "kind": "t3-launcher", "launcher": "/opt/bin/t3 ", "baseDir": " /data/t3" }),
+            true,
+        ),
         // As the schema's own tests have it: these read as no installation at all.
         (json!({ "kind": "future-manager" }), false),
         (json!({ "kind": "npm-global" }), false),
@@ -363,47 +559,188 @@ fn a_server_installation_this_build_cannot_read_is_kept_as_sent() {
         (json!("npx"), false),
     ] {
         let typed: ServerInstallation = serde_json::from_value(sent.clone()).unwrap();
-        assert_eq!(!matches!(typed, ServerInstallation::Other(_)), known, "{sent}");
+        assert_eq!(
+            !matches!(typed, ServerInstallation::Other(_)),
+            known,
+            "{sent}"
+        );
         assert_eq!(serde_json::to_value(&typed).unwrap(), sent);
     }
     let runner: ServerInstallation = serde_json::from_value(json!({ "kind": "bunx" })).unwrap();
-    assert_eq!(runner, ServerInstallation::PackageRunner { kind: ServerPackageRunner::Bunx });
+    assert_eq!(
+        runner,
+        ServerInstallation::PackageRunner {
+            kind: ServerPackageRunner::Bunx
+        }
+    );
 }
 
 #[test]
 fn a_record_missing_a_required_field_is_an_error() {
     let without = |mut record: Value, pointer: &str, field: &str| {
-        record.pointer_mut(pointer).and_then(Value::as_object_mut).unwrap().remove(field).unwrap();
+        record
+            .pointer_mut(pointer)
+            .and_then(Value::as_object_mut)
+            .unwrap()
+            .remove(field)
+            .unwrap();
         record
     };
     let error = |result: Result<(), serde_json::Error>| result.unwrap_err().to_string();
 
     let descriptor = sample("environment.domovoi-server.json");
-    assert!(error(serde_json::from_value::<ExecutionEnvironmentDescriptor>(without(descriptor.clone(), "", "serverVersion")).map(drop)).contains("serverVersion"));
-    assert!(error(serde_json::from_value::<ExecutionEnvironmentDescriptor>(without(descriptor, "/platform", "arch")).map(drop)).contains("arch"));
+    assert!(
+        error(
+            serde_json::from_value::<ExecutionEnvironmentDescriptor>(without(
+                descriptor.clone(),
+                "",
+                "serverVersion"
+            ))
+            .map(drop)
+        )
+        .contains("serverVersion")
+    );
+    assert!(
+        error(
+            serde_json::from_value::<ExecutionEnvironmentDescriptor>(without(
+                descriptor,
+                "/platform",
+                "arch"
+            ))
+            .map(drop)
+        )
+        .contains("arch")
+    );
 
     let provider = sample("server.refreshProviders.domovoi-server.json")["providers"][0].clone();
-    assert!(error(serde_json::from_value::<ServerProvider>(without(provider.clone(), "", "models")).map(drop)).contains("models"));
-    assert!(error(serde_json::from_value::<ServerProvider>(without(provider.clone(), "/auth", "status")).map(drop)).contains("status"));
-    assert!(error(serde_json::from_value::<ServerProvider>(without(provider.clone(), "/models/0", "isCustom")).map(drop)).contains("isCustom"));
+    assert!(
+        error(
+            serde_json::from_value::<ServerProvider>(without(provider.clone(), "", "models"))
+                .map(drop)
+        )
+        .contains("models")
+    );
+    assert!(
+        error(
+            serde_json::from_value::<ServerProvider>(without(provider.clone(), "/auth", "status"))
+                .map(drop)
+        )
+        .contains("status")
+    );
+    assert!(
+        error(
+            serde_json::from_value::<ServerProvider>(without(
+                provider.clone(),
+                "/models/0",
+                "isCustom"
+            ))
+            .map(drop)
+        )
+        .contains("isCustom")
+    );
     // A delta may leave its lists out, and nothing else.
     let delta = without(provider.clone(), "", "models");
-    assert!(serde_json::from_value::<ServerProviderDelta>(delta.clone()).unwrap().models.is_none());
-    assert!(error(serde_json::from_value::<ServerProviderDelta>(without(delta, "", "checkedAt")).map(drop)).contains("checkedAt"));
+    assert!(
+        serde_json::from_value::<ServerProviderDelta>(delta.clone())
+            .unwrap()
+            .models
+            .is_none()
+    );
+    assert!(
+        error(
+            serde_json::from_value::<ServerProviderDelta>(without(delta, "", "checkedAt"))
+                .map(drop)
+        )
+        .contains("checkedAt")
+    );
 
     // A stream event of a known type must decode in full: it does not become `Other`.
     let events = sample("subscribeServerConfig.domovoi-server.json");
-    assert!(error(serde_json::from_value::<ServerConfigStreamEvent>(without(events[0].clone(), "/config", "cwd")).map(drop)).contains("cwd"));
-    assert!(error(serde_json::from_value::<ServerConfigStreamEvent>(without(events[3].clone(), "/payload", "issues")).map(drop)).contains("issues"));
-    assert!(error(serde_json::from_value::<ServerConfigStreamEvent>(without(events[1].clone(), "", "type")).map(drop)).contains("type"));
+    assert!(
+        error(
+            serde_json::from_value::<ServerConfigStreamEvent>(without(
+                events[0].clone(),
+                "/config",
+                "cwd"
+            ))
+            .map(drop)
+        )
+        .contains("cwd")
+    );
+    assert!(
+        error(
+            serde_json::from_value::<ServerConfigStreamEvent>(without(
+                events[3].clone(),
+                "/payload",
+                "issues"
+            ))
+            .map(drop)
+        )
+        .contains("issues")
+    );
+    assert!(
+        error(
+            serde_json::from_value::<ServerConfigStreamEvent>(without(
+                events[1].clone(),
+                "",
+                "type"
+            ))
+            .map(drop)
+        )
+        .contains("type")
+    );
     let lifecycle = sample("subscribeServerLifecycle.domovoi-server.json");
-    assert!(error(serde_json::from_value::<ServerLifecycleStreamEvent>(without(lifecycle[0].clone(), "", "sequence")).map(drop)).contains("sequence"));
-    assert!(error(serde_json::from_value::<ServerLifecycleStreamEvent>(without(lifecycle[1].clone(), "/payload", "at")).map(drop)).contains("at"));
+    assert!(
+        error(
+            serde_json::from_value::<ServerLifecycleStreamEvent>(without(
+                lifecycle[0].clone(),
+                "",
+                "sequence"
+            ))
+            .map(drop)
+        )
+        .contains("sequence")
+    );
+    assert!(
+        error(
+            serde_json::from_value::<ServerLifecycleStreamEvent>(without(
+                lifecycle[1].clone(),
+                "/payload",
+                "at"
+            ))
+            .map(drop)
+        )
+        .contains("at")
+    );
 
     // So must a node of a known type, an option and an issue.
-    assert!(error(serde_json::from_value::<KeybindingWhenNode>(json!({ "type": "and", "left": { "type": "identifier", "name": "a" } })).map(drop)).contains("right"));
-    assert!(error(serde_json::from_value::<ProviderOptionDescriptor>(json!({ "id": "effort", "label": "Reasoning", "type": "select" })).map(drop)).contains("options"));
-    assert!(error(serde_json::from_value::<ServerConfigIssue>(json!({ "kind": "keybindings.invalid-entry", "message": "bad rule" })).map(drop)).contains("index"));
+    assert!(
+        error(
+            serde_json::from_value::<KeybindingWhenNode>(
+                json!({ "type": "and", "left": { "type": "identifier", "name": "a" } })
+            )
+            .map(drop)
+        )
+        .contains("right")
+    );
+    assert!(
+        error(
+            serde_json::from_value::<ProviderOptionDescriptor>(
+                json!({ "id": "effort", "label": "Reasoning", "type": "select" })
+            )
+            .map(drop)
+        )
+        .contains("options")
+    );
+    assert!(
+        error(
+            serde_json::from_value::<ServerConfigIssue>(
+                json!({ "kind": "keybindings.invalid-entry", "message": "bad rule" })
+            )
+            .map(drop)
+        )
+        .contains("index")
+    );
 }
 
 #[test]
@@ -416,6 +753,9 @@ fn a_keybinding_this_build_cannot_read_is_left_out_of_the_list_and_kept() {
         "issues": [],
     });
     let typed: ServerUpsertKeybindingResult = serde_json::from_value(sent.clone()).unwrap();
-    assert_eq!((typed.keybindings.len(), typed.keybindings.unread()), (1, 1));
+    assert_eq!(
+        (typed.keybindings.len(), typed.keybindings.unread()),
+        (1, 1)
+    );
     assert_eq!(serde_json::to_value(&typed).unwrap(), sent);
 }

@@ -15,7 +15,11 @@
 //!   finds the executable and its version, and shows the account as the last
 //!   session (or sign-in) left it, kept in the profile across restarts.
 
-#![expect(clippy::disallowed_types, clippy::disallowed_macros, reason = "the ACP agent's `session/new` answer and config options, read as the agent sends them")]
+#![expect(
+    clippy::disallowed_types,
+    clippy::disallowed_macros,
+    reason = "the ACP agent's `session/new` answer and config options, read as the agent sends them"
+)]
 
 pub mod acp;
 pub mod activity;
@@ -29,14 +33,15 @@ pub mod skills;
 pub mod usage;
 
 use crate::providers::Tool;
+use domovoi_model::typed::{
+    ModelCapabilities, ProviderOptionChoice, ProviderOptionDescriptor, ProviderOptionRole,
+    RuntimeMode, SelectProviderOptionDescriptor, ServerProvider, ServerProviderAuthStatus,
+    ServerProviderModel, ServerProviderSetup, ServerProviderSlashCommand, ServerProviderState,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use domovoi_model::typed::{
-    ModelCapabilities, ProviderOptionChoice, ProviderOptionDescriptor, ProviderOptionRole, RuntimeMode, SelectProviderOptionDescriptor, ServerProvider,
-    ServerProviderAuthStatus, ServerProviderModel, ServerProviderSetup, ServerProviderSlashCommand, ServerProviderState,
-};
 
 pub const DRIVER: &str = "antigravity";
 /// The built-in instance's id (t3code's default instance of the driver).
@@ -46,7 +51,11 @@ pub const DISPLAY_NAME: &str = "Antigravity";
 pub const DEFAULT_MODEL: &str = "antigravity-default";
 /// The catalog's default chat model.
 pub const DEFAULT_CHAT_MODEL: &str = "gemini-3.8-flash-high";
-pub const TOOL: Tool = Tool { program: "agy", label: "Antigravity", env: "DOMOVOI_ANTIGRAVITY_BINARY" };
+pub const TOOL: Tool = Tool {
+    program: "agy",
+    label: "Antigravity",
+    env: "DOMOVOI_ANTIGRAVITY_BINARY",
+};
 /// The agent's own name of its executable on older installs.
 const ALTERNATE_PROGRAM: &str = "antigravity";
 /// The oldest `agy` with the native `acp` subcommand.
@@ -58,12 +67,14 @@ pub const SIGN_IN_REQUIRED: &str = "Sign in to Antigravity in Settings before yo
 pub const AUTH_STDOUT_PREFIX: &str = "Open the following link to authenticate the ACP server: ";
 pub const AUTH_BROWSER_MARKER: &str = "__DOMOVOI_ANTIGRAVITY_AUTH_URL__";
 const SIGN_IN_MESSAGE: &str = "Sign in with Google to use Antigravity.";
-const AUTH_UNCHECKED_MESSAGE: &str = "Antigravity is installed. Google account access is not checked yet.";
-const MISSING_MESSAGE: &str = "Antigravity ACP runtime is not installed or its executable could not be found.";
+const AUTH_UNCHECKED_MESSAGE: &str =
+    "Antigravity is installed. Google account access is not checked yet.";
+const MISSING_MESSAGE: &str =
+    "Antigravity ACP runtime is not installed or its executable could not be found.";
 
 /// Inherited variables the agent must not see:
 /// Google credentials of the server's environment, and what Domovoi sets itself.
-pub const REMOVED_ENV: [&str; 18] = [
+pub const REMOVED_ENV: [&str; 19] = [
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
     "GOOGLE_APPLICATION_CREDENTIALS",
@@ -77,6 +88,7 @@ pub const REMOVED_ENV: [&str; 18] = [
     "AGY_ACP_ENABLE_OAUTH",
     "GEMINI_HOME",
     "AGY_ACP_FORCE_FILE_STORAGE",
+    "AGY_CLI_DISABLE_AUTO_UPDATE",
     "ANTIGRAVITY_HARNESS_PATH",
     "BROWSER",
     "PYTHONUNBUFFERED",
@@ -160,7 +172,9 @@ impl Config {
     /// Why the instance can't start with these settings.
     pub fn issue(&self) -> Option<String> {
         if let Some(provider) = &self.api_key_unresolved {
-            return Some(format!("Could not read the credential from the secret provider \"{provider}\". Unlock or fix it in Settings, then try again."));
+            return Some(format!(
+                "Could not read the credential from the secret provider \"{provider}\". Unlock or fix it in Settings, then try again."
+            ));
         }
         if self.extra && self.auth_method.uses_browser() {
             return Some(SHARED_LOGIN.into());
@@ -180,7 +194,17 @@ impl Config {
     /// What the agent's own process sees of these settings: changing any of
     /// it stops the instance's sessions (they run with the old ones).
     pub fn launch_key(&self) -> String {
-        crate::util::sha256_hex(format!("{}\0{}\0{}\0{}\0{}", self.auth_method.id(), self.api_key, self.gcp_project, self.gcp_location, self.binary_path).as_bytes())
+        crate::util::sha256_hex(
+            format!(
+                "{}\0{}\0{}\0{}\0{}",
+                self.auth_method.id(),
+                self.api_key,
+                self.gcp_project,
+                self.gcp_location,
+                self.binary_path
+            )
+            .as_bytes(),
+        )
     }
 }
 
@@ -188,21 +212,35 @@ impl Config {
 /// built-in instance no settings name.
 pub fn config(id: &str) -> Config {
     let configured = crate::providers::instance(id);
-    let c = configured.as_ref().and_then(|i| i.config.clone()).unwrap_or(Value::Null);
-    let text = |key: &str| c[key].as_str().map(str::trim).unwrap_or_default().to_owned();
+    let c = configured
+        .as_ref()
+        .and_then(|i| i.config.clone())
+        .unwrap_or(Value::Null);
+    let text = |key: &str| {
+        c[key]
+            .as_str()
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_owned()
+    };
     let (api_key, api_key_unresolved) = match crate::secrets::resolve(id, "apiKey", &c["apiKey"]) {
         Ok(key) => (key, None),
         Err(provider) => (String::new(), Some(provider)),
     };
     Config {
-        auth_method: c["authMethod"].as_str().and_then(AuthMethod::parse).unwrap_or_default(),
+        auth_method: c["authMethod"]
+            .as_str()
+            .and_then(AuthMethod::parse)
+            .unwrap_or_default(),
         api_key,
         api_key_unresolved,
         gcp_project: text("gcpProject"),
         gcp_location: text("gcpLocation"),
         binary_path: text("binaryPath"),
         enabled: crate::provider_switch::of(id).on(),
-        display_name: configured.and_then(|i| i.display_name).filter(|n| !n.trim().is_empty()),
+        display_name: configured
+            .and_then(|i| i.display_name)
+            .filter(|n| !n.trim().is_empty()),
         extra: id != BUILT_IN,
     }
 }
@@ -210,7 +248,12 @@ pub fn config(id: &str) -> Config {
 /// Every Antigravity instance: the built-in one, and those settings add.
 pub fn instances() -> Vec<String> {
     let mut ids = vec![BUILT_IN.to_owned()];
-    ids.extend(crate::providers::instances_of(DRIVER).into_iter().map(|(id, _)| id).filter(|id| id != BUILT_IN));
+    ids.extend(
+        crate::providers::instances_of(DRIVER)
+            .into_iter()
+            .map(|(id, _)| id)
+            .filter(|id| id != BUILT_IN),
+    );
     ids
 }
 
@@ -233,8 +276,16 @@ pub struct Executable {
 
 /// `1.5.14` as numbers.
 pub fn version_tuple(v: &str) -> Option<(u64, u64, u64)> {
-    let mut parts = v.trim().trim_start_matches('v').split(['.', '-', ' ']).map(|p| p.parse::<u64>().ok());
-    Some((parts.next()??, parts.next()??, parts.next().flatten().unwrap_or(0)))
+    let mut parts = v
+        .trim()
+        .trim_start_matches('v')
+        .split(['.', '-', ' '])
+        .map(|p| p.parse::<u64>().ok());
+    Some((
+        parts.next()??,
+        parts.next()??,
+        parts.next().flatten().unwrap_or(0),
+    ))
 }
 
 /// `~/x` and `~` as the user's home.
@@ -255,23 +306,74 @@ pub fn locate(config: &Config) -> Result<PathBuf, String> {
     if !config.binary_path.is_empty() {
         let given = expand_tilde(&config.binary_path);
         if given.components().count() > 1 || given.is_absolute() {
-            return runnable(&given).map(resolve).ok_or_else(|| format!("Antigravity was not found at {} (its binary path setting).", given.display()));
+            return runnable(&given).map(resolve).ok_or_else(|| {
+                format!(
+                    "Antigravity was not found at {} (its binary path setting).",
+                    given.display()
+                )
+            });
         }
-        return find_in(&dirs, &given.to_string_lossy()).map(resolve).ok_or_else(|| format!("Antigravity's binary path names `{}`, which is not on the server's PATH.", config.binary_path));
+        return find_in(&dirs, &given.to_string_lossy())
+            .map(resolve)
+            .ok_or_else(|| {
+                format!(
+                    "Antigravity's binary path names `{}`, which is not on the server's PATH.",
+                    config.binary_path
+                )
+            });
     }
     if let Some(managed) = install::active_executable() {
         return Ok(managed);
     }
-    crate::providers::executable(TOOL).or_else(|e| find_in(&dirs, ALTERNATE_PROGRAM).map(resolve).ok_or(e))
+    crate::providers::executable(TOOL)
+        .or_else(|e| find_in(&dirs, ALTERNATE_PROGRAM).map(resolve).ok_or(e))
+}
+
+/// Cached `(size, mtime_nanos, version)` for external binary `--version` probes
+/// so unchanged binaries aren't re-spawned on every provider refresh.
+static VERSION_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, (u64, u128, Option<String>)>>,
+> = std::sync::LazyLock::new(Default::default);
+
+fn file_stamp(path: &Path) -> Option<(u64, u128)> {
+    let m = std::fs::metadata(path).ok()?;
+    let mtime = m
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    Some((m.len(), mtime))
 }
 
 /// The executable and its version (`agy --version`).
 pub async fn resolve(config: &Config) -> Result<Executable, String> {
     let path = locate(config)?;
-    let mut cmd = crate::process::command(&path);
-    cmd.arg("--version");
-    let out = crate::process::output(cmd, std::time::Duration::from_secs(20)).await.ok().filter(|o| o.status.success());
-    let version = out.and_then(|o| String::from_utf8_lossy(&o.stdout).split_whitespace().find(|w| version_tuple(w).is_some()).map(|w| w.trim_start_matches('v').to_owned()));
+    let stamp = file_stamp(&path);
+    let version = if let Some((len, mtime)) = stamp
+        && let Some((_, _, cached)) = crate::util::locked(&VERSION_CACHE)
+            .get(&path)
+            .filter(|(l, m, _)| *l == len && *m == mtime)
+            .cloned()
+    {
+        cached
+    } else {
+        let mut cmd = crate::process::command(&path);
+        cmd.arg("--version");
+        let out = crate::process::output(cmd, std::time::Duration::from_secs(20))
+            .await
+            .ok()
+            .filter(|o| o.status.success());
+        let probed = out.and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .split_whitespace()
+                .find(|w| version_tuple(w).is_some())
+                .map(|w| w.trim_start_matches('v').to_owned())
+        });
+        if let Some((len, mtime)) = stamp {
+            crate::util::locked(&VERSION_CACHE).insert(path.clone(), (len, mtime, probed.clone()));
+        }
+        probed
+    };
     if let Some(v) = version.as_deref().and_then(version_tuple)
         && v < MIN_VERSION
     {
@@ -310,7 +412,10 @@ pub fn state_dir() -> PathBuf {
     if let Some(state) = crate::state::STATE.get() {
         return state.paths.userdata.clone();
     }
-    crate::managed::HOME.get().map_or_else(|| std::env::temp_dir().join("domovoi-antigravity"), |h| h.join("userdata"))
+    crate::managed::HOME.get().map_or_else(
+        || std::env::temp_dir().join("domovoi-antigravity"),
+        |h| h.join("userdata"),
+    )
 }
 
 /// Instance `id`'s profile. Its id is hashed, so ids that differ only in
@@ -322,7 +427,11 @@ pub fn profile(id: &str) -> Profile {
 pub fn profile_in(state: &Path, id: &str) -> Profile {
     let key = crate::util::sha256_hex(id.as_bytes());
     let home = state.join("providers").join("antigravity").join(&key);
-    Profile { acp: home.join("antigravity-acp"), temp: state.join("antigravity-tmp").join(&key[..12]), home }
+    Profile {
+        acp: home.join("antigravity-acp"),
+        temp: state.join("antigravity-tmp").join(&key[..12]),
+        home,
+    }
 }
 
 /// `<acp>/settings.json`: the sign-in method (so a native logout clears only
@@ -349,7 +458,10 @@ fn private_dir(dir: &Path) -> std::io::Result<()> {
 
 /// The user's global skill folders, as linked into a profile.
 pub fn user_skill_dirs(gemini_home: &Path) -> [PathBuf; 2] {
-    [gemini_home.join("config").join("skills"), gemini_home.join("antigravity-cli").join("skills")]
+    [
+        gemini_home.join("config").join("skills"),
+        gemini_home.join("antigravity-cli").join("skills"),
+    ]
 }
 
 /// Links the user's global skills into the profile (its private
@@ -359,7 +471,9 @@ fn link_user_skills(profile: &Profile, user_home: &Path) {
     let links = user_skill_dirs(&profile.home);
     let targets = user_skill_dirs(&user_home.join(".gemini"));
     for (link, target) in links.iter().zip(targets.iter()) {
-        let existing = std::fs::read_link(link).ok().map(|t| link.parent().map_or(t.clone(), |p| p.join(&t)));
+        let existing = std::fs::read_link(link)
+            .ok()
+            .map(|t| link.parent().map_or(t.clone(), |p| p.join(&t)));
         // A directory link is a folder to Windows: removed as one.
         let unlink = |link: &Path| {
             let _ = std::fs::remove_file(link).or_else(|_| std::fs::remove_dir(link));
@@ -371,7 +485,13 @@ fn link_user_skills(profile: &Profile, user_home: &Path) {
             continue;
         }
         // Windows reads a junction back as `\\?\C:\…`: compared as real paths.
-        let same = |a: &Path, b: &Path| a == b || std::fs::canonicalize(a).ok().zip(std::fs::canonicalize(b).ok()).is_some_and(|(a, b)| a == b);
+        let same = |a: &Path, b: &Path| {
+            a == b
+                || std::fs::canonicalize(a)
+                    .ok()
+                    .zip(std::fs::canonicalize(b).ok())
+                    .is_some_and(|(a, b)| a == b)
+        };
         if existing.as_deref().is_some_and(|e| same(e, target)) {
             continue;
         }
@@ -386,6 +506,48 @@ fn link_user_skills(profile: &Profile, user_home: &Path) {
         }
         if let Err(e) = link_dir(target, link) {
             tracing::warn!(link = %link.display(), "Antigravity user skills are not linked into the profile: {e}");
+        }
+    }
+    // Also link global user rules, skills manifest, and MCP config into the isolated profile.
+    let gemini_home = user_home.join(".gemini");
+    for rel in [
+        "AGENTS.md",
+        "GEMINI.md",
+        "config/skills.json",
+        "config/mcp_config.json",
+    ] {
+        let target = gemini_home.join(rel);
+        let link = profile.home.join(rel);
+        let is_link = std::fs::symlink_metadata(&link)
+            .is_ok_and(|m| m.file_type().is_symlink());
+        if !target.is_file() {
+            if is_link {
+                let _ = std::fs::remove_file(&link);
+            }
+            continue;
+        }
+        if is_link
+            && std::fs::canonicalize(&link).ok() == std::fs::canonicalize(&target).ok()
+        {
+            continue;
+        }
+        if is_link {
+            let _ = std::fs::remove_file(&link);
+        } else if link.exists() {
+            continue;
+        }
+        if let Some(parent) = link.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&target, &link);
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&target, &link)
+            .or_else(|_| std::fs::copy(&target, &link).map(|_| ()));
+        #[cfg(not(any(unix, windows)))]
+        let linked: std::io::Result<()> = Err(std::io::ErrorKind::Unsupported.into());
+        if let Err(e) = linked {
+            tracing::warn!(link = %link.display(), "Antigravity user config file not linked into profile: {e}");
         }
     }
 }
@@ -403,10 +565,18 @@ fn link_dir(target: &Path, link: &Path) -> std::io::Result<()> {
             return Ok(());
         }
         // `mklink` is a cmd built-in; `/J` makes a junction.
-        let mut cmd = crate::process::blocking_command(std::env::var_os("ComSpec").unwrap_or_else(|| "cmd.exe".into()));
+        let mut cmd = crate::process::blocking_command(
+            std::env::var_os("ComSpec").unwrap_or_else(|| "cmd.exe".into()),
+        );
         cmd.args(["/D", "/C", "mklink", "/J"]).arg(link).arg(target);
         let out = crate::process::output_blocking(&mut cmd, crate::process::QUICK)?;
-        if out.status.success() { Ok(()) } else { Err(std::io::Error::other(String::from_utf8_lossy(&out.stderr).trim().to_owned())) }
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(std::io::Error::other(
+                String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+            ))
+        }
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -419,44 +589,143 @@ fn link_dir(target: &Path, link: &Path) -> std::io::Result<()> {
 /// its settings file and the links to the user's skills.
 pub fn prepare(profile: &Profile, config: &Config) -> Result<(), String> {
     for dir in [&profile.home, &profile.acp, &profile.temp] {
-        private_dir(dir).map_err(|e| format!("The Antigravity profile directory could not be created: {e}"))?;
+        private_dir(dir)
+            .map_err(|e| format!("The Antigravity profile directory could not be created: {e}"))?;
     }
-    std::fs::write(profile.acp.join("settings.json"), profile_settings(config)).map_err(|e| format!("The Antigravity profile settings could not be written: {e}"))?;
+    std::fs::write(profile.acp.join("settings.json"), profile_settings(config))
+        .map_err(|e| format!("The Antigravity profile settings could not be written: {e}"))?;
     link_user_skills(profile, &crate::skills::agent_home());
     Ok(())
 }
 
 /// Removes what force-killed launches left in the profile's temp folder.
+/// Renames matching dirs aside immediately and deletes them in the background.
 pub fn sweep_temp(profile: &Profile) {
-    let Ok(entries) = std::fs::read_dir(&profile.temp) else { return };
+    let Ok(entries) = std::fs::read_dir(&profile.temp) else {
+        return;
+    };
+    let mut retired = Vec::new();
     for entry in entries.flatten() {
-        if entry.file_name().to_string_lossy().starts_with("run-") {
-            let _ = std::fs::remove_dir_all(entry.path());
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("run-") && !name.contains(".old-") {
+            let aside = profile
+                .temp
+                .join(format!("{name}.old-{}", crate::util::new_uuid()));
+            if std::fs::rename(entry.path(), &aside).is_ok() {
+                retired.push(aside);
+            } else {
+                retired.push(entry.path());
+            }
+        } else if name.contains(".old-") {
+            retired.push(entry.path());
         }
+    }
+    if retired.is_empty() {
+        return;
+    }
+    let cleanup = move || {
+        for path in retired {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    };
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn_blocking(cleanup);
+    } else {
+        cleanup();
+    }
+}
+
+/// Reads workspace paths from a CLI 1.5+ session DB's `trajectory_metadata_blob`.
+fn session_db_workspace_paths(profile: &Profile, session_id: &str) -> Option<Vec<PathBuf>> {
+    const MAX_METADATA_BLOB_BYTES: usize = 1024 * 1024;
+    let db_path = child_work::managed_file(
+        &profile.home,
+        &[
+            "antigravity-acp",
+            "conversations",
+            &format!("{session_id}.db"),
+        ],
+    )?;
+    let db = rusqlite::Connection::open_with_flags(
+        &db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let _ = db.busy_timeout(std::time::Duration::from_millis(100));
+    let mut stmt = db
+        .prepare("SELECT data FROM trajectory_metadata_blob WHERE length(data) <= ?1 LIMIT 2")
+        .ok()?;
+    let rows: Vec<Vec<u8>> = stmt
+        .query_map([MAX_METADATA_BLOB_BYTES as i64], |r| r.get::<_, Vec<u8>>(0))
+        .ok()?
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    if rows.len() != 1 {
+        return None;
+    }
+    let (blob_session, uris) = child_work::decode_trajectory_ownership(&rows[0])?;
+    if uris.is_empty() || blob_session.as_deref().is_some_and(|s| s != session_id) {
+        return None;
+    }
+    uris.into_iter()
+        .map(|u| url::Url::parse(&u).ok()?.to_file_path().ok())
+        .collect()
+}
+
+fn path_key(path: &Path) -> String {
+    let resolved = std::fs::canonicalize(path)
+        .unwrap_or_else(|_| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()));
+    let shown = resolved.to_string_lossy().into_owned();
+    if cfg!(windows) {
+        shown.to_lowercase()
+    } else {
+        shown
     }
 }
 
 /// Removes a throwaway session's files from the profile (sign-in checks,
-/// text generation): its conversation database and its `brain` folder, only
-/// when the session's own record says it ran in `cwd` (a scratch folder no
-/// other session has) and its id is the agent's kind (a UUID v4).
+/// text generation): its conversation database, its `brain` folder and its
+/// annotations file, only when the session's own record says it ran in `cwd`
+/// (a scratch folder no other session has) and its id is a UUID v4.
 pub fn remove_session_files(profile: &Profile, session_id: Option<&str>, cwd: &str) {
-    let Some(id) = session_id.filter(|id| uuid::Uuid::parse_str(id).is_ok_and(|u| u.get_version_num() == 4)) else { return };
-    let base = profile.acp.join("conversations").join(id);
-    let meta = std::fs::read_to_string(base.with_extension("meta")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
-    if meta.as_ref().and_then(|m| m["cwd"].as_str()) != Some(cwd) {
+    let Some(id) =
+        session_id.filter(|id| uuid::Uuid::parse_str(id).is_ok_and(|u| u.get_version_num() == 4))
+    else {
         return;
+    };
+    let base = profile.acp.join("conversations").join(id);
+    let meta_path = base.with_extension("meta");
+    if meta_path.exists() {
+        let meta = std::fs::read_to_string(&meta_path)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok());
+        if meta.as_ref().and_then(|m| m["cwd"].as_str()) != Some(cwd) {
+            return;
+        }
+    } else {
+        // Antigravity CLI 1.5+ writes no `.meta` sidecar; workspace URIs live in the DB.
+        let Some(paths) = session_db_workspace_paths(profile, id) else {
+            return;
+        };
+        let cwd_key = path_key(Path::new(cwd));
+        if paths.is_empty() || paths.iter().any(|p| path_key(p) != cwd_key) {
+            return;
+        }
     }
     for suffix in ["db", "db-wal", "db-shm", "db-journal", "meta"] {
         let _ = std::fs::remove_file(base.with_extension(suffix));
     }
     let _ = std::fs::remove_dir_all(profile.acp.join("brain").join(id));
+    let _ = std::fs::remove_file(profile.acp.join("annotations").join(format!("{id}.pbtxt")));
 }
 
 /// A new temp folder for one launch.
 pub fn launch_temp(profile: &Profile) -> Result<PathBuf, String> {
-    let dir = profile.temp.join(format!("run-{}", crate::util::new_uuid()));
-    private_dir(&dir).map_err(|e| format!("Could not create an Antigravity runtime temp directory: {e}"))?;
+    let dir = profile
+        .temp
+        .join(format!("run-{}", crate::util::new_uuid()));
+    private_dir(&dir)
+        .map_err(|e| format!("Could not create an Antigravity runtime temp directory: {e}"))?;
     Ok(dir)
 }
 
@@ -467,10 +736,15 @@ pub fn launch_temp(profile: &Profile) -> Result<PathBuf, String> {
 /// `;` on Windows, where every path has a `:` after its drive), so a path
 /// with one can't be used.
 pub fn browser_command() -> Result<String, String> {
-    let exe = std::env::current_exe().map_err(|e| format!("The server's own path is unknown: {e}"))?.to_string_lossy().into_owned();
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("The server's own path is unknown: {e}"))?
+        .to_string_lossy()
+        .into_owned();
     let list_separator = if cfg!(windows) { ';' } else { ':' };
     if exe.contains(list_separator) || exe.contains(['\r', '\n', '\0']) || exe.contains("%s") {
-        return Err("The server's path cannot be used to keep Antigravity from opening a browser.".into());
+        return Err(
+            "The server's path cannot be used to keep Antigravity from opening a browser.".into(),
+        );
     }
     let quote = |s: &str| format!("'{}'", s.replace('\'', "'\"'\"'"));
     Ok([quote(&exe), quote(BROWSER_SUBCOMMAND), quote("%s")].join(" "))
@@ -493,14 +767,21 @@ pub fn signin_link_file(launch_temp: &Path) -> PathBuf {
 /// stands in front of (docs/windows.md, known limits).
 #[cfg(unix)]
 pub fn write_open_shims(launch_temp: &Path) -> Result<PathBuf, String> {
-    let exe = std::env::current_exe().map_err(|e| format!("The server's own path is unknown: {e}"))?;
+    let exe =
+        std::env::current_exe().map_err(|e| format!("The server's own path is unknown: {e}"))?;
     let dir = launch_temp.join("bin");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let quote = |s: &str| format!("'{}'", s.replace('\'', "'\"'\"'"));
     let link_file = signin_link_file(launch_temp);
     for name in ["open", "xdg-open"] {
-        let real = crate::providers::search_dirs().into_iter().map(|d| d.join(name)).find(|p| crate::providers::is_executable(p));
-        let fallback = real.map_or_else(|| "exit 1".to_owned(), |r| format!("exec {} \"$@\"", quote(&r.to_string_lossy())));
+        let real = crate::providers::search_dirs()
+            .into_iter()
+            .map(|d| d.join(name))
+            .find(|p| crate::providers::is_executable(p));
+        let fallback = real.map_or_else(
+            || "exit 1".to_owned(),
+            |r| format!("exec {} \"$@\"", quote(&r.to_string_lossy())),
+        );
         let script = format!(
             "#!/bin/sh\ncase \"$1\" in\n  https://accounts.google.com/*) exec {} {} --to {} \"$1\" ;;\nesac\n{fallback}\n",
             quote(&exe.to_string_lossy()),
@@ -512,7 +793,8 @@ pub fn write_open_shims(launch_temp: &Path) -> Result<PathBuf, String> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                .map_err(|e| e.to_string())?;
         }
     }
     Ok(dir)
@@ -526,22 +808,42 @@ pub fn browser_url_line(url: &str) -> String {
 /// A certificate bundle for the agent's bundled Python on Linux, which may
 /// look where this distribution has none.
 fn ca_bundle() -> Option<String> {
-    if !cfg!(target_os = "linux") || std::env::var_os("SSL_CERT_FILE").is_some() || std::env::var_os("SSL_CERT_DIR").is_some() {
+    if !cfg!(target_os = "linux")
+        || std::env::var_os("SSL_CERT_FILE").is_some()
+        || std::env::var_os("SSL_CERT_DIR").is_some()
+    {
         return None;
     }
     let nix = std::env::var("NIX_SSL_CERT_FILE").ok();
     nix.into_iter()
-        .chain(["/etc/ssl/certs/ca-bundle.crt", "/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/cert.pem"].map(str::to_owned))
+        .chain(
+            [
+                "/etc/ssl/certs/ca-bundle.crt",
+                "/etc/ssl/certs/ca-certificates.crt",
+                "/etc/pki/tls/certs/ca-bundle.crt",
+                "/etc/ssl/cert.pem",
+            ]
+            .map(str::to_owned),
+        )
         .find(|c| Path::new(c).is_absolute() && Path::new(c).exists())
 }
 
 /// The variables set for the agent (over the server's own, less [`REMOVED_ENV`]).
-pub fn environment(profile: &Profile, config: &Config, launch_temp: &Path, browser: &str) -> Vec<(String, String)> {
+pub fn environment(
+    profile: &Profile,
+    config: &Config,
+    launch_temp: &Path,
+    browser: &str,
+) -> Vec<(String, String)> {
     let mut env = vec![];
     // The GCP pair goes in settings.json: an API key in the environment takes precedence.
     match config.auth_method {
-        AuthMethod::GeminiApiKey if !config.api_key.is_empty() => env.push(("GEMINI_API_KEY".into(), config.api_key.clone())),
-        AuthMethod::AgentPlatform if !config.api_key.is_empty() => env.push(("GOOGLE_API_KEY".into(), config.api_key.clone())),
+        AuthMethod::GeminiApiKey if !config.api_key.is_empty() => {
+            env.push(("GEMINI_API_KEY".into(), config.api_key.clone()))
+        }
+        AuthMethod::AgentPlatform if !config.api_key.is_empty() => {
+            env.push(("GOOGLE_API_KEY".into(), config.api_key.clone()))
+        }
         _ => {}
     }
     if let Some(bundle) = ca_bundle() {
@@ -549,7 +851,11 @@ pub fn environment(profile: &Profile, config: &Config, launch_temp: &Path, brows
     }
     let temp = launch_temp.to_string_lossy().into_owned();
     env.extend([
-        ("GEMINI_HOME".to_owned(), profile.home.to_string_lossy().into_owned()),
+        (
+            "GEMINI_HOME".to_owned(),
+            profile.home.to_string_lossy().into_owned(),
+        ),
+        ("AGY_CLI_DISABLE_AUTO_UPDATE".to_owned(), "true".to_owned()),
         ("BROWSER".to_owned(), browser.to_owned()),
         ("PYTHONUNBUFFERED".to_owned(), "1".to_owned()),
         ("ELECTRON_RUN_AS_NODE".to_owned(), "1".to_owned()),
@@ -565,7 +871,13 @@ pub fn environment(profile: &Profile, config: &Config, launch_temp: &Path, brows
 /// `agy acp`'s arguments. The data folder is relative: the CLI joins it
 /// under `--gemini-dir`, absolute or not.
 pub fn acp_args(profile: &Profile) -> Vec<String> {
-    vec!["acp".into(), "--gemini-dir".into(), profile.home.to_string_lossy().into_owned(), "--app-data-dir".into(), "antigravity-acp".into()]
+    vec![
+        "acp".into(),
+        "--gemini-dir".into(),
+        profile.home.to_string_lossy().into_owned(),
+        "--app-data-dir".into(),
+        "antigravity-acp".into(),
+    ]
 }
 
 // ---------------------------------------------------------------------------
@@ -603,12 +915,46 @@ pub struct Account {
     /// The commands the agent listed in each folder of [`Account::cwds`].
     #[serde(default)]
     pub commands_by_cwd: BTreeMap<String, Vec<ServerProviderSlashCommand>>,
+    /// Whether this instance's runtime advertised `"auto"` mode.
+    #[serde(default)]
+    pub auto_mode: bool,
+}
+
+/// Whether `session` advertises the native `"auto"` mode in `configOptions` or `modes`.
+fn session_advertises_auto_mode(session: &Value) -> bool {
+    let in_options = session["configOptions"]
+        .as_array()
+        .and_then(|o| o.iter().find(|o| o["category"] == "mode" && o["type"] == "select"))
+        .is_some_and(|m| {
+            acp::flatten_choices(&m["options"])
+                .iter()
+                .any(|c| c["value"] == "auto")
+        });
+    let in_modes = session["modes"]["availableModes"]
+        .as_array()
+        .is_some_and(|m| m.iter().any(|m| m["id"] == "auto"));
+    in_options || in_modes
+}
+
+/// Whether instance `id` advertised native `/goal` support in `cwd` (or globally).
+pub fn supports_native_goals(id: &str, cwd: Option<&str>) -> bool {
+    let a = account(id);
+    if let Some(cwd) = cwd
+        && let Some(cmds) = a.commands_by_cwd.get(cwd)
+    {
+        return cmds.iter().any(|c| c.name == "goal");
+    }
+    a.slash_commands.iter().any(|c| c.name == "goal")
 }
 
 /// `authenticate` answered: the account's plan, when it names one
 /// (`_meta.antigravity.tier.name`).
 pub fn authenticated(id: &str, answer: &Value) {
-    let tier = answer["_meta"]["antigravity"]["tier"]["name"].as_str().map(str::trim).filter(|t| !t.is_empty()).map(str::to_owned);
+    let tier = answer["_meta"]["antigravity"]["tier"]["name"]
+        .as_str()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned);
     if tier.is_some() {
         update_account(id, |a| a.tier = tier);
     }
@@ -617,7 +963,8 @@ pub fn authenticated(id: &str, answer: &Value) {
 /// How many folders an instance's entry describes (t3code's workspace snapshots).
 const MAX_WORKSPACES: usize = 32;
 
-static ACCOUNTS: std::sync::Mutex<BTreeMap<String, Account>> = std::sync::Mutex::new(BTreeMap::new());
+static ACCOUNTS: std::sync::Mutex<BTreeMap<String, Account>> =
+    std::sync::Mutex::new(BTreeMap::new());
 
 fn account_file(id: &str) -> PathBuf {
     profile(id).home.join("domovoi-account.json")
@@ -629,7 +976,10 @@ pub fn account(id: &str) -> Account {
     if let Some(a) = accounts.get(id) {
         return a.clone();
     }
-    let a: Account = std::fs::read_to_string(account_file(id)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let a: Account = std::fs::read_to_string(account_file(id))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
     accounts.insert(id.to_owned(), a.clone());
     a
 }
@@ -653,7 +1003,13 @@ pub fn update_account(id: &str, change: impl FnOnce(&mut Account)) {
 }
 
 /// A session started (in `cwd`, a thread's folder): the account is signed in, with these models.
-pub fn session_started(id: &str, method: AuthMethod, version: Option<&str>, session: &Value, cwd: Option<&str>) {
+pub fn session_started(
+    id: &str,
+    method: AuthMethod,
+    version: Option<&str>,
+    session: &Value,
+    cwd: Option<&str>,
+) {
     update_account(id, |a| {
         if let Some(cwd) = cwd {
             a.cwds.retain(|c| c != cwd);
@@ -667,6 +1023,9 @@ pub fn session_started(id: &str, method: AuthMethod, version: Option<&str>, sess
         if let Some(v) = version {
             a.version = Some(v.to_owned());
         }
+        if session_advertises_auto_mode(session) {
+            a.auto_mode = true;
+        }
         acp::observe_thinking(&mut a.thinking, &session["configOptions"]);
         let models = acp::models_from_session(session, &a.thinking);
         if !models.is_empty() {
@@ -674,17 +1033,21 @@ pub fn session_started(id: &str, method: AuthMethod, version: Option<&str>, sess
         }
     });
     // A running agent can read the quota now.
-    if crate::usage_limits::get(id).is_none_or(|l| l.unavailable.is_some()) || crate::usage_limits::stale(id, crate::providers::LIMITS_FRESH) {
+    if crate::usage_limits::get(id).is_none_or(|l| l.unavailable.is_some())
+        || crate::usage_limits::stale(id, crate::providers::LIMITS_FRESH)
+    {
         limits::refresh(id, limits::AFTER_TURN);
     }
 }
 
-/// The agent's config options changed (a model was chosen): its thinking levels.
+/// The agent's config options changed (a model was chosen): learn newly-seen
+/// models without overwriting previously cached defaults from one thread's choice.
 pub fn config_options_changed(id: &str, options: &Value) {
     update_account(id, |a| {
-        acp::observe_thinking(&mut a.thinking, options);
-        if a.auth.as_deref() == Some("authenticated") {
-            let models = acp::models_from_session(&json!({ "configOptions": options }), &a.thinking);
+        acp::observe_thinking_with(&mut a.thinking, options, false);
+        if a.auth.as_deref() == Some("authenticated") && a.models.is_empty() {
+            let models =
+                acp::models_from_session(&json!({ "configOptions": options }), &a.thinking);
             if !models.is_empty() {
                 a.models = models;
             }
@@ -695,7 +1058,12 @@ pub fn config_options_changed(id: &str, options: &Value) {
 /// The agent needs signing in (or signed out): nothing of the account is known.
 pub fn signed_out(id: &str, method: AuthMethod) {
     update_account(id, |a| {
-        *a = Account { auth: Some("unauthenticated".into()), method: Some(method.id().into()), version: a.version.clone(), ..Account::default() };
+        *a = Account {
+            auth: Some("unauthenticated".into()),
+            method: Some(method.id().into()),
+            version: a.version.clone(),
+            ..Account::default()
+        };
     });
     limits::forget(id);
     crate::usage_limits::clear(id);
@@ -707,7 +1075,8 @@ pub fn commands_listed(id: &str, cwd: &str, commands: Vec<ServerProviderSlashCom
         if a.auth.as_deref() != Some("unauthenticated") {
             // A folder's own commands (its skills and workflows); the latest are the instance's.
             a.commands_by_cwd.insert(cwd.to_owned(), commands.clone());
-            a.commands_by_cwd.retain(|c, _| a.cwds.contains(c) || c == cwd);
+            a.commands_by_cwd
+                .retain(|c, _| a.cwds.contains(c) || c == cwd);
             a.slash_commands = commands;
         }
     });
@@ -715,16 +1084,21 @@ pub fn commands_listed(id: &str, cwd: &str, commands: Vec<ServerProviderSlashCom
 
 /// Each instance's launch settings ([`Config::launch_key`]), to compare after a settings change.
 pub fn launch_keys() -> BTreeMap<String, String> {
-    instances().into_iter().map(|id| {
-        let key = config(&id).launch_key();
-        (id, key)
-    }).collect()
+    instances()
+        .into_iter()
+        .map(|id| {
+            let key = config(&id).launch_key();
+            (id, key)
+        })
+        .collect()
 }
 
 /// Stops the sessions of instances whose launch settings differ from `before`
 /// (they run with the old sign-in method or credentials).
 pub async fn stop_changed(before: &BTreeMap<String, String>) {
-    let Some(host) = crate::adapters::HOST.get() else { return };
+    let Some(host) = crate::adapters::HOST.get() else {
+        return;
+    };
     for (id, key) in launch_keys() {
         if before.get(&id).is_some_and(|old| *old != key) {
             host.stop_instance(&id).await;
@@ -737,12 +1111,29 @@ pub async fn stop_changed(before: &BTreeMap<String, String>) {
 // ---------------------------------------------------------------------------
 
 fn base_entry(id: &str, config: &Config) -> ServerProvider {
-    let mut v = crate::providers::entry(id, DRIVER, config.display_name.as_deref().unwrap_or(DISPLAY_NAME));
+    let mut v = crate::providers::entry(
+        id,
+        DRIVER,
+        config.display_name.as_deref().unwrap_or(DISPLAY_NAME),
+    );
     v.enabled = config.enabled;
     v.show_interaction_mode_toggle = Some(true);
-    // No automatic review: Auto falls back to Supervised rather than approving everything.
-    v.supported_runtime_modes = Some(vec![RuntimeMode::ApprovalRequired, RuntimeMode::AutoAcceptEdits, RuntimeMode::FullAccess].into());
-    v.setup = Some(ServerProviderSetup { can_authenticate: true, can_install: install::supported(), documentation_url: None });
+    let mut modes = vec![
+        RuntimeMode::ApprovalRequired,
+        RuntimeMode::AutoAcceptEdits,
+        RuntimeMode::FullAccess,
+    ];
+    if account(id).auto_mode {
+        modes.insert(0, RuntimeMode::Auto);
+    }
+    v.supported_runtime_modes = Some(modes.into());
+    v.setup = Some(ServerProviderSetup {
+        can_authenticate: true,
+        can_install: install::supported() && config.binary_path.is_empty(),
+        documentation_url: None,
+        sign_in_methods: None,
+        sign_out: None,
+    });
     v.supports_conversation_rollback = Some(false);
     v.supports_text_generation = Some(false);
     v.status = ServerProviderState::Warning;
@@ -751,12 +1142,14 @@ fn base_entry(id: &str, config: &Config) -> ServerProvider {
 
 /// Instance `id`'s entry: `None` for the built-in instance when no agent is
 /// installed and no settings name it (it isn't offered).
-pub async fn probe(id: &str) -> Option<ServerProvider> {
+pub async fn probe(id: &str, force_limits: bool) -> Option<ServerProvider> {
     let config = config(id);
     let mut v = base_entry(id, &config);
     let configured = crate::providers::instance(id).is_some();
     if !config.enabled {
-        v.message = crate::provider_switch::of(id).message("Antigravity").or_else(|| Some("Antigravity is disabled in Domovoi's settings.".into()));
+        v.message = crate::provider_switch::of(id)
+            .message("Antigravity")
+            .or_else(|| Some("Antigravity is disabled in Domovoi's settings.".into()));
         return Some(v);
     }
     match resolve(&config).await {
@@ -764,26 +1157,70 @@ pub async fn probe(id: &str) -> Option<ServerProvider> {
             v.installed = true;
             v.version = exe.version.clone();
             install::check_for_update();
-            v.version_advisory = None;
-            if let Some(advice) = version_advice(exe.version.as_deref()) {
-                v.message = Some(advice);
-            }
+            let offered = install::current().version;
+            let current = exe.version.clone();
+            let behind = current
+                .as_deref()
+                .and_then(version_tuple)
+                .zip(offered.as_deref().and_then(version_tuple))
+                .is_some_and(|(cur, latest)| cur < latest);
+            v.version_advisory = if behind {
+                Some(domovoi_model::typed::ServerProviderVersionAdvisory {
+                    status: domovoi_model::typed::ServerProviderVersionAdvisoryStatus::BehindLatest,
+                    current_version: current,
+                    latest_version: offered,
+                    update_command: Some("agy update".into()),
+                    can_update: Some(true),
+                    can_install_version: None,
+                    checked_at: None,
+                    message: None,
+                })
+            } else if let Some(advice) = version_advice(exe.version.as_deref()) {
+                v.message = Some(advice.clone());
+                Some(domovoi_model::typed::ServerProviderVersionAdvisory {
+                    status: domovoi_model::typed::ServerProviderVersionAdvisoryStatus::Unknown,
+                    current_version: current,
+                    latest_version: offered,
+                    update_command: None,
+                    can_update: None,
+                    can_install_version: None,
+                    checked_at: None,
+                    message: Some(advice),
+                })
+            } else {
+                None
+            };
         }
         Err(e) => {
             if !configured && id == BUILT_IN && !install::busy() {
                 return None;
             }
             v.status = ServerProviderState::Error;
-            v.message = Some(if e.contains("not found") || e.contains("isn't installed") { MISSING_MESSAGE.to_owned() } else { e });
+            v.message = Some(
+                if e.contains("not found") || e.contains("isn't installed") {
+                    MISSING_MESSAGE.to_owned()
+                } else {
+                    e
+                },
+            );
             return Some(v);
         }
     }
     if let Some(issue) = config.issue() {
         v.status = ServerProviderState::Error;
         v.message = Some(issue);
-    } else if account(id).auth.as_deref() == Some("authenticated") && crate::usage_limits::stale(id, crate::providers::LIMITS_FRESH) {
-        // Limits refresh with provider status, in the background, when not fresh.
-        limits::refresh(id, crate::providers::LIMITS_FRESH);
+    } else if account(id).auth.as_deref() == Some("authenticated") {
+        if force_limits {
+            let _ = limits::refresh_now(
+                id,
+                std::time::Duration::ZERO,
+                std::time::Duration::from_secs(5),
+            )
+            .await;
+        } else if crate::usage_limits::stale(id, crate::providers::LIMITS_FRESH) {
+            // Limits refresh with provider status, in the background, when not fresh.
+            limits::refresh(id, crate::providers::LIMITS_FRESH);
+        }
     }
     Some(v)
 }
@@ -799,7 +1236,11 @@ pub fn overlay(v: &mut ServerProvider) {
     let credentials = !config.auth_method.uses_browser();
     let label = config.auth_method.label();
     // A Google account shows its plan where the agent names it.
-    let shown = a.tier.clone().filter(|_| !credentials).unwrap_or_else(|| label.to_owned());
+    let shown = a
+        .tier
+        .clone()
+        .filter(|_| !credentials)
+        .unwrap_or_else(|| label.to_owned());
     v.auth = crate::providers::auth(
         match status {
             Some("authenticated") => ServerProviderAuthStatus::Authenticated,
@@ -828,32 +1269,49 @@ pub fn overlay(v: &mut ServerProvider) {
             v.workspace_snapshots = Some(
                 a.cwds
                     .iter()
-                    .map(|cwd| domovoi_model::typed::ServerProviderWorkspaceSnapshot {
-                        cwd: cwd.clone(),
-                        checked_at: v.checked_at.clone(),
-                        slash_commands: a.commands_by_cwd.get(cwd).cloned().unwrap_or_else(|| a.slash_commands.clone()),
-                        slash_commands_pending: None,
-                        skills: skills::discover(Some(Path::new(cwd)), &home),
-                        option_descriptors: None,
-                        models: None,
-                        models_pending: None,
-                    })
+                    .map(
+                        |cwd| domovoi_model::typed::ServerProviderWorkspaceSnapshot {
+                            cwd: cwd.clone(),
+                            checked_at: v.checked_at.clone(),
+                            slash_commands: a
+                                .commands_by_cwd
+                                .get(cwd)
+                                .cloned()
+                                .unwrap_or_else(|| a.slash_commands.clone()),
+                            slash_commands_pending: None,
+                            skills: skills::discover(Some(Path::new(cwd)), &home),
+                            option_descriptors: None,
+                            models: None,
+                            models_pending: None,
+                        },
+                    )
                     .collect(),
             );
             v.supports_text_generation = Some(crate::antigravity::text_generation_available(&id));
         }
         Some("unauthenticated") => {
             v.status = ServerProviderState::Warning;
-            v.message = Some(if credentials { format!("Connect with {label} to use Antigravity and load models.") } else { SIGN_IN_MESSAGE.to_owned() });
+            v.message = Some(if credentials {
+                format!("Connect with {label} to use Antigravity and load models.")
+            } else {
+                SIGN_IN_MESSAGE.to_owned()
+            });
         }
         _ => {
             v.status = ServerProviderState::Warning;
             // Models of an earlier session still show, so a thread can start (and check access).
             v.models = if current { a.models.clone() } else { vec![] };
-            v.message = Some(if credentials { format!("Antigravity is installed. Connect with {label} to load models.") } else { AUTH_UNCHECKED_MESSAGE.to_owned() });
+            v.message = Some(if credentials {
+                format!("Antigravity is installed. Connect with {label} to load models.")
+            } else {
+                AUTH_UNCHECKED_MESSAGE.to_owned()
+            });
         }
     }
-    if let Some(message) = a.message.filter(|_| current && status != Some("authenticated")) {
+    if let Some(message) = a
+        .message
+        .filter(|_| current && status != Some("authenticated"))
+    {
         v.message = Some(message);
     }
     if v.models.is_empty() && status != Some("unauthenticated") {
@@ -874,24 +1332,72 @@ fn default_model() -> ServerProviderModel {
         is_default: Some(true),
         is_legacy: None,
         supports_text_generation: None,
-        capabilities: Some(ModelCapabilities { option_descriptors: Some(vec![]) }),
+        capabilities: Some(ModelCapabilities {
+            option_descriptors: Some(vec![]),
+        }),
+        model_service: None,
+    }
+}
+
+/// The id an agent's empty choice is offered under.
+const EMPTY_CHOICE: &str = "_t3/empty";
+
+/// The id of a choice an agent really calls [`EMPTY_CHOICE`]: longer than any
+/// value offered, so it is no other choice's.
+fn literal_empty_choice() -> String {
+    format!("{:_<257}", format!("{EMPTY_CHOICE}/"))
+}
+
+/// The id a choice of `value` is offered under.
+fn choice_id(value: &str) -> String {
+    match value {
+        "" => EMPTY_CHOICE.to_owned(),
+        EMPTY_CHOICE => literal_empty_choice(),
+        value => value.to_owned(),
+    }
+}
+
+/// The agent's value of the choice `id` ([`choice_id`] undone).
+pub fn choice_value(id: &str) -> &str {
+    match id {
+        EMPTY_CHOICE => "",
+        id if id == literal_empty_choice() => EMPTY_CHOICE,
+        id => id,
     }
 }
 
 /// A select option of the agent's (`configOptions` entry) as a model option;
 /// `with_current` keeps its value.
 pub fn select_descriptor(option: &Value, with_current: bool) -> Option<ProviderOptionDescriptor> {
-    let id = option["id"].as_str().filter(|id| !id.is_empty() && id.trim() == *id && id.len() <= 256)?;
+    let id = option["id"]
+        .as_str()
+        .filter(|id| !id.is_empty() && id.trim() == *id && id.len() <= 256)?;
     let mut seen = std::collections::HashSet::new();
     let choices: Vec<ProviderOptionChoice> = acp::flatten_choices(&option["options"])
         .into_iter()
         .filter_map(|c| {
             let value = c["value"].as_str()?;
-            let id = if value.is_empty() { "_t3/empty".to_owned() } else { value.to_owned() };
+            let id = choice_id(value);
             seen.insert(id.clone()).then(|| {
-                let label = c["name"].as_str().map(str::trim).filter(|n| !n.is_empty()).unwrap_or(&id).chars().take(256).collect();
-                let description = c["description"].as_str().map(str::trim).filter(|d| !d.is_empty()).map(|d| d.chars().take(1024).collect());
-                ProviderOptionChoice { id, label, description, is_default: None }
+                let label = c["name"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or(&id)
+                    .chars()
+                    .take(256)
+                    .collect();
+                let description = c["description"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|d| !d.is_empty())
+                    .map(|d| d.chars().take(1024).collect());
+                ProviderOptionChoice {
+                    id,
+                    label,
+                    description,
+                    is_default: None,
+                }
             })
         })
         .take(64)
@@ -899,19 +1405,33 @@ pub fn select_descriptor(option: &Value, with_current: bool) -> Option<ProviderO
     if choices.is_empty() {
         return None;
     }
-    let current = option["currentValue"].as_str().map(|v| if v.is_empty() { "_t3/empty".to_owned() } else { v.to_owned() });
-    let current_value = current.filter(|c| with_current && choices.iter().any(|choice| &choice.id == c));
-    let label = option["name"].as_str().map(str::trim).filter(|n| !n.is_empty()).unwrap_or(id).chars().take(256).collect();
-    let description = option["description"].as_str().map(str::trim).filter(|d| !d.is_empty()).map(|d| d.chars().take(1024).collect());
-    Some(ProviderOptionDescriptor::Select(SelectProviderOptionDescriptor {
-        id: id.to_owned(),
-        label,
-        description,
-        options: choices,
-        current_value,
-        prompt_injected_values: None,
-        role: (option["category"] == "thought_level").then_some(ProviderOptionRole::Reasoning),
-    }))
+    let current = option["currentValue"].as_str().map(choice_id);
+    let current_value =
+        current.filter(|c| with_current && choices.iter().any(|choice| &choice.id == c));
+    let label = option["name"]
+        .as_str()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .unwrap_or(id)
+        .chars()
+        .take(256)
+        .collect();
+    let description = option["description"]
+        .as_str()
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .map(|d| d.chars().take(1024).collect());
+    Some(ProviderOptionDescriptor::Select(
+        SelectProviderOptionDescriptor {
+            id: id.to_owned(),
+            label,
+            description,
+            options: choices,
+            current_value,
+            prompt_injected_values: None,
+            role: (option["category"] == "thought_level").then_some(ProviderOptionRole::Reasoning),
+        },
+    ))
 }
 
 pub mod install;
@@ -926,24 +1446,75 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_empty_choice_and_one_named_like_it_stay_apart() {
+        for value in ["", EMPTY_CHOICE, "plan"] {
+            assert_eq!(choice_value(&choice_id(value)), value);
+        }
+        assert_ne!(choice_id(""), choice_id(EMPTY_CHOICE));
+    }
+
+    #[test]
     fn settings_check_what_each_sign_in_method_needs() {
         let base = Config::default();
         assert_eq!(base.issue(), None);
-        let business = Config { auth_method: AuthMethod::OauthBusiness, gcp_project: "p".into(), ..Config::default() };
-        assert!(business.issue().unwrap().contains("GCP project and location"));
-        assert_eq!(Config { gcp_location: "us".into(), ..business.clone() }.issue(), None);
-        let key = Config { auth_method: AuthMethod::GeminiApiKey, ..Config::default() };
+        let business = Config {
+            auth_method: AuthMethod::OauthBusiness,
+            gcp_project: "p".into(),
+            ..Config::default()
+        };
+        assert!(
+            business
+                .issue()
+                .unwrap()
+                .contains("GCP project and location")
+        );
+        assert_eq!(
+            Config {
+                gcp_location: "us".into(),
+                ..business.clone()
+            }
+            .issue(),
+            None
+        );
+        let key = Config {
+            auth_method: AuthMethod::GeminiApiKey,
+            ..Config::default()
+        };
         assert!(key.issue().unwrap().contains("API key"));
-        let platform = Config { auth_method: AuthMethod::AgentPlatform, gcp_project: "p".into(), gcp_location: "l".into(), ..Config::default() };
+        let platform = Config {
+            auth_method: AuthMethod::AgentPlatform,
+            gcp_project: "p".into(),
+            gcp_location: "l".into(),
+            ..Config::default()
+        };
         assert_eq!(platform.issue(), None);
-        assert_eq!(Config { api_key: "k".into(), gcp_project: String::new(), ..platform }.issue(), None);
+        assert_eq!(
+            Config {
+                api_key: "k".into(),
+                gcp_project: String::new(),
+                ..platform
+            }
+            .issue(),
+            None
+        );
     }
 
     #[test]
     fn the_profile_names_only_the_method_and_project() {
-        let c = Config { auth_method: AuthMethod::OauthBusiness, gcp_project: "proj".into(), api_key: "secret".into(), ..Config::default() };
-        assert_eq!(profile_settings(&c), "{\"auth\":{\"type\":\"oauth-business\"},\"gcp\":{\"project\":\"proj\"}}\n");
-        assert_eq!(profile_settings(&Config::default()), "{\"auth\":{\"type\":\"oauth-personal\"}}\n");
+        let c = Config {
+            auth_method: AuthMethod::OauthBusiness,
+            gcp_project: "proj".into(),
+            api_key: "secret".into(),
+            ..Config::default()
+        };
+        assert_eq!(
+            profile_settings(&c),
+            "{\"auth\":{\"type\":\"oauth-business\"},\"gcp\":{\"project\":\"proj\"}}\n"
+        );
+        assert_eq!(
+            profile_settings(&Config::default()),
+            "{\"auth\":{\"type\":\"oauth-personal\"}}\n"
+        );
     }
 
     #[test]
@@ -954,24 +1525,50 @@ mod tests {
         assert_eq!(p.acp, p.home.join("antigravity-acp"));
         assert_eq!(p.temp, Path::new("/s/antigravity-tmp").join(&key[..12]));
         assert_ne!(profile_in(Path::new("/s"), "Antigravity").home, p.home);
-        assert_eq!(acp_args(&p)[..2], ["acp".to_owned(), "--gemini-dir".to_owned()]);
-        assert_eq!(acp_args(&p)[3..], ["--app-data-dir".to_owned(), "antigravity-acp".to_owned()]);
+        assert_eq!(
+            acp_args(&p)[..2],
+            ["acp".to_owned(), "--gemini-dir".to_owned()]
+        );
+        assert_eq!(
+            acp_args(&p)[3..],
+            ["--app-data-dir".to_owned(), "antigravity-acp".to_owned()]
+        );
     }
 
     #[test]
     fn the_environment_carries_only_the_instances_credential() {
         let p = profile_in(Path::new("/s"), "a");
-        let names = |env: &[(String, String)]| env.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>();
+        let names =
+            |env: &[(String, String)]| env.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>();
         let env = environment(&p, &Config::default(), Path::new("/t/run-1"), "'b'");
         assert!(!names(&env).iter().any(|k| k.contains("API_KEY")));
         assert!(env.contains(&("GEMINI_HOME".into(), p.home.to_string_lossy().into_owned())));
-        assert!(!names(&env).iter().any(|k| k == "AGY_ACP_FORCE_FILE_STORAGE"), "the sign-in stays where the agent keeps it, never in a file Domovoi could read");
+        assert!(
+            !names(&env)
+                .iter()
+                .any(|k| k == "AGY_ACP_FORCE_FILE_STORAGE"),
+            "the sign-in stays where the agent keeps it, never in a file Domovoi could read"
+        );
         let temp = if cfg!(windows) { "TEMP" } else { "TMPDIR" };
         assert!(env.contains(&(temp.into(), "/t/run-1".into())));
-        let key = Config { auth_method: AuthMethod::GeminiApiKey, api_key: "k1".into(), ..Config::default() };
-        assert!(environment(&p, &key, Path::new("/t"), "b").contains(&("GEMINI_API_KEY".into(), "k1".into())));
-        let platform = Config { auth_method: AuthMethod::AgentPlatform, api_key: "k2".into(), ..Config::default() };
-        assert!(environment(&p, &platform, Path::new("/t"), "b").contains(&("GOOGLE_API_KEY".into(), "k2".into())));
+        let key = Config {
+            auth_method: AuthMethod::GeminiApiKey,
+            api_key: "k1".into(),
+            ..Config::default()
+        };
+        assert!(
+            environment(&p, &key, Path::new("/t"), "b")
+                .contains(&("GEMINI_API_KEY".into(), "k1".into()))
+        );
+        let platform = Config {
+            auth_method: AuthMethod::AgentPlatform,
+            api_key: "k2".into(),
+            ..Config::default()
+        };
+        assert!(
+            environment(&p, &platform, Path::new("/t"), "b")
+                .contains(&("GOOGLE_API_KEY".into(), "k2".into()))
+        );
         // Every variable Domovoi sets is also one it removes from what the agent inherits.
         for name in ["GEMINI_HOME", "BROWSER", "GEMINI_API_KEY", "GOOGLE_API_KEY"] {
             assert!(REMOVED_ENV.contains(&name), "{name}");
@@ -980,26 +1577,42 @@ mod tests {
 
     #[test]
     fn the_browser_helper_line_is_json_after_the_marker() {
-        assert_eq!(browser_url_line("https://a/b?c=\"d\""), "__DOMOVOI_ANTIGRAVITY_AUTH_URL__\"https://a/b?c=\\\"d\\\"\"\n");
+        assert_eq!(
+            browser_url_line("https://a/b?c=\"d\""),
+            "__DOMOVOI_ANTIGRAVITY_AUTH_URL__\"https://a/b?c=\\\"d\\\"\"\n"
+        );
     }
 
     #[test]
     fn user_skills_are_linked_and_placeholders_replaced() {
-        let dir = std::env::temp_dir().join(format!("domovoi-ag-skills-{}", crate::util::new_uuid()));
+        let dir =
+            std::env::temp_dir().join(format!("domovoi-ag-skills-{}", crate::util::new_uuid()));
         let user = dir.join("user");
         std::fs::create_dir_all(user.join(".gemini/config/skills")).unwrap();
         let p = profile_in(&dir.join("state"), "a");
         // The agent's own empty placeholder for the second folder.
         std::fs::create_dir_all(p.home.join("antigravity-cli/skills")).unwrap();
         link_user_skills(&p, &user);
-        assert_eq!(std::fs::read_link(p.home.join("config/skills")).unwrap(), user.join(".gemini/config/skills"));
-        assert!(p.home.join("antigravity-cli/skills").is_dir(), "no target: the placeholder stays");
+        assert_eq!(
+            std::fs::read_link(p.home.join("config/skills")).unwrap(),
+            user.join(".gemini/config/skills")
+        );
+        assert!(
+            p.home.join("antigravity-cli/skills").is_dir(),
+            "no target: the placeholder stays"
+        );
         std::fs::create_dir_all(user.join(".gemini/antigravity-cli/skills")).unwrap();
         link_user_skills(&p, &user);
-        assert_eq!(std::fs::read_link(p.home.join("antigravity-cli/skills")).unwrap(), user.join(".gemini/antigravity-cli/skills"));
+        assert_eq!(
+            std::fs::read_link(p.home.join("antigravity-cli/skills")).unwrap(),
+            user.join(".gemini/antigravity-cli/skills")
+        );
         std::fs::remove_dir_all(user.join(".gemini/config/skills")).unwrap();
         link_user_skills(&p, &user);
-        assert!(std::fs::symlink_metadata(p.home.join("config/skills")).is_err(), "a link to nothing goes");
+        assert!(
+            std::fs::symlink_metadata(p.home.join("config/skills")).is_err(),
+            "a link to nothing goes"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

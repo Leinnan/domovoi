@@ -14,6 +14,11 @@ use tokio::sync::mpsc;
 
 use crate::Identity;
 
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+pub use macos::{MacLinkHandler, install_macos_handler};
+
 /// Longer than any pairing link; more is not one.
 const MAX_LINK: usize = 4096;
 const READ_TIMEOUT: Duration = Duration::from_secs(2);
@@ -62,7 +67,9 @@ pub fn start(identity: Identity, link: Option<&str>) -> bool {
     match platform::connect(identity) {
         Some(mut to) => link.is_some_and(|link| {
             use std::io::Write;
-            to.write_all(format!("{link}\n").as_bytes()).and_then(|()| to.flush()).is_ok()
+            to.write_all(format!("{link}\n").as_bytes())
+                .and_then(|()| to.flush())
+                .is_ok()
         }),
         None => {
             platform::listen(identity);
@@ -74,7 +81,12 @@ pub fn start(identity: Identity, link: Option<&str>) -> bool {
 /// The first line a later launch sent.
 fn read_link(stream: impl Read) {
     let mut buf = Vec::new();
-    if stream.take(MAX_LINK as u64 + 1).read_to_end(&mut buf).is_ok() || !buf.is_empty() {
+    if stream
+        .take(MAX_LINK as u64 + 1)
+        .read_to_end(&mut buf)
+        .is_ok()
+        || !buf.is_empty()
+    {
         let text = String::from_utf8_lossy(&buf);
         deliver(text.lines().next().unwrap_or_default());
     }
@@ -115,12 +127,14 @@ mod platform {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
         }
-        let spawned = std::thread::Builder::new().name("domovoi-links".into()).spawn(move || {
-            for stream in listener.incoming().flatten() {
-                let _ = stream.set_read_timeout(Some(super::READ_TIMEOUT));
-                super::read_link(stream);
-            }
-        });
+        let spawned = std::thread::Builder::new()
+            .name("domovoi-links".into())
+            .spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    let _ = stream.set_read_timeout(Some(super::READ_TIMEOUT));
+                    super::read_link(stream);
+                }
+            });
         if let Err(e) = spawned {
             tracing::warn!("links from later launches won't reach this one: {e}");
         }
@@ -137,12 +151,20 @@ mod platform {
     fn name(identity: Identity) -> String {
         let dir = crate::default_data_dir(identity);
         // FNV-1a: the same in every build, unlike `DefaultHasher`.
-        let hash = dir.to_string_lossy().bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+        let hash = dir
+            .to_string_lossy()
+            .bytes()
+            .fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+                (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+            });
         format!(r"\\.\pipe\{}-{hash:016x}", identity.dir_name)
     }
 
     pub fn connect(identity: Identity) -> Option<File> {
-        std::fs::OpenOptions::new().write(true).open(name(identity)).ok()
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(name(identity))
+            .ok()
     }
 
     /// A security descriptor that lets only this user open the pipe: the
@@ -152,11 +174,23 @@ mod platform {
 
     impl OwnerOnly {
         fn new() -> Option<OwnerOnly> {
-            use windows_sys::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
-            let sddl: Vec<u16> = format!("D:P(A;;GA;;;{})", user_sid()?).encode_utf16().chain([0]).collect();
+            use windows_sys::Win32::Security::Authorization::{
+                ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+            };
+            let sddl: Vec<u16> = format!("D:P(A;;GA;;;{})", user_sid()?)
+                .encode_utf16()
+                .chain([0])
+                .collect();
             let mut sd = std::ptr::null_mut();
             // SAFETY: a NUL-terminated SDDL string and a valid out pointer; `Drop` frees the descriptor.
-            let ok = unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut sd, std::ptr::null_mut()) };
+            let ok = unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut sd,
+                    std::ptr::null_mut(),
+                )
+            };
             (ok != 0).then_some(OwnerOnly(sd))
         }
     }
@@ -172,7 +206,9 @@ mod platform {
     pub(super) fn user_sid() -> Option<String> {
         use windows_sys::Win32::Foundation::{CloseHandle, LocalFree};
         use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
-        use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+        use windows_sys::Win32::Security::{
+            GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser,
+        };
         use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
         let mut token = std::ptr::null_mut();
         // SAFETY: this process's pseudo-handle and a valid out pointer.
@@ -185,7 +221,9 @@ mod platform {
         // u64s, so the TOKEN_USER at its start is aligned.
         let mut buf = vec![0u64; (len as usize).div_ceil(8)];
         // SAFETY: `buf` holds `len` bytes; the token is closed right after.
-        let ok = unsafe { GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), len, &mut len) };
+        let ok = unsafe {
+            GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), len, &mut len)
+        };
         // SAFETY: opened above, closed once.
         unsafe { CloseHandle(token) };
         if ok == 0 {
@@ -199,7 +237,12 @@ mod platform {
             return None;
         }
         // SAFETY: the call wrote a NUL-terminated string at `text`.
-        let s = unsafe { String::from_utf16_lossy(std::slice::from_raw_parts(text, (0..).take_while(|&i| *text.add(i) != 0).count())) };
+        let s = unsafe {
+            String::from_utf16_lossy(std::slice::from_raw_parts(
+                text,
+                (0..).take_while(|&i| *text.add(i) != 0).count(),
+            ))
+        };
         // SAFETY: allocated with LocalAlloc by the call above.
         unsafe { LocalFree(text.cast()) };
         Some(s)
@@ -264,28 +307,65 @@ mod tests {
     #[test]
     fn only_this_user_can_open_the_pipe() {
         use windows_sys::Win32::Foundation::LocalFree;
-        use windows_sys::Win32::Security::Authorization::{ConvertSecurityDescriptorToStringSecurityDescriptorW, GetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT};
+        use windows_sys::Win32::Security::Authorization::{
+            ConvertSecurityDescriptorToStringSecurityDescriptorW, GetNamedSecurityInfoW,
+            SDDL_REVISION_1, SE_FILE_OBJECT,
+        };
         use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
-        const TEST: crate::Identity =
-            crate::Identity { dir_name: "domovoi-pipe-test", keyring_service: "domovoi-pipe-test", app_user_model_id: "Domovoi.PipeTest", display_name: "Pipe test" };
+        const TEST: crate::Identity = crate::Identity {
+            dir_name: "domovoi-pipe-test",
+            keyring_service: "domovoi-pipe-test",
+            app_user_model_id: "Domovoi.PipeTest",
+            display_name: "Pipe test",
+        };
         let dir = crate::default_data_dir(TEST);
-        let hash = dir.to_string_lossy().bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
-        let name: Vec<u16> = format!(r"\\.\pipe\{}-{hash:016x}", TEST.dir_name).encode_utf16().chain([0]).collect();
+        let hash = dir
+            .to_string_lossy()
+            .bytes()
+            .fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+                (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+            });
+        let name: Vec<u16> = format!(r"\\.\pipe\{}-{hash:016x}", TEST.dir_name)
+            .encode_utf16()
+            .chain([0])
+            .collect();
         super::platform::listen(TEST);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let sddl = loop {
             let (mut dacl, mut sd) = (std::ptr::null_mut(), std::ptr::null_mut());
             // SAFETY: a valid name and out pointers; the descriptor is freed below.
             let err = unsafe {
-                GetNamedSecurityInfoW(name.as_ptr(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, std::ptr::null_mut(), std::ptr::null_mut(), &mut dacl, std::ptr::null_mut(), &mut sd)
+                GetNamedSecurityInfoW(
+                    name.as_ptr(),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut dacl,
+                    std::ptr::null_mut(),
+                    &mut sd,
+                )
             };
             if err == 0 {
                 let mut text = std::ptr::null_mut();
                 // SAFETY: the descriptor just read, and a valid out pointer.
-                let ok = unsafe { ConvertSecurityDescriptorToStringSecurityDescriptorW(sd, SDDL_REVISION_1, DACL_SECURITY_INFORMATION, &mut text, std::ptr::null_mut()) };
+                let ok = unsafe {
+                    ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                        sd,
+                        SDDL_REVISION_1,
+                        DACL_SECURITY_INFORMATION,
+                        &mut text,
+                        std::ptr::null_mut(),
+                    )
+                };
                 assert_ne!(ok, 0, "the descriptor as text");
                 // SAFETY: the call wrote a NUL-terminated string at `text`.
-                let s = unsafe { String::from_utf16_lossy(std::slice::from_raw_parts(text, (0..).take_while(|&i| *text.add(i) != 0).count())) };
+                let s = unsafe {
+                    String::from_utf16_lossy(std::slice::from_raw_parts(
+                        text,
+                        (0..).take_while(|&i| *text.add(i) != 0).count(),
+                    ))
+                };
                 // SAFETY: both allocated with LocalAlloc for this caller.
                 unsafe {
                     LocalFree(text.cast());
@@ -293,13 +373,22 @@ mod tests {
                 }
                 break s;
             }
-            assert!(std::time::Instant::now() < deadline, "the pipe was never made (error {err})");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the pipe was never made (error {err})"
+            );
             std::thread::sleep(std::time::Duration::from_millis(50));
         };
         let sid = super::platform::user_sid().expect("this user's SID");
-        assert!(sddl.starts_with("D:P("), "protected, inheriting nothing: {sddl}");
+        assert!(
+            sddl.starts_with("D:P("),
+            "protected, inheriting nothing: {sddl}"
+        );
         assert_eq!(sddl.matches('(').count(), 1, "one entry: {sddl}");
-        assert!(sddl.ends_with(&format!(";;;{sid})")), "for this user: {sddl}");
+        assert!(
+            sddl.ends_with(&format!(";;;{sid})")),
+            "for this user: {sddl}"
+        );
     }
 
     #[test]
@@ -307,7 +396,10 @@ mod tests {
         super::read_link(&b"domovoi://connect?ticket=abc&code=1\nextra"[..]);
         super::read_link(&b"https://example.com\n"[..]);
         let mut rx = super::take_receiver().expect("the inbox's receiver");
-        assert_eq!(rx.try_recv().ok().as_deref(), Some("domovoi://connect?ticket=abc&code=1"));
+        assert_eq!(
+            rx.try_recv().ok().as_deref(),
+            Some("domovoi://connect?ticket=abc&code=1")
+        );
         assert!(rx.try_recv().is_err(), "only domovoi:// links get through");
     }
 }

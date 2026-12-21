@@ -13,6 +13,8 @@ class UnifiedPushServiceTest {
         assertEquals("srv", approval.environmentId)
         assertEquals("Fix the tests", approval.title)
         assertEquals("Needs your approval", approval.body)
+        assertEquals("time-sensitive", approval.level)
+        assertEquals("passive", UnifiedPushService.parse("""{"threadId":"t1","title":"x","body":"Finished","level":"passive"}""")!!.note.level)
         assertEquals("rq1", approval.requestId)
         val finished = UnifiedPushService.parse("""{"environmentId":"srv","threadId":"t1","title":"x","body":"Finished"}""")!!
         assertNull(finished.note.requestId)

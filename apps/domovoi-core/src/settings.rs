@@ -3,10 +3,10 @@
 //! copy shown while the server has not answered a change yet.
 
 use crate::model::Model;
+use domovoi_model::typed::ServerSettings;
 use serde::Deserialize;
 use serde::de::value::{Error, StrDeserializer};
 use serde_json::Number;
-use domovoi_model::typed::ServerSettings;
 
 /// What the user gave a setting.
 #[derive(Debug, Clone, PartialEq)]
@@ -76,6 +76,7 @@ plain_settings! {
         "keepAwakeWhileAgentsWork" => keep_awake_while_agents_work,
         "enableAgentBrowserAccess" => enable_agent_browser_access,
         "linkedEnvironmentsEnabled" => linked_environments_enabled,
+        "promptSuggestionsEnabled" => prompt_suggestions_enabled,
         "enableProviderUpdateChecks" => enable_provider_update_checks,
         "continueThreadsAfterServerUpdate" => continue_threads_after_server_update,
         "saveTerminalScreens" => save_terminal_screens,
@@ -115,11 +116,18 @@ fn named<'de, T: Deserialize<'de>>(name: &'de str) -> Option<T> {
 
 /// What was typed into `key` that its record cannot hold, while that shows.
 fn misfit<'a>(model: &'a Model, key: &str) -> Option<&'a Typed> {
-    model.setting_misfits.iter().find(|(of, _)| of == key).map(|(_, typed)| typed)
+    model
+        .setting_misfits
+        .iter()
+        .find(|(of, _)| of == key)
+        .map(|(_, typed)| typed)
 }
 
 fn of<'a>(model: &'a Model, key: &str) -> Held<'a> {
-    model.settings.as_ref().map_or(Held::Unset, |settings| held(settings, key))
+    model
+        .settings
+        .as_ref()
+        .map_or(Held::Unset, |settings| held(settings, key))
 }
 
 /// Whether the switch `key` is on.
@@ -168,7 +176,11 @@ pub fn is_number(model: &Model, key: &str) -> bool {
 /// Shows `typed` as the setting `key` (the server has yet to confirm it).
 pub fn show(model: &mut Model, key: &str, typed: Typed) {
     model.setting_misfits.retain(|(of, _)| of != key);
-    let fits = put(model.settings.get_or_insert_with(ServerSettings::default), key, &typed);
+    let fits = put(
+        model.settings.get_or_insert_with(ServerSettings::default),
+        key,
+        &typed,
+    );
     if !fits {
         model.setting_misfits.push((key.to_owned(), typed));
     }

@@ -3,19 +3,20 @@
 //! and a sample of each shape no recording holds, written as the Domovoi server
 //! builds it.
 
+use domovoi_model::typed::{
+    GitActionProgressEvent, GitActionToastCta, GitPreparePullRequestThreadResult,
+    GitResolvePullRequestResult, GitRunStackedActionResult, GitStackedAction, PullRequestAction,
+    PullRequestActionResult, PullRequestCheck, PullRequestCheckStatus, PullRequestChecks,
+    PullRequestChecksResult, PullRequestListEntry, PullRequestListResult,
+    PullRequestProviderSummary, PullRequestRef, PullRequestState, PullRequestSummary,
+    VcsBranchStatus, VcsCreateRefResult, VcsListRefsResult, VcsPullResult, VcsPullStatus,
+    VcsStatus, VcsStatusLocal, VcsStatusRemote, VcsStatusStreamEvent, VcsSwitchRefResult,
+};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
-use domovoi_model::typed::{
-    GitActionProgressEvent, GitActionToastCta, GitPreparePullRequestThreadResult, GitResolvePullRequestResult,
-    GitRunStackedActionResult, GitStackedAction, PullRequestAction, PullRequestActionResult, PullRequestCheck,
-    PullRequestCheckStatus, PullRequestChecks, PullRequestChecksResult, PullRequestListEntry, PullRequestListResult,
-    PullRequestProviderSummary, PullRequestRef, PullRequestState, PullRequestSummary, VcsBranchStatus, VcsCreateRefResult,
-    VcsListRefsResult, VcsPullResult, VcsPullStatus, VcsStatus, VcsStatusLocal, VcsStatusRemote, VcsStatusStreamEvent,
-    VcsSwitchRefResult,
-};
 
 const FIXTURES: [&str; 1] = ["session1"];
 
@@ -30,13 +31,22 @@ const KINDS_IN_FIXTURES: [&str; 5] = [
 ];
 
 fn fixture(name: &str) -> Vec<Value> {
-    let path = format!("{}/../../fixtures/native/{name}/wire.ndjson", env!("CARGO_MANIFEST_DIR"));
-    std::fs::read_to_string(&path).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+    let path = format!(
+        "{}/../../fixtures/native/{name}/wire.ndjson",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    std::fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
 }
 
 /// Whether an RPC is one this file's records are for.
 fn is_ours(rpc: &str) -> bool {
-    ["subscribeVcs", "vcs.", "git.", "pullRequests."].iter().any(|prefix| rpc.starts_with(prefix))
+    ["subscribeVcs", "vcs.", "git.", "pullRequests."]
+        .iter()
+        .any(|prefix| rpc.starts_with(prefix))
 }
 
 /// Every stream item and every successful result the server sent for one of
@@ -52,12 +62,26 @@ fn recorded() -> Vec<(String, Value)> {
             }
             let connection = line["conn"].as_i64().unwrap_or(0);
             if frame["_tag"] == "Request" {
-                requests.insert((connection, frame["id"].to_string()), frame["tag"].as_str().unwrap_or_default().to_owned());
+                requests.insert(
+                    (connection, frame["id"].to_string()),
+                    frame["tag"].as_str().unwrap_or_default().to_owned(),
+                );
                 continue;
             }
-            let Some(rpc) = requests.get(&(connection, frame["requestId"].to_string())).filter(|rpc| is_ours(rpc)) else { continue };
+            let Some(rpc) = requests
+                .get(&(connection, frame["requestId"].to_string()))
+                .filter(|rpc| is_ours(rpc))
+            else {
+                continue;
+            };
             if frame["_tag"] == "Chunk" {
-                payloads.extend(frame["values"].as_array().unwrap().iter().map(|value| (rpc.clone(), value.clone())));
+                payloads.extend(
+                    frame["values"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|value| (rpc.clone(), value.clone())),
+                );
             } else if frame["_tag"] == "Exit" && frame["exit"]["_tag"] == "Success" {
                 // A stream that ends well exits with no value; only a unary call's value is a payload.
                 if !rpc.starts_with("subscribe") {
@@ -112,8 +136,15 @@ fn fallbacks(record: &impl Debug) -> Vec<String> {
         } else if character == '"' {
             in_string = true;
         } else if text[at..].starts_with("Other(") {
-            let from = text[..at].char_indices().rev().nth(40).map_or(0, |(start, _)| start);
-            let to = text[at..].char_indices().nth(60).map_or(text.len(), |(end, _)| at + end);
+            let from = text[..at]
+                .char_indices()
+                .rev()
+                .nth(40)
+                .map_or(0, |(start, _)| start);
+            let to = text[at..]
+                .char_indices()
+                .nth(60)
+                .map_or(text.len(), |(end, _)| at + end);
             found.push(format!("…{}…", &text[from..to]));
         }
     }
@@ -122,31 +153,47 @@ fn fallbacks(record: &impl Debug) -> Vec<String> {
 
 /// Decodes `record` as `T` and encodes it again; `Err` says how the round trip failed.
 fn round_trip<T: DeserializeOwned + Serialize + Debug>(record: &Value) -> Result<(), String> {
-    let typed: T = serde_json::from_value(record.clone()).map_err(|error| format!("does not decode: {error}"))?;
+    let typed: T = serde_json::from_value(record.clone())
+        .map_err(|error| format!("does not decode: {error}"))?;
     let unknown = fallbacks(&typed);
     if !unknown.is_empty() {
-        return Err(format!("decodes into a fallback variant:\n    {}", unknown.join("\n    ")));
+        return Err(format!(
+            "decodes into a fallback variant:\n    {}",
+            unknown.join("\n    ")
+        ));
     }
-    let encoded = serde_json::to_value(&typed).map_err(|error| format!("does not encode: {error}"))?;
+    let encoded =
+        serde_json::to_value(&typed).map_err(|error| format!("does not encode: {error}"))?;
     if encoded != *record {
         let mut lines = Vec::new();
         differences("", record, &encoded, &mut lines);
-        return Err(format!("encodes differently:\n    {}", lines.join("\n    ")));
+        return Err(format!(
+            "encodes differently:\n    {}",
+            lines.join("\n    ")
+        ));
     }
     Ok(())
 }
 
 /// An RPC that answers with nothing sends `null`.
 fn nothing(value: &Value) -> Result<(), String> {
-    if value.is_null() { Ok(()) } else { Err(format!("answers {value} where the schema says nothing")) }
+    if value.is_null() {
+        Ok(())
+    } else {
+        Err(format!("answers {value} where the schema says nothing"))
+    }
 }
 
 /// The kind a payload of `rpc` is counted under: the RPC, and for a status
 /// stream item its `_tag`, for a git action event its `kind`.
 fn kind_of(rpc: &str, payload: &Value) -> String {
     match rpc {
-        "subscribeVcsStatus" => format!("{rpc} {}", payload["_tag"].as_str().unwrap_or("<no _tag>")),
-        "git.runStackedAction" => format!("{rpc} {}", payload["kind"].as_str().unwrap_or("<no kind>")),
+        "subscribeVcsStatus" => {
+            format!("{rpc} {}", payload["_tag"].as_str().unwrap_or("<no _tag>"))
+        }
+        "git.runStackedAction" => {
+            format!("{rpc} {}", payload["kind"].as_str().unwrap_or("<no kind>"))
+        }
         _ => rpc.to_owned(),
     }
 }
@@ -169,7 +216,9 @@ fn round_trip_as(rpc: &str, payload: &Value) -> Result<(), String> {
         "pullRequests.summary" => round_trip::<PullRequestSummary>(payload),
         "pullRequests.runAction" => round_trip::<PullRequestActionResult>(payload),
         "pullRequests.checks" => round_trip::<PullRequestChecksResult>(payload),
-        "pullRequests.submitReview" | "pullRequests.comment" | "pullRequests.update" => nothing(payload),
+        "pullRequests.submitReview" | "pullRequests.comment" | "pullRequests.update" => {
+            nothing(payload)
+        }
         other => Err(format!("no typed record for `{other}`")),
     }
 }
@@ -189,7 +238,11 @@ fn check(payloads: &[(String, Value)]) -> (BTreeMap<String, usize>, BTreeMap<Str
 }
 
 fn report(failures: &BTreeMap<String, usize>) -> String {
-    failures.iter().map(|(failure, count)| format!("{failure}\n    ({count} payloads)")).collect::<Vec<_>>().join("\n")
+    failures
+        .iter()
+        .map(|(failure, count)| format!("{failure}\n    ({count} payloads)"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 #[test]
@@ -199,9 +252,16 @@ fn recorded_vcs_payloads_round_trip_through_their_types() {
     for (kind, count) in &checked {
         println!("  {kind:<34} {count}");
     }
-    assert!(failures.is_empty(), "payloads that do not round-trip:\n{}", report(&failures));
+    assert!(
+        failures.is_empty(),
+        "payloads that do not round-trip:\n{}",
+        report(&failures)
+    );
     for kind in KINDS_IN_FIXTURES {
-        assert!(checked.get(kind).copied().unwrap_or(0) > 0, "the fixtures contain `{kind}` payloads, but none was checked");
+        assert!(
+            checked.get(kind).copied().unwrap_or(0) > 0,
+            "the fixtures contain `{kind}` payloads, but none was checked"
+        );
     }
 }
 
@@ -211,10 +271,22 @@ fn recorded_vcs_payloads_round_trip_through_their_types() {
 fn samples() -> Vec<(String, String, Vec<Value>)> {
     const STREAMS: [&str; 2] = ["subscribeVcsStatus", "git.runStackedAction"];
     const RPCS: [&str; 16] = [
-        "subscribeVcsStatus", "vcs.listRefs", "vcs.pull", "vcs.refreshStatus", "vcs.switchRef", "vcs.createRef",
-        "git.runStackedAction", "git.resolvePullRequest", "git.preparePullRequestThread", "pullRequests.list",
-        "pullRequests.summary", "pullRequests.runAction", "pullRequests.checks", "pullRequests.submitReview",
-        "pullRequests.comment", "pullRequests.update",
+        "subscribeVcsStatus",
+        "vcs.listRefs",
+        "vcs.pull",
+        "vcs.refreshStatus",
+        "vcs.switchRef",
+        "vcs.createRef",
+        "git.runStackedAction",
+        "git.resolvePullRequest",
+        "git.preparePullRequestThread",
+        "pullRequests.list",
+        "pullRequests.summary",
+        "pullRequests.runAction",
+        "pullRequests.checks",
+        "pullRequests.submitReview",
+        "pullRequests.comment",
+        "pullRequests.update",
     ];
     let directory = format!("{}/tests/samples", env!("CARGO_MANIFEST_DIR"));
     let mut names: Vec<String> = std::fs::read_dir(&directory)
@@ -226,16 +298,23 @@ fn samples() -> Vec<(String, String, Vec<Value>)> {
     names
         .into_iter()
         .map(|name| {
-            let stem = name.strip_suffix(".json").unwrap_or_else(|| panic!("{name} is not a .json file"));
+            let stem = name
+                .strip_suffix(".json")
+                .unwrap_or_else(|| panic!("{name} is not a .json file"));
             let rpc = RPCS
                 .into_iter()
                 .filter(|rpc| stem == *rpc || stem.starts_with(&format!("{rpc}.")))
                 .max_by_key(|rpc| rpc.len())
                 .unwrap_or_else(|| panic!("{name} is named after no RPC this test knows"));
-            let document: Value = serde_json::from_str(&std::fs::read_to_string(format!("{directory}/{name}")).unwrap())
-                .unwrap_or_else(|error| panic!("{name} is not JSON: {error}"));
+            let document: Value = serde_json::from_str(
+                &std::fs::read_to_string(format!("{directory}/{name}")).unwrap(),
+            )
+            .unwrap_or_else(|error| panic!("{name} is not JSON: {error}"));
             let payloads = if STREAMS.contains(&rpc) {
-                document.as_array().unwrap_or_else(|| panic!("{name} holds a stream's items in an array")).clone()
+                document
+                    .as_array()
+                    .unwrap_or_else(|| panic!("{name} holds a stream's items in an array"))
+                    .clone()
             } else {
                 vec![document]
             };
@@ -259,17 +338,39 @@ fn samples_round_trip_through_their_types() {
     for (kind, count) in &checked {
         println!("  {kind:<40} {count}");
     }
-    assert!(failures.is_empty(), "samples that do not round-trip:\n{}", report(&failures));
+    assert!(
+        failures.is_empty(),
+        "samples that do not round-trip:\n{}",
+        report(&failures)
+    );
     // What the samples are there to show.
     for kind in [
-        "subscribeVcsStatus snapshot", "subscribeVcsStatus localUpdated", "subscribeVcsStatus remoteUpdated", "vcs.listRefs",
-        "vcs.pull", "vcs.refreshStatus", "vcs.switchRef", "vcs.createRef", "git.runStackedAction action_started",
-        "git.runStackedAction phase_started", "git.runStackedAction hook_started", "git.runStackedAction hook_output",
-        "git.runStackedAction hook_finished", "git.runStackedAction action_finished", "git.runStackedAction action_failed",
-        "git.resolvePullRequest", "git.preparePullRequestThread", "pullRequests.list", "pullRequests.summary",
-        "pullRequests.runAction", "pullRequests.checks",
+        "subscribeVcsStatus snapshot",
+        "subscribeVcsStatus localUpdated",
+        "subscribeVcsStatus remoteUpdated",
+        "vcs.listRefs",
+        "vcs.pull",
+        "vcs.refreshStatus",
+        "vcs.switchRef",
+        "vcs.createRef",
+        "git.runStackedAction action_started",
+        "git.runStackedAction phase_started",
+        "git.runStackedAction hook_started",
+        "git.runStackedAction hook_output",
+        "git.runStackedAction hook_finished",
+        "git.runStackedAction action_finished",
+        "git.runStackedAction action_failed",
+        "git.resolvePullRequest",
+        "git.preparePullRequestThread",
+        "pullRequests.list",
+        "pullRequests.summary",
+        "pullRequests.runAction",
+        "pullRequests.checks",
     ] {
-        assert!(checked.contains_key(kind), "no sample holds a `{kind}` payload");
+        assert!(
+            checked.contains_key(kind),
+            "no sample holds a `{kind}` payload"
+        );
     }
 }
 
@@ -281,37 +382,83 @@ fn sample(name: &str) -> Value {
 /// The samples say what their task asks of them, read through the types.
 #[test]
 fn samples_hold_what_the_client_reads() {
-    let status: Vec<VcsStatusStreamEvent> = serde_json::from_value(sample("subscribeVcsStatus.domovoi-server.json")).unwrap();
-    let [VcsStatusStreamEvent::Snapshot(first), VcsStatusStreamEvent::LocalUpdated(local), VcsStatusStreamEvent::RemoteUpdated(remote), VcsStatusStreamEvent::Snapshot(outside)] =
-        &status[..]
+    let status: Vec<VcsStatusStreamEvent> =
+        serde_json::from_value(sample("subscribeVcsStatus.domovoi-server.json")).unwrap();
+    let [
+        VcsStatusStreamEvent::Snapshot(first),
+        VcsStatusStreamEvent::LocalUpdated(local),
+        VcsStatusStreamEvent::RemoteUpdated(remote),
+        VcsStatusStreamEvent::Snapshot(outside),
+    ] = &status[..]
     else {
-        panic!("the status sample is a snapshot, a local update, a remote update and a snapshot: {status:?}");
+        panic!(
+            "the status sample is a snapshot, a local update, a remote update and a snapshot: {status:?}"
+        );
     };
     let pr = first.remote.as_ref().unwrap().pr.as_ref().unwrap();
-    assert_eq!((pr.number, pr.state.as_str(), pr.is_draft), (128, "open", Some(false)));
+    assert_eq!(
+        (pr.number, pr.state.as_str(), pr.is_draft),
+        (128, "open", Some(false))
+    );
     assert_eq!(local.local.working_tree.files.len(), 3);
-    assert_eq!(local.local.working_tree.files.iter().map(|file| file.insertions).sum::<u64>(), local.local.working_tree.insertions);
+    assert_eq!(
+        local
+            .local
+            .working_tree
+            .files
+            .iter()
+            .map(|file| file.insertions)
+            .sum::<u64>(),
+        local.local.working_tree.insertions
+    );
     assert!(remote.remote.as_ref().unwrap().pr.is_none());
     assert!(outside.remote.is_none() && !outside.local.is_repo);
 
     let pull: VcsPullResult = serde_json::from_value(sample("vcs.pull.json")).unwrap();
     assert_eq!(pull.status, VcsPullStatus::SkippedUpToDate);
 
-    let events: Vec<GitActionProgressEvent> = serde_json::from_value(sample("git.runStackedAction.json")).unwrap();
-    let Some(GitActionProgressEvent::ActionFinished(finished)) = events.last() else { panic!("the action sample ends finished") };
+    let events: Vec<GitActionProgressEvent> =
+        serde_json::from_value(sample("git.runStackedAction.json")).unwrap();
+    let Some(GitActionProgressEvent::ActionFinished(finished)) = events.last() else {
+        panic!("the action sample ends finished")
+    };
     assert_eq!(finished.result.toast.title, "Created PR #129");
-    assert!(matches!(finished.result.toast.cta, GitActionToastCta::OpenPr(_)));
-    let failed: Vec<GitActionProgressEvent> = serde_json::from_value(sample("git.runStackedAction.failed.json")).unwrap();
-    let Some(GitActionProgressEvent::ActionFailed(failure)) = failed.last() else { panic!("the failed sample ends failed") };
+    assert!(matches!(
+        finished.result.toast.cta,
+        GitActionToastCta::OpenPr(_)
+    ));
+    let failed: Vec<GitActionProgressEvent> =
+        serde_json::from_value(sample("git.runStackedAction.failed.json")).unwrap();
+    let Some(GitActionProgressEvent::ActionFailed(failure)) = failed.last() else {
+        panic!("the failed sample ends failed")
+    };
     assert!(failure.message.starts_with("Cannot push"));
 
-    let list: PullRequestListResult = serde_json::from_value(sample("pullRequests.list.json")).unwrap();
+    let list: PullRequestListResult =
+        serde_json::from_value(sample("pullRequests.list.json")).unwrap();
     assert_eq!(list.entries.len(), 3);
-    assert_eq!(list.entries.iter().filter(|entry| entry.is_draft).count(), 1);
-    assert_eq!(list.entries.iter().map(|entry| entry.state.as_str()).collect::<BTreeSet<_>>().len(), 2);
-    let unconfigured: Vec<&PullRequestProviderSummary> = list.providers.iter().filter(|provider| !provider.configured).collect();
+    assert_eq!(
+        list.entries.iter().filter(|entry| entry.is_draft).count(),
+        1
+    );
+    assert_eq!(
+        list.entries
+            .iter()
+            .map(|entry| entry.state.as_str())
+            .collect::<BTreeSet<_>>()
+            .len(),
+        2
+    );
+    let unconfigured: Vec<&PullRequestProviderSummary> = list
+        .providers
+        .iter()
+        .filter(|provider| !provider.configured)
+        .collect();
     assert_eq!((list.providers.len(), unconfigured.len()), (2, 1));
-    assert_eq!(unconfigured[0].detail.as_deref(), Some("This host cannot be browsed here yet."));
+    assert_eq!(
+        unconfigured[0].detail.as_deref(),
+        Some("This host cannot be browsed here yet.")
+    );
     assert_eq!(list.providers[0].actions.as_ref().unwrap().len(), 11);
 }
 
@@ -334,7 +481,10 @@ fn an_unknown_enum_value_survives_a_round_trip() {
         "projectCount": 1, "configured": true, "detail": null,
     });
     let typed: PullRequestProviderSummary = serde_json::from_value(provider.clone()).unwrap();
-    assert_eq!(typed.actions.as_ref().unwrap()[1], PullRequestAction::Other("queue".into()));
+    assert_eq!(
+        typed.actions.as_ref().unwrap()[1],
+        PullRequestAction::Other("queue".into())
+    );
     assert_eq!(serde_json::to_value(&typed).unwrap(), provider);
 }
 
@@ -381,27 +531,57 @@ fn a_record_missing_a_required_field_is_an_error() {
     let missing = |error: serde_json::Error| error.to_string();
     // A known tag whose record is malformed is an error, not a fallback.
     let item = json!({ "_tag": "localUpdated" });
-    assert!(missing(serde_json::from_value::<VcsStatusStreamEvent>(item).unwrap_err()).contains("missing field `local`"));
+    assert!(
+        missing(serde_json::from_value::<VcsStatusStreamEvent>(item).unwrap_err())
+            .contains("missing field `local`")
+    );
     let item = json!({ "_tag": "snapshot", "local": { "isRepo": true }, "remote": null });
-    assert!(missing(serde_json::from_value::<VcsStatusStreamEvent>(item).unwrap_err()).contains("missing field `hasPrimaryRemote`"));
+    assert!(
+        missing(serde_json::from_value::<VcsStatusStreamEvent>(item).unwrap_err())
+            .contains("missing field `hasPrimaryRemote`")
+    );
     let mut snapshot = sample("subscribeVcsStatus.domovoi-server.json")[0].clone();
-    snapshot["remote"].as_object_mut().unwrap().remove("aheadCount");
-    assert!(missing(serde_json::from_value::<VcsStatusStreamEvent>(snapshot).unwrap_err()).contains("missing field `aheadCount`"));
-    assert!(serde_json::from_value::<VcsStatusStreamEvent>(json!({ "local": {} })).is_err(), "an item says what it is");
+    snapshot["remote"]
+        .as_object_mut()
+        .unwrap()
+        .remove("aheadCount");
+    assert!(
+        missing(serde_json::from_value::<VcsStatusStreamEvent>(snapshot).unwrap_err())
+            .contains("missing field `aheadCount`")
+    );
+    assert!(
+        serde_json::from_value::<VcsStatusStreamEvent>(json!({ "local": {} })).is_err(),
+        "an item says what it is"
+    );
 
     let event = json!({ "actionId": "a", "cwd": "/repo", "action": "commit", "kind": "action_failed", "phase": null });
-    assert!(missing(serde_json::from_value::<GitActionProgressEvent>(event).unwrap_err()).contains("missing field `message`"));
+    assert!(
+        missing(serde_json::from_value::<GitActionProgressEvent>(event).unwrap_err())
+            .contains("missing field `message`")
+    );
 
     let mut list = sample("pullRequests.list.json");
-    list["entries"][0].as_object_mut().unwrap().remove("projectId");
-    assert!(missing(serde_json::from_value::<PullRequestListResult>(list).unwrap_err()).contains("missing field `projectId`"));
+    list["entries"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("projectId");
+    assert!(
+        missing(serde_json::from_value::<PullRequestListResult>(list).unwrap_err())
+            .contains("missing field `projectId`")
+    );
 
     let mut summary = sample("pullRequests.summary.json");
     summary["number"] = json!("128");
-    assert!(serde_json::from_value::<PullRequestSummary>(summary).is_err(), "a number sent as a string is not a number");
+    assert!(
+        serde_json::from_value::<PullRequestSummary>(summary).is_err(),
+        "a number sent as a string is not a number"
+    );
 
     let refs = json!({ "refs": [{ "name": "main", "isDefault": true, "worktreePath": null }], "isRepo": true, "hasPrimaryRemote": false, "nextCursor": null, "totalCount": 1 });
-    assert!(missing(serde_json::from_value::<VcsListRefsResult>(refs).unwrap_err()).contains("missing field `current`"));
+    assert!(
+        missing(serde_json::from_value::<VcsListRefsResult>(refs).unwrap_err())
+            .contains("missing field `current`")
+    );
 }
 
 /// Fields of the schemas the Domovoi server never sends, as a t3code server would.
@@ -426,13 +606,22 @@ fn what_only_a_t3code_server_sends_round_trips() {
     round_trip::<PullRequestChecks>(&checks).unwrap();
 
     // A t3code server answers an action with nothing unless asked for the summary, and checks with `null` at times.
-    assert_eq!(serde_json::from_value::<PullRequestActionResult>(Value::Null).unwrap(), None);
-    assert_eq!(serde_json::from_value::<PullRequestChecksResult>(Value::Null).unwrap(), None);
+    assert_eq!(
+        serde_json::from_value::<PullRequestActionResult>(Value::Null).unwrap(),
+        None
+    );
+    assert_eq!(
+        serde_json::from_value::<PullRequestChecksResult>(Value::Null).unwrap(),
+        None
+    );
 
     // An older server's branch status and prepared thread leave out what was added since.
     round_trip::<VcsBranchStatus>(&json!({ "refName": null })).unwrap();
     let mut prepared = sample("git.preparePullRequestThread.json");
-    prepared.as_object_mut().unwrap().remove("isOnPullRequestHead");
+    prepared
+        .as_object_mut()
+        .unwrap()
+        .remove("isOnPullRequestHead");
     prepared["worktreePath"] = Value::Null;
     round_trip::<GitPreparePullRequestThreadResult>(&prepared).unwrap();
     let typed: GitPreparePullRequestThreadResult = serde_json::from_value(prepared).unwrap();
@@ -445,10 +634,16 @@ fn what_only_a_t3code_server_sends_round_trips() {
 fn a_null_optional_field_reads_as_absent() {
     let step = json!({ "status": "created", "url": null, "number": null, "baseBranch": null, "headBranch": null, "title": null });
     let typed: domovoi_model::typed::GitPrStep = serde_json::from_value(step).unwrap();
-    assert_eq!(serde_json::to_value(&typed).unwrap(), json!({ "status": "created" }));
+    assert_eq!(
+        serde_json::to_value(&typed).unwrap(),
+        json!({ "status": "created" })
+    );
     let step = json!({ "status": "created", "commitSha": null, "subject": "Add x" });
     let typed: domovoi_model::typed::GitCommitStep = serde_json::from_value(step).unwrap();
-    assert_eq!(serde_json::to_value(&typed).unwrap(), json!({ "status": "created", "subject": "Add x" }));
+    assert_eq!(
+        serde_json::to_value(&typed).unwrap(),
+        json!({ "status": "created", "subject": "Add x" })
+    );
 }
 
 /// The halves of `vcs.refreshStatus` are the records the status stream sends.
@@ -459,13 +654,20 @@ fn a_refreshed_status_holds_both_halves() {
     let local: VcsStatusLocal = serde_json::from_value(status.clone()).unwrap();
     let remote: VcsStatusRemote = serde_json::from_value(status.clone()).unwrap();
     let mut merged = serde_json::to_value(&local).unwrap();
-    merged.as_object_mut().unwrap().extend(serde_json::to_value(&remote).unwrap().as_object().unwrap().clone());
+    merged.as_object_mut().unwrap().extend(
+        serde_json::to_value(&remote)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
     assert_eq!(merged, status);
 }
 
 #[test]
 fn a_list_entry_names_its_pull_request() {
-    let list: PullRequestListResult = serde_json::from_value(sample("pullRequests.list.json")).unwrap();
+    let list: PullRequestListResult =
+        serde_json::from_value(sample("pullRequests.list.json")).unwrap();
     let entry: &PullRequestListEntry = &list.entries[0];
     let reference: PullRequestRef = entry.reference();
     assert_eq!(

@@ -25,6 +25,7 @@ import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -138,7 +139,7 @@ fun terminalColor(value: Int): Color? {
     return Color(gray, gray, gray)
 }
 
-private val TerminalBackground = Color(0xFF111316)
+internal val TerminalBackground = Color(0xFF111316)
 private val TerminalForeground = Color(0xFFE3E5E8)
 
 private fun line(line: TerminalLineView): AnnotatedString = buildAnnotatedString {
@@ -162,7 +163,7 @@ private fun line(line: TerminalLineView): AnnotatedString = buildAnnotatedString
  * What's on screen as plain text, without trailing blanks or blank lines at
  * the end: for Copy screen and Select text (`TerminalColors.swift` `plainText`).
  */
-private fun TerminalScreenView.plainText(): String =
+internal fun TerminalScreenView.plainText(): String =
     lines.map { l -> l.spans.joinToString("") { it.text }.trimEnd(' ') }.dropLastWhile { it.isEmpty() }.joinToString("\n")
 
 /**
@@ -196,7 +197,6 @@ fun TerminalScreen(core: Core, onBack: (() -> Unit)?) {
         if (ctrl) ctrl = false
     }
     val currentSend by rememberUpdatedState(sendKey)
-    val cellHeight by rememberUpdatedState(cell.height)
 
     LaunchedEffect(Unit) { core.update(Event.ShowPanel("terminal")) }
     renaming?.let { name ->
@@ -279,38 +279,7 @@ fun TerminalScreen(core: Core, onBack: (() -> Unit)?) {
             Box(
                 Modifier.weight(1f).fillMaxWidth().background(TerminalBackground)
                     .onSizeChanged { viewport = it }
-                    // Pinch: text size. Drag: through the scrollback, a line per cell
-                    // height (finger down goes back into the history).
-                    .pointerInput(Unit) {
-                        var carry = 0f
-                        detectTransformGestures { _, pan, zoom, _ ->
-                            if (zoom != 1f) {
-                                scale = (scale * zoom).coerceIn(0.6f, 2f)
-                                return@detectTransformGestures
-                            }
-                            val h = cellHeight.toFloat()
-                            if (h <= 0f || pan.y == 0f) return@detectTransformGestures
-                            carry += pan.y
-                            val lines = (carry / h).toInt()
-                            if (lines != 0) {
-                                carry -= lines * h
-                                core.update(Event.TerminalScroll(lines))
-                            }
-                        }
-                    }
-                    // A mouse wheel or trackpad: three lines a notch.
-                    .pointerInput(Unit) {
-                        awaitPointerEventScope {
-                            while (true) {
-                                val event = awaitPointerEvent()
-                                if (event.type != PointerEventType.Scroll) continue
-                                val dy = event.changes.sumOf { it.scrollDelta.y.toDouble() }.toFloat()
-                                val lines = -(dy * 3).roundToInt()
-                                if (lines != 0) core.update(Event.TerminalScroll(lines))
-                                event.changes.forEach { it.consume() }
-                            }
-                        }
-                    },
+                    .terminalGestures(cell.height, zoom = { scale = (scale * it).coerceIn(0.6f, 2f) }, scroll = { core.update(Event.TerminalScroll(it)) }),
             ) {
                 val split = terminal.split
                 // The keyboard target: taps show the keyboard; keys go to the active terminal.
@@ -335,30 +304,7 @@ fun TerminalScreen(core: Core, onBack: (() -> Unit)?) {
                     TerminalGrid(screen, fontSize, cell) { core.update(Event.NewTerminal) }
                     keyTarget(Modifier.fillMaxSize())
                 }
-                // Looking back through the history: where in it (a scrollbar on the
-                // right, the live screen at its foot), and the way down.
-                screen?.takeIf { it.scrollbackOffset > 0u && it.scrollbackMax > 0u }?.let { s ->
-                    val thumb = MaterialTheme.colorScheme.primary.copy(alpha = 0.7f)
-                    Canvas(Modifier.align(Alignment.CenterEnd).fillMaxHeight().width(4.dp).padding(vertical = Space.xs)) {
-                        val total = (s.scrollbackMax + s.rows).toFloat()
-                        val length = (size.height * s.rows.toFloat() / total).coerceAtLeast(12.dp.toPx())
-                        val back = s.scrollbackOffset.coerceAtMost(s.scrollbackMax).toFloat() / s.scrollbackMax.toFloat()
-                        val top = (size.height - length) * (1f - back)
-                        drawRoundRect(thumb, Offset(0f, top), Size(size.width, length), CornerRadius(size.width / 2))
-                    }
-                }
-                screen?.takeIf { it.scrollbackOffset > 0u }?.let { s ->
-                    AssistChip(
-                        onClick = { core.update(Event.TerminalScroll(-s.scrollbackOffset.toInt())) },
-                        label = { Text(if (s.scrollbackMax > 0u) "${s.scrollbackOffset} of ${s.scrollbackMax} lines back" else "${s.scrollbackOffset} lines back") },
-                        leadingIcon = { Icon(Icons.Outlined.VerticalAlignBottom, null, modifier = Modifier.size(16.dp)) },
-                        colors = AssistChipDefaults.assistChipColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
-                        modifier = Modifier.align(Alignment.BottomCenter)
-                            // Above the exited notice, which is a button tall.
-                            .padding(bottom = if (s.exited) 64.dp else Space.s)
-                            .semantics { contentDescription = "Back to the live screen" },
-                    )
-                }
+                screen?.let { LookingBack(it) { lines -> core.update(Event.TerminalScroll(lines)) } }
             }
             ExtraKeys(
                 ctrl = ctrl,
@@ -372,9 +318,78 @@ fun TerminalScreen(core: Core, onBack: (() -> Unit)?) {
     }
 }
 
+/**
+ * Pinch: text size. Drag: through the scrollback, a line per cell height
+ * (finger down goes back into the history). A mouse wheel or trackpad:
+ * three lines a notch.
+ */
+@Composable
+internal fun Modifier.terminalGestures(cellHeight: Int, zoom: (Float) -> Unit, scroll: (Int) -> Unit): Modifier {
+    val height by rememberUpdatedState(cellHeight)
+    val onZoom by rememberUpdatedState(zoom)
+    val onScroll by rememberUpdatedState(scroll)
+    return pointerInput(Unit) {
+        var carry = 0f
+        detectTransformGestures { _, pan, factor, _ ->
+            if (factor != 1f) {
+                onZoom(factor)
+                return@detectTransformGestures
+            }
+            val h = height.toFloat()
+            if (h <= 0f || pan.y == 0f) return@detectTransformGestures
+            carry += pan.y
+            val lines = (carry / h).toInt()
+            if (lines != 0) {
+                carry -= lines * h
+                onScroll(lines)
+            }
+        }
+    }.pointerInput(Unit) {
+        awaitPointerEventScope {
+            while (true) {
+                val event = awaitPointerEvent()
+                if (event.type != PointerEventType.Scroll) continue
+                val dy = event.changes.sumOf { it.scrollDelta.y.toDouble() }.toFloat()
+                val lines = -(dy * 3).roundToInt()
+                if (lines != 0) onScroll(lines)
+                event.changes.forEach { it.consume() }
+            }
+        }
+    }
+}
+
+/**
+ * While looking back through the history: where in it (a scrollbar on the
+ * right, the live screen at its foot), and the way down.
+ */
+@Composable
+internal fun BoxScope.LookingBack(s: TerminalScreenView, scroll: (Int) -> Unit) {
+    if (s.scrollbackOffset == 0u) return
+    if (s.scrollbackMax > 0u) {
+        val thumb = MaterialTheme.colorScheme.primary.copy(alpha = 0.7f)
+        Canvas(Modifier.align(Alignment.CenterEnd).fillMaxHeight().width(4.dp).padding(vertical = Space.xs)) {
+            val total = (s.scrollbackMax + s.rows).toFloat()
+            val length = (size.height * s.rows.toFloat() / total).coerceAtLeast(12.dp.toPx())
+            val back = s.scrollbackOffset.coerceAtMost(s.scrollbackMax).toFloat() / s.scrollbackMax.toFloat()
+            val top = (size.height - length) * (1f - back)
+            drawRoundRect(thumb, Offset(0f, top), Size(size.width, length), CornerRadius(size.width / 2))
+        }
+    }
+    AssistChip(
+        onClick = { scroll(-s.scrollbackOffset.toInt()) },
+        label = { Text(if (s.scrollbackMax > 0u) "${s.scrollbackOffset} of ${s.scrollbackMax} lines back" else "${s.scrollbackOffset} lines back") },
+        leadingIcon = { Icon(Icons.Outlined.VerticalAlignBottom, null, modifier = Modifier.size(16.dp)) },
+        colors = AssistChipDefaults.assistChipColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
+        modifier = Modifier.align(Alignment.BottomCenter)
+            // Above the exited notice, which is a button tall.
+            .padding(bottom = if (s.exited) 64.dp else Space.s)
+            .semantics { contentDescription = "Back to the live screen" },
+    )
+}
+
 /** One terminal's screen: its lines, the cursor, and how it ended (with the way to a new one). */
 @Composable
-private fun TerminalGrid(screen: TerminalScreenView, fontSize: TextUnit, cell: IntSize, onNew: () -> Unit) {
+internal fun TerminalGrid(screen: TerminalScreenView, fontSize: TextUnit, cell: IntSize, newLabel: String = "New terminal", onNew: () -> Unit) {
     val density = LocalDensity.current
     Box(Modifier.fillMaxSize()) {
         Box(Modifier.padding(6.dp)) {
@@ -414,7 +429,7 @@ private fun TerminalGrid(screen: TerminalScreenView, fontSize: TextUnit, cell: I
                 Row(Modifier.padding(start = Space.m), verticalAlignment = Alignment.CenterVertically) {
                     // In a narrow pane the status wraps and the button keeps its size.
                     Text(status, modifier = Modifier.weight(1f, fill = false))
-                    TextButton(onClick = onNew) { Text("New terminal") }
+                    TextButton(onClick = onNew) { Text(newLabel) }
                 }
             }
         }
@@ -495,7 +510,7 @@ private fun SplitPanes(
 
 /** Esc, a sticky Ctrl, Tab, ^C, arrows, the shell's punctuation and Paste: what a phone keyboard lacks or buries. */
 @Composable
-private fun ExtraKeys(ctrl: Boolean, onCtrl: () -> Unit, send: (key: String, text: String) -> Unit, interrupt: () -> Unit, paste: () -> Unit) {
+internal fun ExtraKeys(ctrl: Boolean, onCtrl: () -> Unit, send: (key: String, text: String) -> Unit, interrupt: () -> Unit, paste: () -> Unit) {
     Surface(color = MaterialTheme.colorScheme.surfaceContainer) {
         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = Space.s, vertical = Space.xs), horizontalArrangement = Arrangement.spacedBy(Space.xs), verticalAlignment = Alignment.CenterVertically) {
             // Each key's name is said in place of its cap: "Escape" for Esc, "Control C" for ^C, "Pipe" for |.
@@ -519,7 +534,7 @@ private fun ExtraKeys(ctrl: Boolean, onCtrl: () -> Unit, send: (key: String, tex
 
 /** The screen's text to select part of, or copy whole. */
 @Composable
-private fun SelectTextSheet(text: String, onDismiss: () -> Unit) {
+internal fun SelectTextSheet(text: String, onDismiss: () -> Unit) {
     val context = LocalContext.current
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
         Row(Modifier.fillMaxWidth().padding(start = Space.xl, end = Space.m), verticalAlignment = Alignment.CenterVertically) {

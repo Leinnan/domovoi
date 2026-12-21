@@ -25,8 +25,21 @@ pub struct FrameWriter {
     _conn: Connection,
 }
 
-pub(crate) fn halves(conn: &Connection, send: SendStream, recv: RecvStream) -> (FrameReader, FrameWriter) {
-    (FrameReader { recv, _conn: conn.clone() }, FrameWriter { send, _conn: conn.clone() })
+pub(crate) fn halves(
+    conn: &Connection,
+    send: SendStream,
+    recv: RecvStream,
+) -> (FrameReader, FrameWriter) {
+    (
+        FrameReader {
+            recv,
+            _conn: conn.clone(),
+        },
+        FrameWriter {
+            send,
+            _conn: conn.clone(),
+        },
+    )
 }
 
 impl FrameReader {
@@ -44,19 +57,35 @@ impl FrameReader {
         }
         let length = u32::from_be_bytes(length) as usize;
         if length > MAX_FRAME {
-            return Err(Error(format!("reading a frame: {length} bytes is more than a frame holds")));
+            return Err(Error(format!(
+                "reading a frame: {length} bytes is more than a frame holds"
+            )));
         }
         let mut frame = vec![0u8; length];
-        AsyncReadExt::read_exact(&mut self.recv, &mut frame).await.map_err(|e| Error::msg("reading a frame", e))?;
+        AsyncReadExt::read_exact(&mut self.recv, &mut frame)
+            .await
+            .map_err(|e| Error::msg("reading a frame", e))?;
         Ok(Some(frame))
     }
 }
 
 impl FrameWriter {
     pub async fn send(&mut self, frame: &[u8]) -> Result<(), Error> {
-        let length = u32::try_from(frame.len()).ok().filter(|_| frame.len() <= MAX_FRAME).ok_or_else(|| Error(format!("writing a frame: {} bytes is more than a frame holds", frame.len())))?;
-        AsyncWriteExt::write_all(&mut self.send, &length.to_be_bytes()).await.map_err(|e| Error::msg("writing a frame", e))?;
-        AsyncWriteExt::write_all(&mut self.send, frame).await.map_err(|e| Error::msg("writing a frame", e))
+        let length = u32::try_from(frame.len())
+            .ok()
+            .filter(|_| frame.len() <= MAX_FRAME)
+            .ok_or_else(|| {
+                Error(format!(
+                    "writing a frame: {} bytes is more than a frame holds",
+                    frame.len()
+                ))
+            })?;
+        AsyncWriteExt::write_all(&mut self.send, &length.to_be_bytes())
+            .await
+            .map_err(|e| Error::msg("writing a frame", e))?;
+        AsyncWriteExt::write_all(&mut self.send, frame)
+            .await
+            .map_err(|e| Error::msg("writing a frame", e))
     }
 
     /// Ends the stream once the peer has everything that was sent (or has

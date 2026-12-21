@@ -13,6 +13,11 @@
 use super::Never;
 use super::admin_failure::Failure;
 use crate::state::ConnCtx;
+use crate::time_fmt::{iso_from_millis, now_millis};
+use domovoi_model::typed::{
+    HostResourcesSnapshot, ServerProcessDiagnosticsEntry, ServerProcessDiagnosticsError,
+    ServerProcessDiagnosticsResult, TaggedOption, Timestamp,
+};
 use domovoi_rpc::Router;
 use futures::StreamExt;
 use futures::stream::BoxStream;
@@ -23,10 +28,6 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
-use crate::time_fmt::{iso_from_millis, now_millis};
-use domovoi_model::typed::{
-    HostResourcesSnapshot, ServerProcessDiagnosticsEntry, ServerProcessDiagnosticsError, ServerProcessDiagnosticsResult, TaggedOption, Timestamp,
-};
 
 const SAMPLE_INTERVAL_MS: u64 = 1_000;
 const MAX_DELTA_INTERVAL_MS: i64 = 30_000;
@@ -180,8 +181,18 @@ struct Power {
 impl Power {
     fn unknown(at: &str) -> Self {
         let unknown = NotKnown::Unknown;
-        Power { source: unknown, idle: unknown, idle_seconds: None, locked: unknown, suspended: false, on_battery: unknown, low_power_mode: unknown,
-            thermal_state: unknown, stale: true, updated_at: at.to_owned() }
+        Power {
+            source: unknown,
+            idle: unknown,
+            idle_seconds: None,
+            locked: unknown,
+            suspended: false,
+            on_battery: unknown,
+            low_power_mode: unknown,
+            thermal_state: unknown,
+            stale: true,
+            updated_at: at.to_owned(),
+        }
     }
 }
 
@@ -229,14 +240,35 @@ pub struct Health {
 
 impl Health {
     /// After a sample read at `read_at`.
-    fn sampled(read_at: &str, collection_duration_micros: i64, scanned: usize, retained: usize) -> Self {
-        let native = SourceHealth { status: SourceStatus::Healthy, last_sample_at: TaggedOption::Some { value: read_at.to_owned() }, last_error: TaggedOption::None };
-        Health { native, collection_duration_micros, scanned_process_count: scanned, retained_process_count: retained, ..Health::starting() }
+    fn sampled(
+        read_at: &str,
+        collection_duration_micros: i64,
+        scanned: usize,
+        retained: usize,
+    ) -> Self {
+        let native = SourceHealth {
+            status: SourceStatus::Healthy,
+            last_sample_at: TaggedOption::Some {
+                value: read_at.to_owned(),
+            },
+            last_error: TaggedOption::None,
+        };
+        Health {
+            native,
+            collection_duration_micros,
+            scanned_process_count: scanned,
+            retained_process_count: retained,
+            ..Health::starting()
+        }
     }
 
     /// Before the first sample.
     fn starting() -> Self {
-        let source = |status| SourceHealth { status, last_sample_at: TaggedOption::None, last_error: TaggedOption::None };
+        let source = |status| SourceHealth {
+            status,
+            last_sample_at: TaggedOption::None,
+            last_error: TaggedOption::None,
+        };
         Health {
             native: source(SourceStatus::Starting),
             desktop: source(SourceStatus::Unavailable),
@@ -273,7 +305,10 @@ impl Snapshot {
             groups,
             power: Power::unknown(&read_at),
             speed_limit_percent: TaggedOption::None,
-            attribution: Attribution { read_at: read_at.clone(), entries: [] },
+            attribution: Attribution {
+                read_at: read_at.clone(),
+                entries: [],
+            },
             health,
             read_at,
         }
@@ -281,7 +316,11 @@ impl Snapshot {
 }
 
 fn delta(current: i64, previous: i64, elapsed_ms: i64) -> i64 {
-    if elapsed_ms <= 0 || elapsed_ms > MAX_DELTA_INTERVAL_MS || current < previous { 0 } else { current - previous }
+    if elapsed_ms <= 0 || elapsed_ms > MAX_DELTA_INTERVAL_MS || current < previous {
+        0
+    } else {
+        current - previous
+    }
 }
 
 fn finite(v: f64) -> f64 {
@@ -308,7 +347,12 @@ fn aggregate(processes: &[Process], c: Counters) -> Aggregate {
 impl Model {
     /// Normalizes the server's process tree in `all` into the processes and
     /// groups of a `ResourceTelemetrySnapshot`, updating rolling state.
-    pub fn merge(&mut self, all: &[RawProcess], server_pid: u32, sampled_at_ms: i64) -> (Vec<Process>, Groups) {
+    pub fn merge(
+        &mut self,
+        all: &[RawProcess],
+        server_pid: u32,
+        sampled_at_ms: i64,
+    ) -> (Vec<Process>, Groups) {
         let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
         for p in all {
             if p.pid != p.ppid {
@@ -340,28 +384,45 @@ impl Model {
             let key = (p.pid, p.start_time_ms);
             let prev = self.previous.get(&key);
             let elapsed = prev.map_or(0, |q| sampled_at_ms - q.sampled_at_ms);
-            let d = |cur: i64, f: fn(&RawProcess) -> i64| prev.map_or(0, |q| delta(cur, f(&q.raw), elapsed));
+            let d = |cur: i64, f: fn(&RawProcess) -> i64| {
+                prev.map_or(0, |q| delta(cur, f(&q.raw), elapsed))
+            };
             let cpu_delta = d(p.cpu_time_ms, |r| r.cpu_time_ms);
             let read_delta = d(p.io_read_bytes, |r| r.io_read_bytes);
             let write_delta = d(p.io_write_bytes, |r| r.io_write_bytes);
             let cpu_percent = match prev {
-                Some(_) if elapsed > 0 && elapsed <= MAX_DELTA_INTERVAL_MS => cpu_delta as f64 / elapsed as f64 * 100.0,
+                Some(_) if elapsed > 0 && elapsed <= MAX_DELTA_INTERVAL_MS => {
+                    cpu_delta as f64 / elapsed as f64 * 100.0
+                }
                 _ => p.cpu_percent,
             };
-            let rate = |delta: i64| if elapsed > 0 { finite(delta as f64 * 1000.0 / elapsed as f64) } else { 0.0 };
+            let rate = |delta: i64| {
+                if elapsed > 0 {
+                    finite(delta as f64 * 1000.0 / elapsed as f64)
+                } else {
+                    0.0
+                }
+            };
             let peak = p.resident_bytes.max(prev.map_or(0, |q| q.peak_resident));
             let first_seen = prev.map_or(sampled_at_ms, |q| q.first_seen_ms);
             let mut child_pids = children.get(&pid).cloned().unwrap_or_default();
             child_pids.retain(|c| by_pid.contains_key(c));
             processes.push(Process {
-                identity: ProcessIdentity { pid: p.pid, start_time_ms: p.start_time_ms },
+                identity: ProcessIdentity {
+                    pid: p.pid,
+                    start_time_ms: p.start_time_ms,
+                },
                 ppid: p.ppid,
                 child_pids,
                 depth,
                 name: p.name.clone(),
                 command: p.command.clone(),
                 status: p.status.clone(),
-                category: if p.pid == server_pid { ProcessCategory::Server } else { ProcessCategory::ServerChild },
+                category: if p.pid == server_pid {
+                    ProcessCategory::Server
+                } else {
+                    ProcessCategory::ServerChild
+                },
                 cpu_percent: finite(cpu_percent),
                 cpu_time_ms: p.cpu_time_ms,
                 resident_bytes: p.resident_bytes,
@@ -382,19 +443,39 @@ impl Model {
             if prev.is_none() {
                 c.starts += 1;
             }
-            next.insert(key, Previous { raw: p.clone(), peak_resident: peak, first_seen_ms: first_seen, sampled_at_ms });
+            next.insert(
+                key,
+                Previous {
+                    raw: p.clone(),
+                    peak_resident: peak,
+                    first_seen_ms: first_seen,
+                    sampled_at_ms,
+                },
+            );
         }
-        c.exits += self.previous.keys().filter(|k| !next.contains_key(*k)).count() as i64;
+        c.exits += self
+            .previous
+            .keys()
+            .filter(|k| !next.contains_key(*k))
+            .count() as i64;
         self.previous = next;
         self.counters = c;
         let empty = aggregate(&[], Counters::default());
-        let groups = Groups { backend: aggregate(&processes, c), electron: empty.clone(), monitor: empty, all_t3: aggregate(&processes, c) };
+        let groups = Groups {
+            backend: aggregate(&processes, c),
+            electron: empty.clone(),
+            monitor: empty,
+            all_t3: aggregate(&processes, c),
+        };
         (processes, groups)
     }
 }
 
 fn read_processes(sys: &mut System) -> Vec<RawProcess> {
-    let kind = ProcessRefreshKind::nothing().with_memory().with_cpu().with_disk_usage();
+    let kind = ProcessRefreshKind::nothing()
+        .with_memory()
+        .with_cpu()
+        .with_disk_usage();
     sys.refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
     sys.processes()
         .values()
@@ -429,7 +510,12 @@ fn sample(mut sys: System, model: &mut Model, server_pid: u32) -> (Snapshot, Sys
     let sampled_at = now_millis();
     let (processes, groups) = model.merge(&all, server_pid, sampled_at);
     let read_at = iso_from_millis(sampled_at);
-    let health = Health::sampled(&read_at, started.elapsed().as_micros() as i64, all.len(), processes.len());
+    let health = Health::sampled(
+        &read_at,
+        started.elapsed().as_micros() as i64,
+        all.len(),
+        processes.len(),
+    );
     (Snapshot::new(read_at, processes, groups, health), sys)
 }
 
@@ -495,7 +581,9 @@ pub fn history() -> &'static History {
                 tokio::time::sleep(Duration::from_millis(SAMPLE_INTERVAL_MS)).await;
             }
         });
-        History { samples: std::sync::Mutex::new(VecDeque::new()) }
+        History {
+            samples: std::sync::Mutex::new(VecDeque::new()),
+        }
     })
 }
 
@@ -509,12 +597,18 @@ impl History {
     }
 
     pub fn latest(&self) -> Option<Arc<Snapshot>> {
-        crate::util::locked(&self.samples).back().map(|(_, v)| v.clone())
+        crate::util::locked(&self.samples)
+            .back()
+            .map(|(_, v)| v.clone())
     }
 
     fn window(&self, window_ms: i64) -> Vec<Kept> {
         let since = now_millis() - window_ms;
-        crate::util::locked(&self.samples).iter().filter(|(t, _)| *t >= since).cloned().collect()
+        crate::util::locked(&self.samples)
+            .iter()
+            .filter(|(t, _)| *t >= since)
+            .cloned()
+            .collect()
     }
 }
 
@@ -563,7 +657,11 @@ fn sample_cpu_percent(_sample: &Snapshot) -> f64 {
 }
 
 /// Per-bucket totals and per-process statistics over the window.
-fn summarize(samples: &[Kept], window_ms: i64, bucket_ms: i64) -> (Vec<HistoryBucket>, Vec<ProcStats<'_>>) {
+fn summarize(
+    samples: &[Kept],
+    window_ms: i64,
+    bucket_ms: i64,
+) -> (Vec<HistoryBucket>, Vec<ProcStats<'_>>) {
     let bucket_ms = bucket_ms.max(1_000);
     let end = now_millis();
     let start = end - window_ms;
@@ -571,8 +669,15 @@ fn summarize(samples: &[Kept], window_ms: i64, bucket_ms: i64) -> (Vec<HistoryBu
     let mut buckets = vec![];
     let mut per_proc: HashMap<String, ProcStats> = HashMap::new();
     for b in 0..count {
-        let (from, to) = (start + b as i64 * bucket_ms, (start + (b as i64 + 1) * bucket_ms).min(end));
-        let inside: Vec<&Snapshot> = samples.iter().filter(|(t, _)| *t >= from && *t < to).map(|(_, v)| &**v).collect();
+        let (from, to) = (
+            start + b as i64 * bucket_ms,
+            (start + (b as i64 + 1) * bucket_ms).min(end),
+        );
+        let inside: Vec<&Snapshot> = samples
+            .iter()
+            .filter(|(t, _)| *t >= from && *t < to)
+            .map(|(_, v)| &**v)
+            .collect();
         let cpu: Vec<f64> = inside.iter().map(|s| sample_cpu_percent(s)).collect();
         let io = |of: fn(&Aggregate) -> i64| -> i64 {
             let first = inside.first().map_or(0, |s| of(&s.groups.all_t3));
@@ -582,9 +687,17 @@ fn summarize(samples: &[Kept], window_ms: i64, bucket_ms: i64) -> (Vec<HistoryBu
         buckets.push(HistoryBucket {
             started_at: iso_from_millis(from),
             ended_at: iso_from_millis(to),
-            avg_cpu_percent: if cpu.is_empty() { 0.0 } else { cpu.iter().sum::<f64>() / cpu.len() as f64 },
+            avg_cpu_percent: if cpu.is_empty() {
+                0.0
+            } else {
+                cpu.iter().sum::<f64>() / cpu.len() as f64
+            },
             max_cpu_percent: cpu.iter().cloned().fold(0.0, f64::max),
-            max_rss_bytes: inside.iter().map(|s| s.groups.all_t3.current_rss_bytes).max().unwrap_or(0),
+            max_rss_bytes: inside
+                .iter()
+                .map(|s| s.groups.all_t3.current_rss_bytes)
+                .max()
+                .unwrap_or(0),
             io_read_bytes: io(|totals| totals.io_read_bytes),
             io_write_bytes: io(|totals| totals.io_write_bytes),
             max_process_count: inside.iter().map(|s| s.processes.len()).max().unwrap_or(0),
@@ -593,7 +706,14 @@ fn summarize(samples: &[Kept], window_ms: i64, bucket_ms: i64) -> (Vec<HistoryBu
     for (_, s) in samples {
         for p in &s.processes {
             let key = format!("{}:{}", p.identity.pid, p.identity.start_time_ms);
-            let e = per_proc.entry(key).or_insert_with(|| ProcStats { first: p, last: p, cpu_sum: 0.0, cpu_max: 0.0, rss_max: 0, samples: 0 });
+            let e = per_proc.entry(key).or_insert_with(|| ProcStats {
+                first: p,
+                last: p,
+                cpu_sum: 0.0,
+                cpu_max: 0.0,
+                rss_max: 0,
+                samples: 0,
+            });
             e.last = p;
             e.cpu_sum += p.cpu_percent;
             e.cpu_max = e.cpu_max.max(p.cpu_percent);
@@ -602,7 +722,11 @@ fn summarize(samples: &[Kept], window_ms: i64, bucket_ms: i64) -> (Vec<HistoryBu
         }
     }
     let mut procs: Vec<ProcStats> = per_proc.into_values().collect();
-    procs.sort_by(|a, b| b.cpu_sum.partial_cmp(&a.cpu_sum).unwrap_or(std::cmp::Ordering::Equal));
+    procs.sort_by(|a, b| {
+        b.cpu_sum
+            .partial_cmp(&a.cpu_sum)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
     procs.truncate(20);
     (buckets, procs)
 }
@@ -774,7 +898,10 @@ pub fn process_history(window_ms: i64, bucket_ms: i64) -> ProcessHistory {
             sample_count: p.samples,
         })
         .collect();
-    let total_cpu: f64 = samples.iter().map(|(_, s)| sample_cpu_percent(s) / 100.0 * interval).sum();
+    let total_cpu: f64 = samples
+        .iter()
+        .map(|(_, s)| sample_cpu_percent(s) / 100.0 * interval)
+        .sum();
     ProcessHistory {
         read_at: iso_from_millis(now_millis()),
         window_ms,
@@ -802,7 +929,12 @@ pub async fn sample_now() -> Option<Snapshot> {
 /// A snapshot with no processes, for when sampling is unavailable.
 pub fn empty_snapshot() -> Snapshot {
     let (processes, groups) = Model::default().merge(&[], std::process::id(), now_millis());
-    Snapshot::new(iso_from_millis(now_millis()), processes, groups, Health::starting())
+    Snapshot::new(
+        iso_from_millis(now_millis()),
+        processes,
+        groups,
+        Health::starting(),
+    )
 }
 
 /// `server.retryResourceTelemetry` (`ResourceTelemetryRetryResult`).
@@ -816,8 +948,14 @@ pub struct Retried {
 /// `server.retryResourceTelemetry`: a fresh sample, or an empty one where sampling is unavailable.
 pub async fn retry() -> Retried {
     match sample_now().await {
-        Some(snapshot) => Retried { accepted: true, snapshot },
-        None => Retried { accepted: false, snapshot: empty_snapshot() },
+        Some(snapshot) => Retried {
+            accepted: true,
+            snapshot,
+        },
+        None => Retried {
+            accepted: false,
+            snapshot: empty_snapshot(),
+        },
     }
 }
 
@@ -831,9 +969,17 @@ pub async fn process_diagnostics() -> ServerProcessDiagnosticsResult {
     let server_pid = u64::from(std::process::id());
     let read_at = Timestamp::from(iso_from_millis(now_millis()));
     let Some(snapshot) = sample_now().await else {
-        let error = ServerProcessDiagnosticsError { message: "Process diagnostics are unavailable on this platform.".into() };
+        let error = ServerProcessDiagnosticsError {
+            message: "Process diagnostics are unavailable on this platform.".into(),
+        };
         return ServerProcessDiagnosticsResult {
-            server_pid, read_at, process_count: 0, total_rss_bytes: 0, total_cpu_percent: number(0.0), processes: vec![], error: TaggedOption::Some { value: error },
+            server_pid,
+            read_at,
+            process_count: 0,
+            total_rss_bytes: 0,
+            total_cpu_percent: number(0.0),
+            processes: vec![],
+            error: TaggedOption::Some { value: error },
         };
     };
     let processes: Vec<ServerProcessDiagnosticsEntry> = snapshot
@@ -846,12 +992,25 @@ pub async fn process_diagnostics() -> ServerProcessDiagnosticsResult {
                 pid: u64::from(p.identity.pid),
                 start_time_ms: p.identity.start_time_ms as u64,
                 ppid: u64::from(p.ppid),
-                pgid: if pgid >= 0 { TaggedOption::Some { value: pgid } } else { TaggedOption::None },
+                pgid: if pgid >= 0 {
+                    TaggedOption::Some { value: pgid }
+                } else {
+                    TaggedOption::None
+                },
                 status: p.status.clone(),
                 cpu_percent: number(p.cpu_percent),
                 rss_bytes: p.resident_bytes as u64,
-                elapsed: format!("{:02}:{:02}:{:02}", secs / 3600, (secs / 60) % 60, secs % 60),
-                command: if p.command.is_empty() { p.name.clone() } else { p.command.clone() },
+                elapsed: format!(
+                    "{:02}:{:02}:{:02}",
+                    secs / 3600,
+                    (secs / 60) % 60,
+                    secs % 60
+                ),
+                command: if p.command.is_empty() {
+                    p.name.clone()
+                } else {
+                    p.command.clone()
+                },
                 depth: p.depth as u64,
                 child_pids: p.child_pids.iter().map(|pid| u64::from(*pid)).collect(),
             }
@@ -861,8 +1020,18 @@ pub async fn process_diagnostics() -> ServerProcessDiagnosticsResult {
         server_pid,
         read_at,
         process_count: processes.len() as u64,
-        total_rss_bytes: snapshot.processes.iter().map(|p| p.resident_bytes).sum::<i64>() as u64,
-        total_cpu_percent: number(snapshot.processes.iter().map(|p| p.cpu_percent).sum::<f64>()),
+        total_rss_bytes: snapshot
+            .processes
+            .iter()
+            .map(|p| p.resident_bytes)
+            .sum::<i64>() as u64,
+        total_cpu_percent: number(
+            snapshot
+                .processes
+                .iter()
+                .map(|p| p.cpu_percent)
+                .sum::<f64>(),
+        ),
         processes,
         error: TaggedOption::None,
     }
@@ -891,20 +1060,38 @@ pub struct Signaled {
 
 /// `server.signalProcess`: only descendants of the server, identified by pid and start time.
 pub async fn signal_process(pid: i64, start_time_ms: i64, signal: Signal) -> Signaled {
-    let refused = |signal: Signal, why: &str| Signaled { pid, signal, signaled: false, message: TaggedOption::Some { value: why.to_owned() } };
+    let refused = |signal: Signal, why: &str| Signaled {
+        pid,
+        signal,
+        signaled: false,
+        message: TaggedOption::Some {
+            value: why.to_owned(),
+        },
+    };
     if pid == std::process::id() as i64 {
         return refused(signal, "The server process cannot be signaled from here.");
     }
-    let Some(snapshot) = sample_now().await else { return refused(signal, "Process diagnostics are unavailable.") };
-    let found = snapshot
-        .processes
-        .iter()
-        .any(|p| i64::from(p.identity.pid) == pid && p.identity.start_time_ms == start_time_ms && p.category != ProcessCategory::Server);
+    let Some(snapshot) = sample_now().await else {
+        return refused(signal, "Process diagnostics are unavailable.");
+    };
+    let found = snapshot.processes.iter().any(|p| {
+        i64::from(p.identity.pid) == pid
+            && p.identity.start_time_ms == start_time_ms
+            && p.category != ProcessCategory::Server
+    });
     if !found {
-        return refused(signal, "The process is not a descendant of the server (or has exited).");
+        return refused(
+            signal,
+            "The process is not a descendant of the server (or has exited).",
+        );
     }
     match send_signal(pid, signal == Signal::Kill) {
-        Ok(()) => Signaled { pid, signal, signaled: true, message: TaggedOption::None },
+        Ok(()) => Signaled {
+            pid,
+            signal,
+            signaled: true,
+            message: TaggedOption::None,
+        },
         Err(message) => refused(signal, &message),
     }
 }
@@ -923,7 +1110,11 @@ fn process_group(_: i64) -> i64 {
 #[cfg(unix)]
 fn send_signal(pid: i64, kill: bool) -> Result<(), String> {
     let sig = if kill { libc::SIGKILL } else { libc::SIGINT };
-    if unsafe { libc::kill(pid as libc::pid_t, sig) } == 0 { Ok(()) } else { Err(std::io::Error::last_os_error().to_string()) }
+    if unsafe { libc::kill(pid as libc::pid_t, sig) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error().to_string())
+    }
 }
 
 /// Windows has no SIGINT for another process: both end it, `kill` by force.
@@ -960,11 +1151,19 @@ pub async fn host_resources() -> HostResourcesSnapshot {
     .await
     .ok()
     .flatten()
-    .unwrap_or_else(|| HostResourcesSnapshot { sampled_at: now_millis() as u64, cpu_utilization: None, cpu_count: 0, available_memory_bytes: 0, total_memory_bytes: 0 })
+    .unwrap_or_else(|| HostResourcesSnapshot {
+        sampled_at: now_millis() as u64,
+        cpu_utilization: None,
+        cpu_count: 0,
+        available_memory_bytes: 0,
+        total_memory_bytes: 0,
+    })
 }
 
 pub fn register(r: Router<ConnCtx>) -> Router<ConnCtx> {
-    r.stream("subscribeResourceTelemetry", |_, _: IgnoredAny| telemetry_stream())
+    r.stream("subscribeResourceTelemetry", |_, _: IgnoredAny| {
+        telemetry_stream()
+    })
 }
 
 #[cfg(test)]
@@ -973,13 +1172,28 @@ mod tests {
     use serde_json::{Value, json};
 
     fn raw(pid: u32, ppid: u32, cpu_time_ms: i64, rss: i64) -> RawProcess {
-        RawProcess { pid, ppid, start_time_ms: 1_000, name: format!("p{pid}"), cpu_time_ms, resident_bytes: rss, ..Default::default() }
+        RawProcess {
+            pid,
+            ppid,
+            start_time_ms: 1_000,
+            name: format!("p{pid}"),
+            cpu_time_ms,
+            resident_bytes: rss,
+            ..Default::default()
+        }
     }
 
     #[test]
     fn tree_order_depth_and_rates() {
         let mut m = Model::default();
-        let all = vec![raw(1, 0, 0, 0), raw(10, 1, 100, 50), raw(30, 10, 0, 5), raw(20, 10, 0, 7), raw(21, 20, 0, 1), raw(99, 1, 0, 1)];
+        let all = vec![
+            raw(1, 0, 0, 0),
+            raw(10, 1, 100, 50),
+            raw(30, 10, 0, 5),
+            raw(20, 10, 0, 7),
+            raw(21, 20, 0, 1),
+            raw(99, 1, 0, 1),
+        ];
         let (procs, groups) = m.merge(&all, 10, 10_000);
         let order: Vec<(u32, usize)> = procs.iter().map(|p| (p.identity.pid, p.depth)).collect();
         assert_eq!(order, vec![(10, 0), (20, 1), (21, 2), (30, 1)]);
@@ -1029,8 +1243,14 @@ mod tests {
         let nothing = json!({ "processCount": 0, "currentCpuPercent": -0.0, "cpuTimeMs": 0, "currentRssBytes": 0, "peakRssBytes": 0, "ioReadBytes": 0, "ioWriteBytes": 0,
             "ioReadBytesPerSecond": -0.0, "ioWriteBytesPerSecond": -0.0, "processStarts": 0, "processExits": 0 });
         // A sum of no measures is written `-0.0`, as it always was.
-        assert_eq!(snapshot["groups"]["backend"]["currentCpuPercent"].to_string(), "-0.0");
-        assert_eq!(snapshot["groups"].take(), json!({ "backend": nothing, "electron": nothing, "monitor": nothing, "allT3": nothing }));
+        assert_eq!(
+            snapshot["groups"]["backend"]["currentCpuPercent"].to_string(),
+            "-0.0"
+        );
+        assert_eq!(
+            snapshot["groups"].take(),
+            json!({ "backend": nothing, "electron": nothing, "monitor": nothing, "allT3": nothing })
+        );
         assert_eq!(
             snapshot,
             json!({ "readAt": at, "sampleIntervalMs": 1000, "processes": [], "groups": null,
@@ -1042,8 +1262,18 @@ mod tests {
                     "inaccessibleProcessCount": 0 } })
         );
         let sampled = json!(Health::sampled("2026-01-02T03:04:05.678Z", 7, 9, 3));
-        assert_eq!(sampled["native"], json!({ "status": "healthy", "lastSampleAt": { "_tag": "Some", "value": "2026-01-02T03:04:05.678Z" }, "lastError": none }));
-        assert_eq!((&sampled["collectionDurationMicros"], &sampled["scannedProcessCount"], &sampled["retainedProcessCount"]), (&json!(7), &json!(9), &json!(3)));
+        assert_eq!(
+            sampled["native"],
+            json!({ "status": "healthy", "lastSampleAt": { "_tag": "Some", "value": "2026-01-02T03:04:05.678Z" }, "lastError": none })
+        );
+        assert_eq!(
+            (
+                &sampled["collectionDurationMicros"],
+                &sampled["scannedProcessCount"],
+                &sampled["retainedProcessCount"]
+            ),
+            (&json!(7), &json!(9), &json!(3))
+        );
     }
 
     #[tokio::test]
@@ -1060,9 +1290,28 @@ mod tests {
             json!({ "pid": 999_999, "signal": "SIGKILL", "signaled": false,
                 "message": { "_tag": "Some", "value": "The process is not a descendant of the server (or has exited)." } })
         );
-        assert_eq!(json!(Signaled { pid: 7, signal: Signal::Kill, signaled: true, message: TaggedOption::None }), json!({ "pid": 7, "signal": "SIGKILL", "signaled": true, "message": { "_tag": "None" } }));
+        assert_eq!(
+            json!(Signaled {
+                pid: 7,
+                signal: Signal::Kill,
+                signaled: true,
+                message: TaggedOption::None
+            }),
+            json!({ "pid": 7, "signal": "SIGKILL", "signaled": true, "message": { "_tag": "None" } })
+        );
         let signal = |sent: Value| serde_json::from_value::<Signal>(sent).unwrap();
-        assert_eq!((signal(json!("SIGINT")), signal(json!("SIGKILL")), signal(json!("SIGHUP"))), (Signal::Interrupt, Signal::Kill, Signal::Other("SIGHUP".into())));
+        assert_eq!(
+            (
+                signal(json!("SIGINT")),
+                signal(json!("SIGKILL")),
+                signal(json!("SIGHUP"))
+            ),
+            (
+                Signal::Interrupt,
+                Signal::Kill,
+                Signal::Other("SIGHUP".into())
+            )
+        );
         assert_eq!(json!(Signal::Other("SIGHUP".into())), json!("SIGHUP"));
     }
 
@@ -1072,26 +1321,60 @@ mod tests {
     async fn a_process_argument_never_reaches_a_client() {
         // `sh -c` takes the marker as `$0`: a valid command line whose argv
         // carries it, which is the case a client must never see.
-        let mut child = crate::process::command("sh").args(["-c", "sleep 5; :", "domovoi-argv-marker"]).kill_on_drop(true).spawn().expect("sh starts");
+        let mut child = crate::process::command("sh")
+            .args(["-c", "sleep 5; :", "domovoi-argv-marker"])
+            .kill_on_drop(true)
+            .spawn()
+            .expect("sh starts");
         let pid = child.id().expect("a live child");
         let mut sys = System::new().expect("a system");
         let observed = tokio::time::timeout(Duration::from_secs(3), async {
             loop {
-                if let Some(process) = read_processes(&mut sys).into_iter().find(|p| p.pid == pid && p.name == "sh") {
+                if let Some(process) = read_processes(&mut sys)
+                    .into_iter()
+                    .find(|p| p.pid == pid && p.name == "sh")
+                {
                     break process;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-        }).await.expect("the shell was sampled");
+        })
+        .await
+        .expect("the shell was sampled");
         let _ = child.kill().await;
-        assert!(!observed.command.contains("domovoi-argv-marker"), "argv stays on the server");
+        assert!(
+            !observed.command.contains("domovoi-argv-marker"),
+            "argv stays on the server"
+        );
     }
 
     /// A process with every measure given, and a run time of 01:02:05.
-    fn measured(pid: u32, ppid: u32, cpu_time_ms: i64, rss: i64, read: i64, write: i64) -> RawProcess {
+    fn measured(
+        pid: u32,
+        ppid: u32,
+        cpu_time_ms: i64,
+        rss: i64,
+        read: i64,
+        write: i64,
+    ) -> RawProcess {
         RawProcess {
-            pid, ppid, start_time_ms: 1_000, name: format!("p{pid}"), command: if pid == 20 { String::new() } else { format!("p{pid} --flag") }, status: "Run".into(),
-            cpu_percent: 1.5, cpu_time_ms, resident_bytes: rss, virtual_bytes: rss * 10, io_read_bytes: read, io_write_bytes: write, run_time_ms: 3_725_000,
+            pid,
+            ppid,
+            start_time_ms: 1_000,
+            name: format!("p{pid}"),
+            command: if pid == 20 {
+                String::new()
+            } else {
+                format!("p{pid} --flag")
+            },
+            status: "Run".into(),
+            cpu_percent: 1.5,
+            cpu_time_ms,
+            resident_bytes: rss,
+            virtual_bytes: rss * 10,
+            io_read_bytes: read,
+            io_write_bytes: write,
+            run_time_ms: 3_725_000,
         }
     }
 
@@ -1100,14 +1383,45 @@ mod tests {
     async fn history_is_written_as_the_client_reads_it() {
         let none = json!({ "_tag": "None" });
         let empty = json!(process_history(60_000, 10_000));
-        assert_eq!((&empty["retainedSampleCount"], &empty["topProcesses"], &empty["error"]), (&json!(0), &json!([]), &none));
-        assert_eq!(empty["totalCpuSecondsApprox"].to_string(), "-0.0", "a sum of no samples, as it always was written");
+        assert_eq!(
+            (
+                &empty["retainedSampleCount"],
+                &empty["topProcesses"],
+                &empty["error"]
+            ),
+            (&json!(0), &json!([]), &none)
+        );
+        assert_eq!(
+            empty["totalCpuSecondsApprox"].to_string(),
+            "-0.0",
+            "a sum of no samples, as it always was written"
+        );
         assert_eq!(empty["buckets"].as_array().unwrap().len(), 6);
-        assert_eq!(json!(telemetry_history(0, 500))["buckets"].as_array().unwrap().len(), 1, "an empty window is one bucket");
+        assert_eq!(
+            json!(telemetry_history(0, 500))["buckets"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1,
+            "an empty window is one bucket"
+        );
 
         let samples = [
-            (vec![measured(1, 0, 0, 0, 0, 0), measured(10, 1, 100, 50, 10, 20), measured(20, 10, 0, 7, 0, 0)], 10_000),
-            (vec![measured(10, 1, 600, 40, 1_010, 2_020), measured(20, 10, 30, 7, 0, 0)], 11_000),
+            (
+                vec![
+                    measured(1, 0, 0, 0, 0, 0),
+                    measured(10, 1, 100, 50, 10, 20),
+                    measured(20, 10, 0, 7, 0, 0),
+                ],
+                10_000,
+            ),
+            (
+                vec![
+                    measured(10, 1, 600, 40, 1_010, 2_020),
+                    measured(20, 10, 30, 7, 0, 0),
+                ],
+                11_000,
+            ),
         ];
         let mut m = Model::default();
         for (all, at) in samples {
@@ -1140,8 +1454,19 @@ mod tests {
             last,
             json!({ "startedAt": null, "endedAt": null, "avgCpuPercent": 0.0, "maxCpuPercent": 0.0, "maxRssBytes": 57, "ioReadBytes": 1000, "ioWriteBytes": 2000, "maxProcessCount": 2 })
         );
-        assert_eq!((&telemetry["windowMs"], &telemetry["bucketMs"], &telemetry["sampleIntervalMs"], &telemetry["retainedSampleCount"]), (&json!(60_000), &json!(20_000), &json!(1000), &json!(2)));
-        assert_eq!(telemetry["health"]["native"], json!({ "status": "healthy", "lastSampleAt": { "_tag": "Some", "value": last_seen }, "lastError": none }));
+        assert_eq!(
+            (
+                &telemetry["windowMs"],
+                &telemetry["bucketMs"],
+                &telemetry["sampleIntervalMs"],
+                &telemetry["retainedSampleCount"]
+            ),
+            (&json!(60_000), &json!(20_000), &json!(1000), &json!(2))
+        );
+        assert_eq!(
+            telemetry["health"]["native"],
+            json!({ "status": "healthy", "lastSampleAt": { "_tag": "Some", "value": last_seen }, "lastError": none })
+        );
 
         let older = json!(process_history(60_000, 20_000));
         assert_eq!(
@@ -1155,25 +1480,72 @@ mod tests {
         );
         let mut last = older["buckets"][2].clone();
         (last["startedAt"], last["endedAt"]) = (json!(null), json!(null));
-        assert_eq!(last, json!({ "startedAt": null, "endedAt": null, "avgCpuPercent": 0.0, "maxCpuPercent": 0.0, "maxRssBytes": 57, "maxProcessCount": 2 }));
-        assert_eq!((&older["totalCpuSecondsApprox"], &older["error"]), (&json!(0.0), &none));
+        assert_eq!(
+            last,
+            json!({ "startedAt": null, "endedAt": null, "avgCpuPercent": 0.0, "maxCpuPercent": 0.0, "maxRssBytes": 57, "maxProcessCount": 2 })
+        );
+        assert_eq!(
+            (&older["totalCpuSecondsApprox"], &older["error"]),
+            (&json!(0.0), &none)
+        );
     }
 
     #[tokio::test]
     async fn diagnostics_list_this_process_first() {
         let diagnostics = process_diagnostics().await;
         let me = u64::from(std::process::id());
-        assert_eq!((diagnostics.server_pid, diagnostics.processes[0].pid, diagnostics.processes[0].depth), (me, me, 0));
-        assert_eq!(diagnostics.process_count, diagnostics.processes.len() as u64);
+        assert_eq!(
+            (
+                diagnostics.server_pid,
+                diagnostics.processes[0].pid,
+                diagnostics.processes[0].depth
+            ),
+            (me, me, 0)
+        );
+        assert_eq!(
+            diagnostics.process_count,
+            diagnostics.processes.len() as u64
+        );
         let first = json!(diagnostics.processes[0]);
-        let mut keys: Vec<&str> = first.as_object().unwrap().keys().map(String::as_str).collect();
+        let mut keys: Vec<&str> = first
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
         keys.sort();
-        assert_eq!(keys, ["childPids", "command", "cpuPercent", "depth", "elapsed", "pgid", "pid", "ppid", "rssBytes", "startTimeMs", "status"]);
-        assert!(first["cpuPercent"].is_f64() && first["rssBytes"].is_u64(), "{first}");
-        assert_eq!(first["pgid"]["_tag"], if cfg!(unix) { "Some" } else { "None" });
+        assert_eq!(
+            keys,
+            [
+                "childPids",
+                "command",
+                "cpuPercent",
+                "depth",
+                "elapsed",
+                "pgid",
+                "pid",
+                "ppid",
+                "rssBytes",
+                "startTimeMs",
+                "status"
+            ]
+        );
+        assert!(
+            first["cpuPercent"].is_f64() && first["rssBytes"].is_u64(),
+            "{first}"
+        );
+        assert_eq!(
+            first["pgid"]["_tag"],
+            if cfg!(unix) { "Some" } else { "None" }
+        );
         assert_eq!(json!(diagnostics.error), json!({ "_tag": "None" }));
         let host = json!(host_resources().await);
-        assert!(host["sampledAt"].is_u64() && host["cpuCount"].as_u64().unwrap() > 0 && host["cpuUtilization"].is_f64(), "{host}");
+        assert!(
+            host["sampledAt"].is_u64()
+                && host["cpuCount"].as_u64().unwrap() > 0
+                && host["cpuUtilization"].is_f64(),
+            "{host}"
+        );
         let retried = json!(retry().await);
         assert_eq!(retried["accepted"], true);
         assert_eq!(retried["snapshot"]["processes"][0]["category"], "server");

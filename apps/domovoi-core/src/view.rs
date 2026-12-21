@@ -2,6 +2,7 @@
 //! lists (facet typegen). Every decision a shell would otherwise make (what to
 //! show, labels, grouping, enabled states) is made in the core.
 
+use crate::client::{DiffChangeKind, PanelTab, TranscriptRowKind};
 use facet::Facet;
 use serde::{Deserialize, Serialize};
 
@@ -30,6 +31,8 @@ pub struct ViewModel {
     pub folder_browser: FolderBrowserView,
     /// Mermaid diagrams asked for with `LoadDiagram`.
     pub diagrams: Vec<DiagramView>,
+    /// The selected server's Terminals workspace.
+    pub workspace_terminals: WorkspaceTerminalsView,
 }
 
 /// The cross-machine handoff status and destination picker.
@@ -58,6 +61,126 @@ pub struct MachineHandoffView {
     pub pairing: String,
     pub can_clone: bool,
     pub can_confirm: bool,
+}
+
+/// The sheet that moves a thread to another project or folder of its machine.
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ThreadMoveView {
+    /// The sheet is open.
+    pub picker: bool,
+    pub projects: Vec<ChoiceView>,
+    /// The project chosen, empty while a folder is given instead.
+    pub project: String,
+    /// A folder on the server's machine.
+    pub path: String,
+    pub error: Option<String>,
+    pub moving: bool,
+    pub can_confirm: bool,
+}
+
+/// The MCP servers and skill switches of all projects, or of one.
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ToolsView {
+    /// The server keeps them; an older one does not.
+    pub supported: bool,
+    pub loaded: bool,
+    /// All projects (no value), then each project.
+    pub scopes: Vec<ChoiceView>,
+    pub scope: String,
+    pub servers: Vec<ToolServerRowView>,
+    pub skills: Vec<ToolSkillRowView>,
+    pub editor: Option<ToolEditorView>,
+    pub import_open: bool,
+    pub importing: bool,
+    pub imports: Vec<ToolImportRowView>,
+}
+
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ToolServerRowView {
+    pub name: String,
+    /// Its command line or address.
+    pub detail: String,
+    pub enabled: bool,
+    /// Defined in the scope shown, so it is edited and removed there.
+    pub editable: bool,
+    /// The project switches a server of all projects.
+    pub switched_here: bool,
+    /// Defined for all projects, while one project is shown.
+    pub inherited: bool,
+}
+
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ToolSkillRowView {
+    pub name: String,
+    pub detail: String,
+    pub enabled: bool,
+    /// The project has a switch of its own.
+    pub switched_here: bool,
+}
+
+/// The MCP server editor. Sensitive values are never in it.
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ToolEditorView {
+    /// Another editor has another id.
+    pub id: String,
+    pub title: String,
+    pub name: String,
+    /// `stdio` or `http`.
+    pub kind: String,
+    pub command: String,
+    /// One a line.
+    pub args: String,
+    pub url: String,
+    /// Environment variables, or headers of an address.
+    pub variables: Vec<ToolVariableView>,
+    /// What an import could not carry over.
+    pub notes: Vec<String>,
+    /// Where the values go.
+    pub values_note: String,
+    pub saving: bool,
+    pub error: String,
+}
+
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ToolVariableView {
+    pub name: String,
+    /// Empty for a sensitive one.
+    pub value: String,
+    pub sensitive: bool,
+    /// The server has its sensitive value.
+    pub saved: bool,
+}
+
+/// A server an agent's own file names.
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ToolImportRowView {
+    pub name: String,
+    pub detail: String,
+    /// The agents that have it.
+    pub from: String,
+    /// Why it cannot be imported; empty if it can.
+    pub unsupported: String,
+}
+
+/// A thread's own switches.
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ThreadToolsView {
+    /// The sheet is open.
+    pub open: bool,
+    pub loaded: bool,
+    pub servers: Vec<ThreadToolRowView>,
+    pub skills: Vec<ThreadToolRowView>,
+    pub error: String,
+}
+
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ThreadToolRowView {
+    pub name: String,
+    pub detail: String,
+    /// `default`, `on` or `off`.
+    pub choice: String,
+    /// The default choice, with what it comes to.
+    pub default_label: String,
 }
 
 /// A Mermaid diagram the server draws.
@@ -169,6 +292,32 @@ pub struct ConnectionView {
     /// A `domovoi://` link reached the app from outside and waits for the
     /// user: ask before anything connects (`AnswerLinkRequest`).
     pub link_request: Option<LinkRequestView>,
+    /// The server's machine is nearly out of memory or disk
+    /// (`HideMachineWarning` hides it until that has passed).
+    pub machine_warning: Option<MachineWarningView>,
+    /// Outcome of the most recent headless `BackgroundAction` (for awaited
+    /// Live Activity / notification / widget intents).
+    #[serde(default)]
+    pub action_result: Option<BackgroundActionResultView>,
+}
+
+/// A warning about the machine the server runs on.
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct MachineWarningView {
+    pub title: String,
+    pub detail: String,
+}
+
+/// Confirmed outcome of a headless background action sent via
+/// `POST /api/domovoi/push/action` (or WS fallback on older servers).
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct BackgroundActionResultView {
+    pub action_id: String,
+    pub ok: bool,
+    /// `"succeeded" | "queued" | "already_resolved" | "not_working" | "needs_app" | "failed"`.
+    /// `queued` has not reached the server yet: the thread's status says when it has.
+    pub status: String,
+    pub message: String,
 }
 
 /// The server running on this machine.
@@ -208,7 +357,6 @@ pub struct LinkRequestView {
 pub struct CompanionLookView {
     pub look: crate::companion::CompanionLook,
     pub custom: bool,
-
 }
 
 #[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
@@ -394,6 +542,18 @@ pub struct ThreadRowView {
     pub scheduled_task_count: u32,
     /// True when at least one scheduled task bound to this thread is enabled.
     pub scheduled_active: bool,
+    /// True when the thread waits on a pending secret request.
+    #[serde(default)]
+    pub secret_pending: bool,
+    /// Active (pending/running/waiting) subagent count.
+    #[serde(default)]
+    pub active_subagent_count: u32,
+    /// Children of this thread currently waiting on an approval, question or secret.
+    #[serde(default)]
+    pub waiting_child_count: u32,
+    /// This device is not notified of the thread (`MuteThread`).
+    #[serde(default)]
+    pub muted: bool,
 }
 
 #[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
@@ -410,6 +570,10 @@ pub struct SearchHitView {
 #[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct ThreadPageView {
     pub machine_handoff: Option<MachineHandoffView>,
+    /// Set while the thread can move to another project or folder.
+    pub thread_move: Option<ThreadMoveView>,
+    /// Set while the thread can switch its own servers and skills.
+    pub tools: Option<ThreadToolsView>,
     pub can_create_pull_request: bool,
     pub pull_request_sheet: Option<PullRequestSheetView>,
     pub pull_request_status: Option<PullRequestStatusView>,
@@ -435,7 +599,7 @@ pub struct ThreadPageView {
     pub pinned: bool,
     pub settled: bool,
     pub archived: bool,
-    pub items: Vec<ItemView>,
+    pub items: Vec<std::sync::Arc<ItemView>>,
     pub pending_requests: Vec<RequestView>,
     /// Messages sent from here the server hasn't taken yet.
     pub pending_sends: Vec<PendingSendView>,
@@ -447,10 +611,15 @@ pub struct ThreadPageView {
     pub find: Option<FindView>,
     /// The thread this one was forked from, or whose subagent it is.
     pub parent: Option<ThreadLinkView>,
+    /// The tasks this thread's agent delegated (`delegate_task`), working
+    /// ones first: a strip over the timeline says how many work and are done.
+    pub delegates: Vec<DelegateView>,
     /// A fork: its work can go back to the thread it came from (`MergeBack`).
     pub can_merge_back: bool,
     /// A finished turn to fork from (`ForkThread`).
     pub can_fork: bool,
+    /// The thread can go on in Claude Code itself (`ContinueInClaudeCode`).
+    pub can_continue_in_claude_code: bool,
     /// How full the agent's context window is (when the provider says).
     pub context: Option<ContextUsageView>,
     /// The thread's usage at a glance, for the header meter and its
@@ -478,6 +647,8 @@ pub struct ThreadPageView {
     pub waiting_children: Vec<ThreadLinkView>,
     /// Number of distinct artifacts discovered or published in this thread.
     pub artifact_count: u32,
+    /// Whether offering the artifact gallery makes sense for this session.
+    pub artifact_presence: crate::client::ArtifactPresence,
     /// Secrets the agent asked for (`request_secret`) that wait for an
     /// answer: `AnswerSecret` or `DeclineSecret`, by `item_id`.
     pub secret_requests: Vec<SecretRequestView>,
@@ -492,6 +663,86 @@ pub struct ThreadPageView {
     pub can_ask_side_chat: bool,
     /// Its side chats that were asked something, newest first (`OpenSideChat`).
     pub side_chats: Vec<ThreadLinkView>,
+    /// True for a provider-native subagent thread (read-only; no composer).
+    pub is_read_only_subagent: bool,
+    /// Concise metadata shown in the read-only subagent bar.
+    pub subagent_meta: String,
+    /// True when Antigravity child work can be loaded via `LoadNativeChildWork`.
+    pub has_native_child_work: bool,
+    /// Unified agents roster, swimlane spans, and turn rollup stats.
+    pub agents: Option<AgentsView>,
+    /// On-demand read-only child work steps (Antigravity).
+    pub native_child_work: Vec<NativeChildWorkView>,
+    pub native_child_work_loading: bool,
+    /// Actionable pending approvals, questions and secrets from child threads.
+    pub bubbled_requests: Vec<BubbledRequestView>,
+}
+
+/// Summary and concurrent swimlane roster of a thread's subagents and delegates.
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct AgentsView {
+    pub active_count: u32,
+    pub waiting_count: u32,
+    pub wall_label: String,
+    pub compute_label: String,
+    pub cost_summary: String,
+    pub rows: Vec<AgentRowView>,
+    pub family_loaded: bool,
+    pub family_loading: bool,
+}
+
+/// One row in the Agents roster / Swarm swimlane timeline.
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct AgentRowView {
+    pub id: String,
+    pub child_thread_id: String,
+    pub title: String,
+    /// `native` | `delegated` | `remote`
+    pub origin: String,
+    pub model_label: String,
+    /// `running` | `pending` | `waiting` | `completed` | `failed` | `cancelled` | `interrupted`
+    pub status: String,
+    pub progress: String,
+    pub duration_label: String,
+    pub tool_calls: u32,
+    pub stats_label: String,
+    pub can_stop: bool,
+    /// Normalized swimlane offset and width in per-mille (0..=1000).
+    pub lane_start: u32,
+    pub lane_width: u32,
+}
+
+/// Read-only transcript of a native provider subagent batch (Antigravity).
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct NativeChildWorkView {
+    pub conversation_id: String,
+    pub role: String,
+    pub prompt: String,
+    pub steps: Vec<NativeChildStepView>,
+    pub truncated: bool,
+}
+
+/// One step in a `NativeChildWorkView`.
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct NativeChildStepView {
+    pub index: u64,
+    pub kind: String,
+    pub status: String,
+    pub text: String,
+    pub tools: String,
+}
+
+/// A pending approval, question or secret request bubbled up from a child thread.
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct BubbledRequestView {
+    pub thread_id: String,
+    pub thread_title: String,
+    pub relation: String,
+    pub request_id: String,
+    /// `approval` | `question` | `secret`
+    pub kind: String,
+    pub title: String,
+    pub detail: String,
 }
 
 /// A side chat: a hidden fork of the thread that answers a side question
@@ -509,7 +760,7 @@ pub struct SideChatView {
     pub loading: bool,
     pub working_since_ms: i64,
     pub working_activity: Option<WorkingActivityView>,
-    pub items: Vec<ItemView>,
+    pub items: Vec<std::sync::Arc<ItemView>>,
     pub pending_requests: Vec<RequestView>,
     pub pending_sends: Vec<PendingSendView>,
     /// What is being asked about, until the first message takes it (`ClearSideChatQuote`).
@@ -713,13 +964,17 @@ pub struct LimitWindowView {
 }
 
 /// The open thread's usage: how full its context window is and how much of
-/// its provider account's limits is used.
+/// its provider account's limits (or model service's plan usage / balance) is used.
 #[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct SessionUsageView {
     /// The context window (the same as `ThreadPageView.context`).
     pub context: Option<ContextUsageView>,
-    /// The windows of the provider the thread runs on, fullest first.
+    /// The windows of the provider or coding-plan service the thread runs on, fullest first.
     pub limits: Option<ProviderLimitsView>,
+    /// The account balance of a non-native model service (e.g. DeepSeek),
+    /// when the thread runs on one that reports a balance.
+    #[serde(default)]
+    pub balance: Option<ProviderBalanceView>,
     /// The fullest of those windows, for the meter when there is no context.
     pub fullest: Option<LimitWindowView>,
     /// A dot on the meter: `caution` (a window at 75 % or more), `danger`
@@ -759,6 +1014,88 @@ pub struct ProviderLimitsView {
     pub notice: String,
 }
 
+/// One currency in a provider account's balance.
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProviderBalanceAmountView {
+    pub currency: String,
+    pub total: String,
+    /// Empty when the provider did not break the total down.
+    pub granted: String,
+    pub topped_up: String,
+}
+
+/// A provider account's money balance, as the provider last reported it.
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProviderBalanceView {
+    pub instance_id: String,
+    /// The model service whose account it is (`RefreshServiceBalance`);
+    /// empty for a provider's own.
+    pub service_id: String,
+    pub provider: String,
+    /// A balance has been read; `usable` and the amounts then have meaning.
+    #[serde(default)]
+    pub observed: bool,
+    /// Whether the provider says the account can currently be used.
+    #[serde(default)]
+    pub usable: bool,
+    pub amounts: Vec<ProviderBalanceAmountView>,
+    /// When it was read (`now`, `5m`); empty when never read.
+    pub checked: String,
+    /// Why the last read failed; empty when there is no problem.
+    pub issue: String,
+    pub refreshing: bool,
+}
+
+/// One named quota window of a coding plan, as the provider reported it.
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProviderPlanUsageWindowView {
+    /// `5-hour quota` or `Weekly quota`.
+    pub label: String,
+    /// Percentage used as reported, e.g. `42.5%` (`0%` is an observation).
+    pub percent: String,
+    /// Percentage used, 0–100, for a progress bar.
+    pub bar_percent: u32,
+    /// When it resets (`in 3h`); empty when not reported.
+    pub resets: String,
+}
+
+/// An optional tool allowance reported beside a coding plan. It has no reset
+/// countdown.
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProviderPlanUsageAllowanceView {
+    /// `MCP tool allowance`.
+    pub label: String,
+    /// Percentage used as reported (or derived from reported counters).
+    pub percent: String,
+    /// Percentage used, 0–100, for a progress bar.
+    pub bar_percent: u32,
+}
+
+/// A model service's coding-plan usage, as the provider last reported it.
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProviderPlanUsageView {
+    pub instance_id: String,
+    /// The model service whose account it is (`RefreshServiceUsage`);
+    /// empty for a provider's own.
+    pub service_id: String,
+    pub provider: String,
+    /// The plan tier (`max`); empty when not reported.
+    pub plan: String,
+    /// A usage report has been read. With no windows, no plan was reported.
+    #[serde(default)]
+    pub observed: bool,
+    /// Reported quota windows (`5-hour quota`, `Weekly quota`).
+    pub windows: Vec<ProviderPlanUsageWindowView>,
+    /// The optional MCP tool allowance, without a reset countdown.
+    pub mcp_tools: Option<ProviderPlanUsageAllowanceView>,
+    /// When it was read (`now`, `5m`); empty when never read.
+    pub checked: String,
+    /// Why the last read failed or why an old report is out of date; empty
+    /// when there is no problem.
+    pub issue: String,
+    pub refreshing: bool,
+}
+
 /// A message queued behind the turn under way.
 #[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct QueuedMessageView {
@@ -781,22 +1118,36 @@ pub struct PendingSendView {
     pub state: String,
 }
 
+/// A notice's presentation: who issued it and how much attention it asks for.
+/// Its text stays in the row's blocks.
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct NoticeView {
+    /// Who spoke, when known. Empty on records from before this was recorded.
+    pub source: String,
+    /// `info` | `warning`
+    pub tone: String,
+}
+
 // The heavy parts (diff, markdown, to-dos, output) are shared behind `Arc`:
 // a row from the render cache is copied without copying them. `Arc`
 // serializes as what it holds, so shells see the same types and bytes.
 #[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct ItemView {
-    pub issue_card: Option<IssueCardView>,
+    pub issue_card: Option<Box<IssueCardView>>,
     pub id: String,
-    /// `user` | `assistant` | `reasoning` | `command` | `file_change` | `tool` |
-    /// `approval` | `question` | `plan` | `checkpoint` | `error` | `notice`
-    /// (a `question`'s title is its questions, its text the answers given)
-    pub kind: String,
+    /// The row kind. A question's title contains its questions and its text
+    /// contains the answers. JSON retains spellings such as `"assistant"`.
+    pub kind: TranscriptRowKind,
+    /// A notice card, rather than an activity row with type `notice`.
+    #[serde(default)]
+    pub notice: Option<Box<NoticeView>>,
     /// `running` | `waiting` | `completed` | `failed` | `cancelled` | `interrupted` | ...
     pub status: String,
-    pub title: String,
+    pub title: std::sync::Arc<str>,
     /// Plain text (user messages, reasoning, tool input).
     pub text: String,
+    /// A user message with mentions, as text and chips (empty: show `text`).
+    pub segments: Vec<TextSegmentView>,
     /// Markdown blocks (assistant messages, plans).
     pub blocks: std::sync::Arc<Vec<MarkdownBlock>>,
     pub output: Option<std::sync::Arc<str>>,
@@ -805,7 +1156,7 @@ pub struct ItemView {
     pub attachments: Vec<String>,
     /// A message's images whose URLs have come (full URLs to load).
     pub images: Vec<ImageView>,
-    pub checkpoint: Option<CheckpointView>,
+    pub checkpoint: Option<Box<CheckpointView>>,
     /// An error that ended the thread's last turn: its message can be sent again.
     pub can_retry: bool,
     pub streaming: bool,
@@ -820,7 +1171,7 @@ pub struct ItemView {
     /// the shell folds them under one summary row.
     pub group: String,
     /// On a group's first row: "Ran 3 commands · edited 2 files".
-    pub group_summary: String,
+    pub group_summary: std::sync::Arc<str>,
     /// A to-do list the agent keeps (Claude's `TodoWrite`), kind `todo`.
     pub todos: std::sync::Arc<Vec<TodoView>>,
     /// On the last row of a finished turn: when it started (Unix ms) and how
@@ -832,7 +1183,15 @@ pub struct ItemView {
     /// A running `subagent` that `StopSubagent` (with `id`) can stop.
     pub can_stop: bool,
     /// What a running subagent is doing now ("Reading app.rs", "Running in the background").
-    pub progress: String,
+    pub progress: std::sync::Arc<str>,
+    /// `native` | `delegated` | `remote` for a `subagent` row; empty otherwise.
+    pub subagent_origin: String,
+    /// Pre-formatted subagent telemetry ("haiku · 14s · 6 tools · $0.08").
+    pub subagent_meta: String,
+    /// When a subagent item started (Unix ms; 0 when unknown).
+    pub started_ms: i64,
+    /// Elapsed duration of a subagent item (ms; 0 when unknown).
+    pub duration_ms: i64,
     /// A `plan` row the agent proposed: `ImplementPlan` (with `plan_id`) carries it out.
     pub plan_id: String,
     pub can_implement: bool,
@@ -851,7 +1210,7 @@ pub struct ItemView {
     /// The title is code (a command, a path, a pattern): set it monospaced.
     pub mono: bool,
     /// What else the step's line says: "lines 1–60", "in src · 14 matches".
-    pub subtitle: String,
+    pub subtitle: std::sync::Arc<str>,
     /// A short mark at the line's end: "exit 101", "No matches", "1m 12s".
     pub badge: String,
     /// `failed` (shown as an error) | `neutral` | "" (plain).
@@ -914,7 +1273,11 @@ pub struct ImageView {
 impl ImageView {
     /// What a tile loads: the thumbnail, or the image itself when it has none.
     pub fn tile_url(&self) -> &str {
-        if self.thumb_url.is_empty() { &self.url } else { &self.thumb_url }
+        if self.thumb_url.is_empty() {
+            &self.url
+        } else {
+            &self.thumb_url
+        }
     }
 }
 
@@ -1001,6 +1364,8 @@ pub struct QuestionView {
     pub allow_custom_answer: bool,
     pub required: bool,
     pub options: Vec<QuestionOptionView>,
+    /// A web page to open before answering (a sign-in); empty for none.
+    pub link: String,
 }
 
 #[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
@@ -1058,7 +1423,11 @@ impl UploadPolicyView {
 
 impl Default for UploadPolicyView {
     fn default() -> Self {
-        Self { max_edge: Self::MAX_EDGE, jpeg_quality: Self::JPEG_QUALITY, max_bytes: Self::MAX_BYTES }
+        Self {
+            max_edge: Self::MAX_EDGE,
+            jpeg_quality: Self::JPEG_QUALITY,
+            max_bytes: Self::MAX_BYTES,
+        }
     }
 }
 
@@ -1075,6 +1444,8 @@ pub struct ComposerView {
     pub workspace_required: bool,
     pub issue_handoff: u32,
     pub draft: String,
+    /// An ephemeral provider prediction, shown while the draft is empty.
+    pub prompt_suggestion: Option<String>,
     /// Bumped whenever the core replaces the draft (the shell then reloads it).
     pub draft_revision: u32,
     pub placeholder: String,
@@ -1159,6 +1530,11 @@ pub struct ModelOption {
     pub instance_id: String,
     pub model: String,
     pub label: String,
+    /// The service the model is reached through. The built-in service is
+    /// explicit (`native`) so choosing it also switches away from a custom
+    /// service that offers the same model id.
+    pub model_service_id: Option<String>,
+    pub model_service_revision: Option<u64>,
 }
 
 /// A model in the picker.
@@ -1178,7 +1554,10 @@ pub struct ModelRowView {
 
 #[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct ModelGroupView {
+    /// Names the group in a list: an instance has one per model service.
+    pub key: String,
     pub instance_id: String,
+    /// The provider's name, with the model service's (`Claude Code · DeepSeek`).
     pub provider: String,
     pub status: String,
     /// Why a provider that isn't ready can't be used (sign in…), else empty.
@@ -1186,7 +1565,7 @@ pub struct ModelGroupView {
     /// Not favorites (those are in `favorite_models`); hidden ones only with
     /// `show_hidden_models` or a search (and the selected one always).
     pub models: Vec<ModelRowView>,
-    /// The provider's hidden models (for "Show N hidden").
+    /// The group's hidden models (for "Show N hidden").
     pub hidden_count: u32,
 }
 
@@ -1225,8 +1604,53 @@ pub struct SlashCommandView {
 #[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct MentionView {
     pub query: String,
-    pub suggestions: Vec<FileEntryView>,
+    /// Threads, machines and models the query names, then files.
+    pub items: Vec<MentionItemView>,
     pub highlighted: u32,
+}
+
+/// One row of the `@` list.
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct MentionItemView {
+    /// What `PickMention` takes: `file:<path>`, or the mention picking it
+    /// writes (`model:…`, `thread:…`, `machine:…`).
+    pub id: String,
+    /// `thread` | `machine` | `model` | `file` | `directory`
+    pub kind: String,
+    pub label: String,
+    /// A model's provider (and service), a thread's project, a file's folder.
+    pub detail: String,
+    /// A model's provider driver, for its icon (`codex`, `claudeAgent`…).
+    pub provider: String,
+}
+
+/// A task the thread's agent delegated to a child thread.
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct DelegateView {
+    /// The child thread (`SelectThread`; `StopDelegate` stops it).
+    pub thread_id: String,
+    pub title: String,
+    /// The model it runs on, as the model list names it.
+    pub model: String,
+    /// `working` | `approval` | `completed` | `failed` | `interrupted` | `idle`
+    pub status: String,
+    /// "Working", "Waiting for an answer", "Done"…
+    pub progress: String,
+    pub can_stop: bool,
+}
+
+/// A piece of a user message: its text, or a mention drawn as a chip.
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct TextSegmentView {
+    /// `text` | `thread` | `machine` | `model`
+    pub kind: String,
+    /// The text, or the chip's label.
+    pub text: String,
+    /// A chip's detail: the provider and service, the thread's project.
+    pub detail: String,
+    /// What the chip names: a thread's id (`SelectThread`), a machine's
+    /// environment id, a model's provider driver.
+    pub target: String,
 }
 
 // ---- right panel ----
@@ -1234,8 +1658,9 @@ pub struct MentionView {
 #[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct PanelView {
     pub open: bool,
-    /// `diff` | `terminal` | `files` | `git` | `artifacts` | `side-chat`
-    pub tab: String,
+    pub tab: PanelTab,
+    /// Which view the Files tab shows.
+    pub files_mode: crate::client::FilesMode,
     pub diff: DiffPanelView,
     pub terminal: TerminalPanelView,
     pub files: FilesPanelView,
@@ -1247,6 +1672,16 @@ pub struct PanelView {
 pub struct ArtifactsPanelView {
     pub items: Vec<ArtifactSummaryView>,
     pub active: Option<ActiveArtifactView>,
+    /// Every artifact the thread has, across the server gallery's pages.
+    pub total: u32,
+    /// The server has another page (`LoadMoreArtifacts`).
+    pub has_more: bool,
+    /// The first gallery page is on its way.
+    pub loading: bool,
+    pub loading_more: bool,
+    /// An older server has no gallery: `LoadEarlier` brings more rows.
+    pub can_load_earlier: bool,
+    pub error: Option<String>,
 }
 
 #[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
@@ -1308,8 +1743,7 @@ pub struct DiffPanelView {
 pub struct DiffFileView {
     pub path: String,
     pub old_path: Option<String>,
-    /// `modified` | `added` | `deleted` | `renamed` | `binary`
-    pub change: String,
+    pub change: DiffChangeKind,
     pub additions: u32,
     pub deletions: u32,
     pub hunks: Vec<DiffHunkView>,
@@ -1323,13 +1757,36 @@ pub struct DiffHunkView {
     pub lines: Vec<DiffLineView>,
 }
 
+/// What a diff line shows: a line added, removed, kept for context, or the
+/// note git writes after a hunk with no newline at its end.
+#[derive(Facet, Serialize, Deserialize, Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
+#[repr(C)]
+pub enum DiffLineKind {
+    #[default]
+    Ctx,
+    Add,
+    Del,
+    Note,
+}
+
+impl DiffLineKind {
+    /// The kind's name, as it reads in a log or a test.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DiffLineKind::Ctx => "ctx",
+            DiffLineKind::Add => "add",
+            DiffLineKind::Del => "del",
+            DiffLineKind::Note => "note",
+        }
+    }
+}
+
 #[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct DiffLineView {
-    /// `add` | `del` | `ctx` | `note`
-    pub kind: String,
+    pub kind: DiffLineKind,
     pub old_line: Option<u32>,
     pub new_line: Option<u32>,
-    pub text: String,
+    pub text: std::sync::Arc<str>,
 }
 
 #[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
@@ -1376,6 +1833,45 @@ pub struct TerminalAgentView {
     pub agent: String,
     pub activity: String,
     pub revision: u64,
+}
+
+/// The Terminals workspace: every terminal of the selected server, the
+/// threads' terminals and standalone shells alike.
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceTerminalsView {
+    /// The server keeps a catalog; without one it needs a newer server.
+    pub available: bool,
+    /// The server was asked (false: waiting for its first answer).
+    pub asked: bool,
+    pub entries: Vec<WorkspaceTerminalEntryView>,
+    pub selected: Option<String>,
+    /// The selected terminal's screen, drawn by the shared emulator.
+    pub screens: Vec<TerminalScreenView>,
+}
+
+/// One row of the workspace's list.
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceTerminalEntryView {
+    pub id: String,
+    pub name: String,
+    /// The title the running program set, when it did.
+    pub title: Option<String>,
+    /// The thread a terminal belongs to; none for a standalone shell.
+    pub thread_id: Option<String>,
+    /// Where the shell is (its last reported directory, or where it started).
+    pub subtitle: String,
+    pub running: bool,
+    pub exit_code: Option<i64>,
+    /// An ended shell whose screen was saved (shown read-only).
+    pub has_saved_screen: bool,
+    /// A terminal streamed to this device.
+    pub open: bool,
+    /// Watch mode: the shell runs, this viewer writes nothing.
+    pub watching: bool,
+    pub selected: bool,
+    pub updated_at: String,
 }
 
 #[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
@@ -1496,6 +1992,8 @@ pub struct GitPanelView {
     pub ahead: u32,
     pub behind: u32,
     pub changed_files: Vec<ChangedFileView>,
+    /// One entry for each changed file whose change has been opened.
+    pub file_diffs: Vec<GitFileDiffView>,
     pub insertions: u32,
     pub deletions: u32,
     pub pull_request: Option<PullRequestRowView>,
@@ -1508,6 +2006,32 @@ pub struct GitPanelView {
     pub worktrees: Vec<WorktreeView>,
     /// The project's scripts (`RunScript`).
     pub scripts: Vec<ScriptView>,
+    pub commit: CommitDraftView,
+}
+
+/// What the workspace's next commit says, and what can be done with it.
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct CommitDraftView {
+    /// The text is this folder's: fields load it again when the folder or
+    /// `commit_revision` changes, and keep what is typed otherwise.
+    pub commit_workspace: String,
+    pub commit_revision: u32,
+    pub commit_subject: String,
+    pub commit_description: String,
+    /// A message is being written or a git action runs: nothing is typed.
+    pub commit_locked: bool,
+    /// There are changes and a subject, and nothing is under way.
+    pub can_commit: bool,
+    /// The server can write a message when asked.
+    pub commit_generate_offered: bool,
+    pub can_generate_commit: bool,
+    /// Why not, where the person can do something about it.
+    pub commit_generate_hint: Option<String>,
+    /// The agent and model writing a message now.
+    pub commit_generating: Option<String>,
+    /// A written message would replace text: `ConfirmCommitGeneration` answers.
+    pub commit_confirming: bool,
+    pub commit_error: Option<String>,
 }
 
 #[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
@@ -1534,6 +2058,19 @@ pub struct ChangedFileView {
     pub path: String,
     pub insertions: u32,
     pub deletions: u32,
+}
+
+/// A changed file's content shown in the Git view (`file_diffs` is keyed by
+/// `path`). It starts collapsed; the diff arrives only once it is opened.
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct GitFileDiffView {
+    pub path: String,
+    pub expanded: bool,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub file: Option<DiffFileView>,
+    /// The server cut this file's patch short.
+    pub truncated: bool,
 }
 
 // ---- palette ----
@@ -1565,11 +2102,22 @@ pub struct PaletteItemView {
 
 #[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct SettingsView {
+    /// What this device is notified of; the iPhone has its own.
+    pub notifications: NotificationSettingsView,
     pub linear_settings: Option<LinearSettingsView>,
+    /// The model services manager: services, presets, each agent's default
+    /// and the editor.
+    pub services: ModelServicesView,
+    /// The MCP servers and skill switches every agent gets.
+    pub tools: ToolsView,
+    /// The Models page. Empty until it is opened (`LoadSettings("models")`).
+    pub models: ModelsSettingsView,
     pub groups: Vec<SettingGroupView>,
     pub providers: Vec<ProviderView>,
     /// Another Antigravity instance can be added (with an API key or Vertex).
     pub can_add_antigravity: bool,
+    /// Another Claude account can be added (with a folder of its own).
+    pub can_add_claude: bool,
     pub keybindings: Vec<KeybindingView>,
     pub scheduled_tasks: Vec<ScheduledTaskView>,
     /// The threads a scheduled task can post into, newest first, from every
@@ -1593,6 +2141,220 @@ pub struct SettingsView {
     pub remote: RemoteAccessView,
     pub failover_pools: Vec<FailoverPoolView>,
     pub failover_instances: Vec<FailoverInstanceView>,
+    /// Where desktop clients open subagents and side chats: `panel` | `main`.
+    pub side_thread_open_target: String,
+}
+
+/// What this device is notified of, and how (`SetNotificationPreference`).
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct NotificationSettingsView {
+    /// No notifications until then (Unix ms; 0: not paused).
+    pub paused_until_ms: i64,
+    /// Each kind of news: its key, its name, and the mode it has.
+    pub kinds: Vec<NotificationChoiceView>,
+    /// The modes a kind can have, loudest first.
+    pub modes: Vec<NotificationChoiceView>,
+    /// A turn shorter than this finishes without a notification.
+    pub min_turn_secs: u32,
+    pub min_turn_choices: Vec<NotificationChoiceView>,
+    pub muted_threads: Vec<NotificationThreadView>,
+}
+
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct NotificationChoiceView {
+    /// What to send as the event's `key`; empty for a mode, which any kind can have.
+    pub key: String,
+    pub label: String,
+    pub value: String,
+}
+
+/// A thread this device is not notified of.
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct NotificationThreadView {
+    pub id: String,
+    pub title: String,
+}
+
+/// Every model of every provider, to star, hide and put in order. While the
+/// search narrows it, rows and sections cannot be moved: their places are
+/// those of the whole list.
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ModelsSettingsView {
+    pub query: String,
+    /// In their order; `detail` names the section each is from.
+    pub favorites: Vec<ModelRowView>,
+    pub groups: Vec<ModelPrefGroupView>,
+    /// The sections are in an order of the user's (`ResetModelGroupOrder`).
+    pub custom_group_order: bool,
+}
+
+/// A section of the Models page: a provider's own models, or its models on
+/// one model service.
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ModelPrefGroupView {
+    /// Names the section in a list.
+    pub key: String,
+    pub instance_id: String,
+    /// Empty for the provider's own models.
+    pub service_id: String,
+    pub title: String,
+    pub status: String,
+    /// Why a provider that isn't ready can't be used, else empty.
+    pub message: String,
+    /// The models are in an order of the user's (`ResetModelOrder`).
+    pub custom_order: bool,
+    pub hidden_count: u32,
+    /// Favorites and hidden ones included.
+    pub models: Vec<ModelRowView>,
+}
+
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ModelServicesView {
+    /// The services have been asked for (Settings loaded them).
+    pub loaded: bool,
+    pub services: Vec<ServiceRowView>,
+    /// What "Add service" offers, in order.
+    pub presets: Vec<ServicePresetView>,
+    /// One per agent (Claude Code, then Codex).
+    pub defaults: Vec<ServiceDefaultView>,
+    /// The service being added or changed.
+    pub editor: Option<ServiceEditorView>,
+}
+
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ServiceRowView {
+    pub id: String,
+    pub label: String,
+    /// The preset it was made from; empty for a custom one.
+    pub preset_label: String,
+    /// The preset has changed since the service was made from it.
+    pub preset_updated: bool,
+    /// One per agent the service serves.
+    pub agents: Vec<ServiceAgentView>,
+    pub key_saved: bool,
+    pub key_required: bool,
+    pub models: Vec<ServiceModelRowView>,
+    pub balance: Option<ProviderBalanceView>,
+    pub usage: Option<ProviderPlanUsageView>,
+    /// A check is under way.
+    pub testing: bool,
+}
+
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ServiceAgentView {
+    /// `claudeAgent` or `codex`.
+    pub driver: String,
+    /// `Claude Code` or `Codex`.
+    pub agent: String,
+    pub url: String,
+    /// The agent can run on the service now (it may not have been tested).
+    pub available: bool,
+    /// `ready` (its last check passed), `untested`, `failed` or `unavailable`.
+    pub status: String,
+    /// What the last check or the problem says.
+    pub message: String,
+    /// When it was last checked (`5m`); empty when never.
+    pub checked: String,
+    /// New work on this agent uses this service.
+    pub is_default: bool,
+}
+
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ServicePresetView {
+    pub id: String,
+    pub label: String,
+    pub description: String,
+    /// A server the user runs (Ollama, vLLM, LiteLLM…) rather than a vendor.
+    pub self_hosted: bool,
+    /// `Claude Code` and/or `Codex`; empty for the custom preset.
+    pub agents: Vec<String>,
+    pub docs_url: String,
+    /// Where the vendor's API keys are made.
+    pub key_url: String,
+}
+
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ServiceDefaultView {
+    pub driver: String,
+    pub agent: String,
+    /// The chosen service; empty for the agent's own.
+    pub service_id: String,
+    /// The agent's own first, then every service serving the agent.
+    pub choices: Vec<ServiceDefaultChoiceView>,
+}
+
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ServiceDefaultChoiceView {
+    /// Empty for the agent's own.
+    pub service_id: String,
+    pub label: String,
+    /// It can be chosen: available, and its last check for the agent passed.
+    pub enabled: bool,
+    /// Why it cannot; empty when it can.
+    pub reason: String,
+}
+
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ServiceModelRowView {
+    pub id: String,
+    pub label: String,
+    /// The agents it is offered to; empty for every agent the service serves.
+    pub agents: Vec<String>,
+    /// 0 when not declared.
+    pub context_window: u64,
+    pub reasoning_efforts: Vec<String>,
+    /// For a listed (discovered) model: it is already in the editor's table.
+    pub in_draft: bool,
+}
+
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ServiceCheckView {
+    pub driver: String,
+    pub agent: String,
+    pub ok: bool,
+    pub message: String,
+}
+
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ServiceEditorView {
+    /// Empty for a new service.
+    pub service_id: String,
+    pub title: String,
+    pub preset_label: String,
+    pub description: String,
+    pub docs_url: String,
+    pub key_url: String,
+    pub label: String,
+    pub use_claude: bool,
+    pub claude_url: String,
+    /// `bearer` (`Authorization: Bearer`) or `apiKey` (`x-api-key`).
+    pub claude_auth: String,
+    /// Claude Code's main model (also its Opus and Sonnet choices).
+    pub claude_model: String,
+    /// Claude Code's background and subagent model (its Haiku); empty uses
+    /// the main model.
+    pub claude_small_model: String,
+    pub use_codex: bool,
+    pub codex_url: String,
+    pub models: Vec<ServiceModelRowView>,
+    /// `required`, `optional` (self-hosted) or `none`.
+    pub credential_policy: String,
+    pub key_saved: bool,
+    /// Where the key goes, for the key field.
+    pub note: String,
+    /// What stops it being saved; empty when it can be.
+    pub problems: Vec<String>,
+    pub saving: bool,
+    /// The server refused the save or check.
+    pub error: String,
+    /// Saving changes where the service's conversations run: those started
+    /// before cannot continue on it.
+    pub moves_conversations: bool,
+    pub testing: bool,
+    pub checks: Vec<ServiceCheckView>,
+    pub discovering: bool,
+    pub discovered: Vec<ServiceModelRowView>,
+    pub discover_message: String,
 }
 
 #[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
@@ -1652,6 +2414,12 @@ pub struct ProviderView {
     /// The server can install its runtime (`InstallProvider`).
     pub can_install: bool,
     pub signed_in: bool,
+    /// The ways to sign in to choose from (`StartProviderSignIn.method`);
+    /// empty when there is only one.
+    pub sign_in_methods: Vec<ChoiceView>,
+    /// What signing out does beyond Domovoi, to ask about before
+    /// `SignOutProvider`; empty when the server cannot sign it out.
+    pub sign_out: String,
     pub sign_in: ProviderSignInView,
     pub install: ProviderInstallView,
     /// Its settings, for an editor (`SaveProviderInstance`).
@@ -1694,6 +2462,9 @@ pub struct ProviderSignInView {
     /// (`CompleteProviderSignIn`).
     pub takes_redirect: bool,
     pub busy: bool,
+    /// The server terminal it goes on in, or ended in
+    /// (`OpenProviderSignInTerminal`); empty for none.
+    pub terminal_id: String,
 }
 
 /// A provider's managed runtime.
@@ -1731,6 +2502,8 @@ pub struct ProviderConfigView {
     pub gcp_project: String,
     pub gcp_location: String,
     pub binary_path: String,
+    /// A Claude account's folder on the server's machine.
+    pub config_dir: String,
 }
 
 #[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
@@ -2212,6 +2985,11 @@ pub struct UsageView {
     /// Every provider's account windows, as last reported.
     pub limits: Vec<ProviderLimitsView>,
     pub limits_refreshing: bool,
+    /// Provider accounts with a reported money balance, independent of the span.
+    pub balances: Vec<ProviderBalanceView>,
+    /// Model services with a reported coding-plan usage, independent of the
+    /// span and kept apart from money balances.
+    pub account_usage: Vec<ProviderPlanUsageView>,
     /// Non-empty scan warnings from partial/failed provider log sources.
     pub source_notices: Vec<String>,
     pub notice: String,

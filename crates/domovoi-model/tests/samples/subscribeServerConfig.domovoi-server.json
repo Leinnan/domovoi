@@ -3245,6 +3245,7 @@
           "followChangeRequestTemplates": true
         },
         "sourceControlWriterModelSelection": null,
+        "commitMessageModelSelection": null,
         "reviewGuidesEnabled": false,
         "reviewGuideModelSelection": null,
         "reviewGuideInstructions": "",
@@ -4806,6 +4807,7 @@
           "followChangeRequestTemplates": true
         },
         "sourceControlWriterModelSelection": null,
+        "commitMessageModelSelection": null,
         "reviewGuidesEnabled": false,
         "reviewGuideModelSelection": null,
         "reviewGuideInstructions": "",

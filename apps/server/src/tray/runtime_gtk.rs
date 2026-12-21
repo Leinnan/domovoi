@@ -16,7 +16,8 @@ impl Platform {
     /// Fails without a display (a server over SSH): the caller then runs
     /// without an icon.
     pub fn new() -> Result<(Self, Notify), String> {
-        gtk::init().map_err(|e| format!("GTK could not start ({e}); is there a desktop session?"))?;
+        gtk::init()
+            .map_err(|e| format!("GTK could not start ({e}); is there a desktop session?"))?;
         let (sender, messages) = mpsc::channel();
         let sender = Mutex::new(sender);
         let notify: Notify = Arc::new(move |message| {
@@ -25,7 +26,9 @@ impl Platform {
             }
         });
         let clicks = notify.clone();
-        tray_icon::menu::MenuEvent::set_event_handler(Some(move |event: tray_icon::menu::MenuEvent| clicks(TrayMessage::Menu(event.id.0))));
+        tray_icon::menu::MenuEvent::set_event_handler(Some(
+            move |event: tray_icon::menu::MenuEvent| clicks(TrayMessage::Menu(event.id.0)),
+        ));
         Ok((Platform { messages }, notify))
     }
 

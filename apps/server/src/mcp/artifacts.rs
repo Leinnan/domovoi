@@ -2,7 +2,11 @@
 //! versioned visual/interactive artifacts (HTML, React/JSX, SVG, Mermaid,
 //! Markdown, code) directly in Domovoi's UI across all providers and plans.
 
-#![expect(clippy::disallowed_types, clippy::disallowed_macros, reason = "the MCP wire: tool schemas, tool arguments and tool results")]
+#![expect(
+    clippy::disallowed_types,
+    clippy::disallowed_macros,
+    reason = "the MCP wire: tool schemas, tool arguments and tool results"
+)]
 
 use super::{Call, n, one_of, s, tool};
 use crate::artifacts::{UpsertInput, list_for_thread, read_version, upsert};
@@ -76,9 +80,12 @@ pub async fn call(c: &Call<'_>, name: &str) -> Option<Result<Value, String>> {
 fn load_workspace_file(cwd: &str, rel_path: &str) -> Result<(String, String), String> {
     let root = std::fs::canonicalize(cwd).map_err(|e| format!("Workspace not available: {e}"))?;
     let target = root.join(rel_path);
-    let resolved = std::fs::canonicalize(&target).map_err(|e| format!("Could not find `{rel_path}`: {e}"))?;
+    let resolved =
+        std::fs::canonicalize(&target).map_err(|e| format!("Could not find `{rel_path}`: {e}"))?;
     if !resolved.starts_with(&root) || !resolved.is_file() {
-        return Err(format!("`{rel_path}` must be a file inside the thread workspace."));
+        return Err(format!(
+            "`{rel_path}` must be a file inside the thread workspace."
+        ));
     }
     let rel = resolved
         .strip_prefix(&root)
@@ -86,7 +93,8 @@ fn load_workspace_file(cwd: &str, rel_path: &str) -> Result<(String, String), St
         .and_then(Path::to_str)
         .unwrap_or(rel_path)
         .replace('\\', "/");
-    let bytes = std::fs::read(&resolved).map_err(|e| format!("Could not read `{rel_path}`: {e}"))?;
+    let bytes =
+        std::fs::read(&resolved).map_err(|e| format!("Could not read `{rel_path}`: {e}"))?;
     if bytes.len() > crate::artifacts::MAX_CONTENT_BYTES {
         return Err("File is too large for an artifact (max 2 MiB).".into());
     }
@@ -113,10 +121,17 @@ fn create_or_update(c: &Call<'_>, updating: bool) -> Result<Value, String> {
         None => None,
     };
     if updating && existing.is_none() {
-        return Err(format!("No artifact `{}` in this thread.", id.as_deref().unwrap_or_default()));
+        return Err(format!(
+            "No artifact `{}` in this thread.",
+            id.as_deref().unwrap_or_default()
+        ));
     }
 
-    let path_arg = c.str("path").or_else(|| existing.as_ref().and_then(|d| d.artifact.source_path.clone()));
+    let path_arg = c.str("path").or_else(|| {
+        existing
+            .as_ref()
+            .and_then(|d| d.artifact.source_path.clone())
+    });
     let (resolved_path, content) = match (c.args["content"].as_str(), path_arg.as_deref()) {
         (Some(text), path) => (path.map(str::to_owned), text.to_owned()),
         (None, Some(path)) => {

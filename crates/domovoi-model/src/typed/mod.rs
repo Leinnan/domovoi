@@ -41,6 +41,7 @@
 //! decode: nothing is guessed. The one exception is a list a newer server may
 //! add to ([`ForwardList`]), which sets aside the elements it cannot read.
 
+mod agent_tools;
 mod macros;
 mod wire;
 
@@ -54,9 +55,12 @@ mod event;
 mod ids;
 mod issue;
 mod live;
+mod machine_handoff;
 mod message;
+mod model_service;
 mod notify;
 mod plan;
+mod prompt_suggestion;
 mod provider;
 mod provider_setup;
 mod pull_request;
@@ -65,7 +69,6 @@ mod run;
 mod shell;
 mod state;
 mod stream;
-mod machine_handoff;
 mod thread;
 mod turn_item;
 
@@ -83,20 +86,28 @@ mod source_control;
 mod vcs;
 mod workspace;
 
+pub use agent_tools::*;
 pub use attachment::*;
 pub use checkpoint::*;
 pub use command::{
-    Command, DispatchCommandError, DispatchCommandResult, DispatchMode, ForkSourcePoint, InitialMessage, OtherCommand, ThreadLaunchError,
-    ThreadLaunchInput, ThreadLaunchResult,
+    Command, DispatchCommandError, DispatchCommandResult, DispatchMode, ForkSourcePoint,
+    InitialMessage, OtherCommand, ThreadLaunchError, ThreadLaunchInput, ThreadLaunchResult,
 };
 pub use common::*;
 pub use context::*;
 pub use event::*;
 pub use ids::*;
-pub use live::{ACTION_CHARS, LiveProgress, SUMMARY_CHARS, TaskCount, clip as clip_chars, line as first_line_clipped, live_progress};
+pub use issue::*;
+pub use live::{
+    ACTION_CHARS, LiveProgress, SUMMARY_CHARS, TaskCount, clip as clip_chars,
+    line as first_line_clipped, live_progress, multi_line_clipped,
+};
+pub use machine_handoff::*;
 pub use message::*;
+pub use model_service::*;
 pub use notify::*;
 pub use plan::*;
+pub use prompt_suggestion::*;
 pub use provider::*;
 pub use provider_setup::*;
 pub use pull_request::*;
@@ -105,9 +116,7 @@ pub use run::*;
 pub use shell::*;
 pub use state::*;
 pub use stream::*;
-pub use machine_handoff::*;
 pub use thread::*;
-pub use issue::*;
 pub use turn_item::*;
 
 pub use environment::*;

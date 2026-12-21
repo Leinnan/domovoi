@@ -7,12 +7,14 @@ Linux:
   OpenCode, pi, Antigravity, and ACP agents), serves clients over the LAN and
   iroh, and has a system tray icon. It can start at sign-in or run headless as
   a scheduled task.
-- **Domovoi** (`Domovoi.exe`) is the native Windows (WinUI 3) desktop app and
-  the main client on Windows.
-- **Domovoi Desktop** (`domovoi-desktop.exe`) is the cross-platform desktop app
-  (the same one as on Linux and macOS).
-- **The installers** are two per-user MSIs: the full installer (apps and
+- **Domovoi Raven** (`domovoi-raven.exe`) is the desktop app, the same one as on
+  Linux and macOS.
+- **The installers** are two per-user MSIs: the full installer (app and
   server), or the server alone.
+
+> The installers and the app were last changed on 2026-12-20 from a Mac and have
+> not been run on Windows since
+> ([verification.md](verification.md#raven-on-windows-and-linux)).
 
 For building, testing, and packaging on Windows from source, see
 [development.md](development.md#windows-prerequisites).
@@ -27,12 +29,11 @@ redistributable is not required.
 
 | Feature | Default | What |
 | --- | --- | --- |
-| Domovoi | on | `Domovoi.exe` and its runtime; a Start-menu shortcut (toasts and taskbar button); `domovoi://` links |
-| Domovoi Desktop | off | `domovoi-desktop.exe` and its Start-menu shortcut |
+| Domovoi | on | `domovoi-raven.exe`; a Start-menu shortcut (toasts and taskbar button); `domovoi://` links |
 | Domovoi Server | on | `domovoi-server.exe` and `domovoi-server-launcher.exe`; the folder on your `PATH`; a "Domovoi Server" shortcut (the server with its tray icon) |
 | Start at sign-in | off | the `Run` value `domovoi-server autostart on` writes |
 
-`domovoi://` links open `Domovoi.exe`. A link opened from outside an app
+`domovoi://` links open the app. A link opened from outside an app
 connects nothing by itself: the app asks first
 ([remote-access.md](remote-access.md#links-ask-first), "Links ask first").
 
@@ -40,11 +41,11 @@ Before installing, the MSI stops Domovoi programs running from its folder. On
 uninstall it removes:
 
 - what the server set up itself (`service uninstall`, `autostart off`);
-- what the apps registered (the `domovoi://` scheme, their app IDs);
+- what the app registered (the `domovoi://` scheme, its app ID);
 - its own files, shortcuts, and `PATH` entry.
 
-It leaves your data: the apps' folders (`%APPDATA%\domovoi-windows`,
-`%APPDATA%\domovoi-desktop`), their Credential Manager / keychain entries, and
+It leaves your data: the app's folder (`%APPDATA%\domovoi-raven`),
+its Credential Manager / keychain entries, and
 the server's home (`~\.domovoi`). Delete them by hand for a clean slate.
 
 ### Upgrades
@@ -101,26 +102,20 @@ full one.
     be stopped from the app.
   - Updating npm-installed agent CLIs works through their `.cmd` shims.
 
-## Desktop apps on Windows
+## Desktop app on Windows
 
-Both `Domovoi.exe` (WinUI 3) and `Domovoi Desktop` (Iced) pair independently and
-keep separate settings and logs (`%APPDATA%\domovoi-windows\logs` and
-`%APPDATA%\domovoi-desktop\logs`, rotated daily, one week kept, with crash
-backtraces in `panic.log`).
+`domovoi-raven.exe` stores its settings and logs in `%APPDATA%\domovoi-raven\logs`
+(rotated daily, one week kept, with crash backtraces in `panic.log`).
 
-Differences in `Domovoi.exe` compared to `Domovoi Desktop`:
+It draws with Vulkan, which comes with the graphics card's driver. Without one
+(some virtual machines) it says so and does not start.
 
-- **Artifacts.** Runnable web pages (HTML, React, hosted previews) open in your
-  browser; source code, SVG, and Mermaid diagrams render in the side panel.
-- **The companion** displays a static illustration per mood rather than frame-by-frame
-  animation.
-- **The terminal** renders as lines of text. `Ctrl+Shift+C` copies, `Ctrl+V`
-  pastes, and `Ctrl+<letter>` goes to the shell.
-- **Menus and layout.** Thread and project menus open from the button beside
-  each item rather than right-click, and the sidebar and side panel use fixed
-  widths.
-- **Long threads** render the latest 60 entries first, loading earlier entries on
-  request.
+It registers itself for `domovoi://` links and notifications when it starts. An
+app run from a folder leaves the links to an installed one. **System** appearance
+follows the app mode in Windows' color settings, within 5 seconds.
+
+Runnable web pages (HTML, React, hosted previews) open in your browser; source
+code, SVG, and Mermaid diagrams render in the Artifacts pane.
 
 ## Known limits
 

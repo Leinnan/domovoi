@@ -3,7 +3,11 @@
 //! correlated by id; notifications and server-to-client requests are delivered
 //! on a channel, and server requests are answered with [`RpcClient::respond`].
 
-#![expect(clippy::disallowed_types, clippy::disallowed_macros, reason = "newline-delimited JSON-RPC of `codex app-server`: a result or an error is whatever Codex sent")]
+#![expect(
+    clippy::disallowed_types,
+    clippy::disallowed_macros,
+    reason = "newline-delimited JSON-RPC of `codex app-server`: a result or an error is whatever Codex sent"
+)]
 
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -16,8 +20,15 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 
 #[derive(Debug, Clone)]
 pub enum Incoming {
-    Notification { method: String, params: Value },
-    Request { id: Value, method: String, params: Value },
+    Notification {
+        method: String,
+        params: Value,
+    },
+    Request {
+        id: Value,
+        method: String,
+        params: Value,
+    },
     /// The process exited or its stdout closed.
     Closed,
 }
@@ -95,7 +106,17 @@ impl RpcClient {
         jsonrpc2: bool,
         log: impl Fn(&str, &Value) + Send + Sync + 'static,
     ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<Incoming>), RpcError> {
-        Self::spawn_opts(program, args, cwd, SpawnOptions { env: env.to_vec(), jsonrpc2, ..SpawnOptions::default() }, log)
+        Self::spawn_opts(
+            program,
+            args,
+            cwd,
+            SpawnOptions {
+                env: env.to_vec(),
+                jsonrpc2,
+                ..SpawnOptions::default()
+            },
+            log,
+        )
     }
 
     /// [`RpcClient::spawn_with`] with everything [`SpawnOptions`] can say.
@@ -106,9 +127,23 @@ impl RpcClient {
         options: SpawnOptions,
         log: impl Fn(&str, &Value) + Send + Sync + 'static,
     ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<Incoming>), RpcError> {
-        let SpawnOptions { env, remove_env, jsonrpc2, stderr, stdout_line } = options;
+        let SpawnOptions {
+            env,
+            remove_env,
+            jsonrpc2,
+            stderr,
+            stdout_line,
+        } = options;
         let mut cmd = crate::process::command(program);
-        cmd.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(if stderr.is_some() { Stdio::piped() } else { Stdio::null() }).kill_on_drop(true);
+        cmd.args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(if stderr.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .kill_on_drop(true);
         // Inherited names compare as the platform does (Windows ignores case).
         for (name, _) in std::env::vars_os() {
             let shown = name.to_string_lossy().to_uppercase();
@@ -134,12 +169,24 @@ impl RpcClient {
                 }
             }));
         }
-        #[expect(clippy::disallowed_methods, reason = "the reader also delivers the answers callers wait for: made to wait for room here, it could never read the answer that frees them")]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the reader also delivers the answers callers wait for: made to wait for room here, it could never read the answer that frees them"
+        )]
         let (tx, rx) = mpsc::unbounded_channel();
         let pending: Pending = Arc::default();
         let log: Arc<dyn Fn(&str, &Value) + Send + Sync> = Arc::new(log);
         let tree = crate::process::Tree::isolated(child.id());
-        let client = Arc::new(RpcClient { readers: std::sync::Mutex::new(readers), stdin: Mutex::new(Some(stdin)), jsonrpc2, next_id: AtomicI64::new(1), pending: pending.clone(), child: Mutex::new(child), _tree: tree, log: log.clone() });
+        let client = Arc::new(RpcClient {
+            readers: std::sync::Mutex::new(readers),
+            stdin: Mutex::new(Some(stdin)),
+            jsonrpc2,
+            next_id: AtomicI64::new(1),
+            pending: pending.clone(),
+            child: Mutex::new(child),
+            _tree: tree,
+            log: log.clone(),
+        });
         let log_in = log;
         let reader = tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
@@ -147,16 +194,25 @@ impl RpcClient {
                 if stdout_line.as_ref().is_some_and(|keep| !keep(&line)) {
                     continue;
                 }
-                let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
+                let Ok(msg) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
                 log_in("incoming", &msg);
                 let id = msg.get("id").cloned();
                 let method = msg.get("method").and_then(Value::as_str).map(str::to_owned);
                 match (id, method) {
                     (Some(id), Some(method)) => {
-                        let _ = tx.send(Incoming::Request { id, method, params: msg.get("params").cloned().unwrap_or(Value::Null) });
+                        let _ = tx.send(Incoming::Request {
+                            id,
+                            method,
+                            params: msg.get("params").cloned().unwrap_or(Value::Null),
+                        });
                     }
                     (None, Some(method)) => {
-                        let _ = tx.send(Incoming::Notification { method, params: msg.get("params").cloned().unwrap_or(Value::Null) });
+                        let _ = tx.send(Incoming::Notification {
+                            method,
+                            params: msg.get("params").cloned().unwrap_or(Value::Null),
+                        });
                     }
                     (Some(id), None) => {
                         if let Some(n) = id.as_i64() {
@@ -202,7 +258,10 @@ impl RpcClient {
             shown["params"] = params.clone();
         }
         (self.log)("outgoing", &shown);
-        if let Err(error) = self.send(&json!({ "id": id, "method": method, "params": params })).await {
+        if let Err(error) = self
+            .send(&json!({ "id": id, "method": method, "params": params }))
+            .await
+        {
             self.pending.lock().await.remove(&id);
             return Err(error);
         }
@@ -222,7 +281,8 @@ impl RpcClient {
     }
 
     pub async fn respond(&self, id: Value, result: Value) -> Result<(), RpcError> {
-        self.send_logged(&json!({ "id": id, "result": result })).await
+        self.send_logged(&json!({ "id": id, "result": result }))
+            .await
     }
 
     /// [`Self::send`], logged as outgoing.
@@ -234,12 +294,15 @@ impl RpcClient {
     /// Refuses a server request (one this client can't answer), so the peer
     /// doesn't wait on it for ever.
     pub async fn respond_error(&self, id: Value, code: i64, message: &str) -> Result<(), RpcError> {
-        self.send_logged(&json!({ "id": id, "error": { "code": code, "message": message } })).await
+        self.send_logged(&json!({ "id": id, "error": { "code": code, "message": message } }))
+            .await
     }
 
     pub async fn kill(&self) {
         let mut child = self.child.lock().await;
-        if child.try_wait().ok().flatten().is_none() { self._tree.kill(); }
+        if child.try_wait().ok().flatten().is_none() {
+            self._tree.kill();
+        }
         let _ = child.kill().await;
         drop(child);
         drop(self.stdin.lock().await.take());
@@ -267,7 +330,10 @@ impl RpcClient {
 
     async fn finish_readers(&self) {
         let readers = std::mem::take(&mut *crate::util::locked(&self.readers));
-        for reader in readers { reader.abort(); let _ = reader.await; }
+        for reader in readers {
+            reader.abort();
+            let _ = reader.await;
+        }
         self.pending.lock().await.clear();
     }
 }
@@ -280,16 +346,27 @@ mod tests {
     async fn closing_releases_readers_and_pending_requests() {
         let (client, mut events) = RpcClient::spawn(
             if cfg!(windows) { "python" } else { "python3" },
-            &["-c", "import sys,time; print('ready', flush=True); time.sleep(60)"],
-            None, |_, _| {},
-        ).expect("fake agent");
+            &[
+                "-c",
+                "import sys,time; print('ready', flush=True); time.sleep(60)",
+            ],
+            None,
+            |_, _| {},
+        )
+        .expect("fake agent");
         let request = tokio::spawn({
             let client = client.clone();
             async move { client.request("never", json!({})).await }
         });
         tokio::task::yield_now().await;
         client.kill().await;
-        assert!(tokio::time::timeout(std::time::Duration::from_secs(2), request).await.expect("request completed").expect("task").is_err());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), request)
+                .await
+                .expect("request completed")
+                .expect("task")
+                .is_err()
+        );
         assert!(crate::util::locked(&client.readers).is_empty());
         assert!(client.stdin.lock().await.is_none());
         assert!(client.pending.lock().await.is_empty());
@@ -302,32 +379,64 @@ mod tests {
     async fn repeated_launch_and_close_releases_descriptors() {
         if std::env::var_os("DOMOVOI_FD_REGRESSION").is_none() {
             let status = crate::process::command(std::env::current_exe().expect("test executable"))
-                .args(["--exact", "jsonrpc::tests::repeated_launch_and_close_releases_descriptors", "--test-threads=1"])
-                .env("DOMOVOI_FD_REGRESSION", "1").status().await.expect("isolated test");
+                .args([
+                    "--exact",
+                    "jsonrpc::tests::repeated_launch_and_close_releases_descriptors",
+                    "--test-threads=1",
+                ])
+                .env("DOMOVOI_FD_REGRESSION", "1")
+                .status()
+                .await
+                .expect("isolated test");
             assert!(status.success());
             return;
         }
         let count = || std::fs::read_dir("/dev/fd").expect("descriptors").count();
         let before = count();
         for _ in 0..30 {
-            let (client, _events) = RpcClient::spawn("python3", &["-c", "import time; time.sleep(60)"], None, |_, _| {}).expect("fake agent");
+            let (client, _events) = RpcClient::spawn(
+                "python3",
+                &["-c", "import time; time.sleep(60)"],
+                None,
+                |_, _| {},
+            )
+            .expect("fake agent");
             client.kill().await;
         }
         // This subprocess runs only this test, so other tests cannot affect the count.
-        assert!(count() <= before + 4, "descriptors did not return to baseline");
+        assert!(
+            count() <= before + 4,
+            "descriptors did not return to baseline"
+        );
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn killing_agent_also_ends_its_background_children() {
-        let marker = std::env::temp_dir().join(format!("domovoi-agent-child-{}", crate::util::new_uuid()));
-        let child_script = format!("import pathlib,time; time.sleep(1); pathlib.Path({:?}).touch()", marker.to_string_lossy());
-        let script = format!("import subprocess,sys,json,time; subprocess.Popen([sys.executable,'-c',{}]); print(json.dumps({{'method':'ready','params':{{}}}}),flush=True); time.sleep(60)", serde_json::to_string(&child_script).expect("script literal"));
-        let (client, mut events) = RpcClient::spawn("python3", &["-c", &script], None, |_, _| {}).expect("fake agent");
-        assert!(matches!(tokio::time::timeout(std::time::Duration::from_secs(3), events.recv()).await.expect("ready"), Some(Incoming::Notification { .. })));
+        let marker =
+            std::env::temp_dir().join(format!("domovoi-agent-child-{}", crate::util::new_uuid()));
+        let child_script = format!(
+            "import pathlib,time; time.sleep(1); pathlib.Path({:?}).touch()",
+            marker.to_string_lossy()
+        );
+        let script = format!(
+            "import subprocess,sys,json,time; subprocess.Popen([sys.executable,'-c',{}]); print(json.dumps({{'method':'ready','params':{{}}}}),flush=True); time.sleep(60)",
+            serde_json::to_string(&child_script).expect("script literal")
+        );
+        let (client, mut events) =
+            RpcClient::spawn("python3", &["-c", &script], None, |_, _| {}).expect("fake agent");
+        assert!(matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(3), events.recv())
+                .await
+                .expect("ready"),
+            Some(Incoming::Notification { .. })
+        ));
         client.kill().await;
         tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
-        assert!(!marker.exists(), "agent descendant outlived its process group");
+        assert!(
+            !marker.exists(),
+            "agent descendant outlived its process group"
+        );
     }
 
     /// A tiny echo server in Python standing in for an app-server: answers
@@ -348,7 +457,13 @@ for line in sys.stdin:
 
     #[tokio::test]
     async fn request_response_notifications_and_server_requests() {
-        let (c, mut rx) = RpcClient::spawn(if cfg!(windows) { "python" } else { "python3" }, &["-c", FAKE], None, |_, _| {}).unwrap();
+        let (c, mut rx) = RpcClient::spawn(
+            if cfg!(windows) { "python" } else { "python3" },
+            &["-c", FAKE],
+            None,
+            |_, _| {},
+        )
+        .unwrap();
         let res = c.request("ping", json!(7)).await.unwrap();
         assert_eq!(res, json!({ "pong": 7 }));
         let mut got_note = false;
@@ -357,7 +472,9 @@ for line in sys.stdin:
                 Incoming::Notification { method, .. } if method == "note" => got_note = true,
                 Incoming::Request { id, method, .. } => {
                     assert_eq!(method, "ask");
-                    c.respond(id, json!({ "decision": "accept" })).await.unwrap();
+                    c.respond(id, json!({ "decision": "accept" }))
+                        .await
+                        .unwrap();
                 }
                 Incoming::Notification { method, params } if method == "answered" => {
                     assert_eq!(params, json!({ "decision": "accept" }));
@@ -367,7 +484,10 @@ for line in sys.stdin:
             }
         }
         assert!(got_note);
-        assert!(matches!(c.request("fail", Value::Null).await, Err(RpcError::Remote(_))));
+        assert!(matches!(
+            c.request("fail", Value::Null).await,
+            Err(RpcError::Remote(_))
+        ));
         c.kill().await;
     }
 
@@ -375,26 +495,65 @@ for line in sys.stdin:
     async fn a_request_is_logged_by_its_method_and_only_the_handshake_with_what_it_says() {
         let logged: Arc<std::sync::Mutex<Vec<(String, Value)>>> = Arc::default();
         let kept = logged.clone();
-        let (c, _rx) = RpcClient::spawn(if cfg!(windows) { "python" } else { "python3" }, &["-c", FAKE], None, move |direction, msg| {
-            kept.lock().unwrap().push((direction.to_owned(), msg.clone()));
-        })
+        let (c, _rx) = RpcClient::spawn(
+            if cfg!(windows) { "python" } else { "python3" },
+            &["-c", FAKE],
+            None,
+            move |direction, msg| {
+                kept.lock()
+                    .unwrap()
+                    .push((direction.to_owned(), msg.clone()));
+            },
+        )
         .unwrap();
-        let _ = c.request("ping", json!({ "prompt": "a secret" })).await.unwrap();
+        let _ = c
+            .request("ping", json!({ "prompt": "a secret" }))
+            .await
+            .unwrap();
         // No answer comes for a method the stand-in does not know: only the sending is looked at.
-        let _ = tokio::time::timeout(std::time::Duration::from_millis(200), c.request("initialize", json!({ "clientInfo": { "name": "domovoi" } }))).await;
-        let sent: Vec<Value> = logged.lock().unwrap().iter().filter(|(d, m)| d == "outgoing" && m.get("method").is_some()).map(|(_, m)| m.clone()).collect();
-        assert_eq!(sent[0], json!({ "id": 1, "method": "ping" }), "a request's parameters stay out of the log");
-        assert_eq!(sent[1], json!({ "id": 2, "method": "initialize", "params": { "clientInfo": { "name": "domovoi" } } }));
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            c.request("initialize", json!({ "clientInfo": { "name": "domovoi" } })),
+        )
+        .await;
+        let sent: Vec<Value> = logged
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(d, m)| d == "outgoing" && m.get("method").is_some())
+            .map(|(_, m)| m.clone())
+            .collect();
+        assert_eq!(
+            sent[0],
+            json!({ "id": 1, "method": "ping" }),
+            "a request's parameters stay out of the log"
+        );
+        assert_eq!(
+            sent[1],
+            json!({ "id": 2, "method": "initialize", "params": { "clientInfo": { "name": "domovoi" } } })
+        );
         c.kill().await;
     }
 
     #[tokio::test]
     async fn a_closed_child_ends_by_itself_and_takes_no_more_requests() {
-        let (c, mut rx) = RpcClient::spawn(if cfg!(windows) { "python" } else { "python3" }, &["-c", FAKE], None, |_, _| {}).unwrap();
+        let (c, mut rx) = RpcClient::spawn(
+            if cfg!(windows) { "python" } else { "python3" },
+            &["-c", FAKE],
+            None,
+            |_, _| {},
+        )
+        .unwrap();
         let started = std::time::Instant::now();
         c.close(std::time::Duration::from_secs(30)).await;
-        assert!(started.elapsed() < std::time::Duration::from_secs(20), "its input closed, it exited without being killed");
-        assert!(matches!(c.request("ping", json!(1)).await, Err(RpcError::Closed)));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "its input closed, it exited without being killed"
+        );
+        assert!(matches!(
+            c.request("ping", json!(1)).await,
+            Err(RpcError::Closed)
+        ));
         loop {
             if matches!(rx.recv().await, Some(Incoming::Closed) | None) {
                 break;
@@ -406,7 +565,12 @@ for line in sys.stdin:
 impl Drop for RpcClient {
     fn drop(&mut self) {
         if let Ok(mut child) = self.child.try_lock()
-            && child.try_wait().ok().flatten().is_none() { self._tree.kill(); }
-        for reader in crate::util::locked(&self.readers).drain(..) { reader.abort(); }
+            && child.try_wait().ok().flatten().is_none()
+        {
+            self._tree.kill();
+        }
+        for reader in crate::util::locked(&self.readers).drain(..) {
+            reader.abort();
+        }
     }
 }

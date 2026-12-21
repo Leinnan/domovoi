@@ -11,9 +11,13 @@ use serde::{Deserialize, Serialize};
 pub enum SocketOperation {
     /// Open a WebSocket to `url` (which carries a one-time ticket) and
     /// resolve with events until it closes.
-    Open { url: String },
+    Open {
+        url: String,
+    },
     /// Send one text frame on the open socket.
-    Send { text: String },
+    Send {
+        text: String,
+    },
     Close,
 }
 

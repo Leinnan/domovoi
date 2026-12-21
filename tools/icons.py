@@ -41,7 +41,7 @@ ROOT = Path(__file__).resolve().parent.parent
 CLIENT = ROOT / "apps/domovoi-apple/Common/AppIcon.icon"
 SERVER = ROOT / "apps/server/icon/AppIcon.icon"
 EXPORTS = ROOT / "apps/server/icon"
-ICED_ASSETS = ROOT / "apps/domovoi-iced/assets"
+RAVEN_ASSETS = ROOT / "apps/domovoi-raven/assets"
 ANDROID_RES = ROOT / "apps/domovoi-android/app/src/main/res"
 ICTOOL = Path("/Applications/Xcode.app/Contents/Applications/Icon Composer.app/Contents/Executables/ictool")
 
@@ -582,7 +582,7 @@ def squared(document, name, out, n=1024):
 
 
 def export():
-    """PNGs of both icons in target/icons, the server's Windows icon and the Iced desktop icons."""
+    """PNGs of both icons in target/icons, the server's Windows icon and the Raven desktop icons."""
     from PIL import Image
 
     if not ICTOOL.exists():
@@ -596,18 +596,18 @@ def export():
     server = squared(SERVER, "domovoi-server", out)
     server.resize((256, 256), Image.LANCZOS).save(EXPORTS / "domovoi-server.ico", sizes=[(s, s) for s in sizes])
 
-    # Iced desktop client icons: 256px full-bleed PNG (Linux/Windows/hero),
+    # Raven desktop client icons: 256px full-bleed PNG (Linux/Windows/hero),
     # 512px macOS Dock PNG, and multi-size Windows .ico.
-    ICED_ASSETS.mkdir(parents=True, exist_ok=True)
+    RAVEN_ASSETS.mkdir(parents=True, exist_ok=True)
     client = squared(CLIENT, "domovoi-client", out)
-    client.resize((256, 256), Image.LANCZOS).save(ICED_ASSETS / "app-icon-256.png")
-    client.resize((256, 256), Image.LANCZOS).save(ICED_ASSETS / "app-icon.ico", sizes=[(s, s) for s in sizes])
+    client.resize((256, 256), Image.LANCZOS).save(RAVEN_ASSETS / "app-icon-256.png")
+    client.resize((256, 256), Image.LANCZOS).save(RAVEN_ASSETS / "app-icon.ico", sizes=[(s, s) for s in sizes])
     Image.open(out / "domovoi-default.png").convert("RGBA").resize((512, 512), Image.LANCZOS).save(
-        ICED_ASSETS / "app-icon-macos.png"
+        RAVEN_ASSETS / "app-icon-macos.png"
     )
     print(
         f"{(EXPORTS / 'domovoi-server.ico').relative_to(ROOT)}; "
-        f"Iced icons in {ICED_ASSETS.relative_to(ROOT)}; PNG renders in {out.relative_to(ROOT)}"
+        f"Raven icons in {RAVEN_ASSETS.relative_to(ROOT)}; PNG renders in {out.relative_to(ROOT)}"
     )
 
 

@@ -7,16 +7,16 @@ Domovoi does **not** ship an Electron wrapper or a shared web view. Every operat
 Every Domovoi client shares **`domovoi_core`** (`apps/domovoi-core`), a deterministic Rust core built on [Crux](https://github.com/redbadger/crux) that owns connection management, the iroh QUIC bridge, RPC framing, thread transcripts, syntax highlighting, `vt100` terminal emulation, approvals, usage analytics, and Git/PR/issue workflows:
 
 - **Apple (macOS, iOS, iPadOS)** and **Android** call `domovoi_core` through **BoltFFI** native Swift and Kotlin bindings.
-- **Windows (`Domovoi.exe`)** and **Cross-platform Desktop (`domovoi-desktop`)** link `domovoi_core` directly in Rust and share `crates/domovoi-desktop-host` for Tokio async effects, OS keychain storage, and `domovoi://` link hand-off.
+- **Domovoi Raven (`domovoi-raven`)**, the Windows and Linux app, links `domovoi_core` directly in Rust and uses `crates/domovoi-desktop-host` for Tokio async effects, OS keychain storage, and `domovoi://` link hand-off.
 - Automated CI parity checks (`just parity`) verify that every platform shell handles the core's events and view model fields so no OS lags behind.
 
 | Platform | Native Client | UI Technology | Server Options |
 | --- | --- | --- | --- |
-| **macOS** (15+, Apple Silicon) | `Domovoi.app` *(plus `Domovoi Desktop`)* | **SwiftUI + AppKit** (Liquid Glass on macOS 26) | `Domovoi Server.app` (menu bar Login Item) or CLI |
+| **macOS** (15+, Apple Silicon) | `Domovoi.app` *(plus `Domovoi Raven`)* | **SwiftUI + AppKit** (Liquid Glass on macOS 26) | `Domovoi Server.app` (menu bar Login Item) or CLI |
 | **iPhone & iPad** (iOS/iPadOS 26+) | `Domovoi` | **SwiftUI** (Liquid Glass, WidgetKit, ActivityKit, Share Extension) | — |
-| **Windows** (10 1809+, x64) | `Domovoi.exe` *(plus `Domovoi Desktop`)* | **Pure-Rust WinUI 3** (`windows-reactor` / Windows App SDK) | Tray app, CLI, or Windows Scheduled Task |
+| **Windows** (10 1809+, x64) | `Domovoi Raven` | **Rust + [Raven](https://github.com/oscar-soirey/Raven)** (GPU-drawn) | Tray app, CLI, or Windows Scheduled Task |
 | **Android** (10+ / API 29+) | `Domovoi` | **Kotlin + Jetpack Compose** (Material 3 Adaptive, Glance) | — |
-| **Linux** | `Domovoi Desktop` | **Pure-Rust Iced 0.14** (`wgpu` GPU + `tiny-skia`, Wayland & X11) | Tray app (`AppIndicator`), CLI, or `systemd` user service |
+| **Linux** (x64) | `Domovoi Raven` | **Rust + Raven** (Vulkan) | Tray app (`AppIndicator`), CLI, or `systemd` user service |
 
 ---
 
@@ -39,11 +39,10 @@ The Apple mobile app is built in Swift 6 and SwiftUI for iOS and iPadOS 26+:
 
 ## Windows
 
-Windows ships **`Domovoi.exe`**, a pure-Rust **WinUI 3** native application built on `windows-reactor` and the Windows App SDK — with no Electron, no .NET runtime, and no Visual C++ redistributable required.
+Windows runs **Domovoi Raven** (`domovoi-raven.exe`), the same desktop app as on Linux, with no Electron, no .NET runtime, and no Visual C++ redistributable required.
 
-- Self-contained per-user MSI installer (`%LOCALAPPDATA%\Programs\Domovoi`, no admin privileges).
-- Native Windows Credential Manager storage, Windows Toast notifications, owner-only single-instance `domovoi://` named pipe, UI Automation accessibility, and Windows Scheduled Task service for headless servers.
-- Also optionally installs `Domovoi Desktop` (`domovoi-desktop.exe`) alongside the WinUI 3 app.
+- Credentials are kept in Windows Credential Manager.
+- Headless servers run as a Windows Scheduled Task.
 
 Read the complete [Windows guide](windows.md) for MSI options, server launcher details, and known limits.
 
@@ -61,11 +60,15 @@ The Android client is built in native Kotlin using **Jetpack Compose** and **Mat
 
 Not on Android: lock-screen widgets, localisation (the iPhone app has none either), and a distributor that demands the server's VAPID key before it takes pushes. See [what was checked and how](verification.md#android-client-parity-with-the-iphone-app).
 
-## Linux and cross-platform desktop (`Domovoi Desktop`)
+## Linux and cross-platform desktop (`Domovoi Raven`)
 
-`Domovoi Desktop` (`domovoi-desktop`) is a pure-Rust, GPU-accelerated native desktop app built on **[Iced](https://iced.rs) 0.14** (`wgpu` hardware rendering with automatic `tiny-skia` software fallback):
+`Domovoi Raven` (`domovoi-raven`) is a Rust desktop app drawn on the GPU with the [Raven](https://github.com/oscar-soirey/Raven) UI library. It is the only app for Windows and Linux, and is held to the same parity check as the others.
 
-- **First-class Linux integration:** Native **Wayland and X11** support, automatic Linux desktop dark/light theme detection, native file dialogs via **XDG Desktop Portal**, bundled OFL Inter & JetBrains Mono fonts, and an `./install.sh` helper in the release tarball to register the desktop entry, icon, and `domovoi://` handler.
-- **Hearth visual theme:** Ships WCAG-tested **Hearth Dark** and **Hearth Light** themes matching Domovoi's visual identity.
+- **The Mac app's features:** commit, push and open pull requests; review, comment on and merge them; issues, usage, scheduled tasks, terminals, files, artifacts, side chats and the command palette.
+- **On Linux:** needs a Vulkan driver (`libvulkan1` / `vulkan-loader`), opens the desktop's own file dialogs, and comes with an `./install.sh` in the release tarball that registers the desktop entry, icon, and `domovoi://` handler.
 - **Headless or tray server:** Run `domovoi-server` with an `AppIndicator` system tray icon on desktop Linux, or headless as a `systemd` user service (`domovoi-server service install --linger`) listening on `127.0.0.1` only while reachable over iroh. See [A Linux server](remote-access.md#a-linux-server).
-- **Also runs on macOS and Windows:** Available as a lightweight, consistent Rust desktop alternative on macOS and Windows in addition to the SwiftUI and WinUI 3 apps.
+- **Also runs on macOS**, drawn with Metal, beside the SwiftUI app.
+
+The **System** appearance follows the system on every platform. On Linux it asks the desktop portal (`org.freedesktop.appearance`), and stays dark where there is none.
+
+Not in Raven: the companion (the drawn character of the Apple and Android apps). `tools/parity-allowlist.toml` has the full list with reasons.

@@ -61,7 +61,9 @@ pub async fn handler(
     let ticket = q.get("wsTicket").map(String::as_str);
     match rest.as_str() {
         "download" => {
-            if let Err(r) = authenticate_media(&state, &headers, &peer, ticket, "orchestration:read") {
+            if let Err(r) =
+                authenticate_media(&state, &headers, &peer, ticket, "orchestration:read")
+            {
                 return r;
             }
             return not_found();
@@ -70,13 +72,19 @@ pub async fn handler(
         "ws" => {}
         _ => return not_found(),
     }
-    let Ok(upgrade) = upgrade else { return not_found() };
+    let Ok(upgrade) = upgrade else {
+        return not_found();
+    };
     let session = match authenticate_media(&state, &headers, &peer, ticket, "orchestration:read") {
         Ok(s) => s,
         Err(r) => return r,
     };
-    let can_operate = session.permissions.iter().any(|p| p == "preview:operate") && q.get("interactive").map(String::as_str) != Some("false");
-    let (thread_id, tab_id) = (q.get("threadId").cloned().unwrap_or_default(), q.get("tabId").cloned().unwrap_or_default());
+    let can_operate = session.permissions.iter().any(|p| p == "preview:operate")
+        && q.get("interactive").map(String::as_str) != Some("false");
+    let (thread_id, tab_id) = (
+        q.get("threadId").cloned().unwrap_or_default(),
+        q.get("tabId").cloned().unwrap_or_default(),
+    );
     if thread_id.is_empty() || tab_id.is_empty() {
         return not_found();
     }
@@ -183,12 +191,28 @@ pub async fn handler(
 }
 
 /// `POST /api/preview-stream/upload`: no file chooser is ever intercepted, so none is open.
-pub async fn upload(State(state): State<SharedState>, headers: HeaderMap, peer: Peer, Path(rest): Path<String>, Query(q): Query<HashMap<String, String>>) -> Response {
+pub async fn upload(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    peer: Peer,
+    Path(rest): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
     if rest != "upload" {
         return not_found();
     }
-    if let Err(r) = authenticate_media(&state, &headers, &peer, q.get("wsTicket").map(String::as_str), "preview:operate") {
+    if let Err(r) = authenticate_media(
+        &state,
+        &headers,
+        &peer,
+        q.get("wsTicket").map(String::as_str),
+        "preview:operate",
+    ) {
         return r;
     }
-    (StatusCode::CONFLICT, "The page's file picker is no longer open.").into_response()
+    (
+        StatusCode::CONFLICT,
+        "The page's file picker is no longer open.",
+    )
+        .into_response()
 }

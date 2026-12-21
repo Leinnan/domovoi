@@ -246,6 +246,25 @@ struct PermissionCards: View {
     }
 }
 
+/// What makes a model row itself across refreshes. A label or a service
+/// revision can change while it is the same choice; using the whole option as
+/// a list identity made SwiftUI throw the row away and lose its place instead.
+struct ModelRowKey: Hashable {
+    let instanceId: String
+    let serviceId: String
+    let model: String
+
+    init(_ option: ModelOption) {
+        instanceId = option.instanceId
+        serviceId = option.sectionServiceId
+        model = option.model
+    }
+}
+
+extension ModelRowView {
+    var stableKey: ModelRowKey { ModelRowKey(option) }
+}
+
 /// Models: favorites first, then by provider (with a provider's state when it
 /// isn't ready), with a search once the list is long. The star marks a
 /// favorite (on every client); the context menu also hides a model.
@@ -287,7 +306,7 @@ struct ModelList: View {
                 ModelSection(title: "Favorites", icon: "star.fill", status: "ready", rows: composer.favoriteModels,
                              selected: composer.selectedModel, update: update, select: select)
             }
-            ForEach(composer.modelGroups, id: \.instanceId) { group in
+            ForEach(composer.modelGroups, id: \.key) { group in
                 ModelSection(title: group.provider, icon: nil, status: group.status, rows: group.models,
                              selected: composer.selectedModel, update: update, select: select) {
                     // A provider that isn't ready says why (it may list no models at all).
@@ -383,9 +402,9 @@ private struct ModelSection<Footer: View>: View {
             let chosenAt = rows.firstIndex { $0.chosen } ?? 0
             let cap = max(Self.limit, chosenAt + 1)
             let shown = showsAll || rows.count <= cap ? rows[...] : rows.prefix(cap)
-            ForEach(shown, id: \.option) { row in
+            ForEach(shown, id: \.stableKey) { row in
                 ModelRow(row: row, chosen: row.chosen, update: update, select: select)
-                if row.option != shown.last?.option { Divider().padding(.leading, Space.m) }
+                if row.stableKey != shown.last?.stableKey { Divider().padding(.leading, Space.m) }
             }
             if shown.count < rows.count {
                 Divider().padding(.leading, Space.m)
@@ -411,11 +430,21 @@ private struct ModelRow: View {
 
     private func favorite(_ on: Bool) {
         Platform.selectionChanged()
-        update(.setModelFavorite(instanceId: row.option.instanceId, model: row.option.model, favorite: on))
+        update(.setModelFavorite(
+            instanceId: row.option.instanceId,
+            serviceId: row.option.sectionServiceId,
+            model: row.option.model,
+            favorite: on
+        ))
     }
 
     private func hide(_ on: Bool) {
-        update(.setModelHidden(instanceId: row.option.instanceId, model: row.option.model, hidden: on))
+        update(.setModelHidden(
+            instanceId: row.option.instanceId,
+            serviceId: row.option.sectionServiceId,
+            model: row.option.model,
+            hidden: on
+        ))
     }
 
     var body: some View {
@@ -466,7 +495,11 @@ private struct ModelRow: View {
     }
 
     /// A row's top and bottom padding: roomier under a finger.
-    static var verticalInset: CGFloat { Platform.isPhone ? Space.m : Space.s }
+    #if os(iOS)
+    @MainActor static var verticalInset: CGFloat { Platform.isPhone ? Space.m : Space.s }
+    #else
+    static var verticalInset: CGFloat { Space.s }
+    #endif
 
     /// On a Mac the empty star shows under the pointer; touch screens always show it.
     private var showsStar: Bool {

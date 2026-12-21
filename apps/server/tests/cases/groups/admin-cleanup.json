@@ -1,4 +1,4 @@
-{ "env": {"DOMOVOI_CLAUDE_BINARY": "$DIR/bin/claude"},
+{ "env": {"DOMOVOI_CLAUDE_ACP_BINARY": "$DIR/bin/claude"},
   "normalize": [["/p{5,}/", "/<pad>/"]],
   "cases": [
     {"tag": "projects.mutate", "payload": {"type": "project.create", "commandId": "create-project", "projectId": "project-c", "title": "repo", "workspaceRoot": "$DIR/repo", "createWorkspaceRootIfMissing": false, "defaultModelSelection": null}},

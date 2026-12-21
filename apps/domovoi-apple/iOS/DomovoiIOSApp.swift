@@ -1,4 +1,5 @@
 import App
+import Combine
 import SwiftUI
 import UserNotifications
 
@@ -8,6 +9,13 @@ import UserNotifications
 @MainActor
 enum AppRuntime {
     static let core = Core()
+}
+
+/// Triggers live voice dictation immediately when launched via `domovoi://new?dictate=1`.
+@MainActor
+enum DictationLaunchTrigger {
+    static let start = PassthroughSubject<Void, Never>()
+    static var pending = false
 }
 
 @main
@@ -25,16 +33,29 @@ struct DomovoiIOSApp: App {
                 .modifier(SystemSurfacesSync(core: core))
                 .onOpenURL { url in
                     guard url.scheme == "domovoi" else { return }
-                    // `domovoi://thread?id=…` from a widget or a Live Activity.
+                    let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+                    // `domovoi://thread?id=…&server=…` from a widget, Control Center, or Live Activity.
                     if url.host == "thread" {
-                        let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
                         if let id = items.first(where: { $0.name == "id" })?.value {
                             core.openNotification(thread: id, server: items.first { $0.name == "server" }?.value)
                         }
                         return
                     }
-                    // `domovoi://connect?ticket=…&code=…` from the Camera app's
-                    // scan or a shared link: the core asks before connecting.
+                    // `domovoi://new?project=…&dictate=1` from Quick Launch or Control Center.
+                    if url.host == "new" {
+                        let projectId = items.first { $0.name == "project" }?.value
+                        let dictate = items.first { $0.name == "dictate" }?.value == "1"
+                        core.update(.newThread(projectId: projectId ?? core.view.sidebar.selectedProjectId))
+                        IOSSnapshots.navigate.send([.newThread])
+                        if dictate {
+                            DictationLaunchTrigger.pending = true
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                                DictationLaunchTrigger.start.send()
+                            }
+                        }
+                        return
+                    }
+                    // `domovoi://connect?ticket=…&code=…` from Camera scan or a shared link.
                     core.update(.openLink(link: url.absoluteString))
                 }
                 .linkRequestDialog(core: core)
@@ -43,11 +64,14 @@ struct DomovoiIOSApp: App {
                     network.start(online: { core.update(.networkStatus(online: $0)) }) { core.update(.networkChanged) }
                     delegate.attach(core)
                 }
+                .onReceive(NotificationCenter.default.publisher(for: DeviceNotificationPrefs.didChangeNotification)) { _ in
+                    SystemSurfaces.shared.syncPreferences(core)
+                    SystemSurfaces.shared.sync(core)
+                }
         }
         // A hardware keyboard on iPad: the Thread menu (hold ⌘ to see it).
         .commands {
             CommandMenu("Thread") {
-                // The palette sheet belongs to the app proper (MainStack).
                 Button("Command Palette") { core.update(.openPalette) }
                     .keyboardShortcut("k")
                     .disabled(!["connected", "reconnecting"].contains(core.view.connection.state))
@@ -73,9 +97,10 @@ struct DomovoiIOSApp: App {
                 network.refresh()
                 core.enterForeground()
                 SystemSurfaces.shared.openSharedDraft(core)
+                SystemSurfaces.shared.syncPreferences(core)
                 SystemSurfaces.shared.sync(core)
-                // Opening the app answers the badge.
-                UNUserNotificationCenter.current().setBadgeCount(0)
+                // Keep exact pending approval badge count instead of blindly zeroing it.
+                core.syncBadgeCount()
             default: break
             }
         }
@@ -84,56 +109,72 @@ struct DomovoiIOSApp: App {
 
 /// Receives the APNs device token and notification taps. It is the
 /// notification center's delegate from launch (Apple requires that, or a
-/// tap that launches the app is lost); taps wait until the core is there.
+/// tap that launches the app is lost).
 @MainActor
 final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
+    static weak var shared: AppDelegate?
     private var core: Core?
     private var pendingToken: String?
     private var pendingTaps: [(thread: String, server: String?)] = []
-    private var pendingResponses: [(thread: String, server: String?, request: String, decision: String)] = []
-    private var pendingAnswers: [(thread: String, server: String?, request: String, question: String, text: String)] = []
     /// A home-screen quick action that launched the app, for when the core is there.
     var pendingShortcut: UIApplicationShortcutItem?
 
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        Self.shared = self
         let center = UNUserNotificationCenter.current()
         center.delegate = self
-        // Approvals can be answered from the notification. Allow asks for the
-        // device to be unlocked first; neither opens the app.
+        ActivityAnswers.bootstrapBackgroundCore = { [weak self] in
+            self?.ensureBackgroundCoreStarted()
+        }
         let allow = UNNotificationAction(identifier: Self.allowAction, title: "Allow", options: [.authenticationRequired])
         let session = UNNotificationAction(identifier: Self.allowSessionAction, title: "Allow for Session", options: [.authenticationRequired])
         let decline = UNNotificationAction(identifier: Self.declineAction, title: "Decline", options: [.destructive])
-        // A question with one typed answer: replied to from the notification.
         let answer = UNTextInputNotificationAction(identifier: Self.answerAction, title: "Answer", options: [.authenticationRequired], textInputButtonTitle: "Send", textInputPlaceholder: "Your answer")
         center.setNotificationCategories([
             UNNotificationCategory(identifier: "APPROVAL", actions: [allow, session, decline], intentIdentifiers: []),
             UNNotificationCategory(identifier: "QUESTION", actions: [answer], intentIdentifiers: []),
         ])
-        // Started in the background: no scene will come to start the core.
-        if application.applicationState == .background { startInBackground() }
+        if application.applicationState == .background { ensureBackgroundCoreStarted() }
         return true
     }
 
-    /// The app was started without a scene (a Live Activity's button, a
-    /// push): the core connects for a moment, answers what was asked of it
-    /// and brings the widgets and activities up to date, then rests.
-    private func startInBackground() {
-        let core = AppRuntime.core
-        core.launch()
-        attach(core)
-        core.enterBackground()
-        Task { await SystemSurfaces.shared.followInBackground(core) }
+    /// Starts the Core headlessly when woken by a push or Live Activity intent.
+    func ensureBackgroundCoreStarted() {
+        guard core == nil else { return }
+        let runtime = AppRuntime.core
+        runtime.launch()
+        attach(runtime)
+        runtime.enterBackground()
+        Task { await SystemSurfaces.shared.followInBackground(runtime) }
     }
 
-    /// An alert push also wakes the app (`content-available`): a moment to
-    /// bring the widgets and Live Activities up to date.
+    /// Handles silent background wakes: immediate retraction, immediate
+    /// push-to-start activity token harvesting, or widget/activity catch-up.
     func application(_ application: UIApplication, didReceiveRemoteNotification userInfo: [AnyHashable: Any], fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void) {
-        guard application.applicationState != .active else { return completionHandler(.noData) }
         let core = AppRuntime.core
+        if let retractThread = userInfo["retractThreadId"] as? String, !retractThread.isEmpty {
+            core.clearDeliveredNotifications(forThread: retractThread)
+            if let aps = userInfo["aps"] as? [String: Any], let badge = aps["badge"] as? Int {
+                UNUserNotificationCenter.current().setBadgeCount(max(0, badge))
+            }
+            return completionHandler(.newData)
+        }
+        if (userInfo["wakeReason"] as? String) == "harvestActivityTokens" {
+            ensureBackgroundCoreStarted()
+            SystemSurfaces.shared.harvestActivityTokens(core)
+            nonisolated(unsafe) let done = completionHandler
+            Task {
+                try? await Task.sleep(for: .seconds(4))
+                done(.newData)
+            }
+            return
+        }
+        guard application.applicationState != .active else { return completionHandler(.noData) }
+        ensureBackgroundCoreStarted()
         core.wakeInBackground()
         nonisolated(unsafe) let done = completionHandler
         Task {
-            await SystemSurfaces.shared.followInBackground(core, seconds: 15)
+            await SystemSurfaces.shared.followInBackground(core, seconds: 12)
             done(.newData)
         }
     }
@@ -150,7 +191,6 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         return config
     }
 
-    /// A quick action: a recent thread, or a new one.
     func perform(_ item: UIApplicationShortcutItem) {
         guard let core else {
             pendingShortcut = item
@@ -159,9 +199,6 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         QuickActions.perform(item, core: core)
     }
 
-    /// Debug builds talk to APNs' sandbox, release builds to production: what
-    /// decides is the provisioning profile the app was signed with, not the
-    /// build configuration. Simulators have no profile and use the sandbox.
     nonisolated static let apsEnvironment: String = {
         guard let url = Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision"),
               let data = try? Data(contentsOf: url),
@@ -175,10 +212,14 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
 
     func attach(_ core: Core) {
         self.core = core
-        ActivityAnswers.deliver = { [weak core] answer in
-            guard let core else { return }
-            SystemSurfaces.shared.deliver(answer, core: core)
+        ActivityAnswers.bootstrapBackgroundCore = { [weak self] in
+            self?.ensureBackgroundCoreStarted()
         }
+        ActivityAnswers.performHandler = { [weak core] answer in
+            guard let core else { return .failed("App unavailable") }
+            return await SystemSurfaces.shared.deliverAndAwait(answer, core: core)
+        }
+        SystemSurfaces.shared.syncPreferences(core)
         if let token = pendingToken {
             core.update(.pushToken(token: token, environment: Self.apsEnvironment))
             pendingToken = nil
@@ -187,22 +228,12 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
             core.openNotification(thread: tap.thread, server: tap.server)
         }
         pendingTaps.removeAll()
-        for r in pendingResponses {
-            core.respondFromNotification(thread: r.thread, server: r.server, request: r.request, decision: r.decision)
-        }
-        pendingResponses.removeAll()
-        for a in pendingAnswers {
-            core.answerFromNotification(thread: a.thread, server: a.server, request: a.request, question: a.question, text: a.text)
-        }
-        pendingAnswers.removeAll()
         if let item = pendingShortcut {
             pendingShortcut = nil
             QuickActions.perform(item, core: core)
         }
     }
 
-    /// Registers for pushes when notifications are already allowed (no
-    /// prompt); the first ask waits for a reason (the first thread started).
     nonisolated static func registerIfAllowed() {
         UNUserNotificationCenter.current().getNotificationSettings { settings in
             guard settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional else { return }
@@ -210,7 +241,6 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         }
     }
 
-    /// Asks for permission (once; later calls just register), then registers for pushes.
     nonisolated static func requestPush() {
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { granted, _ in
             guard granted else { return }
@@ -224,16 +254,12 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
     }
 
     func application(_ application: UIApplication, didFailToRegisterForRemoteNotificationsWithError error: Error) {
-        // Unsigned simulator builds have no aps-environment entitlement.
         print("push registration failed: \(error.localizedDescription)")
     }
 
-    // The completion-handler forms: with the async ones UIKit finishes the
-    // response off the main thread and asserts.
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse, withCompletionHandler completionHandler: @escaping @Sendable () -> Void) {
         let info = response.notification.request.content.userInfo
         let thread = info["threadId"] as? String
-        // Pushes name the server (`environmentId`); local notifications don't.
         let server = info["environmentId"] as? String
         let request = info["requestId"] as? String
         let question = info["questionId"] as? String
@@ -241,28 +267,40 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         let action = response.actionIdentifier
         DispatchQueue.main.async {
             MainActor.assumeIsolated {
-                guard let thread else { return }
+                guard let thread else {
+                    completionHandler()
+                    return
+                }
                 if let request, let question, let typed, action == Self.answerAction {
-                    if let core = self.core {
-                        core.answerFromNotification(thread: thread, server: server, request: request, question: question, text: typed)
-                    } else {
-                        self.pendingAnswers.append((thread, server, request, question, typed))
+                    self.ensureBackgroundCoreStarted()
+                    let core = self.core ?? AppRuntime.core
+                    Task { @MainActor in
+                        _ = await core.performBackgroundAction(
+                            ActivityAnswer(thread: thread, server: server ?? "", request: request, kind: .answer(question: question, text: typed)),
+                            timeout: .seconds(14)
+                        )
+                        core.syncBadgeCount()
+                        completionHandler()
                     }
                     return
                 }
                 if let request, [Self.allowAction, Self.allowSessionAction, Self.declineAction].contains(action) {
                     let decision = action == Self.allowAction ? "accept" : action == Self.allowSessionAction ? "acceptForSession" : "decline"
-                    if let core = self.core {
-                        core.respondFromNotification(thread: thread, server: server, request: request, decision: decision)
-                    } else {
-                        self.pendingResponses.append((thread, server, request, decision))
+                    self.ensureBackgroundCoreStarted()
+                    let core = self.core ?? AppRuntime.core
+                    Task { @MainActor in
+                        _ = await core.performBackgroundAction(
+                            ActivityAnswer(thread: thread, server: server ?? "", request: request, kind: .decision(decision)),
+                            timeout: .seconds(14)
+                        )
+                        core.syncBadgeCount()
+                        completionHandler()
                     }
                     return
                 }
                 if let core = self.core { core.openNotification(thread: thread, server: server) } else { self.pendingTaps.append((thread, server)) }
+                completionHandler()
             }
-            // The answer goes out under a background task of its own.
-            completionHandler()
         }
     }
 
@@ -274,7 +312,6 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
     }
 }
 
-/// Receives quick actions while the app runs.
 final class SceneDelegate: NSObject, UIWindowSceneDelegate {
     func windowScene(_ windowScene: UIWindowScene, performActionFor shortcutItem: UIApplicationShortcutItem, completionHandler: @escaping (Bool) -> Void) {
         MainActor.assumeIsolated {
@@ -284,7 +321,6 @@ final class SceneDelegate: NSObject, UIWindowSceneDelegate {
     }
 }
 
-/// Home-screen quick actions: a new thread and the three most recent.
 @MainActor
 enum QuickActions {
     static func update(from core: Core) {
@@ -306,8 +342,6 @@ enum QuickActions {
         switch item.type {
         case "thread":
             guard let thread = item.userInfo?["threadId"] as? String else { return }
-            // Like a notification: on its server, once that server's list is
-            // there (switching first if it's another one).
             let server = (item.userInfo?["server"] as? String).flatMap { $0.isEmpty ? nil : $0 }
             core.openNotification(thread: thread, server: server)
         default:

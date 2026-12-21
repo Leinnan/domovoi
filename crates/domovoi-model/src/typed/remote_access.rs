@@ -5,7 +5,9 @@
 use super::common::Timestamp;
 use super::list::ForwardList;
 use super::macros::{string_enum, tagged_union_deserialize};
-use super::pages::{AuthClientDeviceType, AuthEnvironmentScope, ServerAuthSessionMethod, unknown_record};
+use super::pages::{
+    AuthClientDeviceType, AuthEnvironmentScope, ServerAuthSessionMethod, unknown_record,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Number, Value};
 
@@ -294,7 +296,10 @@ impl RequestRejection {
             Self::ResourceNotFound(rejection) => Some(rejection.reason.as_str()),
             Self::Internal(rejection) => rejection.reason.as_ref().map(InternalErrorReason::as_str),
             Self::Other(unknown) => unknown.record().get("reason").and_then(Value::as_str),
-            Self::ScopeRequired(_) | Self::RateLimited(_) | Self::RemoteAccess(_) | Self::HostNotAllowed(_) => None,
+            Self::ScopeRequired(_)
+            | Self::RateLimited(_)
+            | Self::RemoteAccess(_)
+            | Self::HostNotAllowed(_) => None,
         }
     }
 }

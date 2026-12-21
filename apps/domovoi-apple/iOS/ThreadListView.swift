@@ -1,6 +1,33 @@
 import App
 import SwiftUI
 
+/// Isolated quick-navigation header observing only `core.view.route` so route
+/// changes on iPad never invalidate the entire `ThreadListView`.
+private struct ThreadListQuickNavHeader: View {
+    @ObservedObject var core: Core
+    let isSidebar: Bool
+    let sizeClass: UserInterfaceSizeClass?
+    let open: (Screen) -> Void
+
+    var body: some View {
+        SidebarQuickNavStrip(
+            activeRoute: sizeClass == .regular ? core.view.route : nil,
+            openIssues: { open(.issues) },
+            openPullRequests: { open(.pullRequests) },
+            openPalette: sizeClass == .regular ? nil : { core.update(.openPalette) },
+            openTerminals: { open(.hostTerminals) }
+        )
+        .listRowInsets(EdgeInsets(
+            top: Space.xs,
+            leading: isSidebar ? Space.s : ThreadListMetrics.rowHorizontalInset,
+            bottom: Space.xs,
+            trailing: isSidebar ? Space.s : ThreadListMetrics.rowHorizontalInset
+        ))
+        .listRowSeparator(.hidden)
+        .listRowBackground(Color.clear)
+    }
+}
+
 /// The thread list, grouped by status (Inbox, Running, Inactive,
 /// Archived) or by project, with search.
 struct ThreadListView: View {
@@ -8,6 +35,7 @@ struct ThreadListView: View {
     let open: (Screen) -> Void
     let expectProject: () -> Void
     @State private var search = ""
+    @State private var searchDebounce: Task<Void, Never>?
     @State private var askingName = false
     /// Projects whose earlier sessions are shown.
     @State private var showingEarlier: Set<String> = []
@@ -73,20 +101,12 @@ struct ThreadListView: View {
     var body: some View {
         List(selection: selection) {
             if search.isEmpty {
-                SidebarQuickNavStrip(
-                    activeRoute: sizeClass == .regular ? core.view.route : nil,
-                    openIssues: { open(.issues) },
-                    openPullRequests: { open(.pullRequests) },
-                    openPalette: sizeClass == .regular ? nil : { core.update(.openPalette) }
+                ThreadListQuickNavHeader(
+                    core: core,
+                    isSidebar: isSidebar,
+                    sizeClass: sizeClass,
+                    open: open
                 )
-                .listRowInsets(EdgeInsets(
-                    top: Space.xs,
-                    leading: isSidebar ? Space.s : ThreadListMetrics.rowHorizontalInset,
-                    bottom: Space.xs,
-                    trailing: isSidebar ? Space.s : ThreadListMetrics.rowHorizontalInset
-                ))
-                .listRowSeparator(.hidden)
-                .listRowBackground(Color.clear)
             }
             // Nothing in titles (the list below filters) nor in messages.
             if !search.isEmpty, !sidebar.searching, sidebar.searchResults.isEmpty, nothingListed {
@@ -160,7 +180,7 @@ struct ThreadListView: View {
             }
             // What waits on the user (approvals, questions), wherever it is
             // (grouped by status, the Inbox lists it first).
-            let waiting = byStatus ? [] : sidebar.projects.flatMap(\.threads).filter { $0.status == "approval" }
+            let waiting = byStatus ? [] : core.view.sidebarWaitingRows
             if search.isEmpty, !waiting.isEmpty {
                 Section {
                     if needsYouExpanded {
@@ -278,7 +298,22 @@ struct ThreadListView: View {
             if let project = iconProject { ProjectIconPicker(project: project, core: core).standardSheet() }
         }
         .searchable(text: $search, prompt: "Search threads")
-        .onChange(of: search) { _, query in core.update(.setSearch(query: query)) }
+        .onChange(of: search) { _, query in
+            searchDebounce?.cancel()
+            if query.isEmpty {
+                core.update(.setSearch(query: ""))
+                return
+            }
+            searchDebounce = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(120))
+                guard !Task.isCancelled else { return }
+                core.update(.setSearch(query: query))
+            }
+        }
+        .onChange(of: core.view.sidebarRevision, initial: true) { _, _ in
+            let s = core.view.sidebar
+            ProjectIconStore.shared.reconcile(projects: s.projects, rows: s.listedRows, core: core)
+        }
         // Back on the list (or a new one, on iPad): the field shows the
         // search the core still filters by.
         .onAppear { if search != sidebar.searchQuery { search = sidebar.searchQuery } }
@@ -612,6 +647,17 @@ struct ThreadListView: View {
         Section {
             Button(thread.pinned ? "Unpin" : "Pin", systemImage: thread.pinned ? "pin.slash" : "pin") {
                 core.update(.pinThread(threadId: thread.id, pinned: !thread.pinned))
+            }
+            let laPinned = PinnedThreadsStore.isPinned(thread.id)
+            Button(laPinned ? "Unpin from Live Activity" : "Pin to Live Activity", systemImage: laPinned ? "rectangle.badge.minus" : "rectangle.badge.plus") {
+                SystemSurfaces.shared.togglePin(threadId: thread.id, core: core)
+            }
+            let muted = DeviceNotificationPrefs.load().isMuted(threadId: thread.id, projectId: thread.projectId)
+            Button(muted ? "Unmute Notifications" : "Mute Notifications", systemImage: muted ? "bell" : "bell.slash") {
+                var prefs = DeviceNotificationPrefs.load()
+                prefs.toggleMute(threadId: thread.id)
+                prefs.save()
+                SystemSurfaces.shared.syncPreferences(core)
             }
             if !thread.unread {
                 Button("Mark as Unread", systemImage: "circlebadge.fill") { core.update(.markThreadUnread(threadId: thread.id)) }

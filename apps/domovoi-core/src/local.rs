@@ -26,10 +26,15 @@ pub enum LocalOperation {
 #[repr(C)]
 pub enum LocalOutput {
     /// The descriptor file's text, as it is (the core reads it).
-    Descriptor { text: Option<String> },
+    Descriptor {
+        text: Option<String>,
+    },
     /// The request made: its id goes to the server, and an answer counts
     /// only if it carries `secret`.
-    Request { id: String, secret: String },
+    Request {
+        id: String,
+        secret: String,
+    },
     Unavailable,
 }
 
@@ -53,8 +58,14 @@ impl LocalServer {
     pub fn parse(text: &str) -> Option<LocalServer> {
         let descriptor = domovoi_local::Descriptor::parse(text)?;
         let port = descriptor.address()?.port();
-        let label = crate::environments::shown_name(&descriptor.label).unwrap_or_else(|| "This computer".to_owned());
-        Some(LocalServer { url: descriptor.url, port, environment_id: descriptor.environment_id, label })
+        let label = crate::environments::shown_name(&descriptor.label)
+            .unwrap_or_else(|| "This computer".to_owned());
+        Some(LocalServer {
+            url: descriptor.url,
+            port,
+            environment_id: descriptor.environment_id,
+            label,
+        })
     }
 }
 

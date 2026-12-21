@@ -51,16 +51,37 @@ impl PackageMap {
 }
 
 pub fn is_manifest(path: &str) -> bool {
-    let name = Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or("");
-    matches!(name, "Cargo.toml" | "package.json" | "go.mod" | "pyproject.toml" | "build.gradle.kts" | "Package.swift")
+    let name = Path::new(path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    matches!(
+        name,
+        "Cargo.toml"
+            | "package.json"
+            | "go.mod"
+            | "pyproject.toml"
+            | "build.gradle.kts"
+            | "Package.swift"
+    )
 }
 
-pub fn build_package_map(manifests: &BTreeMap<String, String>, _all_paths: &BTreeSet<String>) -> PackageMap {
+pub fn build_package_map(
+    manifests: &BTreeMap<String, String>,
+    _all_paths: &BTreeSet<String>,
+) -> PackageMap {
     let mut packages = Vec::new();
     let mut by_name = HashMap::new();
     for (path, content) in manifests {
-        let root = Path::new(path).parent().and_then(|p| p.to_str()).unwrap_or("").to_owned();
-        let name = Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let root = Path::new(path)
+            .parent()
+            .and_then(|p| p.to_str())
+            .unwrap_or("")
+            .to_owned();
+        let name = Path::new(path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
         let (pkg_name, deps) = match name {
             "Cargo.toml" => parse_cargo_toml(content, &root),
             "package.json" => parse_package_json(content, &root),
@@ -71,16 +92,31 @@ pub fn build_package_map(manifests: &BTreeMap<String, String>, _all_paths: &BTre
             _ => continue,
         };
         if !pkg_name.is_empty() {
-            by_name.entry(pkg_name.clone()).or_insert_with(|| path.clone());
+            by_name
+                .entry(pkg_name.clone())
+                .or_insert_with(|| path.clone());
         }
-        packages.push(PackageInfo { root, manifest_path: path.clone(), deps });
+        packages.push(PackageInfo {
+            root,
+            manifest_path: path.clone(),
+            deps,
+        });
     }
-    packages.sort_by(|a, b| b.root.len().cmp(&a.root.len()).then_with(|| a.root.cmp(&b.root)));
+    packages.sort_by(|a, b| {
+        b.root
+            .len()
+            .cmp(&a.root.len())
+            .then_with(|| a.root.cmp(&b.root))
+    });
     PackageMap { packages, by_name }
 }
 
 fn fallback_name(root: &str) -> String {
-    if root.is_empty() { "root".into() } else { root.rsplit('/').next().unwrap_or(root).to_owned() }
+    if root.is_empty() {
+        "root".into()
+    } else {
+        root.rsplit('/').next().unwrap_or(root).to_owned()
+    }
 }
 
 fn parse_cargo_toml(content: &str, root: &str) -> (String, Vec<String>) {
@@ -125,8 +161,17 @@ fn parse_package_json(content: &str, root: &str) -> (String, Vec<String>) {
         peer_dependencies: BTreeMap<String, String>,
     }
     let parsed: Pkg = serde_json::from_str(content).unwrap_or_default();
-    let name = if parsed.name.is_empty() { fallback_name(root) } else { parsed.name };
-    let deps = parsed.dependencies.into_keys().chain(parsed.dev_dependencies.into_keys()).chain(parsed.peer_dependencies.into_keys()).collect();
+    let name = if parsed.name.is_empty() {
+        fallback_name(root)
+    } else {
+        parsed.name
+    };
+    let deps = parsed
+        .dependencies
+        .into_keys()
+        .chain(parsed.dev_dependencies.into_keys())
+        .chain(parsed.peer_dependencies.into_keys())
+        .collect();
     (name, deps)
 }
 
@@ -172,7 +217,15 @@ fn parse_pyproject_toml(content: &str, root: &str) -> (String, Vec<String>) {
 fn parse_swift_package(content: &str, root: &str) -> (String, Vec<String>) {
     let name = content
         .lines()
-        .find_map(|l| l.split("name:").nth(1)?.trim().strip_prefix('"')?.split('"').next().map(str::to_owned))
+        .find_map(|l| {
+            l.split("name:")
+                .nth(1)?
+                .trim()
+                .strip_prefix('"')?
+                .split('"')
+                .next()
+                .map(str::to_owned)
+        })
         .unwrap_or_else(|| fallback_name(root));
     (name, Vec::new())
 }

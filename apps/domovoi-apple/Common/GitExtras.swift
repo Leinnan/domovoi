@@ -1,6 +1,117 @@
 import App
 import SwiftUI
 
+/// A changed file in the Git view, with its change opened underneath. The
+/// core owns whether it is open and loads its lines only when it is.
+struct GitChangedFileRow: View {
+    let file: ChangedFileView
+    let diff: GitFileDiffView?
+    let setExpanded: (Bool) -> Void
+    let retry: () -> Void
+
+    private var expanded: Bool { diff?.expanded ?? false }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button { setExpanded(!expanded) } label: {
+                HStack(spacing: Space.s) {
+                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                        .font(.caption2.bold())
+                        .foregroundStyle(.secondary)
+                        .frame(width: Size.chevron)
+                        .accessibilityHidden(true)
+                    FileChangeRow(
+                        path: file.path,
+                        added: Int(file.insertions),
+                        removed: Int(file.deletions),
+                        oldPath: diff?.file?.oldPath,
+                        change: diff?.file?.change ?? .modified
+                    )
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("\(file.path), +\(file.insertions), −\(file.deletions)")
+            .accessibilityValue(expanded ? "Expanded" : "Collapsed")
+            .accessibilityHint("Shows or hides this file's changes")
+
+            if expanded {
+                Divider().padding(.top, Space.xs)
+                detail
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var detail: some View {
+        if let diff {
+            if diff.loading {
+                HStack(spacing: Space.s) {
+                    ProgressView().controlSize(.small)
+                    Text(diff.file == nil ? "Loading change…" : "Refreshing…")
+                        .font(TypeRole.meta)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.vertical, Space.xs)
+            }
+            if let error = diff.error {
+                HStack(alignment: .firstTextBaseline, spacing: Space.s) {
+                    Text(error)
+                        .font(TypeRole.meta)
+                        .foregroundStyle(Tint.danger)
+                    Spacer(minLength: Space.s)
+                    Button("Retry", systemImage: "arrow.clockwise", action: retry)
+                        .controlSize(.small)
+                }
+                .padding(.vertical, Space.xs)
+            } else if let shown = diff.file {
+                if !shown.hunks.isEmpty {
+                    ScrollView(.horizontal) {
+                        DiffFileBody(file: shown).fixedSize(horizontal: true, vertical: false)
+                    }
+                    .defaultScrollAnchor(.leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, Space.xs)
+                } else if !diff.truncated {
+                    Text(noLines(shown))
+                        .font(TypeRole.meta)
+                        .foregroundStyle(.secondary)
+                        .padding(.vertical, Space.s)
+                }
+            }
+            if diff.truncated {
+                Text(diff.file?.hunks.isEmpty == false
+                     ? "Only part of this file's change fits; the rest is not shown."
+                     : "This change is too large to show.")
+                    .font(TypeRole.meta)
+                    .foregroundStyle(Tint.caution)
+                    .padding(.vertical, Space.xs)
+            } else if !diff.loading, diff.error == nil, diff.file == nil {
+                Text("No change to show.")
+                    .font(TypeRole.meta)
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, Space.s)
+            }
+        } else {
+            HStack(spacing: Space.s) {
+                ProgressView().controlSize(.small)
+                Text("Loading change…").font(TypeRole.meta).foregroundStyle(.secondary)
+            }
+            .padding(.vertical, Space.xs)
+        }
+    }
+
+    private func noLines(_ file: DiffFileView) -> String {
+        switch file.change {
+        case .binary: "Binary file: its contents have no text diff."
+        case .renamed: "Renamed without changes to its contents."
+        case .added: "The added file is empty."
+        case .deleted: "The deleted file was empty."
+        case .modified: "No line changes to show."
+        }
+    }
+}
+
 /// The repository's worktrees in the git panel: which branch each has, the
 /// threads working there, removing one, and making a new one.
 struct WorktreesSection: View {

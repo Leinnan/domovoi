@@ -60,6 +60,7 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.crayen.domovoi.app.Event
+import com.crayen.domovoi.app.PanelTab
 import com.crayen.domovoi.app.SideChatView
 import com.crayen.domovoi.core.Core
 import com.crayen.domovoi.ui.common.watch
@@ -100,7 +101,7 @@ fun SideChatScreen(core: Core, nav: Navigator, onClose: () -> Unit) {
         )
     }
     // Back from another tool: the panel shows the side chat again.
-    LaunchedEffect(Unit) { if (core.view.panel.value.tab != "side-chat") core.update(Event.ShowPanel("side-chat")) }
+    LaunchedEffect(Unit) { if (core.view.panel.value.tab != PanelTab.SIDECHAT) core.update(Event.ShowPanel("side-chat")) }
 
     ToolScaffold(
         title = current.title,

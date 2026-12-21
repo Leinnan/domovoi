@@ -9,9 +9,19 @@ struct SidebarQuickNavStrip: View {
     let openIssues: () -> Void
     let openPullRequests: () -> Void
     var openPalette: (() -> Void)? = nil
+    var openTerminals: (() -> Void)? = nil
 
     var body: some View {
         HStack(spacing: Space.tight) {
+            if let openTerminals {
+                stripButton(
+                    title: "Terminals",
+                    shortTitle: "Terminals",
+                    icon: "terminal",
+                    active: activeRoute == "host-terminals",
+                    action: openTerminals
+                )
+            }
             stripButton(
                 title: "Issues",
                 shortTitle: "Issues",
@@ -68,6 +78,7 @@ struct SidebarQuickNavStrip: View {
             .contentShape(RoundedRectangle(cornerRadius: Radius.chip, style: .continuous))
         }
         .buttonStyle(.plain)
+        .help(title)
         .accessibilityLabel(title)
         .accessibilityAddTraits(active ? [.isSelected] : [])
     }

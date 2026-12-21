@@ -21,11 +21,22 @@ fn inhibitor() -> Option<tokio::process::Command> {
         return Some(c);
     }
     if cfg!(target_os = "linux") {
-        let path = ["/usr/bin/systemd-inhibit", "/bin/systemd-inhibit"].into_iter().find(|p| std::path::Path::new(p).exists())?;
+        let path = ["/usr/bin/systemd-inhibit", "/bin/systemd-inhibit"]
+            .into_iter()
+            .find(|p| std::path::Path::new(p).exists())?;
         let mut c = crate::process::command(path);
         // `tail --pid` ends with this process, as `caffeinate -w` does, so a
         // crash cannot leave the machine held awake.
-        c.args(["--what=idle:sleep", "--who=domovoi-server", "--why=Agents are working", "--mode=block", "tail", &format!("--pid={pid}"), "-f", "/dev/null"]);
+        c.args([
+            "--what=idle:sleep",
+            "--who=domovoi-server",
+            "--why=Agents are working",
+            "--mode=block",
+            "tail",
+            &format!("--pid={pid}"),
+            "-f",
+            "/dev/null",
+        ]);
         return Some(c);
     }
     None
@@ -49,7 +60,14 @@ impl Holder {
         #[cfg(windows)]
         return Some(crate::win::AwakeGuard::hold().map(Holder::Thread));
         #[cfg(not(windows))]
-        inhibitor().map(|mut cmd| cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).kill_on_drop(true).spawn().map(Holder::Child))
+        inhibitor().map(|mut cmd| {
+            cmd.stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .map(Holder::Child)
+        })
     }
 
     /// Whether it let go by itself (killed from outside).

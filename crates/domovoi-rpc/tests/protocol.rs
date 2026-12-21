@@ -8,7 +8,10 @@ struct Ctx;
 
 fn router() -> Router<Ctx> {
     Router::new()
-        .unary("echo", |_c: Arc<Ctx>, v: Value| async move { Ok::<_, Value>(v) })
+        .unary(
+            "echo",
+            |_c: Arc<Ctx>, v: Value| async move { Ok::<_, Value>(v) },
+        )
         .unary("fail", |_c: Arc<Ctx>, _: Value| async move {
             Err::<Value, _>(json!({"_tag": "Nope", "message": "no"}))
         })
@@ -43,7 +46,10 @@ impl Harness {
             outgoing.sink_map_err(|_| ()),
             options,
         ));
-        Self { to_server, from_server }
+        Self {
+            to_server,
+            from_server,
+        }
     }
     fn send(&self, v: Value) {
         self.to_server.unbounded_send(Ok(v.to_string())).unwrap();
@@ -86,7 +92,10 @@ async fn unknown_tag_and_panic_are_defects() {
     assert_eq!(v["exit"]["cause"][0]["_tag"], "Die");
     h.send(req("2", "panic", json!(null)));
     let v = h.recv().await;
-    assert_eq!(v["exit"]["cause"][0], json!({"_tag": "Die", "defect": "boom"}));
+    assert_eq!(
+        v["exit"]["cause"][0],
+        json!({"_tag": "Die", "defect": "boom"})
+    );
 }
 
 #[tokio::test]
@@ -102,12 +111,20 @@ async fn ping_pong_and_batched_frames() {
 
 #[tokio::test]
 async fn stream_waits_for_ack_between_chunks() {
-    let mut h = Harness::start(ConnectionOptions { max_chunk_values: 2, ..Default::default() });
+    let mut h = Harness::start(ConnectionOptions {
+        max_chunk_values: 2,
+        ..Default::default()
+    });
     h.send(req("9", "count", json!(5)));
-    assert_eq!(h.recv().await, json!({"_tag": "Chunk", "requestId": "9", "values": [0, 1]}));
+    assert_eq!(
+        h.recv().await,
+        json!({"_tag": "Chunk", "requestId": "9", "values": [0, 1]})
+    );
     // No ack yet: nothing else may arrive.
     assert!(
-        tokio::time::timeout(Duration::from_millis(150), h.from_server.next()).await.is_err(),
+        tokio::time::timeout(Duration::from_millis(150), h.from_server.next())
+            .await
+            .is_err(),
         "server must wait for Ack"
     );
     h.send(json!({"_tag": "Ack", "requestId": "9"}));
@@ -146,12 +163,31 @@ async fn a_client_that_stops_reading_holds_up_its_streams_instead_of_queueing_wi
     let (to_server, incoming) = mpsc::unbounded::<Result<String, String>>();
     // A socket whose buffer filled up: the first send never completes.
     let (outgoing, _never_read) = mpsc::channel::<String>(0);
-    let options = ConnectionOptions { supports_ack: false, max_chunk_values: 16, ..Default::default() };
-    tokio::spawn(serve_connection(Arc::new(router), Arc::new(Ctx), incoming, outgoing.sink_map_err(|_| ()), options));
-    to_server.unbounded_send(Ok(req("1", "forever", json!(null)).to_string())).unwrap();
+    let options = ConnectionOptions {
+        supports_ack: false,
+        max_chunk_values: 16,
+        ..Default::default()
+    };
+    tokio::spawn(serve_connection(
+        Arc::new(router),
+        Arc::new(Ctx),
+        incoming,
+        outgoing.sink_map_err(|_| ()),
+        options,
+    ));
+    to_server
+        .unbounded_send(Ok(req("1", "forever", json!(null)).to_string()))
+        .unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
     let first = pulled.load(Ordering::Relaxed);
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(pulled.load(Ordering::Relaxed), first, "the stream stopped being pulled");
-    assert!(first < 300 * 16, "at most a queue's worth of chunks was produced ({first} values)");
+    assert_eq!(
+        pulled.load(Ordering::Relaxed),
+        first,
+        "the stream stopped being pulled"
+    );
+    assert!(
+        first < 300 * 16,
+        "at most a queue's worth of chunks was produced ({first} values)"
+    );
 }

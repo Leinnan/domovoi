@@ -215,10 +215,20 @@ pub struct KeybindingShortcut {
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum KeybindingWhenNode {
     /// True while the client state `name` holds.
-    Identifier { name: String },
-    Not { node: Box<KeybindingWhenNode> },
-    And { left: Box<KeybindingWhenNode>, right: Box<KeybindingWhenNode> },
-    Or { left: Box<KeybindingWhenNode>, right: Box<KeybindingWhenNode> },
+    Identifier {
+        name: String,
+    },
+    Not {
+        node: Box<KeybindingWhenNode>,
+    },
+    And {
+        left: Box<KeybindingWhenNode>,
+        right: Box<KeybindingWhenNode>,
+    },
+    Or {
+        left: Box<KeybindingWhenNode>,
+        right: Box<KeybindingWhenNode>,
+    },
     /// A node of a type this build does not know, kept as it was sent.
     #[serde(untagged)]
     Other(Map<String, Value>),
@@ -234,10 +244,20 @@ impl<'de> Deserialize<'de> for KeybindingWhenNode {
             return Err(D::Error::custom("`type` is not a string"));
         };
         match kind {
-            "identifier" => Ok(Self::Identifier { name: required(&mut fields, "name")? }),
-            "not" => Ok(Self::Not { node: required(&mut fields, "node")? }),
-            "and" => Ok(Self::And { left: required(&mut fields, "left")?, right: required(&mut fields, "right")? }),
-            "or" => Ok(Self::Or { left: required(&mut fields, "left")?, right: required(&mut fields, "right")? }),
+            "identifier" => Ok(Self::Identifier {
+                name: required(&mut fields, "name")?,
+            }),
+            "not" => Ok(Self::Not {
+                node: required(&mut fields, "node")?,
+            }),
+            "and" => Ok(Self::And {
+                left: required(&mut fields, "left")?,
+                right: required(&mut fields, "right")?,
+            }),
+            "or" => Ok(Self::Or {
+                left: required(&mut fields, "left")?,
+                right: required(&mut fields, "right")?,
+            }),
             _ => Ok(Self::Other(fields)),
         }
     }

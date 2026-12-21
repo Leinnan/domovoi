@@ -6,7 +6,10 @@
 //! With the `preview-browser` feature each call goes to `super::browser`;
 //! without it the browser is unavailable and every call says so.
 
-#![expect(clippy::disallowed_types, reason = "agent tool inputs and results pass through as JSON")]
+#![expect(
+    clippy::disallowed_types,
+    reason = "agent tool inputs and results pass through as JSON"
+)]
 
 use crate::state::SharedState;
 use futures::future::BoxFuture;
@@ -44,7 +47,10 @@ pub struct OpError {
 
 impl OpError {
     pub fn new(tag: &'static str, message: impl Into<String>) -> Self {
-        OpError { tag, message: message.into() }
+        OpError {
+            tag,
+            message: message.into(),
+        }
     }
     pub fn execution(message: impl Into<String>) -> Self {
         OpError::new("PreviewAutomationExecutionError", message)
@@ -55,12 +61,22 @@ impl OpError {
     /// `PreviewAutomationControlInterruptedError` with its reason's message.
     pub fn control(reason: &str) -> Self {
         let message = match reason {
-            "agentMismatch" => "This browser tab belongs to another agent session or a human. Open your own tab.",
-            "unclaimedTab" => "This tab has no agent owner. Ask the user to close it in the browser panel.",
+            "agentMismatch" => {
+                "This browser tab belongs to another agent session or a human. Open your own tab."
+            }
+            "unclaimedTab" => {
+                "This tab has no agent owner. Ask the user to close it in the browser panel."
+            }
             "humanControl" => "A human controls this browser tab. Wait until they release control.",
-            "tabRequired" => "Multiple browser tabs belong to this session. Pass a tabId from preview_open or from the tabs listed by preview_status.",
-            "dialogPending" => "A browser dialog is pending. Read preview_status and resolve it with preview_dialog.",
-            "tabLimit" => "Too many server browser tabs are open. Close one with preview_close, or reuse a tabId from preview_status tabs.",
+            "tabRequired" => {
+                "Multiple browser tabs belong to this session. Pass a tabId from preview_open or from the tabs listed by preview_status."
+            }
+            "dialogPending" => {
+                "A browser dialog is pending. Read preview_status and resolve it with preview_dialog."
+            }
+            "tabLimit" => {
+                "Too many server browser tabs are open. Close one with preview_close, or reuse a tabId from preview_status tabs."
+            }
             "closed" => "This browser tab is closed. Call preview_open.",
             _ => "Browser control changed. Take a fresh snapshot before trying again.",
         };
@@ -177,13 +193,18 @@ pub fn report_profiles(state: &SharedState, report: ProfilesReport) {
 /// folder is deleted even without the browser feature).
 pub async fn clear_profile(state: &SharedState, profile_id: &str) -> Result<(), String> {
     #[cfg(feature = "preview-browser")]
-    return super::browser::service(state).clear_profile(profile_id).await;
+    return super::browser::service(state)
+        .clear_profile(profile_id)
+        .await;
     #[cfg(not(feature = "preview-browser"))]
     {
         if profile_id == "incognito" {
             return Ok(());
         }
-        match std::fs::remove_dir_all(super::chrome::profile_dir(&state.paths.userdata, profile_id)) {
+        match std::fs::remove_dir_all(super::chrome::profile_dir(
+            &state.paths.userdata,
+            profile_id,
+        )) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
             _ => Ok(()),
         }
@@ -208,14 +229,23 @@ pub async fn attach(state: &SharedState, input: AttachInput) -> Result<Viewer, A
     #[cfg(not(feature = "preview-browser"))]
     {
         let _ = (state, input, mpsc::channel::<Output>(1));
-        Err(AttachError::Launch(super::chrome::LaunchError::NotBuilt.to_string()))
+        Err(AttachError::Launch(
+            super::chrome::LaunchError::NotBuilt.to_string(),
+        ))
     }
 }
 
 /// Loads `html` at `width` CSS pixels, dark or light, and captures it.
-pub async fn html_preview(state: &SharedState, html: String, width: u32, dark: bool) -> Result<HtmlShot, String> {
+pub async fn html_preview(
+    state: &SharedState,
+    html: String,
+    width: u32,
+    dark: bool,
+) -> Result<HtmlShot, String> {
     #[cfg(feature = "preview-browser")]
-    return super::browser::service(state).html_preview(html, width, dark).await;
+    return super::browser::service(state)
+        .html_preview(html, width, dark)
+        .await;
     #[cfg(not(feature = "preview-browser"))]
     {
         let _ = (state, html, width, dark);

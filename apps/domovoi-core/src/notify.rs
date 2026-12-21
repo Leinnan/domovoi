@@ -16,6 +16,8 @@ pub struct NotifyOperation {
     /// An approval the notification can answer (Allow / Decline) without
     /// opening the app; `None` for questions and other notices.
     pub request_id: Option<String>,
+    /// How loudly to show it: `time-sensitive` | `active` | `passive`.
+    pub level: String,
 }
 
 #[derive(Facet, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]

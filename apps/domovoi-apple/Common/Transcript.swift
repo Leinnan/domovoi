@@ -442,14 +442,9 @@ struct Transcript: View {
 
     @ViewBuilder
     private func transcriptStack<Content: View>(@ViewBuilder content: () -> Content) -> some View {
-        #if os(macOS)
-        // The first window is short, and rows outside the viewport need no
-        // text or code layout during a switch.
+        // Keep both platforms virtualized so long threads only build visible rows
+        // on open and during streaming updates.
         LazyVStack(alignment: .leading, spacing: Space.m, content: content)
-        #else
-        // On iOS estimated heights previously left the end in blank space.
-        VStack(alignment: .leading, spacing: Space.m, content: content)
-        #endif
     }
 
     @ViewBuilder
@@ -1432,7 +1427,7 @@ struct ItemRow: View, @MainActor Equatable {
     /// Copy, select and resend, on messages and errors.
     @ViewBuilder private var menu: some View {
         switch item.kind {
-        case "user", "assistant", "plan":
+        case .user, .assistant, .plan:
             Button { Platform.copy(item.text) } label: { Label(item.kind == "user" ? "Copy" : "Copy Markdown", systemImage: "doc.on.doc") }
             #if os(iOS)
             // The Mac selects message text in place.
@@ -1451,20 +1446,20 @@ struct ItemRow: View, @MainActor Equatable {
                 // The new thread opens once the server has made it.
                 Button { actions.send(.forkFromItem(itemId: item.id)) } label: { Label("Fork from Here", systemImage: "arrow.branch") }
             }
-        case "error":
+        case .error:
             Button { Platform.copy(item.title) } label: { Label("Copy Error", systemImage: "doc.on.doc") }
-        case "command":
+        case .command:
             // The command as run (the line may name only the file it read).
             Button { Platform.copy(item.text.isEmpty ? item.title : item.text) } label: { Label("Copy Command", systemImage: "doc.on.doc") }
             if let output = item.output { Button { Platform.copy(output) } label: { Label("Copy Output", systemImage: "doc.on.doc") } }
-        case "tool":
+        case .tool:
             let fields = item.fields.map { "\($0.label): \($0.value)" }.joined(separator: "\n")
             let code = item.blocks.map(\.text).joined(separator: "\n")
             Button { Platform.copy([[item.verb, item.title].filter { !$0.isEmpty }.joined(separator: " "), item.text, fields, code, item.output ?? ""].filter { !$0.isEmpty }.joined(separator: "\n\n")) } label: { Label("Copy", systemImage: "doc.on.doc") }
             if let output = item.output { Button { Platform.copy(output) } label: { Label("Copy Output", systemImage: "doc.on.doc") } }
-        case "reasoning":
+        case .reasoning:
             Button { Platform.copy(item.text) } label: { Label("Copy Thinking", systemImage: "doc.on.doc") }
-        case "file_change":
+        case .fileChange:
             // The file as it is in the workspace now, in the Artifacts panel.
             let pages = item.htmlArtifactPaths
             ForEach(pages, id: \.self) { path in
@@ -1476,8 +1471,10 @@ struct ItemRow: View, @MainActor Equatable {
                 }
             }
             Button { Platform.copy(item.diff?.path ?? item.title) } label: { Label("Copy Path", systemImage: "doc.on.doc") }
-            if let diff = item.diff {
-                Button { Platform.copy(diff.hunks.flatMap(\.lines).map(\.text).joined(separator: "\n")) } label: { Label("Copy Changed Lines", systemImage: "doc.on.doc") }
+            // The core builds the text from the row's record on demand: a
+            // folded row keeps no hunks, and an opened one need not be open.
+            if let diff = item.diff, !diff.hunks.isEmpty || diff.additions + diff.deletions > 0 {
+                Button { actions.send(.copyChangedLines(itemId: item.id)) } label: { Label("Copy Changed Lines", systemImage: "doc.on.doc") }
             }
         default:
             EmptyView()
@@ -1486,9 +1483,9 @@ struct ItemRow: View, @MainActor Equatable {
 
     @ViewBuilder private var content: some View {
         switch item.kind {
-        case "todo":
+        case .todo:
             TodoCard(item: item, onLayoutChange: onLayoutChange)
-        case "artifact":
+        case .artifact:
             if let artifactId = item.artifactId {
                 ArtifactCard(
                     title: item.artifactTitle.isEmpty ? item.title : item.artifactTitle,
@@ -1512,13 +1509,17 @@ struct ItemRow: View, @MainActor Equatable {
                     open: { actions.send(.showPanel(tab: "artifacts")) }
                 )
             }
-        case "user":
+        case .user:
             let bubble = VStack(alignment: .trailing, spacing: Space.s) {
                 if let issue = item.issueCard, let url = URL(string: issue.issueUrl) {
                     Link(issue.issueLabel, destination: url).font(TypeRole.meta)
                 }
                 if !item.images.isEmpty { MessageImages(images: item.images) }
-                if !item.text.isEmpty { Text(item.text).selectableText() }
+                if !item.segments.isEmpty {
+                    MentionText(segments: item.segments, open: { actions.send(.selectThread(threadId: $0)) }).selectableText()
+                } else if !item.text.isEmpty {
+                    Text(item.text).selectableText()
+                }
                 ForEach(item.attachments.filter { name in !item.images.contains { $0.name == name } }, id: \.self) { name in
                     Label(name, systemImage: "paperclip")
                         .font(TypeRole.meta)
@@ -1539,7 +1540,7 @@ struct ItemRow: View, @MainActor Equatable {
             #else
             row
             #endif
-        case "assistant":
+        case .assistant:
             let body = VStack(alignment: .leading, spacing: Space.s) {
                 MarkdownBlocks(preparedSegments: prepared.segments, blockCount: item.blocks.count, selectable: false, streaming: item.streaming, onLayoutChange: onLayoutChange)
                 // The caret sits at the end of the text; on its own line
@@ -1555,7 +1556,7 @@ struct ItemRow: View, @MainActor Equatable {
             #else
             body
             #endif
-        case "reasoning":
+        case .reasoning:
             Collapsible(title: "Thinking", icon: "brain", startCollapsed: item.collapsed, onLayoutChange: onLayoutChange) {
                 #if os(macOS)
                 // Provider output can end in blank lines. Keep them out of the card's measured height.
@@ -1566,9 +1567,9 @@ struct ItemRow: View, @MainActor Equatable {
                 #endif
                 Text(displayedText).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
             }
-        case "command", "tool", "file_change":
+        case .command, .tool, .fileChange:
             StepRow(prepared: prepared, actions: actions, onLayoutChange: onLayoutChange)
-        case "question":
+        case .question:
             Label {
                 VStack(alignment: .leading, spacing: Space.xxs) {
                     Text(item.title).font(TypeRole.rowTitle).lineLimit(4)
@@ -1582,7 +1583,7 @@ struct ItemRow: View, @MainActor Equatable {
             .frame(maxWidth: .infinity, alignment: .leading)
             .cardSurface(tint: item.status == "waiting" ? Tint.question : nil)
             .accessibilityElement(children: .combine)
-        case "approval":
+        case .approval:
             Label {
                 VStack(alignment: .leading, spacing: Space.xxs) {
                     Text(item.title).font(TypeRole.rowTitle).lineLimit(3)
@@ -1594,13 +1595,13 @@ struct ItemRow: View, @MainActor Equatable {
             .padding(Space.m)
             .frame(maxWidth: .infinity, alignment: .leading)
             .cardSurface(tint: item.status == "waiting" ? Tint.caution : nil)
-        case "plan":
+        case .plan:
             PlanItemCard(item: item, preparedSegments: prepared.segments, actions: actions, onLayoutChange: onLayoutChange)
-        case "checkpoint":
+        case .checkpoint:
             CheckpointRow(item: item, actions: actions, onLayoutChange: onLayoutChange)
-        case "subagent":
+        case .subagent:
             SubagentRow(item: item, actions: actions, onLayoutChange: onLayoutChange)
-        case "error":
+        case .error:
             VStack(alignment: .leading, spacing: Space.s) {
                 Label(item.title, systemImage: "exclamationmark.triangle.fill")
                     .font(TypeRole.rowTitle)
@@ -1617,7 +1618,7 @@ struct ItemRow: View, @MainActor Equatable {
             .frame(maxWidth: .infinity, alignment: .leading)
             .cardSurface(tint: Tint.danger)
         default:
-            NoticeRow(item: item, onLayoutChange: onLayoutChange)
+            NoticeRow(item: item, preparedSegments: prepared.segments, actions: actions, onLayoutChange: onLayoutChange)
         }
     }
 
@@ -1758,6 +1759,10 @@ struct StepRow: View {
             if item.expandable {
                 Button {
                     withAnimation(.snappy) { expanded = !isOpen }
+                    // A file change's diff is built when its row opens.
+                    if !isOpen, item.kind == "file_change" {
+                        core?.update(.expandItem(id: item.id))
+                    }
                     onLayoutChange?()
                 } label: {
                     header(open: isOpen)
@@ -1788,7 +1793,7 @@ struct StepRow: View {
         HStack(alignment: .firstTextBaseline, spacing: Space.s) {
             // A plain line keeps the chevron's column, so the icons line up.
             DisclosureChevron(open: open ?? false).opacity(open == nil ? 0 : 1)
-            Image(systemName: StepRow.symbol(item.icon, kind: item.kind)).font(IconRole.row).foregroundStyle(iconTint).iconColumn()
+            Image(systemName: StepRow.symbol(item.icon, kind: item.kind.wire)).font(IconRole.row).foregroundStyle(iconTint).iconColumn()
             line(open: open ?? false)
                 .frame(maxWidth: .infinity, alignment: .leading)
             if item.kind == "file_change", let artifactId = item.artifactId, !item.streaming {
@@ -2290,6 +2295,9 @@ struct QuestionForm: View {
                         }
                     }
                     Text(q.question).font(.callout.weight(.medium)).textSelection(.enabled)
+                    if !q.link.isEmpty, let url = URL(string: q.link) {
+                        Link(destination: url) { Label("Open Sign-In Page", systemImage: "safari") }.font(.callout)
+                    }
                     // By position: an agent can repeat a label.
                     ForEach(Array(q.options.enumerated()), id: \.offset) { index, option in
                         optionRow(q, option, number: index < 9 ? index + 1 : nil)
@@ -2826,7 +2834,7 @@ struct DiffFileBody: View {
                         .background(Tint.question.opacity(0.08))
                 }
                 ForEach(Array(hunk.lines.enumerated()), id: \.offset) { _, line in
-                    if let onLine, line.kind != "note" {
+                    if let onLine, line.kind != .note {
                         DiffLineRow(line: line)
                             .contextMenu {
                                 Button("Ask About This Line", systemImage: "text.bubble") { onLine(line) }
@@ -2879,23 +2887,23 @@ struct DiffLineRow: View {
             Spacer(minLength: 0)
         }
         .font(TypeRole.code)
-        .foregroundStyle(line.kind == "note" ? Color.secondary : Color.primary)
+        .foregroundStyle(line.kind == .note ? Color.secondary : Color.primary)
         .background(background)
     }
 
     private var marker: String {
         switch line.kind {
-        case "add": return "+"
-        case "del": return "−"
-        default: return " "
+        case .add: return "+"
+        case .del: return "−"
+        case .ctx, .note: return " "
         }
     }
 
     private var background: Color {
         switch line.kind {
-        case "add": return Tint.diffAdd.opacity(0.14)
-        case "del": return Tint.diffDel.opacity(0.14)
-        default: return .clear
+        case .add: return Tint.diffAdd.opacity(0.14)
+        case .del: return Tint.diffDel.opacity(0.14)
+        case .ctx, .note: return .clear
         }
     }
 }

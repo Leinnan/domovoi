@@ -2,9 +2,10 @@ use crux_core::{Command, render::render};
 use std::collections::BTreeMap;
 
 use domovoi_model::typed::{
-    IssueCommentsPage, IssueCommentsPageInput, IssueDetail, IssueListInput, IssueListResult, IssueListState, IssueRef, IssueResolveInput,
-    IssueResolveResult, IssueSummary, IssueTrackerBindProjectInput, IssueTrackerConnectInput, IssueTrackerProjectBinding, PullRequestState,
-    ThreadShell,
+    IssueCommentsPage, IssueCommentsPageInput, IssueDetail, IssueListInput, IssueListResult,
+    IssueListState, IssueRef, IssueResolveInput, IssueResolveResult, IssueSummary,
+    IssueTrackerBindProjectInput, IssueTrackerConnectInput, IssueTrackerProjectBinding,
+    PullRequestState, ThreadShell,
 };
 
 use crate::{
@@ -13,7 +14,10 @@ use crate::{
     requests,
     rpc::Route,
     update::{Cmd, call, select_thread, start_new_thread},
-    view::{IssueDetailView, IssuePickerView, IssueRelatedPullRequestView, IssueRowView, IssuesView, WorkCommentView},
+    view::{
+        IssueDetailView, IssuePickerView, IssueRelatedPullRequestView, IssueRowView, IssuesView,
+        WorkCommentView,
+    },
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -72,7 +76,13 @@ pub fn linked_thread<'a>(model: &'a Model, issue: &IssueRef) -> Option<&'a Threa
         scope: issue.scope.clone(),
         key: issue.key.clone(),
     };
-    crate::sidebar::live_threads(model).find(|thread| thread.issues.iter().flatten().any(|link| link.is_focus() && link.key.same_issue(&key)))
+    crate::sidebar::live_threads(model).find(|thread| {
+        thread
+            .issues
+            .iter()
+            .flatten()
+            .any(|link| link.is_focus() && link.key.same_issue(&key))
+    })
 }
 
 fn attach(model: &mut Model, issue: IssueRef, summary: &IssueSummary, can_assign: bool) -> Cmd {
@@ -116,15 +126,30 @@ fn list(model: &mut Model, append: bool) -> Cmd {
     };
     page.list_revision += 1;
     let connected = model.connection == Connection::Connected;
-    if !append && (issue_reference(&page.query).is_some() || (!page.query.is_empty() && page.query.bytes().all(|b| b.is_ascii_digit()))) {
+    if !append
+        && (issue_reference(&page.query).is_some()
+            || (!page.query.is_empty() && page.query.bytes().all(|b| b.is_ascii_digit())))
+    {
         page.loading = connected;
         page.notice = (!connected).then(|| "Connect to the server to load issues.".into());
-        let input = IssueResolveInput { project_id: project.as_str().into(), reference: page.query.clone() };
+        let input = IssueResolveInput {
+            project_id: project.as_str().into(),
+            reference: page.query.clone(),
+        };
         let route = Route::IssueBrowserResolve(page.list_revision);
         return call(model, requests::issue_resolve(&input), route).and(render());
     }
-    let state = if page.filter.is_empty() { IssueListState::Open } else { page.filter.as_str().into() };
-    let input = list_input(project, state, &page.query, append.then_some(&page.list.next_cursors));
+    let state = if page.filter.is_empty() {
+        IssueListState::Open
+    } else {
+        page.filter.as_str().into()
+    };
+    let input = list_input(
+        project,
+        state,
+        &page.query,
+        append.then_some(&page.list.next_cursors),
+    );
     let route = Route::Issues(page.list_revision, append);
     page.loading = model.connection == Connection::Connected;
     page.notice = (!page.loading).then(|| "Connect to the server to load issues.".into());
@@ -132,7 +157,12 @@ fn list(model: &mut Model, append: bool) -> Cmd {
 }
 
 /// A page of a project's issues: 40 rows a scope, past `cursors` when given.
-fn list_input(project: &str, state: IssueListState, query: &str, cursors: Option<&BTreeMap<String, String>>) -> IssueListInput {
+fn list_input(
+    project: &str,
+    state: IssueListState,
+    query: &str,
+    cursors: Option<&BTreeMap<String, String>>,
+) -> IssueListInput {
     IssueListInput {
         state,
         involvement: None,
@@ -152,12 +182,17 @@ fn list_input(project: &str, state: IssueListState, query: &str, cursors: Option
 pub fn update(model: &mut Model, event: Event) -> Cmd {
     match event {
         Event::ConnectIssueTracker { token } => {
-            if token.as_ref().is_some_and(|token| token.trim().is_empty()) || model.rpc.has(&Route::IssueTrackerMutation) {
+            if token.as_ref().is_some_and(|token| token.trim().is_empty())
+                || model.rpc.has(&Route::IssueTrackerMutation)
+            {
                 return Command::done();
             }
             call(
                 model,
-                requests::issue_tracker_connect(&IssueTrackerConnectInput { tracker: "linear".into(), token }),
+                requests::issue_tracker_connect(&IssueTrackerConnectInput {
+                    tracker: "linear".into(),
+                    token,
+                }),
                 Route::IssueTrackerMutation,
             )
         }
@@ -165,15 +200,26 @@ pub fn update(model: &mut Model, event: Event) -> Cmd {
             if model.project(&project_id).is_none()
                 || model.rpc.has(&Route::IssueTrackerMutation)
                 || scope.as_ref().is_some_and(|key| {
-                    !linear_settings(model).is_some_and(|linear| linear.linear_teams.iter().any(|scope| &scope.linear_team_key == key))
+                    !linear_settings(model).is_some_and(|linear| {
+                        linear
+                            .linear_teams
+                            .iter()
+                            .any(|scope| &scope.linear_team_key == key)
+                    })
                 })
             {
                 return Command::done();
             }
-            let binding = scope.map(|scope| IssueTrackerProjectBinding { tracker: "linear".into(), scope });
+            let binding = scope.map(|scope| IssueTrackerProjectBinding {
+                tracker: "linear".into(),
+                scope,
+            });
             call(
                 model,
-                requests::issue_tracker_bind(&IssueTrackerBindProjectInput { project_id: project_id.into(), binding }),
+                requests::issue_tracker_bind(&IssueTrackerBindProjectInput {
+                    project_id: project_id.into(),
+                    binding,
+                }),
                 Route::IssueTrackerMutation,
             )
         }
@@ -197,28 +243,44 @@ pub fn update(model: &mut Model, event: Event) -> Cmd {
             model.pages.issues.project = Some(project_id);
             list(model, false)
         }
-        Event::SetIssueFilter { filter } if matches!(filter.as_str(), "open" | "closed" | "all") => {
-            if model.pages.issues.filter != filter { model.pages.issues.reset_results(); }
+        Event::SetIssueFilter { filter }
+            if matches!(filter.as_str(), "open" | "closed" | "all") =>
+        {
+            if model.pages.issues.filter != filter {
+                model.pages.issues.reset_results();
+            }
             model.pages.issues.filter = filter;
             list(model, false)
         }
-        Event::LoadMoreIssues if !model.pages.issues.loading && !model.pages.issues.list.next_cursors.is_empty() => list(model, true),
+        Event::LoadMoreIssues
+            if !model.pages.issues.loading && !model.pages.issues.list.next_cursors.is_empty() =>
+        {
+            list(model, true)
+        }
         Event::SearchIssues { query } => {
             let query = query.trim().to_owned();
-            if model.pages.issues.query != query { model.pages.issues.reset_results(); }
+            if model.pages.issues.query != query {
+                model.pages.issues.reset_results();
+            }
             model.pages.issues.query = query;
             list(model, false)
         }
         Event::SelectIssue { issue_id: selected } => {
             let page = &mut model.pages.issues;
-            let Some(entry) = page.list.entries.iter().find(|entry| issue_id(&entry_ref(entry)) == selected) else {
+            let Some(entry) = page
+                .list
+                .entries
+                .iter()
+                .find(|entry| issue_id(&entry_ref(entry)) == selected)
+            else {
                 return Command::done();
             };
             let issue = entry_ref(entry);
             page.selected = Some((issue.clone(), entry.summary.clone()));
             page.detail = None;
             page.detail_loading = model.connection == Connection::Connected;
-            page.detail_error = (!page.detail_loading).then(|| "Connect to the server to load the issue.".into());
+            page.detail_error =
+                (!page.detail_loading).then(|| "Connect to the server to load the issue.".into());
             page.comments_error = None;
             page.comments_loading = false;
             page.detail_revision += 1;
@@ -227,12 +289,26 @@ pub fn update(model: &mut Model, event: Event) -> Cmd {
         }
         Event::LoadOlderIssueComments => {
             let page = &mut model.pages.issues;
-            let Some((issue, _)) = &page.selected else { return Command::done() };
-            let Some(cursor) = page.detail.as_ref().and_then(|detail| detail.comments_cursor.as_ref()) else { return Command::done() };
-            if page.comments_loading { return Command::done(); }
+            let Some((issue, _)) = &page.selected else {
+                return Command::done();
+            };
+            let Some(cursor) = page
+                .detail
+                .as_ref()
+                .and_then(|detail| detail.comments_cursor.as_ref())
+            else {
+                return Command::done();
+            };
+            if page.comments_loading {
+                return Command::done();
+            }
             page.comments_loading = model.connection == Connection::Connected;
-            page.comments_error = (!page.comments_loading).then(|| "Connect to the server to load comments.".into());
-            let input = IssueCommentsPageInput { issue: issue.clone(), cursor: cursor.clone() };
+            page.comments_error =
+                (!page.comments_loading).then(|| "Connect to the server to load comments.".into());
+            let input = IssueCommentsPageInput {
+                issue: issue.clone(),
+                cursor: cursor.clone(),
+            };
             let route = Route::OlderIssueComments(page.detail_revision);
             call(model, requests::issue_comments(&input), route).and(render())
         }
@@ -251,9 +327,17 @@ pub fn update(model: &mut Model, event: Event) -> Cmd {
             let project = entry.project_id.as_str();
             let cmd = start_new_thread(model, Some(project.to_owned()));
             model.composer.issue_handoff = model.composer.issue_handoff.wrapping_add(1);
-            cmd.and(attach(model, issue_ref(project, &entry.summary), &entry.summary, true))
+            cmd.and(attach(
+                model,
+                issue_ref(project, &entry.summary),
+                &entry.summary,
+                true,
+            ))
         }
-        Event::OpenIssuePicker { project_id, from_draft } if !model.composer.sending => {
+        Event::OpenIssuePicker {
+            project_id,
+            from_draft,
+        } if !model.composer.sending => {
             let launch = match project_id {
                 Some(project) if model.project(&project).is_some() => {
                     model.composer.issue_handoff = model.composer.issue_handoff.wrapping_add(1);
@@ -265,7 +349,9 @@ pub fn update(model: &mut Model, event: Event) -> Cmd {
             if model.route != "new-thread" || !available(model) {
                 return launch;
             }
-            let Some(project) = model.selected_project.clone() else { return launch };
+            let Some(project) = model.selected_project.clone() else {
+                return launch;
+            };
             let draft = model.draft();
             let reference = from_draft.then(|| issue_reference(&draft)).flatten();
             model.composer.issue_picker = Some(Picker {
@@ -304,7 +390,12 @@ pub fn update(model: &mut Model, event: Event) -> Cmd {
             else {
                 return Command::done();
             };
-            if let Some(resolved) = picker.resolved.as_ref().filter(|resolved| issue_id(&resolved.issue) == selected).cloned() {
+            if let Some(resolved) = picker
+                .resolved
+                .as_ref()
+                .filter(|resolved| issue_id(&resolved.issue) == selected)
+                .cloned()
+            {
                 if resolved.issue.project_id.as_str() != picker.project || !resolved.writable {
                     if let Some(picker) = model.composer.issue_picker.as_mut() {
                         picker.confirming = true;
@@ -313,7 +404,13 @@ pub fn update(model: &mut Model, event: Event) -> Cmd {
                 }
                 return attach_picker_result(model, resolved.issue, &resolved.summary, true);
             }
-            let Some(entry) = picker.list.entries.iter().find(|entry| issue_id(&entry_ref(entry)) == selected).cloned() else {
+            let Some(entry) = picker
+                .list
+                .entries
+                .iter()
+                .find(|entry| issue_id(&entry_ref(entry)) == selected)
+                .cloned()
+            else {
                 return Command::done();
             };
             attach_picker_result(model, entry_ref(&entry), &entry.summary, true)
@@ -323,7 +420,9 @@ pub fn update(model: &mut Model, event: Event) -> Cmd {
                 .composer
                 .issue_picker
                 .as_ref()
-                .filter(|picker| picker_current(model, picker) && picker.confirming && !picker.loading)
+                .filter(|picker| {
+                    picker_current(model, picker) && picker.confirming && !picker.loading
+                })
                 .and_then(|picker| picker.resolved.clone())
             else {
                 return Command::done();
@@ -355,19 +454,31 @@ pub enum Answer {
 
 impl Answer {
     fn list(self) -> Result<IssueListResult, String> {
-        match self { Self::List(list) => Ok(list), _ => Err(MISMATCH.into()) }
+        match self {
+            Self::List(list) => Ok(list),
+            _ => Err(MISMATCH.into()),
+        }
     }
 
     fn resolve(self) -> Result<IssueResolveResult, String> {
-        match self { Self::Resolve(resolved) => Ok(*resolved), _ => Err(MISMATCH.into()) }
+        match self {
+            Self::Resolve(resolved) => Ok(*resolved),
+            _ => Err(MISMATCH.into()),
+        }
     }
 
     fn comments(self) -> Result<IssueCommentsPage, String> {
-        match self { Self::Comments(page) => Ok(page), _ => Err(MISMATCH.into()) }
+        match self {
+            Self::Comments(page) => Ok(page),
+            _ => Err(MISMATCH.into()),
+        }
     }
 
     fn detail(self) -> Result<IssueDetail, String> {
-        match self { Self::Detail(detail) => Ok(*detail), _ => Err(MISMATCH.into()) }
+        match self {
+            Self::Detail(detail) => Ok(*detail),
+            _ => Err(MISMATCH.into()),
+        }
     }
 }
 
@@ -389,11 +500,25 @@ pub fn reply(model: &mut Model, route: Route, result: Result<Answer, String>) ->
         Route::IssueBrowserResolve(revision) if revision == page.list_revision => {
             page.loading = false;
             match result.and_then(Answer::resolve) {
-                Ok(resolved) if !resolved.writable => page.notice = Some("This issue belongs to another project. Switch projects to open it here.".into()),
+                Ok(resolved) if !resolved.writable => {
+                    page.notice = Some(
+                        "This issue belongs to another project. Switch projects to open it here."
+                            .into(),
+                    )
+                }
                 Ok(resolved) => {
                     let project_id = resolved.issue.project_id;
-                    let project_title = model.projects.iter().find(|project| project.id == project_id).map(|project| project.title.clone()).unwrap_or_default();
-                    page.list.entries = vec![domovoi_model::typed::IssueListEntry { summary: resolved.summary, project_id, project_title }];
+                    let project_title = model
+                        .projects
+                        .iter()
+                        .find(|project| project.id == project_id)
+                        .map(|project| project.title.clone())
+                        .unwrap_or_default();
+                    page.list.entries = vec![domovoi_model::typed::IssueListEntry {
+                        summary: resolved.summary,
+                        project_id,
+                        project_title,
+                    }];
                     page.notice = None;
                 }
                 Err(error) => page.notice = Some(error),
@@ -404,7 +529,8 @@ pub fn reply(model: &mut Model, route: Route, result: Result<Answer, String>) ->
             match result.and_then(Answer::comments) {
                 Ok(mut older) => {
                     if let Some(detail) = page.detail.as_mut() {
-                        let seen: std::collections::HashSet<_> = detail.comments.iter().map(|comment| &comment.id).collect();
+                        let seen: std::collections::HashSet<_> =
+                            detail.comments.iter().map(|comment| &comment.id).collect();
                         older.comments.retain(|comment| !seen.contains(&comment.id));
                         older.comments.append(&mut detail.comments);
                         detail.comments = older.comments;
@@ -421,7 +547,9 @@ pub fn reply(model: &mut Model, route: Route, result: Result<Answer, String>) ->
                 Err(error) => page.detail_error = Some(error),
             }
         }
-        Route::IssuePickerList(revision, append) if revision == model.composer.issue_picker_revision => {
+        Route::IssuePickerList(revision, append)
+            if revision == model.composer.issue_picker_revision =>
+        {
             let Some(picker) = model.composer.issue_picker.as_mut() else {
                 return vec![];
             };
@@ -458,30 +586,73 @@ pub fn reply(model: &mut Model, route: Route, result: Result<Answer, String>) ->
     vec![render()]
 }
 
-fn related_entry(model: &Model, issue: &IssueDetail, pr: &domovoi_model::typed::IssueLinkedPullRequest) -> Option<domovoi_model::typed::PullRequestListEntry> {
+fn related_entry(
+    model: &Model,
+    issue: &IssueDetail,
+    pr: &domovoi_model::typed::IssueLinkedPullRequest,
+) -> Option<domovoi_model::typed::PullRequestListEntry> {
     let (host, _) = pr.url.split_once("://")?.1.split_once('/')?;
     let canonical = format!("{host}/{}", pr.repository);
-    let project = model.projects.iter().find(|project| {
-        project.repository_identity.as_ref().and_then(Option::as_ref)
-            .is_some_and(|identity| identity.canonical_key.eq_ignore_ascii_case(&canonical))
-    }).or_else(|| {
-        (issue.summary.host.eq_ignore_ascii_case(host) && issue.summary.scope.eq_ignore_ascii_case(&pr.repository))
-            .then(|| model.project(issue.project_id.as_str())).flatten()
-    })?;
-    let provider = if pr.url.contains("/-/merge_requests/") { "gitlab" } else if pr.url.contains("/pull/") { "github" } else { return None };
+    let project = model
+        .projects
+        .iter()
+        .find(|project| {
+            project
+                .repository_identity
+                .as_ref()
+                .and_then(Option::as_ref)
+                .is_some_and(|identity| identity.canonical_key.eq_ignore_ascii_case(&canonical))
+        })
+        .or_else(|| {
+            (issue.summary.host.eq_ignore_ascii_case(host)
+                && issue.summary.scope.eq_ignore_ascii_case(&pr.repository))
+            .then(|| model.project(issue.project_id.as_str()))
+            .flatten()
+        })?;
+    let provider = if pr.url.contains("/-/merge_requests/") {
+        "gitlab"
+    } else if pr.url.contains("/pull/") {
+        "github"
+    } else {
+        return None;
+    };
     Some(domovoi_model::typed::PullRequestListEntry {
-        stack: None, provider: provider.into(), host: host.to_owned(), project_id: project.id.clone(),
-        project_title: project.title.clone(), repository: pr.repository.clone(), number: pr.number,
-        title: pr.title.clone(), url: pr.url.clone(), author: None, head_branch: String::new(), base_branch: String::new(),
-        state: pr.state.clone(), is_draft: pr.is_draft, mergeability: "unknown".into(),
-        additions: 0, deletions: 0, created_at: issue.summary.created_at.clone(), updated_at: issue.summary.updated_at.clone(),
-        observed_at: None, viewer_review_requested: false, labels: vec![], review_decision: None, checks_state: None,
+        stack: None,
+        provider: provider.into(),
+        host: host.to_owned(),
+        project_id: project.id.clone(),
+        project_title: project.title.clone(),
+        repository: pr.repository.clone(),
+        number: pr.number,
+        title: pr.title.clone(),
+        url: pr.url.clone(),
+        author: None,
+        head_branch: String::new(),
+        base_branch: String::new(),
+        state: pr.state.clone(),
+        is_draft: pr.is_draft,
+        mergeability: "unknown".into(),
+        additions: 0,
+        deletions: 0,
+        created_at: issue.summary.created_at.clone(),
+        updated_at: issue.summary.updated_at.clone(),
+        observed_at: None,
+        viewer_review_requested: false,
+        labels: vec![],
+        review_decision: None,
+        checks_state: None,
     })
 }
 
-pub(crate) fn related_pull_request(model: &Model, key: &str) -> Option<domovoi_model::typed::PullRequestListEntry> {
+pub(crate) fn related_pull_request(
+    model: &Model,
+    key: &str,
+) -> Option<domovoi_model::typed::PullRequestListEntry> {
     let issue = model.pages.issues.detail.as_ref()?;
-    issue.linked_pull_requests.iter().filter_map(|pr| related_entry(model, issue, pr))
+    issue
+        .linked_pull_requests
+        .iter()
+        .filter_map(|pr| related_entry(model, issue, pr))
         .find(|entry| crate::present::pr_key(entry) == key)
 }
 
@@ -493,7 +664,11 @@ pub fn view(model: &Model) -> IssuesView {
     let page = &model.pages.issues;
     IssuesView {
         issue_project: page.project.clone(),
-        issue_filter: if page.filter.is_empty() { "open".into() } else { page.filter.clone() },
+        issue_filter: if page.filter.is_empty() {
+            "open".into()
+        } else {
+            page.filter.clone()
+        },
         issue_rows: page
             .list
             .entries
@@ -501,29 +676,61 @@ pub fn view(model: &Model) -> IssuesView {
             .map(|entry| row(model, &entry_ref(entry), &entry.summary))
             .collect(),
         issue_query: page.query.clone(),
-        issue_selected: page.selected.as_ref().map(|(issue, summary)| row(model, issue, summary)),
+        issue_selected: page
+            .selected
+            .as_ref()
+            .map(|(issue, summary)| row(model, issue, summary)),
         issue_detail_loading: page.detail_loading,
         issue_detail_error: page.detail_error.clone(),
         issue_detail: page.detail.as_ref().map(|detail| IssueDetailView {
             description: crate::markdown::parse(&detail.body),
-            comments: detail.comments.iter().map(|comment| WorkCommentView {
-                author: comment.author.as_ref().map(|a| a.login.clone()).unwrap_or_default(),
-                time: comment.created_at.as_str().to_owned(),
-                body: crate::markdown::parse(&comment.body),
-                url: comment.url.clone().unwrap_or_default(),
-            }).collect(),
-            related: detail.linked_pull_requests.iter().map(|pr| IssueRelatedPullRequestView {
-                title: format!("{} #{} · {}", pr.repository, pr.number, pr.title),
-                state: if pr.is_draft { "draft".into() } else { pr.state.as_str().to_owned() },
-                url: pr.url.clone(),
-                key: model.pages.prs.iter().find(|entry| entry.url == pr.url).map(crate::present::pr_key)
-                    .or_else(|| related_entry(model, detail, pr).as_ref().map(crate::present::pr_key)),
-            }).collect(),
+            comments: detail
+                .comments
+                .iter()
+                .map(|comment| WorkCommentView {
+                    author: comment
+                        .author
+                        .as_ref()
+                        .map(|a| a.login.clone())
+                        .unwrap_or_default(),
+                    time: comment.created_at.as_str().to_owned(),
+                    body: crate::markdown::parse(&comment.body),
+                    url: comment.url.clone().unwrap_or_default(),
+                })
+                .collect(),
+            related: detail
+                .linked_pull_requests
+                .iter()
+                .map(|pr| IssueRelatedPullRequestView {
+                    title: format!("{} #{} · {}", pr.repository, pr.number, pr.title),
+                    state: if pr.is_draft {
+                        "draft".into()
+                    } else {
+                        pr.state.as_str().to_owned()
+                    },
+                    url: pr.url.clone(),
+                    key: model
+                        .pages
+                        .prs
+                        .iter()
+                        .find(|entry| entry.url == pr.url)
+                        .map(crate::present::pr_key)
+                        .or_else(|| {
+                            related_entry(model, detail, pr)
+                                .as_ref()
+                                .map(crate::present::pr_key)
+                        }),
+                })
+                .collect(),
             older_comments: detail.comments_cursor.is_some(),
             loading_comments: page.comments_loading,
             comments_error: page.comments_error.clone(),
             issue_body: detail.body.clone(),
-            issue_comments: detail.comments.iter().map(|comment| comment.body.clone()).collect(),
+            issue_comments: detail
+                .comments
+                .iter()
+                .map(|comment| comment.body.clone())
+                .collect(),
             closing_pull_request_url: detail
                 .linked_pull_requests
                 .iter()
@@ -537,7 +744,12 @@ pub fn view(model: &Model) -> IssuesView {
 }
 
 pub fn available(model: &Model) -> bool {
-    model.selected_project.as_deref().and_then(|id| model.project(id)).is_some() && model.composer.existing_worktree.is_none()
+    model
+        .selected_project
+        .as_deref()
+        .and_then(|id| model.project(id))
+        .is_some()
+        && model.composer.existing_worktree.is_none()
 }
 
 pub fn load_trackers(model: &mut Model) -> Cmd {
@@ -581,11 +793,16 @@ pub fn issue_reference(text: &str) -> Option<&str> {
         .is_some_and(|number| !number.is_empty() && number.bytes().all(|c| c.is_ascii_digit()));
     let linear = text.rsplit_once('-').is_some_and(|(team, number)| {
         !team.is_empty()
-            && team.bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+            && team
+                .bytes()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
             && !number.is_empty()
             && number.bytes().all(|c| c.is_ascii_digit())
     });
-    let url = (text.starts_with("https://") || text.starts_with("http://")) && ["/issues/", "/issue/"].iter().any(|segment| text.contains(segment));
+    let url = (text.starts_with("https://") || text.starts_with("http://"))
+        && ["/issues/", "/issue/"]
+            .iter()
+            .any(|segment| text.contains(segment));
     (numbered || linear || url).then_some(text)
 }
 
@@ -608,6 +825,7 @@ pub fn disconnected(model: &mut Model) {
     }
 }
 
+#[derive(Default)]
 pub struct Picker {
     project: String,
     query: String,
@@ -640,13 +858,22 @@ fn search_picker(model: &mut Model, append: bool) -> Cmd {
     picker.notice = (!connected).then(|| "Connect to the server to load issues.".into());
     model.composer.issue_picker_revision += 1;
     let revision = model.composer.issue_picker_revision;
-    let number = !picker.submitted.is_empty() && picker.submitted.bytes().all(|c| c.is_ascii_digit());
+    let number =
+        !picker.submitted.is_empty() && picker.submitted.bytes().all(|c| c.is_ascii_digit());
     let request = if number || issue_reference(&picker.submitted).is_some() {
-        let input = IssueResolveInput { project_id: picker.project.as_str().into(), reference: picker.submitted.clone() };
+        let input = IssueResolveInput {
+            project_id: picker.project.as_str().into(),
+            reference: picker.submitted.clone(),
+        };
         let request = requests::issue_resolve(&input);
         (request, Route::IssueResolve(revision))
     } else {
-        let input = list_input(&picker.project, IssueListState::Open, &picker.submitted, append.then_some(&picker.list.next_cursors));
+        let input = list_input(
+            &picker.project,
+            IssueListState::Open,
+            &picker.submitted,
+            append.then_some(&picker.list.next_cursors),
+        );
         let request = requests::issue_list(&input);
         (request, Route::IssuePickerList(revision, append))
     };
@@ -655,7 +882,14 @@ fn search_picker(model: &mut Model, append: bool) -> Cmd {
 
 fn issue_id(issue: &IssueRef) -> String {
     // A JSON array, so no part's text can run into the next.
-    serde_json::to_string(&(&issue.project_id, &issue.tracker, &issue.host, &issue.scope, &issue.key)).expect("strings serialize")
+    serde_json::to_string(&(
+        &issue.project_id,
+        &issue.tracker,
+        &issue.host,
+        &issue.scope,
+        &issue.key,
+    ))
+    .expect("strings serialize")
 }
 
 fn entry_ref(entry: &domovoi_model::typed::IssueListEntry) -> IssueRef {
@@ -692,8 +926,13 @@ fn list_notice(list: &IssueListResult, searching: bool) -> Option<String> {
 
 fn add_list_page(list: &mut IssueListResult, mut next: IssueListResult, append: bool) {
     if append {
-        let mut seen: std::collections::HashSet<_> = list.entries.iter().map(|entry| issue_id(&entry_ref(entry))).collect();
-        next.entries.retain(|entry| seen.insert(issue_id(&entry_ref(entry))));
+        let mut seen: std::collections::HashSet<_> = list
+            .entries
+            .iter()
+            .map(|entry| issue_id(&entry_ref(entry)))
+            .collect();
+        next.entries
+            .retain(|entry| seen.insert(issue_id(&entry_ref(entry))));
         let mut entries = std::mem::take(&mut list.entries);
         entries.append(&mut next.entries);
         next.entries = entries;
@@ -709,7 +948,12 @@ fn row(model: &Model, issue: &IssueRef, summary: &IssueSummary) -> IssueRowView 
         issue_source: format!("{} · {}", summary.host, summary.scope),
         issue_url: summary.url.clone(),
         issue_state: summary.state.name.clone(),
-        issue_assignees: summary.assignees.iter().map(|a| a.login.as_str()).collect::<Vec<_>>().join(", "),
+        issue_assignees: summary
+            .assignees
+            .iter()
+            .map(|a| a.login.as_str())
+            .collect::<Vec<_>>()
+            .join(", "),
         linked_thread_id: thread.map(|thread| thread.id.as_str().to_owned()),
         linked_thread_title: thread.map(|thread| thread.title.clone()),
     }
@@ -737,15 +981,17 @@ pub fn picker_view(model: &Model) -> Option<IssuePickerView> {
         issue_picker_notice: picker.notice.clone(),
         issue_picker_retry: picker.retry,
         issue_picker_more: !picker.list.next_cursors.is_empty(),
-        issue_picker_confirmation: picker.resolved.as_ref().filter(|_| picker.confirming).map(|resolved| {
-            format!(
-                "{} is in {} on {}. This thread will run in {}.",
-                label(&resolved.summary),
-                resolved.summary.scope,
-                resolved.summary.host,
-                project
-            )
-        }),
+        issue_picker_confirmation: picker.resolved.as_ref().filter(|_| picker.confirming).map(
+            |resolved| {
+                format!(
+                    "{} is in {} on {}. This thread will run in {}.",
+                    label(&resolved.summary),
+                    resolved.summary.scope,
+                    resolved.summary.host,
+                    project
+                )
+            },
+        ),
     })
 }
 
@@ -756,7 +1002,12 @@ fn picker_current(model: &Model, picker: &Picker) -> bool {
         && model.project(&picker.project).is_some()
 }
 
-fn attach_picker_result(model: &mut Model, issue: IssueRef, summary: &IssueSummary, can_assign: bool) -> Cmd {
+fn attach_picker_result(
+    model: &mut Model,
+    issue: IssueRef,
+    summary: &IssueSummary,
+    can_assign: bool,
+) -> Cmd {
     if linked_thread(model, &issue).is_some() {
         if let Some(picker) = model.composer.issue_picker.as_mut() {
             picker.confirming = false;
@@ -767,7 +1018,10 @@ fn attach_picker_result(model: &mut Model, issue: IssueRef, summary: &IssueSumma
     let draft = model.draft();
     if model.composer.issue_picker.as_ref().is_some_and(|picker| {
         picker.draft_reference.as_ref() == Some(&draft)
-            && picker.resolved.as_ref().is_some_and(|resolved| resolved.issue == issue)
+            && picker
+                .resolved
+                .as_ref()
+                .is_some_and(|resolved| resolved.issue == issue)
             && picker.submitted == draft.trim()
     }) {
         model.composer.drafts.remove(&model.draft_key());

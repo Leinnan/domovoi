@@ -9,7 +9,10 @@
 //! and whose completion reports arrive as `step_type = 101` (`agent_message`)
 //! in the parent conversation database.
 
-#![expect(clippy::disallowed_types, reason = "the agent's subagent launch arguments and its children's transcript lines, read as it writes them")]
+#![expect(
+    clippy::disallowed_types,
+    reason = "the agent's subagent launch arguments and its children's transcript lines, read as it writes them"
+)]
 
 use serde::Serialize;
 use serde_json::Value;
@@ -64,19 +67,29 @@ pub fn is_subagent_call(call: &Value) -> bool {
     if kind.is_some() && kind != Some("other") {
         return false;
     }
-    let by_name = call["name"].as_str().is_some_and(|n| SUBAGENT_NAMES.contains(&n));
-    let by_title = call["title"].as_str().is_some_and(|t| SUBAGENT_TITLES.contains(&t));
+    let by_name = call["name"]
+        .as_str()
+        .is_some_and(|n| SUBAGENT_NAMES.contains(&n));
+    let by_title = call["title"]
+        .as_str()
+        .is_some_and(|t| SUBAGENT_TITLES.contains(&t));
     by_name || by_title
 }
 
 /// The tool input object (`rawInput`, falling back to `args`).
 pub fn input_of(call: &Value) -> &Value {
-    if call["rawInput"].is_object() { &call["rawInput"] } else { &call["args"] }
+    if call["rawInput"].is_object() {
+        &call["rawInput"]
+    } else {
+        &call["args"]
+    }
 }
 
 /// Whether the call uses the legacy synchronous batch array (`Subagents: [...]`).
 pub fn is_batch_call(call: &Value) -> bool {
-    input_of(call)["Subagents"].as_array().is_some_and(|l| !l.is_empty())
+    input_of(call)["Subagents"]
+        .as_array()
+        .is_some_and(|l| !l.is_empty())
 }
 
 /// The explicit model requested for a single `invoke_subagent` call (`inherit` omitted).
@@ -92,25 +105,52 @@ pub fn model_of(call: &Value) -> Option<String> {
 /// batch array and `agy` 1.5.x's single-subagent `{ Role, Prompt, TypeName }`.
 pub fn launches(raw_input: &Value) -> Option<Vec<(String, String)>> {
     if let Some(list) = raw_input["Subagents"].as_array().filter(|l| !l.is_empty()) {
-        return list.iter().map(|s| Some((s["Role"].as_str()?.to_owned(), s["Prompt"].as_str()?.to_owned()))).collect();
+        return list
+            .iter()
+            .map(|s| {
+                Some((
+                    s["Role"].as_str()?.to_owned(),
+                    s["Prompt"].as_str()?.to_owned(),
+                ))
+            })
+            .collect();
     }
     let role = raw_input["Role"]
         .as_str()
         .map(str::trim)
         .filter(|r| !r.is_empty())
-        .or_else(|| raw_input["TypeName"].as_str().map(str::trim).filter(|t| !t.is_empty()));
+        .or_else(|| {
+            raw_input["TypeName"]
+                .as_str()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+        });
     let prompt = raw_input["Prompt"].as_str();
     if role.is_none() && prompt.is_none() {
         return None;
     }
-    Some(vec![(role.unwrap_or("Subagent").to_owned(), prompt.unwrap_or_default().to_owned())])
+    Some(vec![(
+        role.unwrap_or("Subagent").to_owned(),
+        prompt.unwrap_or_default().to_owned(),
+    )])
 }
 
 /// A batch's title and prompt (the children's, one under the other).
 pub fn describe(launches: &[(String, String)]) -> (String, String) {
     match launches {
         [(role, prompt)] => (role.clone(), prompt.clone()),
-        _ => (launches.iter().map(|(r, _)| r.as_str()).collect::<Vec<_>>().join(", "), launches.iter().map(|(r, p)| format!("{r}\n{p}")).collect::<Vec<_>>().join("\n\n")),
+        _ => (
+            launches
+                .iter()
+                .map(|(r, _)| r.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+            launches
+                .iter()
+                .map(|(r, p)| format!("{r}\n{p}"))
+                .collect::<Vec<_>>()
+                .join("\n\n"),
+        ),
     }
 }
 
@@ -119,8 +159,17 @@ pub fn batch(call: &Value) -> (String, String) {
     if let Some(l) = launches(input_of(call)) {
         return describe(&l);
     }
-    let output = call["rawOutput"].as_str().map(str::trim).filter(|o| !o.is_empty()).map(|o| super::protocol::bound_text(o, 8_000));
-    (BATCH_TITLE.to_owned(), output.or_else(|| call["title"].as_str().map(str::to_owned)).unwrap_or_else(|| BATCH_TITLE.to_owned()))
+    let output = call["rawOutput"]
+        .as_str()
+        .map(str::trim)
+        .filter(|o| !o.is_empty())
+        .map(|o| super::protocol::bound_text(o, 8_000));
+    (
+        BATCH_TITLE.to_owned(),
+        output
+            .or_else(|| call["title"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| BATCH_TITLE.to_owned()),
+    )
 }
 
 /// The output of a failed subagent call.
@@ -174,7 +223,13 @@ fn fields(bytes: &[u8]) -> Option<Vec<(u64, &[u8])>> {
 }
 
 fn messages(bytes: &[u8], field: u64) -> Option<Vec<&[u8]>> {
-    Some(fields(bytes)?.into_iter().filter(|(n, _)| *n == field).map(|(_, v)| v).collect())
+    Some(
+        fields(bytes)?
+            .into_iter()
+            .filter(|(n, _)| *n == field)
+            .map(|(_, v)| v)
+            .collect(),
+    )
 }
 
 fn message(bytes: Option<&[u8]>, field: u64) -> Option<&[u8]> {
@@ -197,13 +252,32 @@ fn native_id(id: &str) -> bool {
 
 fn decode_invoke(payload: &[u8]) -> Option<InvokeRecord> {
     let invoke = message(Some(payload), STEP_INVOKE_SUBAGENT)?;
-    let children: Vec<(String, String)> = messages(invoke, INVOKE_RESULTS)?.into_iter().map(|r| (text(Some(r), 1).unwrap_or_default(), text(Some(r), 2).unwrap_or_default())).collect();
+    let children: Vec<(String, String)> = messages(invoke, INVOKE_RESULTS)?
+        .into_iter()
+        .map(|r| {
+            (
+                text(Some(r), 1).unwrap_or_default(),
+                text(Some(r), 2).unwrap_or_default(),
+            )
+        })
+        .collect();
     if !children.iter().all(|(id, _)| native_id(id)) {
         return None;
     }
     Some(InvokeRecord {
-        tool_call_id: text(message(message(Some(payload), STEP_METADATA), METADATA_TOOL_CALL), 1),
-        launches: messages(invoke, INVOKE_SPECS)?.into_iter().map(|s| (text(Some(s), 2).unwrap_or_default(), text(Some(s), 3).unwrap_or_default())).collect(),
+        tool_call_id: text(
+            message(message(Some(payload), STEP_METADATA), METADATA_TOOL_CALL),
+            1,
+        ),
+        launches: messages(invoke, INVOKE_SPECS)?
+            .into_iter()
+            .map(|s| {
+                (
+                    text(Some(s), 2).unwrap_or_default(),
+                    text(Some(s), 3).unwrap_or_default(),
+                )
+            })
+            .collect(),
         children,
     })
 }
@@ -246,7 +320,11 @@ fn parse_created_subagent_json(output: &str) -> Option<(String, String)> {
     if !native_id(&conv_id) {
         return None;
     }
-    let log_uri = parsed["logAbsoluteUri"].as_str().unwrap_or_default().trim().to_owned();
+    let log_uri = parsed["logAbsoluteUri"]
+        .as_str()
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
     Some((conv_id, log_uri))
 }
 
@@ -266,8 +344,12 @@ fn decode_generic_invoke(payload: &[u8]) -> Option<InvokeRecord> {
     let mut type_name = None;
     let mut prompt = None;
     for kv in messages(generic, 1).unwrap_or_default() {
-        let Some(key) = text(Some(kv), 1) else { continue };
-        let Some(val) = text(Some(kv), 2) else { continue };
+        let Some(key) = text(Some(kv), 1) else {
+            continue;
+        };
+        let Some(val) = text(Some(kv), 2) else {
+            continue;
+        };
         match key.as_str() {
             "Role" if !val.trim().is_empty() => role = Some(val),
             "TypeName" if !val.trim().is_empty() => type_name = Some(val),
@@ -280,10 +362,18 @@ fn decode_generic_invoke(payload: &[u8]) -> Option<InvokeRecord> {
         && let Ok(parsed) = serde_json::from_str::<Value>(&raw_args)
     {
         if role.is_none() {
-            role = parsed["Role"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+            role = parsed["Role"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
         }
         if type_name.is_none() {
-            type_name = parsed["TypeName"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+            type_name = parsed["TypeName"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
         }
         if prompt.is_none() {
             prompt = parsed["Prompt"].as_str().map(str::to_owned);
@@ -291,16 +381,29 @@ fn decode_generic_invoke(payload: &[u8]) -> Option<InvokeRecord> {
     }
     let role = role.or(type_name).unwrap_or_else(|| "Subagent".to_owned());
     let prompt = prompt.unwrap_or_default();
-    Some(InvokeRecord { tool_call_id, launches: vec![(role, prompt)], children: vec![(conv_id, log_uri)] })
+    Some(InvokeRecord {
+        tool_call_id,
+        launches: vec![(role, prompt)],
+        children: vec![(conv_id, log_uri)],
+    })
 }
 
 fn planner_invoke_ids(payload: &[u8]) -> Option<Vec<String>> {
-    let Some(planner) = message(Some(payload), STEP_PLANNER_RESPONSE) else { return Some(vec![]) };
-    Some(messages(planner, PLANNER_TOOL_CALLS)?.into_iter().filter(|c| text(Some(c), 2).as_deref() == Some("invoke_subagent")).filter_map(|c| text(Some(c), 1)).collect())
+    let Some(planner) = message(Some(payload), STEP_PLANNER_RESPONSE) else {
+        return Some(vec![]);
+    };
+    Some(
+        messages(planner, PLANNER_TOOL_CALLS)?
+            .into_iter()
+            .filter(|c| text(Some(c), 2).as_deref() == Some("invoke_subagent"))
+            .filter_map(|c| text(Some(c), 1))
+            .collect(),
+    )
 }
 
 fn complete(record: InvokeRecord) -> Option<InvokeRecord> {
-    (record.launches.len() == record.children.len() && record.children.len() <= MAX_CHILDREN).then_some(record)
+    (record.launches.len() == record.children.len() && record.children.len() <= MAX_CHILDREN)
+        .then_some(record)
 }
 
 /// A batch as Domovoi recorded it.
@@ -316,14 +419,22 @@ fn planner_ids_at(db: &rusqlite::Connection, idx: i64) -> Option<Vec<String>> {
 }
 
 /// Finds a `step_type = 132` (`agy` 1.5.x) `invoke_subagent` record matching `tool_call_id`.
-fn find_generic_record_by_call_id(db: &rusqlite::Connection, tool_call_id: &str) -> Option<InvokeRecord> {
+fn find_generic_record_by_call_id(
+    db: &rusqlite::Connection,
+    tool_call_id: &str,
+) -> Option<InvokeRecord> {
     if tool_call_id.is_empty() {
         return None;
     }
     let mut stmt = db
         .prepare("SELECT length(step_payload), CASE WHEN length(step_payload) <= ?1 THEN step_payload END FROM steps WHERE step_type = ?2 AND step_format = 0 ORDER BY idx DESC")
         .ok()?;
-    let rows = stmt.query_map(rusqlite::params![MAX_STEP_BYTES, GENERIC_TOOL_STEP_TYPE], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<Vec<u8>>>(1)?))).ok()?;
+    let rows = stmt
+        .query_map(
+            rusqlite::params![MAX_STEP_BYTES, GENERIC_TOOL_STEP_TYPE],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<Vec<u8>>>(1)?)),
+        )
+        .ok()?;
     let (mut count, mut bytes) = (0i64, 0i64);
     for row in rows {
         let (size, payload) = row.ok()?;
@@ -344,7 +455,12 @@ fn find_generic_record_by_call_id(db: &rusqlite::Connection, tool_call_id: &str)
 /// The `invoke_subagent` record of a batch: checks `agy` 1.5.x (`step_type = 132`)
 /// by exact `tool_call_id` first, then legacy `step_type = 127` by planner step
 /// or unique launch text.
-fn find_record(db: &rusqlite::Connection, root_session: &str, batch: &Batch, siblings: &[Batch]) -> Option<InvokeRecord> {
+fn find_record(
+    db: &rusqlite::Connection,
+    root_session: &str,
+    batch: &Batch,
+    siblings: &[Batch],
+) -> Option<InvokeRecord> {
     if let Some(record) = find_generic_record_by_call_id(db, &batch.native_task_id) {
         return Some(record);
     }
@@ -362,7 +478,12 @@ fn find_record(db: &rusqlite::Connection, root_session: &str, batch: &Batch, sib
         let mut stmt = db
             .prepare("SELECT length(step_payload), CASE WHEN length(step_payload) <= ?1 THEN step_payload END FROM steps WHERE step_type = ?2 AND step_format = 0 AND idx > ?3 ORDER BY idx")
             .ok()?;
-        let rows = stmt.query_map(rusqlite::params![MAX_STEP_BYTES, INVOKE_SUBAGENT_STEP_TYPE, idx], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<Vec<u8>>>(1)?))).ok()?;
+        let rows = stmt
+            .query_map(
+                rusqlite::params![MAX_STEP_BYTES, INVOKE_SUBAGENT_STEP_TYPE, idx],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<Vec<u8>>>(1)?)),
+            )
+            .ok()?;
         let (mut count, mut bytes) = (0, 0);
         for row in rows {
             let (size, payload) = row.ok()?;
@@ -387,7 +508,12 @@ fn find_record(db: &rusqlite::Connection, root_session: &str, batch: &Batch, sib
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .ok()?;
-    if siblings.iter().any(same) || rows > MAX_INVOKE_ROWS || bytes > MAX_SCAN_BYTES || largest > MAX_STEP_BYTES || other > 0 {
+    if siblings.iter().any(same)
+        || rows > MAX_INVOKE_ROWS
+        || bytes > MAX_SCAN_BYTES
+        || largest > MAX_STEP_BYTES
+        || other > 0
+    {
         return None;
     }
     let cut = |t: &str| t.contains(super::protocol::TRUNCATED);
@@ -396,7 +522,10 @@ fn find_record(db: &rusqlite::Connection, root_session: &str, batch: &Batch, sib
         match planner_idx(&s.native_task_id) {
             None => {
                 // A sibling whose launch text is missing or cut can't be ruled out.
-                let title_cut = s.title.as_deref().is_some_and(|t| t == BATCH_TITLE || cut(t));
+                let title_cut = s
+                    .title
+                    .as_deref()
+                    .is_some_and(|t| t == BATCH_TITLE || cut(t));
                 if title_cut || (cut(&s.prompt) && (s.title.is_none() || s.title == batch.title)) {
                     return None;
                 }
@@ -408,17 +537,34 @@ fn find_record(db: &rusqlite::Connection, root_session: &str, batch: &Batch, sib
             }
         }
     }
-    let mut stmt = db.prepare("SELECT step_payload FROM steps WHERE step_type = ?1 ORDER BY idx").ok()?;
-    let rows = stmt.query_map([INVOKE_SUBAGENT_STEP_TYPE], |r| r.get::<_, Vec<u8>>(0)).ok()?;
+    let mut stmt = db
+        .prepare("SELECT step_payload FROM steps WHERE step_type = ?1 ORDER BY idx")
+        .ok()?;
+    let rows = stmt
+        .query_map([INVOKE_SUBAGENT_STEP_TYPE], |r| r.get::<_, Vec<u8>>(0))
+        .ok()?;
     let mut matches = vec![];
     for row in rows {
         // An unreadable record could be an identical launch: uniqueness is unproven.
         let record = decode_invoke(&row.ok()?)?;
-        if record.tool_call_id.as_ref().is_some_and(|id| claimed.contains(id)) {
+        if record
+            .tool_call_id
+            .as_ref()
+            .is_some_and(|id| claimed.contains(id))
+        {
             continue;
         }
         // Domovoi kept the launch text bounded, so the record is bounded the same way.
-        let bounded: Vec<(String, String)> = record.launches.iter().map(|(r, p)| (super::protocol::bound_text(r, 8_000), super::protocol::bound_text(p, 8_000))).collect();
+        let bounded: Vec<(String, String)> = record
+            .launches
+            .iter()
+            .map(|(r, p)| {
+                (
+                    super::protocol::bound_text(r, 8_000),
+                    super::protocol::bound_text(p, 8_000),
+                )
+            })
+            .collect();
         let (title, prompt) = describe(&bounded);
         if Some(title) == batch.title && prompt == batch.prompt {
             matches.push(record);
@@ -435,7 +581,12 @@ fn agent_message_from(db: &rusqlite::Connection, sender_id: &str) -> Option<Stri
     let mut stmt = db
         .prepare("SELECT length(step_payload), CASE WHEN length(step_payload) <= ?1 THEN step_payload END FROM steps WHERE step_type = ?2 AND step_format = 0 ORDER BY idx DESC")
         .ok()?;
-    let rows = stmt.query_map(rusqlite::params![MAX_STEP_BYTES, AGENT_MESSAGE_STEP_TYPE], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<Vec<u8>>>(1)?))).ok()?;
+    let rows = stmt
+        .query_map(
+            rusqlite::params![MAX_STEP_BYTES, AGENT_MESSAGE_STEP_TYPE],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<Vec<u8>>>(1)?)),
+        )
+        .ok()?;
     let mut bytes = 0i64;
     for row in rows {
         let (size, payload) = row.ok()?;
@@ -444,7 +595,9 @@ fn agent_message_from(db: &rusqlite::Connection, sender_id: &str) -> Option<Stri
             break;
         }
         let Some(payload) = payload else { continue };
-        let Some(msg) = message(Some(&payload), STEP_AGENT_MESSAGE) else { continue };
+        let Some(msg) = message(Some(&payload), STEP_AGENT_MESSAGE) else {
+            continue;
+        };
         if text(Some(msg), 3).as_deref() != Some("agent_message") {
             continue;
         }
@@ -518,6 +671,8 @@ pub struct TranscriptStep {
     pub kind: String,
     pub status: Option<String>,
     pub text: Option<String>,
+    /// Uncapped source text length so streaming updates past `STEP_TEXT_CAP` still trigger mirroring.
+    pub text_len: usize,
     pub tool_calls: Vec<TranscriptToolCall>,
 }
 
@@ -556,7 +711,11 @@ pub struct ChildSnapshot {
 }
 
 fn cap(text: &str, limit: usize) -> String {
-    if text.chars().count() <= limit { text.to_owned() } else { format!("{}\u{2026}", text.chars().take(limit).collect::<String>()) }
+    if text.chars().count() <= limit {
+        text.to_owned()
+    } else {
+        format!("{}\u{2026}", text.chars().take(limit).collect::<String>())
+    }
 }
 
 fn decode_tool_args(args: &Value) -> Value {
@@ -564,7 +723,14 @@ fn decode_tool_args(args: &Value) -> Value {
         Value::Object(fields) => Value::Object(
             fields
                 .iter()
-                .map(|(k, v)| (k.clone(), v.as_str().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_else(|| v.clone())))
+                .map(|(k, v)| {
+                    (
+                        k.clone(),
+                        v.as_str()
+                            .and_then(|s| serde_json::from_str(s).ok())
+                            .unwrap_or_else(|| v.clone()),
+                    )
+                })
                 .collect(),
         ),
         Value::Null => Value::Object(serde_json::Map::new()),
@@ -581,20 +747,36 @@ fn parse_transcript_steps(contents: &str, prompt: &str) -> Vec<TranscriptStep> {
         .filter_map(|step| {
             let index = step["step_index"].as_u64()?;
             let kind = step["type"].as_str()?.to_owned();
-            if index == 0 && kind == "SYSTEM_MESSAGE" && (launch.is_empty() || step["content"].as_str().is_some_and(|c| c.contains(launch))) {
+            if index == 0
+                && kind == "SYSTEM_MESSAGE"
+                && (launch.is_empty()
+                    || step["content"].as_str().is_some_and(|c| c.contains(launch)))
+            {
                 return None;
             }
-            let text = step["content"].as_str().or(step["error"].as_str()).map(|t| cap(t, STEP_TEXT_CAP));
+            let raw_text = step["content"].as_str().or(step["error"].as_str());
+            let text_len = raw_text.map_or(0, str::len);
+            let text = raw_text.map(|t| cap(t, STEP_TEXT_CAP));
             let tool_calls = step["tool_calls"]
                 .as_array()
                 .into_iter()
                 .flatten()
                 .filter_map(|c| {
                     let name = c["name"].as_str()?.to_owned();
-                    Some(TranscriptToolCall { name, input: decode_tool_args(&c["args"]) })
+                    Some(TranscriptToolCall {
+                        name,
+                        input: decode_tool_args(&c["args"]),
+                    })
                 })
                 .collect();
-            Some(TranscriptStep { index, kind, status: step["status"].as_str().map(str::to_owned), text, tool_calls })
+            Some(TranscriptStep {
+                index,
+                kind,
+                status: step["status"].as_str().map(str::to_owned),
+                text,
+                text_len,
+                tool_calls,
+            })
         })
         .collect()
 }
@@ -607,18 +789,40 @@ fn to_api_steps(steps: Vec<TranscriptStep>) -> Vec<Step> {
             kind: s.kind,
             status: s.status,
             text: s.text,
-            tool_calls: s.tool_calls.into_iter().map(|tc| ToolCall { name: tc.name, input: cap(&tc.input.to_string(), TOOL_INPUT_CAP) }).collect(),
+            tool_calls: s
+                .tool_calls
+                .into_iter()
+                .map(|tc| ToolCall {
+                    name: tc.name,
+                    input: cap(&tc.input.to_string(), TOOL_INPUT_CAP),
+                })
+                .collect(),
         })
         .collect()
 }
 
 /// Reads the tail of a child's transcript, verified inside the instance profile.
-fn read_transcript_raw(root: &Path, conversation: &str, log_uri: &str, byte_cap: u64) -> Option<(String, bool)> {
+fn read_transcript_raw(
+    root: &Path,
+    conversation: &str,
+    log_uri: &str,
+    byte_cap: u64,
+) -> Option<(String, bool)> {
     use std::io::{Read, Seek};
     if !native_id(conversation) {
         return None;
     }
-    let expected = managed(root, &["antigravity-acp", "brain", conversation, ".system_generated", "logs", "transcript.jsonl"])?;
+    let expected = managed(
+        root,
+        &[
+            "antigravity-acp",
+            "brain",
+            conversation,
+            ".system_generated",
+            "logs",
+            "transcript.jsonl",
+        ],
+    )?;
     if !log_uri.is_empty() {
         let named = url::Url::parse(log_uri).ok()?.to_file_path().ok()?;
         if std::fs::canonicalize(named).ok()? != expected {
@@ -628,21 +832,87 @@ fn read_transcript_raw(root: &Path, conversation: &str, log_uri: &str, byte_cap:
     let mut file = std::fs::File::open(&expected).ok()?;
     let size = file.metadata().ok()?.len();
     let length = size.min(byte_cap);
-    file.seek(std::io::SeekFrom::Start(size - length)).ok()?;
-    let mut bytes = vec![];
-    file.take(length).read_to_end(&mut bytes).ok()?;
     let truncated = size > length;
-    let mut contents = String::from_utf8_lossy(&bytes).into_owned();
-    // A tail starts mid-line.
-    if truncated {
-        contents = contents.split_once('\n').map(|(_, rest)| rest.to_owned()).unwrap_or_default();
-    }
+    // Read one byte before the tail boundary so a clean line break isn't discarded.
+    let seek_to = if truncated {
+        (size - length).saturating_sub(1)
+    } else {
+        0
+    };
+    let read_len = size - seek_to;
+    file.seek(std::io::SeekFrom::Start(seek_to)).ok()?;
+    let mut bytes = vec![];
+    file.take(read_len).read_to_end(&mut bytes).ok()?;
+    let contents = if truncated {
+        if seek_to == 0 {
+            String::from_utf8_lossy(&bytes).into_owned()
+        } else if bytes.first() == Some(&b'\n') {
+            String::from_utf8_lossy(&bytes[1..]).into_owned()
+        } else {
+            String::from_utf8_lossy(&bytes)
+                .split_once('\n')
+                .map(|(_, rest)| rest.to_owned())
+                .unwrap_or_default()
+        }
+    } else {
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
     Some((contents, truncated))
 }
 
-fn read_transcript(root: &Path, conversation: &str, log_uri: &str, prompt: &str, byte_cap: u64) -> Option<(Vec<Step>, bool)> {
+fn read_transcript(
+    root: &Path,
+    conversation: &str,
+    log_uri: &str,
+    prompt: &str,
+    byte_cap: u64,
+) -> Option<(Vec<Step>, bool)> {
     let (contents, truncated) = read_transcript_raw(root, conversation, log_uri, byte_cap)?;
-    Some((to_api_steps(parse_transcript_steps(&contents, prompt)), truncated))
+    Some((
+        to_api_steps(parse_transcript_steps(&contents, prompt)),
+        truncated,
+    ))
+}
+
+/// Decodes `sessionId` (field 6) and workspace URIs (fields `1→1` and `7`)
+/// from a CLI 1.5+ `trajectory_metadata_blob`.
+pub(super) fn decode_trajectory_ownership(blob: &[u8]) -> Option<(Option<String>, Vec<String>)> {
+    let mut session_id = None;
+    let mut workspace_uris = Vec::new();
+    for (field, value) in fields(blob)? {
+        match field {
+            6 if session_id.is_none() => {
+                let s = std::str::from_utf8(value).ok()?.trim();
+                if !s.is_empty() {
+                    session_id = Some(s.to_owned());
+                }
+            }
+            1 => {
+                for (nested_field, nested_val) in fields(value)? {
+                    if nested_field == 1 {
+                        let uri = std::str::from_utf8(nested_val).ok()?.trim();
+                        if !uri.is_empty() {
+                            workspace_uris.push(uri.to_owned());
+                        }
+                    }
+                }
+            }
+            7 => {
+                let uri = std::str::from_utf8(value).ok()?.trim();
+                if !uri.is_empty() {
+                    workspace_uris.push(uri.to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+    Some((session_id, workspace_uris))
+}
+
+/// Resolves a symlink-free managed file below `profile_home`.
+pub(super) fn managed_file(profile_home: &Path, parts: &[&str]) -> Option<PathBuf> {
+    let root = std::fs::canonicalize(profile_home).ok()?;
+    managed(&root, parts)
 }
 
 /// `parts` below `root`, each a real entry (no link), the last a file.
@@ -652,42 +922,86 @@ fn managed(root: &Path, parts: &[&str]) -> Option<PathBuf> {
         current.push(part);
         let meta = std::fs::symlink_metadata(&current).ok()?;
         let file = i == parts.len() - 1;
-        if meta.file_type().is_symlink() || (if file { !meta.is_file() } else { !meta.is_dir() }) {
+        if meta.file_type().is_symlink()
+            || (if file {
+                !meta.is_file()
+            } else {
+                !meta.is_dir()
+            })
+        {
             return None;
         }
     }
     (std::fs::canonicalize(&current).ok()? == current).then_some(current)
 }
 
-fn open_session_db(profile_home: &Path, root_session: &str) -> Option<(PathBuf, rusqlite::Connection)> {
+fn open_session_db(
+    profile_home: &Path,
+    root_session: &str,
+) -> Option<(PathBuf, rusqlite::Connection)> {
     if !native_id(root_session) {
         return None;
     }
     let root = std::fs::canonicalize(profile_home).ok()?;
-    let db_path = managed(&root, &["antigravity-acp", "conversations", &format!("{root_session}.db")])?;
-    let db = rusqlite::Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX).ok()?;
+    let db_path = managed(
+        &root,
+        &[
+            "antigravity-acp",
+            "conversations",
+            &format!("{root_session}.db"),
+        ],
+    )?;
+    let db = rusqlite::Connection::open_with_flags(
+        &db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
     let _ = db.busy_timeout(std::time::Duration::from_millis(100));
     Some((root, db))
 }
 
 /// Finds this prompt's native command steps by their exact ACP tool-call ids.
-pub(super) fn command_steps(profile_home: &Path, session: &str, mark: i64, calls: &HashSet<&str>) -> HashMap<String, i64> {
+pub(super) fn command_steps(
+    profile_home: &Path,
+    session: &str,
+    mark: i64,
+    calls: &HashSet<&str>,
+) -> HashMap<String, i64> {
     let mut found = HashMap::new();
-    let Some((_, db)) = open_session_db(profile_home, session) else { return found };
+    let Some((_, db)) = open_session_db(profile_home, session) else {
+        return found;
+    };
     let Ok(mut stmt) = db.prepare(
         "SELECT idx, length(step_payload), CASE WHEN length(step_payload) <= ?1 THEN step_payload END
          FROM steps WHERE idx > ?2 AND step_type = ?3 AND step_format = 0 ORDER BY idx DESC LIMIT ?4",
     ) else { return found };
-    let Ok(rows) = stmt.query_map(rusqlite::params![MAX_STEP_BYTES, mark, GENERIC_TOOL_STEP_TYPE, MAX_INVOKE_ROWS], |row| {
-        Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?, row.get::<_, Option<Vec<u8>>>(2)?))
-    }) else { return found };
+    let Ok(rows) = stmt.query_map(
+        rusqlite::params![
+            MAX_STEP_BYTES,
+            mark,
+            GENERIC_TOOL_STEP_TYPE,
+            MAX_INVOKE_ROWS
+        ],
+        |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Option<i64>>(1)?,
+                row.get::<_, Option<Vec<u8>>>(2)?,
+            ))
+        },
+    ) else {
+        return found;
+    };
     let mut bytes = 0;
     for (idx, size, payload) in rows.map_while(Result::ok) {
         bytes += size.unwrap_or_default();
         if bytes > MAX_SCAN_BYTES {
             break;
         }
-        let call = message(message(payload.as_deref(), STEP_METADATA), METADATA_TOOL_CALL);
+        let call = message(
+            message(payload.as_deref(), STEP_METADATA),
+            METADATA_TOOL_CALL,
+        );
         if message(call, 2) == Some(b"run_command")
             && let Some(id) = message(call, 1).and_then(|id| std::str::from_utf8(id).ok())
             && calls.contains(id)
@@ -703,12 +1017,26 @@ pub(super) fn command_steps(profile_home: &Path, session: &str, mark: i64, calls
 
 /// Metadata only, from the command's own managed task log. The runtime's
 /// serialized arguments and output can contain paths outside this profile.
-pub(super) fn command_log_stamp(profile_home: &Path, session: &str, idx: i64) -> Option<(u64, std::time::SystemTime)> {
+pub(super) fn command_log_stamp(
+    profile_home: &Path,
+    session: &str,
+    idx: i64,
+) -> Option<(u64, std::time::SystemTime)> {
     if !native_id(session) || idx < 0 {
         return None;
     }
     let root = std::fs::canonicalize(profile_home).ok()?;
-    let path = managed(&root, &["antigravity-acp", "brain", session, ".system_generated", "tasks", &format!("task-{idx}.log")])?;
+    let path = managed(
+        &root,
+        &[
+            "antigravity-acp",
+            "brain",
+            session,
+            ".system_generated",
+            "tasks",
+            &format!("task-{idx}.log"),
+        ],
+    )?;
     let info = std::fs::symlink_metadata(path).ok()?;
     (info.is_file()).then_some((info.len(), info.modified().ok()?))
 }
@@ -718,37 +1046,112 @@ pub fn session_db_exists(profile_home: &Path, root_session: &str) -> bool {
     if !native_id(root_session) {
         return false;
     }
-    let Some(root) = std::fs::canonicalize(profile_home).ok() else { return false };
-    managed(&root, &["antigravity-acp", "conversations", &format!("{root_session}.db")]).is_some()
+    let Some(root) = std::fs::canonicalize(profile_home).ok() else {
+        return false;
+    };
+    managed(
+        &root,
+        &[
+            "antigravity-acp",
+            "conversations",
+            &format!("{root_session}.db"),
+        ],
+    )
+    .is_some()
 }
 
 /// Looks up the spawned child conversation for an `invoke_subagent` `tool_call_id`.
-pub fn lookup_spawned_child(profile_home: &Path, root_session: &str, tool_call_id: &str) -> Option<LiveChild> {
+pub fn lookup_spawned_child(
+    profile_home: &Path,
+    root_session: &str,
+    tool_call_id: &str,
+) -> Option<LiveChild> {
     let (_, db) = open_session_db(profile_home, root_session)?;
     let record = find_generic_record_by_call_id(&db, tool_call_id)?;
     let (conversation_id, log_uri) = record.children.into_iter().next()?;
     let (role, prompt) = record.launches.into_iter().next().unwrap_or_default();
-    Some(LiveChild { conversation_id, log_uri, role, prompt })
+    Some(LiveChild {
+        conversation_id,
+        log_uri,
+        role,
+        prompt,
+    })
+}
+
+/// Checks `.system_generated/subagents/<child>.json` under `root_session` for
+/// explicit kill state (`SUBAGENT_STATE_KILLED`), matching t3code.
+pub fn is_subagent_killed(profile_home: &Path, root_session: &str, conversation_id: &str) -> bool {
+    if !native_id(root_session) || !native_id(conversation_id) {
+        return false;
+    }
+    let Some(root) = std::fs::canonicalize(profile_home).ok() else {
+        return false;
+    };
+    let Some(path) = managed(
+        &root,
+        &[
+            "antigravity-acp",
+            "brain",
+            root_session,
+            ".system_generated",
+            "subagents",
+            &format!("{conversation_id}.json"),
+        ],
+    ) else {
+        return false;
+    };
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .is_some_and(|v| v["state"] == "SUBAGENT_STATE_KILLED")
+}
+
+/// Reads the executed model id from the latest `PLANNER_RESPONSE` step in a
+/// session's `transcript.jsonl`, if present.
+#[cfg(test)]
+pub fn read_executed_model(profile_home: &Path, conversation_id: &str) -> Option<String> {
+    let root = std::fs::canonicalize(profile_home).ok()?;
+    let (contents, _) = read_transcript_raw(&root, conversation_id, "", TRANSCRIPT_BYTE_CAP)?;
+    contents.lines().rev().find_map(|line| {
+        let step: Value = serde_json::from_str(line).ok()?;
+        (step["type"] == "PLANNER_RESPONSE")
+            .then(|| step["model"].as_str().map(str::trim).filter(|m| !m.is_empty()).map(str::to_owned))
+            .flatten()
+    })
 }
 
 /// Reads a child subagent's transcript steps, current lifecycle state, and final result.
-pub fn inspect_child(profile_home: &Path, root_session: &str, conversation_id: &str, log_uri: &str, prompt: &str) -> Option<ChildSnapshot> {
+pub fn inspect_child(
+    profile_home: &Path,
+    root_session: &str,
+    conversation_id: &str,
+    log_uri: &str,
+    prompt: &str,
+) -> Option<ChildSnapshot> {
     if !native_id(conversation_id) {
         return None;
     }
     let root = std::fs::canonicalize(profile_home).ok()?;
-    let parent_message = open_session_db(profile_home, root_session).and_then(|(_, db)| agent_message_from(&db, conversation_id));
+    let parent_message = open_session_db(profile_home, root_session)
+        .and_then(|(_, db)| agent_message_from(&db, conversation_id));
     let steps = read_transcript_raw(&root, conversation_id, log_uri, TRANSCRIPT_BYTE_CAP)
         .map(|(contents, _)| parse_transcript_steps(&contents, prompt))
         .unwrap_or_default();
 
     let last = steps.last();
     let last_status = last.and_then(|s| s.status.as_deref()).unwrap_or_default();
-    let status = if matches!(last_status, "ERROR" | "FAILED") {
+    let killed = is_subagent_killed(profile_home, root_session, conversation_id);
+    let status = if killed {
+        ChildState::Cancelled
+    } else if matches!(last_status, "ERROR" | "FAILED") {
         ChildState::Failed
     } else if matches!(last_status, "CANCELLED" | "CANCELED") {
         ChildState::Cancelled
-    } else if last.is_some_and(|s| s.kind == "PLANNER_RESPONSE" && s.status.as_deref() == Some("DONE") && s.tool_calls.is_empty()) {
+    } else if last.is_some_and(|s| {
+        s.kind == "PLANNER_RESPONSE"
+            && s.status.as_deref() == Some("DONE")
+            && s.tool_calls.is_empty()
+    }) {
         ChildState::Completed
     } else if parent_message.is_some() {
         ChildState::Completed
@@ -759,28 +1162,48 @@ pub fn inspect_child(profile_home: &Path, root_session: &str, conversation_id: &
     let planner_reply = steps
         .iter()
         .rev()
-        .find(|s| s.kind == "PLANNER_RESPONSE" && s.text.as_deref().is_some_and(|t| !t.trim().is_empty()))
+        .find(|s| {
+            s.kind == "PLANNER_RESPONSE" && s.text.as_deref().is_some_and(|t| !t.trim().is_empty())
+        })
         .and_then(|s| s.text.clone());
     let replied = parent_message.is_some();
     let result = match status {
-        ChildState::Failed => last.and_then(|s| s.text.clone()).or(parent_message).or(planner_reply),
+        ChildState::Failed => last
+            .and_then(|s| s.text.clone())
+            .or(parent_message)
+            .or(planner_reply),
         ChildState::Completed => parent_message.or(planner_reply),
         ChildState::Cancelled => planner_reply.or(parent_message),
         ChildState::Running => None,
     };
-    Some(ChildSnapshot { steps, status, result, replied })
+    Some(ChildSnapshot {
+        steps,
+        status,
+        result,
+        replied,
+    })
 }
 
 /// Highest `idx` currently recorded in the parent session's `steps` table.
 pub fn latest_step_idx(profile_home: &Path, root_session: &str) -> Option<i64> {
     let (_, db) = open_session_db(profile_home, root_session)?;
-    db.query_row("SELECT max(idx) FROM steps", [], |r| r.get::<_, Option<i64>>(0)).ok().flatten()
+    db.query_row("SELECT max(idx) FROM steps", [], |r| {
+        r.get::<_, Option<i64>>(0)
+    })
+    .ok()
+    .flatten()
 }
 
 /// Whether the parent session's latest step after `min_step_idx` is a finished
 /// `PLANNER_RESPONSE` with no pending tool calls.
-pub fn parent_turn_settled(profile_home: &Path, root_session: &str, min_step_idx: Option<i64>) -> bool {
-    let Some((_, db)) = open_session_db(profile_home, root_session) else { return false };
+pub fn parent_turn_settled(
+    profile_home: &Path,
+    root_session: &str,
+    min_step_idx: Option<i64>,
+) -> bool {
+    let Some((_, db)) = open_session_db(profile_home, root_session) else {
+        return false;
+    };
     let Ok((idx, step_type, status, payload)) = db.query_row(
         "SELECT idx, step_type, status, CASE WHEN length(step_payload) <= ?1 THEN step_payload END FROM steps WHERE step_format = 0 ORDER BY idx DESC LIMIT 1",
         [MAX_STEP_BYTES],
@@ -795,18 +1218,30 @@ pub fn parent_turn_settled(profile_home: &Path, root_session: &str, min_step_idx
         return false;
     }
     let Some(payload) = payload else { return false };
-    let Some(planner) = message(Some(&payload), STEP_PLANNER_RESPONSE) else { return false };
+    let Some(planner) = message(Some(&payload), STEP_PLANNER_RESPONSE) else {
+        return false;
+    };
     messages(planner, PLANNER_TOOL_CALLS).is_some_and(|calls| calls.is_empty())
 }
 
 /// The children a batch launched, as the parent session's own record proves
 /// them (none when it does not).
-pub fn read(profile_home: &Path, root_session: &str, batch: &Batch, siblings: &[Batch]) -> Vec<Child> {
-    let Some((root, db)) = open_session_db(profile_home, root_session) else { return vec![] };
-    let Some(record) = find_record(&db, root_session, batch, siblings) else { return vec![] };
+pub fn read(
+    profile_home: &Path,
+    root_session: &str,
+    batch: &Batch,
+    siblings: &[Batch],
+) -> Vec<Child> {
+    let Some((root, db)) = open_session_db(profile_home, root_session) else {
+        return vec![];
+    };
+    let Some(record) = find_record(&db, root_session, batch, siblings) else {
+        return vec![];
+    };
     drop(db);
     // One budget for the batch, however many children ran.
-    let byte_cap = TRANSCRIPT_BYTE_CAP.min(BATCH_TRANSCRIPT_BYTES / record.children.len().max(1) as u64);
+    let byte_cap =
+        TRANSCRIPT_BYTE_CAP.min(BATCH_TRANSCRIPT_BYTES / record.children.len().max(1) as u64);
     record
         .children
         .iter()
@@ -814,7 +1249,13 @@ pub fn read(profile_home: &Path, root_session: &str, batch: &Batch, siblings: &[
         .map(|(i, (conversation, log_uri))| {
             let (role, prompt) = record.launches.get(i).cloned().unwrap_or_default();
             let transcript = read_transcript(&root, conversation, log_uri, &prompt, byte_cap);
-            Child { conversation_id: conversation.clone(), role, prompt, truncated: transcript.as_ref().is_some_and(|t| t.1), steps: transcript.map(|t| t.0) }
+            Child {
+                conversation_id: conversation.clone(),
+                role,
+                prompt,
+                truncated: transcript.as_ref().is_some_and(|t| t.1),
+                steps: transcript.map(|t| t.0),
+            }
         })
         .collect()
 }
@@ -842,20 +1283,39 @@ pub mod tests {
     }
 
     /// An `invoke_subagent` step payload (legacy `step_type = 127`).
-    pub fn invoke_step(tool_call: &str, specs: &[(&str, &str)], children: &[(&str, &str)]) -> Vec<u8> {
+    pub fn invoke_step(
+        tool_call: &str,
+        specs: &[(&str, &str)],
+        children: &[(&str, &str)],
+    ) -> Vec<u8> {
         let mut invoke = vec![];
         for (role, prompt) in specs {
-            invoke.extend(field(INVOKE_SPECS, &[field(2, role.as_bytes()), field(3, prompt.as_bytes())].concat()));
+            invoke.extend(field(
+                INVOKE_SPECS,
+                &[field(2, role.as_bytes()), field(3, prompt.as_bytes())].concat(),
+            ));
         }
         for (id, uri) in children {
-            invoke.extend(field(INVOKE_RESULTS, &[field(1, id.as_bytes()), field(2, uri.as_bytes())].concat()));
+            invoke.extend(field(
+                INVOKE_RESULTS,
+                &[field(1, id.as_bytes()), field(2, uri.as_bytes())].concat(),
+            ));
         }
-        let metadata = field(STEP_METADATA, &field(METADATA_TOOL_CALL, &field(1, tool_call.as_bytes())));
+        let metadata = field(
+            STEP_METADATA,
+            &field(METADATA_TOOL_CALL, &field(1, tool_call.as_bytes())),
+        );
         [metadata, field(STEP_INVOKE_SUBAGENT, &invoke)].concat()
     }
 
     /// An `agy` 1.5.x `step_type = 132` (`invoke_subagent`) payload.
-    pub fn generic_invoke_step(tool_call: &str, role: &str, prompt: &str, child_id: &str, log_uri: &str) -> Vec<u8> {
+    pub fn generic_invoke_step(
+        tool_call: &str,
+        role: &str,
+        prompt: &str,
+        child_id: &str,
+        log_uri: &str,
+    ) -> Vec<u8> {
         let tc = [field(1, tool_call.as_bytes()), field(2, b"invoke_subagent")].concat();
         let metadata = field(STEP_METADATA, &field(METADATA_TOOL_CALL, &tc));
         let out_text = format!(
@@ -863,7 +1323,10 @@ pub mod tests {
         );
         let generic = [
             field(1, &[field(1, b"Role"), field(2, role.as_bytes())].concat()),
-            field(1, &[field(1, b"Prompt"), field(2, prompt.as_bytes())].concat()),
+            field(
+                1,
+                &[field(1, b"Prompt"), field(2, prompt.as_bytes())].concat(),
+            ),
             field(2, &field(1, out_text.as_bytes())),
         ]
         .concat();
@@ -882,9 +1345,20 @@ pub mod tests {
         let call = serde_json::json!({ "title": "Run invoke_subagent?", "kind": "other", "rawInput": { "Subagents": [{ "Role": "tester", "Prompt": "run tests" }, { "Role": "docs", "Prompt": "write docs" }] } });
         assert!(is_subagent_call(&call));
         assert!(is_batch_call(&call));
-        assert!(!is_subagent_call(&serde_json::json!({ "title": "Run invoke_subagent?", "_meta": { "is_mcp_tool_call": true } })));
-        assert_eq!(batch(&call), ("tester, docs".into(), "tester\nrun tests\n\ndocs\nwrite docs".into()));
-        assert_eq!(batch(&serde_json::json!({ "title": "Running start_subagent" })).0, BATCH_TITLE);
+        assert!(!is_subagent_call(
+            &serde_json::json!({ "title": "Run invoke_subagent?", "_meta": { "is_mcp_tool_call": true } })
+        ));
+        assert_eq!(
+            batch(&call),
+            (
+                "tester, docs".into(),
+                "tester\nrun tests\n\ndocs\nwrite docs".into()
+            )
+        );
+        assert_eq!(
+            batch(&serde_json::json!({ "title": "Running start_subagent" })).0,
+            BATCH_TITLE
+        );
 
         // agy 1.5.x single-subagent format ("Run invoke_subagent", no "?", direct Role/Prompt/TypeName/Model)
         let single = serde_json::json!({
@@ -895,7 +1369,10 @@ pub mod tests {
         });
         assert!(is_subagent_call(&single));
         assert!(!is_batch_call(&single));
-        assert_eq!(batch(&single), ("App Icon Designer A".into(), "Render concept A".into()));
+        assert_eq!(
+            batch(&single),
+            ("App Icon Designer A".into(), "Render concept A".into())
+        );
         assert_eq!(model_of(&single).as_deref(), Some("pro"));
 
         let inherited = serde_json::json!({
@@ -904,13 +1381,17 @@ pub mod tests {
             "args": { "TypeName": "research", "Prompt": "Audit the repo", "Model": "inherit" }
         });
         assert!(is_subagent_call(&inherited));
-        assert_eq!(batch(&inherited), ("research".into(), "Audit the repo".into()));
+        assert_eq!(
+            batch(&inherited),
+            ("research".into(), "Audit the repo".into())
+        );
         assert_eq!(model_of(&inherited), None);
     }
 
     #[test]
     fn a_batchs_children_are_read_from_the_parents_own_log() {
-        let home = std::env::temp_dir().join(format!("domovoi-ag-children-{}", crate::util::new_uuid()));
+        let home =
+            std::env::temp_dir().join(format!("domovoi-ag-children-{}", crate::util::new_uuid()));
         let conversations = home.join("antigravity-acp/conversations");
         std::fs::create_dir_all(&conversations).unwrap();
         let logs = home.join("antigravity-acp/brain/child-1/.system_generated/logs");
@@ -924,18 +1405,40 @@ pub mod tests {
         let uri = url::Url::from_file_path(&canonical).unwrap().to_string();
         let db = rusqlite::Connection::open(conversations.join("root-1.db")).unwrap();
         db.execute_batch("CREATE TABLE steps (idx INTEGER, step_type INTEGER, step_format INTEGER, step_payload BLOB)").unwrap();
-        db.execute("INSERT INTO steps VALUES (3, 127, 0, ?1)", [invoke_step("tc-9", &[("tester", "run tests")], &[("child-1", &uri)])]).unwrap();
+        db.execute(
+            "INSERT INTO steps VALUES (3, 127, 0, ?1)",
+            [invoke_step(
+                "tc-9",
+                &[("tester", "run tests")],
+                &[("child-1", &uri)],
+            )],
+        )
+        .unwrap();
         drop(db);
-        let batch = Batch { native_task_id: "call-random".into(), title: Some("tester".into()), prompt: "run tests".into() };
+        let batch = Batch {
+            native_task_id: "call-random".into(),
+            title: Some("tester".into()),
+            prompt: "run tests".into(),
+        };
         let children = read(&home, "root-1", &batch, &[]);
         assert_eq!(children.len(), 1);
         let c = &children[0];
-        assert_eq!((c.conversation_id.as_str(), c.role.as_str(), c.truncated), ("child-1", "tester", false));
+        assert_eq!(
+            (c.conversation_id.as_str(), c.role.as_str(), c.truncated),
+            ("child-1", "tester", false)
+        );
         let steps = c.steps.as_ref().unwrap();
         assert_eq!(steps.len(), 1, "the launch envelope is left out");
-        assert_eq!(steps[0].tool_calls[0].input, "{\"CommandLine\":\"cargo test\"}");
+        assert_eq!(
+            steps[0].tool_calls[0].input,
+            "{\"CommandLine\":\"cargo test\"}"
+        );
         // A sibling with the same launch text: which one it was is unproven.
-        let twin = Batch { native_task_id: "other".into(), title: Some("tester".into()), prompt: "run tests".into() };
+        let twin = Batch {
+            native_task_id: "other".into(),
+            title: Some("tester".into()),
+            prompt: "run tests".into(),
+        };
         assert!(read(&home, "root-1", &batch, &[twin]).is_empty());
         assert!(read(&home, "../x", &batch, &[]).is_empty());
         let _ = std::fs::remove_dir_all(&home);
@@ -943,7 +1446,10 @@ pub mod tests {
 
     #[test]
     fn agy_1_5_step_132_children_and_live_inspection_work() {
-        let home = std::env::temp_dir().join(format!("domovoi-ag-15-children-{}", crate::util::new_uuid()));
+        let home = std::env::temp_dir().join(format!(
+            "domovoi-ag-15-children-{}",
+            crate::util::new_uuid()
+        ));
         let conversations = home.join("antigravity-acp/conversations");
         std::fs::create_dir_all(&conversations).unwrap();
         let logs = home.join("antigravity-acp/brain/child-15/.system_generated/logs");
@@ -959,19 +1465,40 @@ pub mod tests {
         db.execute_batch("CREATE TABLE steps (idx INTEGER, step_type INTEGER, status INTEGER, step_format INTEGER, step_payload BLOB)").unwrap();
         db.execute(
             "INSERT INTO steps VALUES (66, 132, 3, 0, ?1)",
-            [generic_invoke_step("call_1234", "App Icon Designer A", "Generate icon", "child-15", &uri)],
-        ).unwrap();
+            [generic_invoke_step(
+                "call_1234",
+                "App Icon Designer A",
+                "Generate icon",
+                "child-15",
+                &uri,
+            )],
+        )
+        .unwrap();
 
         // Lookup by tool_call_id finds the child even while running.
         let child = lookup_spawned_child(&home, "root-15", "call_1234").expect("spawned child");
-        assert_eq!((child.conversation_id.as_str(), child.role.as_str()), ("child-15", "App Icon Designer A"));
-        let running = inspect_child(&home, "root-15", &child.conversation_id, &child.log_uri, &child.prompt).unwrap();
+        assert_eq!(
+            (child.conversation_id.as_str(), child.role.as_str()),
+            ("child-15", "App Icon Designer A")
+        );
+        let running = inspect_child(
+            &home,
+            "root-15",
+            &child.conversation_id,
+            &child.log_uri,
+            &child.prompt,
+        )
+        .unwrap();
         assert_eq!(running.status, ChildState::Running);
         assert_eq!(running.steps.len(), 1);
         assert_eq!(running.steps[0].tool_calls[0].name, "generate_image");
 
         // Also readable via getNativeChildWork's `read`.
-        let batch = Batch { native_task_id: "call_1234".into(), title: Some("App Icon Designer A".into()), prompt: "Generate icon".into() };
+        let batch = Batch {
+            native_task_id: "call_1234".into(),
+            title: Some("App Icon Designer A".into()),
+            prompt: "Generate icon".into(),
+        };
         let api_children = read(&home, "root-15", &batch, &[]);
         assert_eq!(api_children.len(), 1);
         assert_eq!(api_children[0].conversation_id, "child-15");
@@ -983,17 +1510,60 @@ pub mod tests {
             "{\"step_index\":2,\"type\":\"GENERIC\",\"status\":\"DONE\",\"content\":\"Generated /tmp/icon_a.png\"}\n",
             "{\"step_index\":3,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"content\":\"Sent icon path to parent.\"}\n",
         )).unwrap();
-        db.execute("INSERT INTO steps VALUES (72, 101, 3, 0, ?1)", [agent_message_step("child-15", "/tmp/icon_a.png")]).unwrap();
+        db.execute(
+            "INSERT INTO steps VALUES (72, 101, 3, 0, ?1)",
+            [agent_message_step("child-15", "/tmp/icon_a.png")],
+        )
+        .unwrap();
         // Parent finishes its wake-up reply (step_type 15, status 3, no tool calls).
-        db.execute("INSERT INTO steps VALUES (73, 15, 3, 0, ?1)", [field(STEP_PLANNER_RESPONSE, &field(1, b"All icons ready!"))]).unwrap();
+        db.execute(
+            "INSERT INTO steps VALUES (73, 15, 3, 0, ?1)",
+            [field(STEP_PLANNER_RESPONSE, &field(1, b"All icons ready!"))],
+        )
+        .unwrap();
         drop(db);
 
-        let done = inspect_child(&home, "root-15", &child.conversation_id, &child.log_uri, &child.prompt).unwrap();
+        let done = inspect_child(
+            &home,
+            "root-15",
+            &child.conversation_id,
+            &child.log_uri,
+            &child.prompt,
+        )
+        .unwrap();
         assert_eq!(done.status, ChildState::Completed);
         assert_eq!(done.result.as_deref(), Some("/tmp/icon_a.png"));
         assert_eq!(done.steps.len(), 3);
         assert!(parent_turn_settled(&home, "root-15", Some(71)));
         assert!(!parent_turn_settled(&home, "root-15", Some(73)));
+        // Confirm 1-byte lookback keeps a line starting cleanly on the tail boundary.
+        let canon = std::fs::canonicalize(&home).unwrap();
+        let mut exact = String::from("{\"step_index\":0,\"type\":\"PLANNER_RESPONSE\",\"content\":\"first\"}\n");
+        let line2 = "{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"content\":\"second\"}\n";
+        exact.push_str(line2);
+        let tpath = canon.join(format!("antigravity-acp/brain/{}/", child.conversation_id));
+        let _ = std::fs::create_dir_all(tpath.join(".system_generated/logs"));
+        std::fs::write(tpath.join(".system_generated/logs/transcript.jsonl"), &exact).unwrap();
+        let (tail, truncated) = read_transcript_raw(&canon, &child.conversation_id, "", line2.len() as u64).unwrap();
+        assert!(truncated);
+        assert_eq!(tail, line2);
+        // Confirm executed model & killed subagent marker parsing.
+        let model_line = "{\"step_index\":2,\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-argon\",\"content\":\"ok\"}\n";
+        std::fs::write(tpath.join(".system_generated/logs/transcript.jsonl"), model_line).unwrap();
+        assert_eq!(
+            read_executed_model(&canon, &child.conversation_id).as_deref(),
+            Some("gemini-4-argon")
+        );
+        let sub_dir = canon.join("antigravity-acp/brain/root-15/.system_generated/subagents");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        assert!(!is_subagent_killed(&canon, "root-15", &child.conversation_id));
+        std::fs::write(
+            sub_dir.join(format!("{}.json", child.conversation_id)),
+            r#"{"state":"SUBAGENT_STATE_KILLED"}"#,
+        )
+        .unwrap();
+        assert!(is_subagent_killed(&canon, "root-15", &child.conversation_id));
+
         let _ = std::fs::remove_dir_all(&home);
     }
 }

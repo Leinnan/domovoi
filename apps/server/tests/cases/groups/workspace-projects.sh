@@ -15,10 +15,9 @@ write_gitconfig
 cat > bin/git <<'SH'
 #!/bin/sh
 here=$(cd "$(dirname "$0")/.." && pwd)
-if [ -f "$here/git-init-fails" ] && [ "$1" = init ]; then
-  echo "fatal: cannot init here" >&2
-  exit 1
-fi
+case " $* " in
+  *" init "*) [ ! -f "$here/git-init-fails" ] || { echo "fatal: cannot init here" >&2; exit 1; } ;;
+esac
 exec /usr/bin/git "$@"
 SH
 chmod +x bin/git

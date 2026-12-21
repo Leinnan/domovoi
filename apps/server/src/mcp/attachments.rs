@@ -11,7 +11,11 @@
 //! can no longer be sent or discarded through these tools; no document text is
 //! extracted for the agent that receives a file.
 
-#![expect(clippy::disallowed_types, clippy::disallowed_macros, reason = "the MCP wire: tool schemas, tool arguments and tool results")]
+#![expect(
+    clippy::disallowed_types,
+    clippy::disallowed_macros,
+    reason = "the MCP wire: tool schemas, tool arguments and tool results"
+)]
 
 use super::{Call, object, s, tool};
 use domovoi_model::typed::{ChatAttachment, ConversationMessage, Run};
@@ -32,15 +36,31 @@ fn owners() -> &'static Mutex<HashMap<String, (String, i64)>> {
 
 pub fn tools() -> Vec<Value> {
     vec![
-        tool("attachment_prepare_upload", "Get an upload URL. POST the file's exact bytes to `uploadUrl` (else this server's `relativeUrl`), then send it with `thread_send_attachments` and the returned `attachmentId`.",
-            json!({ "upload": object("{\"type\":\"image\"|\"file\",\"name\":\"shot.png\",\"mimeType\":\"image/png\",\"sizeBytes\":1234}.") }), &["upload"], false),
-        tool("attachment_discard", "Discard a pending upload (not a sent attachment).", json!({ "attachmentId": s("From `attachment_prepare_upload`.") }), &["attachmentId"], false),
-        tool("thread_send_attachments", "Send uploaded attachments as a new message to a thread of this project (default: this one); it starts the thread or queues behind its work. No retry key. Success does not mean the provider read them or finished.",
+        tool(
+            "attachment_prepare_upload",
+            "Get an upload URL. POST the file's exact bytes to `uploadUrl` (else this server's `relativeUrl`), then send it with `thread_send_attachments` and the returned `attachmentId`.",
+            json!({ "upload": object("{\"type\":\"image\"|\"file\",\"name\":\"shot.png\",\"mimeType\":\"image/png\",\"sizeBytes\":1234}.") }),
+            &["upload"],
+            false,
+        ),
+        tool(
+            "attachment_discard",
+            "Discard a pending upload (not a sent attachment).",
+            json!({ "attachmentId": s("From `attachment_prepare_upload`.") }),
+            &["attachmentId"],
+            false,
+        ),
+        tool(
+            "thread_send_attachments",
+            "Send uploaded attachments as a new message to a thread of this project (default: this one); it starts the thread or queues behind its work. No retry key. Success does not mean the provider read them or finished.",
             json!({
                 "threadId": s("Default: this thread."),
                 "message": s("Text sent with them."),
                 "attachments": { "type": "array", "minItems": 1, "maxItems": MAX_ATTACHMENTS, "items": object("{\"type\":\"image\"|\"file\",\"id\":\"<attachmentId>\",\"name\":\"...\",\"mimeType\":\"...\",\"sizeBytes\":1234}"), "description": "1 to 8 attachments." },
-            }), &["attachments"], false),
+            }),
+            &["attachments"],
+            false,
+        ),
     ]
 }
 
@@ -58,8 +78,11 @@ fn now() -> i64 {
 }
 
 fn prepare(c: &Call<'_>) -> Result<Value, String> {
-    let request: crate::attachments::UploadRequest = serde_json::from_value(c.args["upload"].clone()).map_err(|e| format!("invalid_request: upload: {e}"))?;
-    let url = crate::attachments::issue_upload_url(&c.state.paths.userdata, request).map_err(|e| format!("unavailable: {e}"))?;
+    let request: crate::attachments::UploadRequest =
+        serde_json::from_value(c.args["upload"].clone())
+            .map_err(|e| format!("invalid_request: upload: {e}"))?;
+    let url = crate::attachments::issue_upload_url(&c.state.paths.userdata, request)
+        .map_err(|e| format!("unavailable: {e}"))?;
     {
         let mut owners = crate::util::locked(owners());
         let at = now();
@@ -74,13 +97,18 @@ fn prepare(c: &Call<'_>) -> Result<Value, String> {
 }
 
 fn prepared_by_caller(c: &Call<'_>, attachment_id: &str) -> bool {
-    crate::util::locked(owners()).get(attachment_id).is_some_and(|(owner, _)| *owner == c.caller.thread_id)
+    crate::util::locked(owners())
+        .get(attachment_id)
+        .is_some_and(|(owner, _)| *owner == c.caller.thread_id)
 }
 
 fn discard(c: &Call<'_>) -> Result<Value, String> {
     let id = c.required("attachmentId")?;
     if !prepared_by_caller(c, &id) {
-        return Err("invalid_request: Only the caller that prepared a pending upload can discard it.".into());
+        return Err(
+            "invalid_request: Only the caller that prepared a pending upload can discard it."
+                .into(),
+        );
     }
     crate::attachments::delete_pending(&c.state.paths.userdata, &id);
     crate::util::locked(owners()).remove(&id);
@@ -98,17 +126,29 @@ fn attachment_id(a: &ChatAttachment) -> Option<&str> {
 async fn send(c: &Call<'_>) -> Result<Value, String> {
     let (id, thread) = c.thread()?;
     if thread.archived_at.is_some() {
-        return Err("invalid_request: Unarchive the target thread before sending attachments.".into());
+        return Err(
+            "invalid_request: Unarchive the target thread before sending attachments.".into(),
+        );
     }
-    let sent = c.args["attachments"].as_array().cloned().unwrap_or_default();
+    let sent = c.args["attachments"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
     if sent.is_empty() || sent.len() > MAX_ATTACHMENTS {
-        return Err(format!("invalid_request: send 1 to {MAX_ATTACHMENTS} attachments."));
+        return Err(format!(
+            "invalid_request: send 1 to {MAX_ATTACHMENTS} attachments."
+        ));
     }
     let text = c.args["message"].as_str().unwrap_or_default();
     if text.chars().count() > MAX_MESSAGE_CHARS {
-        return Err(format!("invalid_request: message is longer than {MAX_MESSAGE_CHARS} characters."));
+        return Err(format!(
+            "invalid_request: message is longer than {MAX_MESSAGE_CHARS} characters."
+        ));
     }
-    let messages = c.store().records::<ConversationMessage>(&id).map_err(|e| e.to_string())?;
+    let messages = c
+        .store()
+        .records::<ConversationMessage>(&id)
+        .map_err(|e| e.to_string())?;
     let mut attachments = vec![];
     for raw in sent {
         let mut raw = raw;
@@ -118,9 +158,15 @@ async fn send(c: &Call<'_>) -> Result<Value, String> {
                 fields.remove("source");
             }
         }
-        let attachment: ChatAttachment = serde_json::from_value(raw).map_err(|e| format!("invalid_request: attachment: {e}"))?;
-        let Some(aid) = attachment_id(&attachment).map(str::to_owned) else { return Err("invalid_request: attachments are images or files.".into()) };
-        let owned = messages.iter().flat_map(|m| m.attachments.iter()).find(|held| attachment_id(held) == Some(aid.as_str()));
+        let attachment: ChatAttachment =
+            serde_json::from_value(raw).map_err(|e| format!("invalid_request: attachment: {e}"))?;
+        let Some(aid) = attachment_id(&attachment).map(str::to_owned) else {
+            return Err("invalid_request: attachments are images or files.".into());
+        };
+        let owned = messages
+            .iter()
+            .flat_map(|m| m.attachments.iter())
+            .find(|held| attachment_id(held) == Some(aid.as_str()));
         let attachment = match owned {
             // Already the thread's: sent as the thread holds it.
             Some(held) => held.clone(),
@@ -150,9 +196,18 @@ async fn send(c: &Call<'_>) -> Result<Value, String> {
             }
         }
     }
-    let stored = c.store().records::<ConversationMessage>(&id).map_err(|e| e.to_string())?;
-    let run_id = stored.iter().find(|m| m.id.as_str() == message_id).and_then(|m| m.run_id.clone());
+    let stored = c
+        .store()
+        .records::<ConversationMessage>(&id)
+        .map_err(|e| e.to_string())?;
+    let run_id = stored
+        .iter()
+        .find(|m| m.id.as_str() == message_id)
+        .and_then(|m| m.run_id.clone());
     let runs = c.store().records::<Run>(&id).map_err(|e| e.to_string())?;
-    let status = run_id.as_ref().and_then(|r| runs.iter().find(|x| x.id == *r)).map(|r| r.status.clone());
+    let status = run_id
+        .as_ref()
+        .and_then(|r| runs.iter().find(|x| x.id == *r))
+        .map(|r| r.status.clone());
     Ok(json!({ "threadId": id, "messageId": message_id, "runId": run_id, "status": status }))
 }

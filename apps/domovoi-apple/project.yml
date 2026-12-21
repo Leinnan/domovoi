@@ -86,6 +86,7 @@ targets:
     sources:
       - path: Smoke
       - path: Common/Core.swift
+      - path: Common/ModelOptionSection.swift
       - path: Common/CodeHighlight.swift
       - path: Common/TranscriptRenderModel.swift
       - path: Common/SecureStore.swift
@@ -111,14 +112,18 @@ targets:
         embed: true
       - target: DomovoiShare
         embed: true
+      - target: DomovoiNotificationService
+        embed: true
     entitlements:
       path: iOS/DomovoiIOS.entitlements
       properties:
         aps-environment: development
         com.apple.security.application-groups: [group.com.crayen.domovoi]
+        keychain-access-groups: ["$(AppIdentifierPrefix)com.crayen.domovoi.shared"]
     info:
       path: iOS/Info.plist
       properties:
+        AppIdentifierPrefix: $(AppIdentifierPrefix)
         CFBundleDisplayName: Domovoi
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
@@ -206,6 +211,7 @@ targets:
       - path: ShareExtension
         excludes: [Info.plist, DomovoiShare.entitlements]
       - path: Activity
+        excludes: [ApprovalIntent.swift, FleetActivity.swift, WidgetIntents.swift, PushCrypto.swift]
       # Images are made ready to upload as the app does.
       - path: Common/ImagePreparation.swift
     entitlements:
@@ -236,6 +242,39 @@ targets:
         # Item providers hand back untyped values; the strict checks of
         # Swift 6 have nothing to add in a one-screen extension.
         SWIFT_VERSION: "5.0"
+        SUPPORTED_PLATFORMS: "iphoneos iphonesimulator"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SKIP_INSTALL: YES
+  DomovoiNotificationService:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "26.0"
+    sources:
+      - path: NotificationService
+        excludes: [Info.plist, DomovoiNotificationService.entitlements]
+      - path: Activity
+        excludes: [ApprovalIntent.swift, FleetActivity.swift, WidgetIntents.swift]
+    entitlements:
+      path: NotificationService/DomovoiNotificationService.entitlements
+      properties:
+        com.apple.security.application-groups: [group.com.crayen.domovoi]
+        keychain-access-groups: ["$(AppIdentifierPrefix)com.crayen.domovoi.shared"]
+    info:
+      path: NotificationService/Info.plist
+      properties:
+        AppIdentifierPrefix: $(AppIdentifierPrefix)
+        CFBundleDisplayName: Domovoi Notification Service
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.usernotifications.service
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).NotificationService
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.crayen.domovoi.notification-service
+        DEVELOPMENT_TEAM: ${DEVELOPMENT_TEAM}
+        CODE_SIGN_STYLE: Automatic
+        SWIFT_VERSION: "6.0"
         SUPPORTED_PLATFORMS: "iphoneos iphonesimulator"
         TARGETED_DEVICE_FAMILY: "1,2"
         SKIP_INSTALL: YES

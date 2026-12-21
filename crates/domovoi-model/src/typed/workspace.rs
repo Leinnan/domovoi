@@ -281,6 +281,10 @@ pub struct TerminalSessionSnapshot {
     /// The height of that grid. Older servers omit it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rows: Option<u64>,
+    /// The instance the snapshot belongs to: a replaced session or a server
+    /// restart has a new one. Older servers omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
 }
 
 /// A terminal as lists show it (`TerminalSummary`).
@@ -299,20 +303,58 @@ pub struct TerminalSummary {
     pub label: String,
     /// When the terminal last changed; the schema leaves its format open.
     pub updated_at: String,
+    /// The instance the terminal belongs to: a replaced session or a server
+    /// restart has a new one. Older servers omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
+}
+
+/// One terminal of the host's catalog (`domovoi.terminals.host.catalog`):
+/// a thread's terminal, or a standalone shell, which has an empty thread id.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostTerminal {
+    /// The thread the terminal belongs to; empty for a standalone shell.
+    pub thread_id: String,
+    pub terminal_id: String,
+    /// A replaced session or a server restart has a new one.
+    pub instance_id: String,
+    pub label: String,
+    /// The title the program set, when it did.
+    pub title: Option<String>,
+    /// The directory the shell started in.
+    pub cwd: String,
+    /// The directory the shell last reported (OSC 7), when it did.
+    pub reported_cwd: Option<String>,
+    pub status: TerminalSessionStatus,
+    /// The shell's process is alive on this server.
+    pub running: bool,
+    pub exit_code: Option<i64>,
+    /// A screen was saved for the ended terminal (replayed as text).
+    pub has_saved_screen: bool,
+    /// When the terminal last changed; the schema leaves its format open.
+    pub updated_at: String,
 }
 
 /// One item of `subscribeTerminalMetadata` (`TerminalMetadataStreamEvent`).
 ///
 /// `Other` is an event of a type this build does not know, kept as it was sent.
 #[derive(Clone, Debug, PartialEq, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub enum TerminalMetadataEvent {
     /// Every terminal there is.
     Snapshot { terminals: Vec<TerminalSummary> },
     /// A terminal that is new or changed.
     Upsert { terminal: Box<TerminalSummary> },
     /// A terminal that was closed.
-    Remove { thread_id: String, terminal_id: String },
+    Remove {
+        thread_id: String,
+        terminal_id: String,
+    },
     #[serde(untagged)]
     Other(UnknownTerminalMetadataEvent),
 }
@@ -328,7 +370,9 @@ impl TerminalMetadataEvent {
     pub fn from_value(event: Value) -> serde_json::Result<Self> {
         match event {
             Value::Object(fields) => Self::from_fields(fields),
-            _ => Err(serde_json::Error::custom("a terminal metadata event is an object")),
+            _ => Err(serde_json::Error::custom(
+                "a terminal metadata event is an object",
+            )),
         }
     }
 
@@ -338,16 +382,28 @@ impl TerminalMetadataEvent {
         match Self::of_known_type::<E>(&event_type, &mut fields) {
             Ok(Some(event)) => Ok(event),
             Ok(None) => Ok(Self::Other(restore_tag(fields, "type", event_type).into())),
-            Err(error) => Err(E::custom(format_args!("terminal metadata event `{event_type}`: {error}"))),
+            Err(error) => Err(E::custom(format_args!(
+                "terminal metadata event `{event_type}`: {error}"
+            ))),
         }
     }
 
     /// The event of `event_type` in `fields`, or `None` for a type this build does not know.
-    fn of_known_type<E: Error>(event_type: &str, fields: &mut Map<String, Value>) -> Result<Option<Self>, E> {
+    fn of_known_type<E: Error>(
+        event_type: &str,
+        fields: &mut Map<String, Value>,
+    ) -> Result<Option<Self>, E> {
         Ok(Some(match event_type {
-            "snapshot" => Self::Snapshot { terminals: required(fields, "terminals")? },
-            "upsert" => Self::Upsert { terminal: required(fields, "terminal")? },
-            "remove" => Self::Remove { thread_id: required(fields, "threadId")?, terminal_id: required(fields, "terminalId")? },
+            "snapshot" => Self::Snapshot {
+                terminals: required(fields, "terminals")?,
+            },
+            "upsert" => Self::Upsert {
+                terminal: required(fields, "terminal")?,
+            },
+            "remove" => Self::Remove {
+                thread_id: required(fields, "threadId")?,
+                terminal_id: required(fields, "terminalId")?,
+            },
             _ => return Ok(None),
         }))
     }
@@ -366,10 +422,24 @@ impl<'de> Deserialize<'de> for TerminalMetadataEvent {
 /// number events, its `sequence` in the terminal's own count. `Other` is an
 /// event of a type this build does not know, kept as it was sent.
 #[derive(Clone, Debug, PartialEq, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub enum TerminalAttachEvent {
     /// The terminal as it is: the stream's first item.
-    Snapshot { snapshot: Box<TerminalSessionSnapshot> },
+    Snapshot {
+        snapshot: Box<TerminalSessionSnapshot>,
+    },
+    /// The first item for a client that said what it last had (`resume`):
+    /// what it shows is as of `sequence`, and only what it missed follows.
+    Resumed {
+        thread_id: String,
+        terminal_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        sequence: Option<u64>,
+    },
     /// Bytes the terminal printed, escape sequences included.
     Output {
         thread_id: String,
@@ -457,23 +527,50 @@ impl TerminalAttachEvent {
         match Self::of_known_type::<E>(&event_type, &mut fields) {
             Ok(Some(event)) => Ok(event),
             Ok(None) => Ok(Self::Other(restore_tag(fields, "type", event_type).into())),
-            Err(error) => Err(E::custom(format_args!("terminal event `{event_type}`: {error}"))),
+            Err(error) => Err(E::custom(format_args!(
+                "terminal event `{event_type}`: {error}"
+            ))),
         }
     }
 
     /// The event of `event_type` in `fields`, or `None` for a type this build does not know.
-    fn of_known_type<E: Error>(event_type: &str, fields: &mut Map<String, Value>) -> Result<Option<Self>, E> {
+    fn of_known_type<E: Error>(
+        event_type: &str,
+        fields: &mut Map<String, Value>,
+    ) -> Result<Option<Self>, E> {
         if event_type == "snapshot" {
-            return Ok(Some(Self::Snapshot { snapshot: required(fields, "snapshot")? }));
+            return Ok(Some(Self::Snapshot {
+                snapshot: required(fields, "snapshot")?,
+            }));
         }
-        if !matches!(event_type, "output" | "exited" | "closed" | "error" | "cleared" | "restarted" | "activity") {
+        if !matches!(
+            event_type,
+            "resumed"
+                | "output"
+                | "exited"
+                | "closed"
+                | "error"
+                | "cleared"
+                | "restarted"
+                | "activity"
+        ) {
             return Ok(None);
         }
         let thread_id = required(fields, "threadId")?;
         let terminal_id = required(fields, "terminalId")?;
         let sequence = optional(fields, "sequence")?;
         Ok(Some(match event_type {
-            "output" => Self::Output { thread_id, terminal_id, sequence, data: required(fields, "data")? },
+            "resumed" => Self::Resumed {
+                thread_id,
+                terminal_id,
+                sequence,
+            },
+            "output" => Self::Output {
+                thread_id,
+                terminal_id,
+                sequence,
+                data: required(fields, "data")?,
+            },
             "exited" => Self::Exited {
                 thread_id,
                 terminal_id,
@@ -481,10 +578,28 @@ impl TerminalAttachEvent {
                 exit_code: required(fields, "exitCode")?,
                 exit_signal: required(fields, "exitSignal")?,
             },
-            "closed" => Self::Closed { thread_id, terminal_id, sequence },
-            "error" => Self::Error { thread_id, terminal_id, sequence, message: required(fields, "message")? },
-            "cleared" => Self::Cleared { thread_id, terminal_id, sequence },
-            "restarted" => Self::Restarted { thread_id, terminal_id, sequence, snapshot: required(fields, "snapshot")? },
+            "closed" => Self::Closed {
+                thread_id,
+                terminal_id,
+                sequence,
+            },
+            "error" => Self::Error {
+                thread_id,
+                terminal_id,
+                sequence,
+                message: required(fields, "message")?,
+            },
+            "cleared" => Self::Cleared {
+                thread_id,
+                terminal_id,
+                sequence,
+            },
+            "restarted" => Self::Restarted {
+                thread_id,
+                terminal_id,
+                sequence,
+                snapshot: required(fields, "snapshot")?,
+            },
             _ => Self::Activity {
                 thread_id,
                 terminal_id,
@@ -503,7 +618,8 @@ impl TerminalAttachEvent {
     pub fn sequence(&self) -> Option<u64> {
         match self {
             Self::Snapshot { snapshot } => snapshot.sequence,
-            Self::Output { sequence, .. }
+            Self::Resumed { sequence, .. }
+            | Self::Output { sequence, .. }
             | Self::Exited { sequence, .. }
             | Self::Closed { sequence, .. }
             | Self::Error { sequence, .. }

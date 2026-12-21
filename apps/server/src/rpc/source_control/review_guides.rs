@@ -4,16 +4,23 @@
 //! pull request (the latest head it was written for), as JSON under
 //! `userdata/review-guides`; a run in progress or failed is held in memory.
 
-#![expect(clippy::disallowed_types, clippy::disallowed_macros, reason = "the JSON schema of a review guide given to the model, and the model's answer in that shape")]
+#![expect(
+    clippy::disallowed_types,
+    clippy::disallowed_macros,
+    reason = "the JSON schema of a review guide given to the model, and the model's answer in that shape"
+)]
 
-use super::pull_request_records::{AttentionKind, ExcerptSide, GuideAttention, GuideExcerpt, GuideFile, GuideNote, GuideRun, GuideStop, ReviewGuide, ReviewGuideResult};
+use super::pull_request_records::{
+    AttentionKind, ExcerptSide, GuideAttention, GuideExcerpt, GuideFile, GuideNote, GuideRun,
+    GuideStop, ReviewGuide, ReviewGuideResult,
+};
 use crate::gh::lenient::{Fields, Loose, Rows, rows};
+use domovoi_model::typed::{ModelSelection, ServerSettings, TextGenerationModelSelection};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use domovoi_model::typed::{ModelSelection, ServerSettings, TextGenerationModelSelection};
 
 fn runs() -> &'static Mutex<HashMap<String, GuideRun>> {
     static R: std::sync::OnceLock<Mutex<HashMap<String, GuideRun>>> = std::sync::OnceLock::new();
@@ -38,7 +45,11 @@ pub fn stored(userdata: &Path, key: &str) -> Option<ReviewGuide> {
 pub fn result(userdata: &Path, key: &str, head: Option<&str>) -> ReviewGuideResult {
     ReviewGuideResult {
         guide: stored(userdata, key),
-        run: runs().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(key).cloned(),
+        run: runs()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(key)
+            .cloned(),
         current_head_sha: head.map(str::to_owned),
     }
 }
@@ -57,7 +68,10 @@ impl GuideSettings {
     pub fn of(settings: &ServerSettings) -> Self {
         GuideSettings {
             enabled: settings.review_guides_enabled == Some(true),
-            instructions: settings.review_guide_instructions.clone().unwrap_or_default(),
+            instructions: settings
+                .review_guide_instructions
+                .clone()
+                .unwrap_or_default(),
             model: crate::text_gen::model_for(settings, crate::text_gen::Writer::ReviewGuide),
         }
     }
@@ -68,12 +82,28 @@ fn schema() -> Value {
     use crate::text_gen::{object, string};
     let int = json!({ "type": "integer" });
     let attention = json!({ "anyOf": [{ "type": "null" }, object(&[("kind", json!({ "type": "string", "enum": ["tradeoff", "contract", "product", "risk", "accessibility"] })), ("note", string())])] });
-    let excerpt = object(&[("path", string()), ("side", json!({ "type": "string", "enum": ["new", "old"] })), ("start", int.clone()), ("end", int.clone()), ("caption", string())]);
-    let note = object(&[("path", string()), ("line", int), ("title", string()), ("body", string())]);
+    let excerpt = object(&[
+        ("path", string()),
+        ("side", json!({ "type": "string", "enum": ["new", "old"] })),
+        ("start", int.clone()),
+        ("end", int.clone()),
+        ("caption", string()),
+    ]);
+    let note = object(&[
+        ("path", string()),
+        ("line", int),
+        ("title", string()),
+        ("body", string()),
+    ]);
     let stop = object(&[
-        ("title", string()), ("summary", string()), ("attention", attention),
+        ("title", string()),
+        ("summary", string()),
+        ("attention", attention),
         ("excerpts", json!({ "type": "array", "items": excerpt })),
-        ("files", json!({ "type": "array", "items": object(&[("path", string()), ("note", string())]) })),
+        (
+            "files",
+            json!({ "type": "array", "items": object(&[("path", string()), ("note", string())]) }),
+        ),
         ("notes", json!({ "type": "array", "items": note })),
         ("questions", json!({ "type": "array", "items": string() })),
     ]);
@@ -183,7 +213,10 @@ struct ModelNote {
 }
 
 fn nonempty(v: &Loose<String>) -> Option<String> {
-    v.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
+    v.as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
 }
 
 fn text(v: &Loose<String>) -> String {
@@ -204,21 +237,55 @@ fn clean_stops(tour: &ModelTour) -> Vec<GuideStop> {
                 Some("accessibility") => Some(AttentionKind::Accessibility),
                 _ => None,
             };
-            let attention = kind.zip(nonempty(&s.attention.note)).map(|(kind, note)| GuideAttention { kind, note });
+            let attention = kind
+                .zip(nonempty(&s.attention.note))
+                .map(|(kind, note)| GuideAttention { kind, note });
             let excerpts = rows(&s.excerpts)
                 .filter_map(|e| {
                     let (start, end) = (e.start.0.filter(|n| *n > 0)?, e.end.0?);
                     let path = nonempty(&e.path)?;
-                    let side = if e.side.as_deref() == Some("old") { ExcerptSide::Old } else { ExcerptSide::New };
-                    (end >= start).then(|| GuideExcerpt { path, side, start, end, caption: text(&e.caption) })
+                    let side = if e.side.as_deref() == Some("old") {
+                        ExcerptSide::Old
+                    } else {
+                        ExcerptSide::New
+                    };
+                    (end >= start).then(|| GuideExcerpt {
+                        path,
+                        side,
+                        start,
+                        end,
+                        caption: text(&e.caption),
+                    })
                 })
                 .collect();
-            let files = rows(&s.files).filter_map(|f| Some(GuideFile { path: nonempty(&f.path)?, note: Some(text(&f.note)) })).collect();
+            let files = rows(&s.files)
+                .filter_map(|f| {
+                    Some(GuideFile {
+                        path: nonempty(&f.path)?,
+                        note: Some(text(&f.note)),
+                    })
+                })
+                .collect();
             let notes = rows(&s.notes)
-                .filter_map(|n| Some(GuideNote { path: nonempty(&n.path)?, line: n.line.0.filter(|l| *l > 0)?, title: nonempty(&n.title)?, body: text(&n.body) }))
+                .filter_map(|n| {
+                    Some(GuideNote {
+                        path: nonempty(&n.path)?,
+                        line: n.line.0.filter(|l| *l > 0)?,
+                        title: nonempty(&n.title)?,
+                        body: text(&n.body),
+                    })
+                })
                 .collect();
             let questions = s.questions.iter().flatten().filter_map(nonempty).collect();
-            Some(GuideStop { title, summary: text(&s.summary), attention, excerpts, files, notes, questions })
+            Some(GuideStop {
+                title,
+                summary: text(&s.summary),
+                attention,
+                excerpts,
+                files,
+                notes,
+                questions,
+            })
         })
         .collect()
 }
@@ -226,47 +293,112 @@ fn clean_stops(tour: &ModelTour) -> Vec<GuideStop> {
 async fn git(cwd: &str, args: &[&str]) -> Result<String, String> {
     let mut cmd = crate::process::git(cwd);
     cmd.args(args);
-    let o = crate::process::output(cmd, crate::process::SLOW).await.map_err(|e| e.to_string())?;
-    if o.status.success() { Ok(String::from_utf8_lossy(&o.stdout).trim().to_owned()) } else { Err(String::from_utf8_lossy(&o.stderr).trim().to_owned()) }
+    let o = crate::process::output(cmd, crate::process::SLOW)
+        .await
+        .map_err(|e| e.to_string())?;
+    if o.status.success() {
+        Ok(String::from_utf8_lossy(&o.stdout).trim().to_owned())
+    } else {
+        Err(String::from_utf8_lossy(&o.stderr).trim().to_owned())
+    }
 }
 
 /// Starts writing a guide for `head` unless one is running; returns at once.
-pub fn start(userdata: PathBuf, key: String, root: String, change: Change, head: String, settings: GuideSettings) {
+pub fn start(
+    userdata: PathBuf,
+    key: String,
+    root: String,
+    change: Change,
+    head: String,
+    settings: GuideSettings,
+) {
     {
-        let mut r = runs().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if r.get(&key).is_some_and(|run| matches!(run, GuideRun::Running { head_sha, .. } if *head_sha == head)) {
+        let mut r = runs()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if r.get(&key).is_some_and(
+            |run| matches!(run, GuideRun::Running { head_sha, .. } if *head_sha == head),
+        ) {
             return;
         }
-        r.insert(key.clone(), GuideRun::Running { head_sha: head.clone(), started_at: crate::time_fmt::iso_now().into() });
+        r.insert(
+            key.clone(),
+            GuideRun::Running {
+                head_sha: head.clone(),
+                started_at: crate::time_fmt::iso_now().into(),
+            },
+        );
     }
     tokio::spawn(async move {
         let outcome = write(&userdata, &key, &root, &change, &head, &settings).await;
-        let mut r = runs().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut r = runs()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         match outcome {
             Ok(()) => {
                 r.remove(&key);
             }
             Err(detail) => {
                 tracing::warn!(%key, "review guide failed: {detail}");
-                let detail = if detail.trim().is_empty() { "The review guide could not be written.".into() } else { detail };
-                r.insert(key, GuideRun::Failed { head_sha: head, failed_at: crate::time_fmt::iso_now().into(), detail });
+                let detail = if detail.trim().is_empty() {
+                    "The review guide could not be written.".into()
+                } else {
+                    detail
+                };
+                r.insert(
+                    key,
+                    GuideRun::Failed {
+                        head_sha: head,
+                        failed_at: crate::time_fmt::iso_now().into(),
+                        detail,
+                    },
+                );
             }
         }
     });
 }
 
-async fn write(userdata: &Path, key: &str, root: &str, c: &Change, head: &str, settings: &GuideSettings) -> Result<(), String> {
+async fn write(
+    userdata: &Path,
+    key: &str,
+    root: &str,
+    c: &Change,
+    head: &str,
+    settings: &GuideSettings,
+) -> Result<(), String> {
     let scratch = std::env::temp_dir().join(format!("domovoi-review-{}", crate::util::new_uuid()));
     let scratch_s = scratch.to_string_lossy().into_owned();
-    git(root, &["fetch", "--quiet", "origin", &format!("pull/{}/head", c.number)]).await.ok();
-    git(root, &["cat-file", "-e", &format!("{head}^{{commit}}")]).await.map_err(|_| format!("The head commit {head} is not available locally."))?;
-    git(root, &["worktree", "add", "--detach", "--quiet", &scratch_s, head]).await?;
+    git(
+        root,
+        &[
+            "fetch",
+            "--quiet",
+            "origin",
+            &format!("pull/{}/head", c.number),
+        ],
+    )
+    .await
+    .ok();
+    git(root, &["cat-file", "-e", &format!("{head}^{{commit}}")])
+        .await
+        .map_err(|_| format!("The head commit {head} is not available locally."))?;
+    git(
+        root,
+        &["worktree", "add", "--detach", "--quiet", &scratch_s, head],
+    )
+    .await?;
     let range = format!("{}...HEAD", c.base_commit);
-    let diff_text = git(&scratch_s, &["diff", "--unified=3", "--no-color", &range]).await.unwrap_or_default();
+    let diff_text = git(&scratch_s, &["diff", "--unified=3", "--no-color", &range])
+        .await
+        .unwrap_or_default();
     let hunks = crate::review::evidence::parse_diff_hunks(&diff_text);
     let req = crate::text_gen::Request {
-        operation: "generateReviewGuide", cwd: Some(&scratch_s), prompt: crate::text_gen::Prompt::with_schema(prompt(c, &settings.instructions), schema()),
-        model: settings.model.clone(), investigate: true,
+        operation: "generateReviewGuide",
+        cwd: Some(&scratch_s),
+        prompt: crate::text_gen::Prompt::with_schema(prompt(c, &settings.instructions), schema()),
+        model: settings.model.clone(),
+        model_backend: crate::model_services::claude::default_binding(),
+        investigate: true,
         // A guide is written when someone asks for it.
         attended: true,
     };
@@ -280,28 +412,53 @@ async fn write(userdata: &Path, key: &str, root: &str, c: &Change, head: &str, s
     if !hunks.is_empty() {
         for stop in &mut stops {
             stop.excerpts.retain(|e| {
-                let side = if matches!(e.side, ExcerptSide::Old) { "old" } else { "new" };
+                let side = if matches!(e.side, ExcerptSide::Old) {
+                    "old"
+                } else {
+                    "new"
+                };
                 crate::review::evidence::validate_hunk_range(&hunks, &e.path, side, e.start, e.end)
             });
-            stop.notes.retain(|n| crate::review::evidence::validate_hunk_range(&hunks, &n.path, "new", n.line, n.line));
+            stop.notes.retain(|n| {
+                crate::review::evidence::validate_hunk_range(&hunks, &n.path, "new", n.line, n.line)
+            });
         }
     }
     if stops.is_empty() {
         return Err("The model returned no stops.".into());
     }
     // A guide names the model that wrote it; the general selection may name less than a model.
-    let model_selection: ModelSelection = settings.model.selection().ok_or_else(|| "The model selected for review guides cannot be named in a guide.".to_owned())?;
-    let guide = ReviewGuide { head_sha: head.to_owned(), generated_at: crate::time_fmt::iso_now().into(), model_selection, stops };
+    let model_selection: ModelSelection = settings.model.selection().ok_or_else(|| {
+        "The model selected for review guides cannot be named in a guide.".to_owned()
+    })?;
+    let guide = ReviewGuide {
+        head_sha: head.to_owned(),
+        generated_at: crate::time_fmt::iso_now().into(),
+        model_selection,
+        stops,
+    };
     let p = path(userdata, key);
-    std::fs::create_dir_all(p.parent().expect("a file under the guides directory")).map_err(|e| e.to_string())?;
-    std::fs::write(&p, serde_json::to_vec_pretty(&guide).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+    std::fs::create_dir_all(p.parent().expect("a file under the guides directory"))
+        .map_err(|e| e.to_string())?;
+    std::fs::write(
+        &p,
+        serde_json::to_vec_pretty(&guide).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())
 }
 
 /// The merge base of the head with the base branch (fetched first).
 pub async fn base_commit(root: &str, base_branch: &str, head: &str) -> Option<String> {
-    git(root, &["fetch", "--quiet", "origin", base_branch]).await.ok();
+    git(root, &["fetch", "--quiet", "origin", base_branch])
+        .await
+        .ok();
     let base = format!("origin/{base_branch}");
-    git(root, &["merge-base", &base, head]).await.ok().or(git(root, &["merge-base", base_branch, head]).await.ok())
+    git(root, &["merge-base", &base, head]).await.ok().or(git(
+        root,
+        &["merge-base", base_branch, head],
+    )
+    .await
+    .ok())
 }
 
 #[cfg(test)]
@@ -321,12 +478,28 @@ mod tests {
         let stops = json!(clean_stops(&serde_json::from_value(answer).unwrap()));
         assert_eq!(stops.as_array().unwrap().len(), 2);
         assert_eq!(stops[0]["title"], "Picker moves");
-        assert_eq!(stops[0]["attention"], json!({ "kind": "risk", "note": "n" }));
-        assert_eq!(stops[0]["excerpts"], json!([{ "path": "a.rs", "side": "new", "start": 3, "end": 9, "caption": "" }]), "line 0 is not a line");
-        assert_eq!(stops[0]["files"], json!([{ "path": "c.rs", "note": "same" }]));
-        assert_eq!(stops[0]["notes"], json!([{ "path": "a.rs", "line": 4, "title": "Why", "body": "b" }]));
+        assert_eq!(
+            stops[0]["attention"],
+            json!({ "kind": "risk", "note": "n" })
+        );
+        assert_eq!(
+            stops[0]["excerpts"],
+            json!([{ "path": "a.rs", "side": "new", "start": 3, "end": 9, "caption": "" }]),
+            "line 0 is not a line"
+        );
+        assert_eq!(
+            stops[0]["files"],
+            json!([{ "path": "c.rs", "note": "same" }])
+        );
+        assert_eq!(
+            stops[0]["notes"],
+            json!([{ "path": "a.rs", "line": 4, "title": "Why", "body": "b" }])
+        );
         assert_eq!(stops[0]["questions"], json!(["Why not X?"]));
-        assert!(stops[1]["attention"].is_null(), "an unknown kind is no attention");
+        assert!(
+            stops[1]["attention"].is_null(),
+            "an unknown kind is no attention"
+        );
         assert_eq!(key("github.com", "o/r", 5), "github.com__o_r__5");
     }
 
@@ -338,9 +511,22 @@ mod tests {
         });
         let read: ReviewGuide = serde_json::from_value(guide.clone()).unwrap();
         assert_eq!(json!(read), guide);
-        let run = GuideRun::Failed { head_sha: "abc".into(), failed_at: "2026-01-01T00:00:00.000Z".into(), detail: "no".into() };
-        assert_eq!(json!(run), json!({ "_tag": "Failed", "headSha": "abc", "failedAt": "2026-01-01T00:00:00.000Z", "detail": "no" }));
-        let run = GuideRun::Running { head_sha: "abc".into(), started_at: "2026-01-01T00:00:00.000Z".into() };
-        assert_eq!(json!(run), json!({ "_tag": "Running", "headSha": "abc", "startedAt": "2026-01-01T00:00:00.000Z" }));
+        let run = GuideRun::Failed {
+            head_sha: "abc".into(),
+            failed_at: "2026-01-01T00:00:00.000Z".into(),
+            detail: "no".into(),
+        };
+        assert_eq!(
+            json!(run),
+            json!({ "_tag": "Failed", "headSha": "abc", "failedAt": "2026-01-01T00:00:00.000Z", "detail": "no" })
+        );
+        let run = GuideRun::Running {
+            head_sha: "abc".into(),
+            started_at: "2026-01-01T00:00:00.000Z".into(),
+        };
+        assert_eq!(
+            json!(run),
+            json!({ "_tag": "Running", "headSha": "abc", "startedAt": "2026-01-01T00:00:00.000Z" })
+        );
     }
 }

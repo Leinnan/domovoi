@@ -10,12 +10,16 @@
 //! - a turn's real outcome from the agent's own session log, as it reports
 //!   upstream failures (a quota, an API error) as a reply and `end_turn`.
 
-#![expect(clippy::disallowed_types, clippy::disallowed_macros, reason = "Antigravity's ACP tool calls and content blocks, read and bounded as its agent sends them")]
+#![expect(
+    clippy::disallowed_types,
+    clippy::disallowed_macros,
+    reason = "Antigravity's ACP tool calls and content blocks, read and bounded as its agent sends them"
+)]
 
 use crate::adapters::turn::Work;
+use domovoi_model::typed::{FileChangeDetail, TurnItemStatus};
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
-use domovoi_model::typed::FileChangeDetail;
 
 const TEXT_LIMIT: usize = 8_000;
 pub const TRUNCATED: &str = "[Earlier output truncated]\n\n";
@@ -23,6 +27,16 @@ const PRE_EDIT_FILE_LIMIT: u64 = 1024 * 1024;
 const EDIT_DIFF_BUDGET: i64 = 1_000;
 const EDIT_TEXT_BUDGET: usize = 256 * 1024;
 const SNIPPET_LABEL: &str = " snippet, line unknown";
+
+/// The start of a long command line (program and target matter), marked as cut.
+pub fn bound_command_line(text: &str, limit: usize) -> String {
+    let count = text.chars().count();
+    if count <= limit {
+        return text.to_owned();
+    }
+    let head: String = text.chars().take(limit).collect();
+    format!("{head}\n{TRUNCATED}")
+}
 
 /// The tail of a long text (the end of output is what matters), marked as cut.
 pub fn bound_text(text: &str, limit: usize) -> String {
@@ -46,7 +60,11 @@ fn sanitize(value: &Value, budget: &mut Budget, depth: u32) -> Option<Value> {
     }
     match value {
         Value::String(s) => {
-            if s.as_bytes().get(..11).is_some_and(|p| p.eq_ignore_ascii_case(b"data:image/")) || budget.text <= 0 {
+            if s.as_bytes()
+                .get(..11)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"data:image/"))
+                || budget.text <= 0
+            {
                 return None;
             }
             let text = bound_text(s, TEXT_LIMIT.min(budget.text as usize));
@@ -67,8 +85,13 @@ fn sanitize(value: &Value, budget: &mut Budget, depth: u32) -> Option<Value> {
         }
         Value::Object(fields) => {
             let image = fields.get("type").and_then(Value::as_str) == Some("image");
-            let image_mime = fields.get("mimeType").and_then(Value::as_str).is_some_and(|m| m.starts_with("image/"));
-            let combined = fields.get("combinedOutput").or(fields.get("combined_output"));
+            let image_mime = fields
+                .get("mimeType")
+                .and_then(Value::as_str)
+                .is_some_and(|m| m.starts_with("image/"));
+            let combined = fields
+                .get("combinedOutput")
+                .or(fields.get("combined_output"));
             let mut out = Map::new();
             for (key, entry) in fields {
                 if budget.nodes <= 0 {
@@ -76,7 +99,8 @@ fn sanitize(value: &Value, budget: &mut Budget, depth: u32) -> Option<Value> {
                 }
                 let skip = (image && (key == "data" || key == "blob"))
                     || (key == "blob" && image_mime)
-                    || ((key == "formatted_output" || key == "formattedOutput") && combined == Some(entry));
+                    || ((key == "formatted_output" || key == "formattedOutput")
+                        && combined == Some(entry));
                 if skip {
                     continue;
                 }
@@ -92,19 +116,39 @@ fn sanitize(value: &Value, budget: &mut Budget, depth: u32) -> Option<Value> {
 
 /// A tool payload with its text bounded.
 pub fn sanitize_payload(payload: &Value) -> Value {
-    sanitize(payload, &mut Budget { nodes: 512, text: 64_000 }, 0).unwrap_or(Value::Null)
+    sanitize(
+        payload,
+        &mut Budget {
+            nodes: 512,
+            text: 64_000,
+        },
+        0,
+    )
+    .unwrap_or(Value::Null)
 }
 
 /// A `tool_call` or `tool_call_update` with every part bounded.
 /// Other updates are left as they are.
 pub fn normalize_update(u: &mut Value) {
-    if !matches!(u["sessionUpdate"].as_str(), Some("tool_call" | "tool_call_update")) {
+    if !matches!(
+        u["sessionUpdate"].as_str(),
+        Some("tool_call" | "tool_call_update")
+    ) {
         return;
     }
-    let Some(fields) = u.as_object_mut() else { return };
+    let Some(fields) = u.as_object_mut() else {
+        return;
+    };
     if let Some(Value::Array(content)) = fields.get("content") {
-        let mut budget = Budget { nodes: 512, text: 32_000 };
-        let bounded: Vec<Value> = content.iter().filter_map(|c| sanitize(c, &mut budget, 0)).filter(|c| c.get("type").is_some()).collect();
+        let mut budget = Budget {
+            nodes: 512,
+            text: 32_000,
+        };
+        let bounded: Vec<Value> = content
+            .iter()
+            .filter_map(|c| sanitize(c, &mut budget, 0))
+            .filter(|c| c.get("type").is_some())
+            .collect();
         fields.insert("content".into(), Value::Array(bounded));
     }
     if let Some(Value::String(title)) = fields.get("title") {
@@ -119,7 +163,14 @@ pub fn normalize_update(u: &mut Value) {
     }
     if let Some(meta) = fields.get("_meta").filter(|v| !v.is_null()) {
         let bounded = sanitize_payload(meta);
-        fields.insert("_meta".into(), if bounded.is_object() { bounded } else { Value::Null });
+        fields.insert(
+            "_meta".into(),
+            if bounded.is_object() {
+                bounded
+            } else {
+                Value::Null
+            },
+        );
     }
 }
 
@@ -135,16 +186,29 @@ fn int_field(v: &Value, keys: &[&str]) -> Option<i64> {
 /// A tool call's command, as the agent spells it.
 fn command_of(call: &Value) -> Option<String> {
     let (input, output) = (&call["rawInput"], &call["rawOutput"]);
-    field(input, &["CommandLine", "command_line", "commandLine", "command"]).or(field(output, &["commandLine", "command_line"])).map(str::trim).filter(|c| !c.is_empty()).map(|c| bound_text(c, TEXT_LIMIT))
+    field(
+        input,
+        &["CommandLine", "command_line", "commandLine", "command"],
+    )
+    .or(field(output, &["commandLine", "command_line"]))
+    .map(str::trim)
+    .filter(|c| !c.is_empty())
+    .map(|c| bound_command_line(c, TEXT_LIMIT))
 }
 
 /// A local image the agent viewed (`imagePath`): a path, or a local `file:` URL.
 fn local_image(output: &Value) -> Option<String> {
-    let path = output["imagePath"].as_str().map(str::trim).filter(|p| !p.is_empty() && p.len() <= TEXT_LIMIT)?;
+    let path = output["imagePath"]
+        .as_str()
+        .map(str::trim)
+        .filter(|p| !p.is_empty() && p.len() <= TEXT_LIMIT)?;
     let path = match path.strip_prefix("file://") {
         Some(rest) => {
             let url = url::Url::parse(&format!("file://{rest}")).ok()?;
-            if url.host_str().is_some_and(|h| h != "localhost" && !h.is_empty()) {
+            if url
+                .host_str()
+                .is_some_and(|h| h != "localhost" && !h.is_empty())
+            {
                 return None;
             }
             url.to_file_path().ok()?.to_string_lossy().into_owned()
@@ -152,8 +216,27 @@ fn local_image(output: &Value) -> Option<String> {
         None if path.contains("://") => return None,
         None => path.to_owned(),
     };
-    let ext = Path::new(&path).extension().and_then(|e| e.to_str()).map(str::to_lowercase);
-    matches!(ext.as_deref(), Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg")).then_some(path)
+    let ext = Path::new(&path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_lowercase);
+    matches!(
+        ext.as_deref(),
+        Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg")
+    )
+    .then_some(path)
+}
+
+/// How a tool call ended: agy reports a command `completed` whatever its
+/// exit code, so a non-zero one is read as a failure here.
+pub fn work_status(work: &Work, status: TurnItemStatus) -> TurnItemStatus {
+    match work {
+        Work::Command {
+            exit_code: Some(code),
+            ..
+        } if *code != 0 && status == TurnItemStatus::Completed => TurnItemStatus::Failed,
+        _ => status,
+    }
 }
 
 /// A tool call (all its updates merged) as a turn item: the generic ACP
@@ -161,7 +244,10 @@ fn local_image(output: &Value) -> Option<String> {
 /// `patch` is the edit's patch, worked out while the edit was pending.
 pub fn tool_work(call: &Value, patch: Option<&EditPatch>) -> Work {
     let command = command_of(call);
-    let kind = call["kind"].as_str().map(str::to_owned).or_else(|| command.is_some().then(|| "execute".to_owned()));
+    let kind = call["kind"]
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| command.is_some().then(|| "execute".to_owned()));
     let mut merged = call.clone();
     if let Some(k) = &kind {
         merged["kind"] = json!(k);
@@ -169,9 +255,14 @@ pub fn tool_work(call: &Value, patch: Option<&EditPatch>) -> Work {
     match kind.as_deref() {
         Some("execute") => {
             let output = &call["rawOutput"];
-            let native = field(output, &["combinedOutput", "combined_output"]).map(|o| bound_text(o, TEXT_LIMIT));
+            let native = field(output, &["combinedOutput", "combined_output"])
+                .map(|o| bound_text(o, TEXT_LIMIT));
             match crate::adapters::acp::tool_work(&merged) {
-                Work::Command { input, output: generic, exit_code } => Work::Command {
+                Work::Command {
+                    input,
+                    output: generic,
+                    exit_code,
+                } => Work::Command {
                     input: command.unwrap_or(input),
                     output: native.or(generic),
                     exit_code: int_field(output, &["exitCode", "exit_code"]).or(exit_code),
@@ -180,22 +271,67 @@ pub fn tool_work(call: &Value, patch: Option<&EditPatch>) -> Work {
             }
         }
         Some("edit") => match crate::adapters::acp::tool_work(&merged) {
-            Work::FileChange { file_name, changes, texts, .. } => match patch {
-                Some(EditPatch::Placed(text)) | Some(EditPatch::Snippet(text)) => Work::FileChange { file_name, changes, texts: None, patch: Some(text.clone()), error: None },
+            Work::FileChange {
+                file_name,
+                changes,
+                texts,
+                ..
+            } => match patch {
+                Some(EditPatch::Placed(text)) | Some(EditPatch::Snippet(text)) => {
+                    Work::FileChange {
+                        file_name,
+                        changes,
+                        texts: None,
+                        patch: Some(text.clone()),
+                        error: None,
+                    }
+                }
                 // Too large or uncertain to place: the turn's checkpoint diff shows it.
-                Some(EditPatch::Omitted) => Work::FileChange { file_name, changes, texts: None, patch: None, error: None },
+                Some(EditPatch::Omitted) => Work::FileChange {
+                    file_name,
+                    changes,
+                    texts: None,
+                    patch: None,
+                    error: None,
+                },
                 None => {
                     // Snippets with no place would show at line 1: kept only when they are the whole file.
                     let whole = texts.as_ref().is_some_and(|(old, _)| old.is_empty());
                     let path = changes.first().map(|c| c.path.clone()).unwrap_or_default();
-                    let changes = if changes.is_empty() { vec![FileChangeDetail { operation: "update".into(), path, old_path: None, file_type: None, mime_type: None }] } else { changes };
-                    Work::FileChange { file_name, changes, texts: texts.filter(|_| whole), patch: None, error: None }
+                    let changes = if changes.is_empty() {
+                        vec![FileChangeDetail {
+                            operation: "update".into(),
+                            path,
+                            old_path: None,
+                            file_type: None,
+                            mime_type: None,
+                        }]
+                    } else {
+                        changes
+                    };
+                    Work::FileChange {
+                        file_name,
+                        changes,
+                        texts: texts.filter(|_| whole),
+                        patch: None,
+                        error: None,
+                    }
                 }
             },
             other => other,
         },
         _ => match crate::adapters::acp::tool_work(&merged) {
-            Work::Tool { name, input, output, viewed_image_path } => Work::Tool { name, input, output, viewed_image_path: local_image(&call["rawOutput"]).or(viewed_image_path) },
+            Work::Tool {
+                name,
+                input,
+                output,
+                viewed_image_path,
+            } => Work::Tool {
+                name,
+                input,
+                output,
+                viewed_image_path: local_image(&call["rawOutput"]).or(viewed_image_path),
+            },
             other => other,
         },
     }
@@ -219,8 +355,13 @@ pub enum EditPatch {
 /// `snake_case` edit arguments in the agent's PascalCase (a present
 /// PascalCase value wins, as in the agent).
 fn pascal(v: &Value) -> Value {
-    const KEYS: [(&str, &str); 5] =
-        [("replacement_chunks", "ReplacementChunks"), ("target_content", "TargetContent"), ("replacement_content", "ReplacementContent"), ("start_line", "StartLine"), ("end_line", "EndLine")];
+    const KEYS: [(&str, &str); 5] = [
+        ("replacement_chunks", "ReplacementChunks"),
+        ("target_content", "TargetContent"),
+        ("replacement_content", "ReplacementContent"),
+        ("start_line", "StartLine"),
+        ("end_line", "EndLine"),
+    ];
     match v {
         Value::Array(items) => Value::Array(items.iter().map(pascal).collect()),
         Value::Object(fields) => {
@@ -256,14 +397,31 @@ struct Chunk {
 
 fn chunks_of(raw_input: &Value, locations: &Value) -> Option<Vec<Chunk>> {
     let edit = pascal(raw_input);
-    let chunk = |c: &Value| Some((c["TargetContent"].as_str()?.to_owned(), c["ReplacementContent"].as_str()?.to_owned(), line_of(&c["StartLine"]), line_of(&c["EndLine"])));
+    let chunk = |c: &Value| {
+        Some((
+            c["TargetContent"].as_str()?.to_owned(),
+            c["ReplacementContent"].as_str()?.to_owned(),
+            line_of(&c["StartLine"]),
+            line_of(&c["EndLine"]),
+        ))
+    };
     let listed: Vec<_> = match edit["ReplacementChunks"].as_array() {
         Some(list) if !list.is_empty() => list.iter().map(chunk).collect::<Option<Vec<_>>>()?,
         _ => vec![chunk(&edit)?],
     };
     let announced = line_of(&locations[0]["line"]);
     let single = listed.len() == 1;
-    Some(listed.into_iter().map(|(target, replacement, start, end)| Chunk { target, replacement, start: start.or(if single { announced } else { None }), end }).collect())
+    Some(
+        listed
+            .into_iter()
+            .map(|(target, replacement, start, end)| Chunk {
+                target,
+                replacement,
+                start: start.or(if single { announced } else { None }),
+                end,
+            })
+            .collect(),
+    )
 }
 
 /// The line where `snippet` starts at its only match beginning in
@@ -286,7 +444,10 @@ fn unique_start_line(text: &str, snippet: &str, from: usize, to: usize) -> Optio
         }
         let line_start = text[..index].rfind('\n').map_or(0, |i| i + 1);
         let end = index + snippet.len();
-        let whole = index == line_start && (end == text.len() || snippet.ends_with('\n') || text.as_bytes().get(end) == Some(&b'\n'));
+        let whole = index == line_start
+            && (end == text.len()
+                || snippet.ends_with('\n')
+                || text.as_bytes().get(end) == Some(&b'\n'));
         found = Some((line, whole));
     }
     found.filter(|(_, whole)| *whole).map(|(line, _)| line)
@@ -314,14 +475,26 @@ fn hunks_of(old: &str, new: &str, budget: i64, snippet: bool) -> Option<Vec<Hunk
     let before = old.replace("\r\n", "\n");
     let after = new.replace("\r\n", "\n");
     // A target without its newline keeps the line's own, on both sides.
-    let eol = if before.ends_with('\n') || !snippet { "" } else { "\n" };
+    let eol = if before.ends_with('\n') || !snippet {
+        ""
+    } else {
+        "\n"
+    };
     let (before, after) = (format!("{before}{eol}"), format!("{after}{eol}"));
-    let diff = similar::TextDiff::configure().algorithm(similar::Algorithm::Myers).timeout(std::time::Duration::from_millis(200)).diff_lines(&before, &after);
+    let diff = similar::TextDiff::configure()
+        .algorithm(similar::Algorithm::Myers)
+        .timeout(std::time::Duration::from_millis(200))
+        .diff_lines(&before, &after);
     let mut out = vec![];
     let mut changed = 0i64;
     for group in diff.grouped_ops(4) {
-        let (Some(first), Some(last)) = (group.first(), group.last()) else { continue };
-        let (old_range, new_range) = (first.old_range().start..last.old_range().end, first.new_range().start..last.new_range().end);
+        let (Some(first), Some(last)) = (group.first(), group.last()) else {
+            continue;
+        };
+        let (old_range, new_range) = (
+            first.old_range().start..last.old_range().end,
+            first.new_range().start..last.new_range().end,
+        );
         let mut lines = vec![];
         for op in &group {
             for change in diff.iter_changes(op) {
@@ -333,16 +506,33 @@ fn hunks_of(old: &str, new: &str, budget: i64, snippet: bool) -> Option<Vec<Hunk
                 if sign != ' ' {
                     changed += 1;
                 }
-                lines.push(format!("{sign}{}", change.value().strip_suffix('\n').unwrap_or(change.value())));
+                lines.push(format!(
+                    "{sign}{}",
+                    change.value().strip_suffix('\n').unwrap_or(change.value())
+                ));
             }
         }
-        out.push(Hunk { old_start: old_range.start + 1, old_lines: old_range.len(), new_start: new_range.start + 1, new_lines: new_range.len(), lines });
+        out.push(Hunk {
+            old_start: old_range.start + 1,
+            old_lines: old_range.len(),
+            new_start: new_range.start + 1,
+            new_lines: new_range.len(),
+            lines,
+        });
     }
     (changed <= budget).then_some(out)
 }
 
 fn changed_lines(hunks: &[Hunk]) -> i64 {
-    hunks.iter().map(|h| h.lines.iter().filter(|l| l.starts_with('+') || l.starts_with('-')).count() as i64).sum()
+    hunks
+        .iter()
+        .map(|h| {
+            h.lines
+                .iter()
+                .filter(|l| l.starts_with('+') || l.starts_with('-'))
+                .count() as i64
+        })
+        .sum()
 }
 
 /// A file's hunks as a unified patch with file headers only (jsdiff's `formatPatch`).
@@ -353,9 +543,20 @@ fn format_patch(path: &str, hunks: &[Hunk], label: &str) -> String {
     let mut out = format!("--- {path}\n+++ {path}\n");
     for h in hunks {
         // Unified diff: an empty side's start is one lower.
-        let old_start = if h.old_lines == 0 { h.old_start - 1 } else { h.old_start };
-        let new_start = if h.new_lines == 0 { h.new_start - 1 } else { h.new_start };
-        out.push_str(&format!("@@ -{old_start},{} +{new_start},{} @@{label}\n", h.old_lines, h.new_lines));
+        let old_start = if h.old_lines == 0 {
+            h.old_start - 1
+        } else {
+            h.old_start
+        };
+        let new_start = if h.new_lines == 0 {
+            h.new_start - 1
+        } else {
+            h.new_start
+        };
+        out.push_str(&format!(
+            "@@ -{old_start},{} +{new_start},{} @@{label}\n",
+            h.old_lines, h.new_lines
+        ));
         for l in &h.lines {
             out.push_str(l);
             out.push('\n');
@@ -367,15 +568,25 @@ fn format_patch(path: &str, hunks: &[Hunk], label: &str) -> String {
 /// A small file's text before an edit (larger or unreadable ones stay unplaced).
 pub fn read_pre_edit_file(path: &str) -> Option<String> {
     let meta = std::fs::metadata(path).ok()?;
-    (meta.is_file() && meta.len() <= PRE_EDIT_FILE_LIMIT).then(|| std::fs::read_to_string(path).ok()).flatten()
+    (meta.is_file() && meta.len() <= PRE_EDIT_FILE_LIMIT)
+        .then(|| std::fs::read_to_string(path).ok())
+        .flatten()
 }
 
 /// An edit's patch. `pre_edit` is the
 /// file's text while the edit is pending (it still holds the old text).
 /// `None` when the call is no edit the agent describes this way.
-pub fn edit_patch(path: &str, raw_input: &Value, locations: &Value, pre_edit: Option<&str>) -> Option<EditPatch> {
+pub fn edit_patch(
+    path: &str,
+    raw_input: &Value,
+    locations: &Value,
+    pre_edit: Option<&str>,
+) -> Option<EditPatch> {
     let chunks = chunks_of(raw_input, locations)?;
-    let size: usize = chunks.iter().map(|c| c.target.len() + c.replacement.len()).sum();
+    let size: usize = chunks
+        .iter()
+        .map(|c| c.target.len() + c.replacement.len())
+        .sum();
     if size > EDIT_TEXT_BUDGET {
         return Some(EditPatch::Omitted);
     }
@@ -387,11 +598,17 @@ pub fn edit_patch(path: &str, raw_input: &Value, locations: &Value, pre_edit: Op
         // Whether a changed final line break, or a cleared line, splits, joins
         // or removes lines depends on what follows: only a whole-line delete is certain.
         let ends_line = c.target.ends_with('\n');
-        let uncertain = if c.replacement.is_empty() { !ends_line } else { ends_line != c.replacement.ends_with('\n') };
+        let uncertain = if c.replacement.is_empty() {
+            !ends_line
+        } else {
+            ends_line != c.replacement.ends_with('\n')
+        };
         if uncertain {
             return Some(EditPatch::Omitted);
         }
-        let Some(h) = hunks(&c.target, &c.replacement, budget) else { return Some(EditPatch::Omitted) };
+        let Some(h) = hunks(&c.target, &c.replacement, budget) else {
+            return Some(EditPatch::Omitted);
+        };
         if h.is_empty() && c.target != c.replacement {
             return Some(EditPatch::Omitted);
         }
@@ -399,7 +616,14 @@ pub fn edit_patch(path: &str, raw_input: &Value, locations: &Value, pre_edit: Op
         if budget < 0 {
             return Some(EditPatch::Omitted);
         }
-        let start = file.as_deref().and_then(|f| unique_start_line(f, &c.target.replace("\r\n", "\n"), c.start.unwrap_or(1), c.end.unwrap_or(usize::MAX)));
+        let start = file.as_deref().and_then(|f| {
+            unique_start_line(
+                f,
+                &c.target.replace("\r\n", "\n"),
+                c.start.unwrap_or(1),
+                c.end.unwrap_or(usize::MAX),
+            )
+        });
         match start {
             Some(line) => placed.push((line, h)),
             None => snippets.extend(h),
@@ -425,11 +649,19 @@ pub fn edit_patch(path: &str, raw_input: &Value, locations: &Value, pre_edit: Op
     }
     if !shifted.is_empty() {
         let text = format_patch(path, &shifted, "");
-        return Some(if text.chars().count() > TEXT_LIMIT { EditPatch::Omitted } else { EditPatch::Placed(text) });
+        return Some(if text.chars().count() > TEXT_LIMIT {
+            EditPatch::Omitted
+        } else {
+            EditPatch::Placed(text)
+        });
     }
     if !snippets.is_empty() {
         let text = format_patch(path, &snippets, SNIPPET_LABEL);
-        return Some(if text.chars().count() > TEXT_LIMIT { EditPatch::Omitted } else { EditPatch::Snippet(text) });
+        return Some(if text.chars().count() > TEXT_LIMIT {
+            EditPatch::Omitted
+        } else {
+            EditPatch::Snippet(text)
+        });
     }
     None
 }
@@ -437,7 +669,14 @@ pub fn edit_patch(path: &str, raw_input: &Value, locations: &Value, pre_edit: Op
 /// Whether an edit's arguments are the older snippet form (`TargetContent`,
 /// `ReplacementChunks`), whose diff shows only the snippets.
 fn snippet_edit(raw_input: &Value) -> bool {
-    ["TargetContent", "target_content", "ReplacementChunks", "replacement_chunks"].iter().any(|k| !raw_input[*k].is_null())
+    [
+        "TargetContent",
+        "target_content",
+        "ReplacementChunks",
+        "replacement_chunks",
+    ]
+    .iter()
+    .any(|k| !raw_input[*k].is_null())
 }
 
 /// A patch between a file's whole text before and after an edit.
@@ -448,9 +687,22 @@ fn whole_file_patch(path: &str, old: &str, new: &str) -> EditPatch {
     match hunks_of(old, new, EDIT_DIFF_BUDGET, false) {
         Some(h) if !h.is_empty() => {
             let text = format_patch(path, &h, "");
-            if text.chars().count() > TEXT_LIMIT { EditPatch::Omitted } else { EditPatch::Placed(text) }
+            if text.chars().count() > TEXT_LIMIT {
+                EditPatch::Omitted
+            } else {
+                EditPatch::Placed(text)
+            }
         }
         _ => EditPatch::Omitted,
+    }
+}
+
+fn contains_truncated_marker(v: &Value) -> bool {
+    match v {
+        Value::String(s) => s.starts_with("[Earlier output truncated]"),
+        Value::Array(items) => items.iter().any(contains_truncated_marker),
+        Value::Object(map) => map.values().any(contains_truncated_marker),
+        _ => false,
     }
 }
 
@@ -459,20 +711,32 @@ fn whole_file_patch(path: &str, old: &str, new: &str) -> EditPatch {
 /// so the diff of the two is exact; the older snippet form is placed while
 /// the edit is pending (from the file), else shown as snippets.
 pub fn patch_for(call: &Value) -> Option<EditPatch> {
-    let diff = call["content"].as_array().and_then(|c| c.iter().find(|b| b["type"] == "diff"))?;
+    let diff = call["content"]
+        .as_array()
+        .and_then(|c| c.iter().find(|b| b["type"] == "diff"))?;
     let path = diff["path"].as_str()?;
+    let failed = matches!(call["status"].as_str(), Some("failed" | "error"));
     if !snippet_edit(&call["rawInput"])
         && let Some(new) = diff["newText"].as_str()
     {
-        if [&call["rawInput"], &diff["oldText"], &diff["newText"]].iter().any(|v| v.to_string().contains("[Earlier output truncated]")) {
-            return Some(EditPatch::Omitted);
+        if [&call["rawInput"], &diff["oldText"], &diff["newText"]]
+            .iter()
+            .any(|v| contains_truncated_marker(v))
+        {
+            return (!failed).then_some(EditPatch::Omitted);
         }
-        return Some(whole_file_patch(path, diff["oldText"].as_str().unwrap_or_default(), new));
+        return Some(whole_file_patch(
+            path,
+            diff["oldText"].as_str().unwrap_or_default(),
+            new,
+        ));
     }
     // Bounding keeps only the tail of long text: a cut snippet can't be placed.
-    let cut = |v: &Value| v.to_string().contains("[Earlier output truncated]");
-    if cut(&call["rawInput"]) || cut(&diff["oldText"]) || cut(&diff["newText"]) {
-        return Some(EditPatch::Omitted);
+    if contains_truncated_marker(&call["rawInput"])
+        || contains_truncated_marker(&diff["oldText"])
+        || contains_truncated_marker(&diff["newText"])
+    {
+        return (!failed).then_some(EditPatch::Omitted);
     }
     let pending = call["status"].as_str().is_none_or(|s| s == "pending");
     let file = pending.then(|| read_pre_edit_file(path)).flatten();
@@ -499,14 +763,22 @@ fn client_read_path(u: &Value) -> Option<String> {
     if title != "Running client_view_file" && title != "Run client_view_file?" {
         return None;
     }
-    u["locations"][0]["path"].as_str().or(u["rawInput"]["absolute_path"].as_str()).filter(|p| !p.is_empty()).map(str::to_owned)
+    u["locations"][0]["path"]
+        .as_str()
+        .or(u["rawInput"]["absolute_path"].as_str())
+        .filter(|p| !p.is_empty())
+        .map(str::to_owned)
 }
 
 impl ReadRepair {
     /// A `fs/read_text_file` of `path` was served (or refused): the oldest
     /// open read of that path takes it. Returns the call to report done.
     pub fn attempted(&mut self, path: &str, served: bool) -> Option<String> {
-        if let Some((call, _, outcome)) = self.open.iter_mut().find(|(_, p, o)| p == path && o.is_none()) {
+        if let Some((call, _, outcome)) = self
+            .open
+            .iter_mut()
+            .find(|(_, p, o)| p == path && o.is_none())
+        {
             *outcome = Some(served);
             return served.then(|| call.clone());
         }
@@ -516,17 +788,31 @@ impl ReadRepair {
 
     /// An update, corrected: a served read is completed, its later failure too.
     pub fn repair(&mut self, u: &mut Value) {
-        if !matches!(u["sessionUpdate"].as_str(), Some("tool_call" | "tool_call_update")) {
+        if !matches!(
+            u["sessionUpdate"].as_str(),
+            Some("tool_call" | "tool_call_update")
+        ) {
             return;
         }
-        let Some(call) = u["toolCallId"].as_str().map(str::to_owned) else { return };
+        let Some(call) = u["toolCallId"].as_str().map(str::to_owned) else {
+            return;
+        };
         if let Some(path) = client_read_path(u)
             && !self.open.iter().any(|(c, _, _)| *c == call)
         {
-            let early = self.early.iter().position(|(p, _)| *p == path).map(|i| self.early.remove(i).1);
+            let early = self
+                .early
+                .iter()
+                .position(|(p, _)| *p == path)
+                .map(|i| self.early.remove(i).1);
             self.open.push((call.clone(), path, early));
         }
-        let served = self.open.iter().find(|(c, _, _)| *c == call).and_then(|(_, _, o)| *o) == Some(true);
+        let served = self
+            .open
+            .iter()
+            .find(|(c, _, _)| *c == call)
+            .and_then(|(_, _, o)| *o)
+            == Some(true);
         match u["status"].as_str() {
             Some("pending" | "in_progress") if served => u["status"] = json!("completed"),
             Some(status @ ("completed" | "failed")) => {
@@ -561,34 +847,108 @@ pub fn goal_control(text: &str, attachments: bool) -> Option<&'static str> {
 // ---------------------------------------------------------------------------
 
 const IMAGE_TYPES: [&str; 4] = ["image/bmp", "image/jpeg", "image/png", "image/webp"];
-const AUDIO_TYPES: [&str; 11] = ["audio/aac", "audio/flac", "audio/mp3", "audio/mpeg", "audio/mp4", "audio/m4a", "audio/x-m4a", "audio/ogg", "audio/wav", "audio/x-wav", "audio/webm"];
+const AUDIO_TYPES: [&str; 11] = [
+    "audio/aac",
+    "audio/flac",
+    "audio/mp3",
+    "audio/mpeg",
+    "audio/mp4",
+    "audio/m4a",
+    "audio/x-m4a",
+    "audio/ogg",
+    "audio/wav",
+    "audio/x-wav",
+    "audio/webm",
+];
 const MAX_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_AUDIO_BYTES: u64 = 20 * 1024 * 1024;
 const MAX_TOTAL_BYTES: u64 = 50 * 1024 * 1024;
 const MAX_TEXT_BYTES: u64 = 1024 * 1024;
 /// Text files this small are already in the prompt's text (`with_attached_files`).
 const INLINED_TEXT_BYTES: u64 = 32 * 1024;
-const TEXT_TYPES: [&str; 8] = ["application/json", "application/ld+json", "application/javascript", "application/typescript", "application/xml", "application/yaml", "application/x-yaml", "application/x-sh"];
+const TEXT_TYPES: [&str; 8] = [
+    "application/json",
+    "application/ld+json",
+    "application/javascript",
+    "application/typescript",
+    "application/xml",
+    "application/yaml",
+    "application/x-yaml",
+    "application/x-sh",
+];
 const TEXT_EXTENSIONS: [&str; 49] = [
-    "txt", "md", "mdx", "json", "jsonl", "yaml", "yml", "toml", "xml", "csv", "tsv", "js", "jsx", "mjs", "cjs", "ts", "tsx", "html", "css", "scss", "less", "py", "rs", "go", "java", "kt",
-    "swift", "c", "h", "cc", "cpp", "hpp", "cs", "rb", "php", "sh", "bash", "zsh", "sql", "graphql", "svelte", "vue", "log", "diff", "patch", "ini", "conf", "lua", "pl",
+    "txt", "md", "mdx", "json", "jsonl", "yaml", "yml", "toml", "xml", "csv", "tsv", "js", "jsx",
+    "mjs", "cjs", "ts", "tsx", "html", "css", "scss", "less", "py", "rs", "go", "java", "kt",
+    "swift", "c", "h", "cc", "cpp", "hpp", "cs", "rb", "php", "sh", "bash", "zsh", "sql",
+    "graphql", "svelte", "vue", "log", "diff", "patch", "ini", "conf", "lua", "pl",
 ];
 
 /// A text attachment by its type or name (t3code's lists).
 fn text_file(name: &str, mime: &str) -> bool {
-    let ext = Path::new(name).extension().and_then(|e| e.to_str()).map(str::to_lowercase).unwrap_or_default();
-    mime.starts_with("text/") || TEXT_TYPES.contains(&mime) || TEXT_EXTENSIONS.contains(&ext.as_str())
+    let ext = Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_lowercase)
+        .unwrap_or_default();
+    mime.starts_with("text/")
+        || TEXT_TYPES.contains(&mime)
+        || TEXT_EXTENSIONS.contains(&ext.as_str())
 }
 
 fn file_url(path: &Path) -> Option<String> {
     url::Url::from_file_path(path).ok().map(String::from)
 }
 
+/// Sniffs image MIME type from magic bytes when available.
+fn image_mime_from_bytes(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"BM") {
+        Some("image/bmp")
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+/// Decodes UTF-16LE/BE (by BOM) or strict UTF-8 text attachments without NUL bytes.
+fn decode_text_bytes(bytes: &[u8]) -> Option<String> {
+    let text = if bytes.starts_with(&[0xff, 0xfe]) {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        if (bytes.len() - 2) % 2 != 0 {
+            return None;
+        }
+        String::from_utf16(&units).ok()?
+    } else if bytes.starts_with(&[0xfe, 0xff]) {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        if (bytes.len() - 2) % 2 != 0 {
+            return None;
+        }
+        String::from_utf16(&units).ok()?
+    } else {
+        String::from_utf8(bytes.to_vec()).ok()?
+    };
+    (!text.contains('\0')).then_some(text)
+}
+
 /// The blocks that carry a turn's attachments to the agent, before its
 /// text: images and audio as data, PDFs as links to the file. Text files
 /// are already in the text (Domovoi inlines small ones), as is every
 /// attachment's path, so a file the agent can't take is still named.
-pub fn attachment_blocks(images: &[(String, PathBuf)], files: &[(String, String, PathBuf)], caps: &Value) -> Vec<Value> {
+pub fn attachment_blocks(
+    images: &[(String, PathBuf)],
+    files: &[(String, String, PathBuf)],
+    caps: &Value,
+) -> Vec<Value> {
     use base64::Engine as _;
     let mut blocks = vec![];
     let mut total = 0u64;
@@ -601,17 +961,31 @@ pub fn attachment_blocks(images: &[(String, PathBuf)], files: &[(String, String,
     };
     if caps["image"] == true {
         for (mime, path) in images {
-            let mime = mime.to_lowercase();
+            let mime = mime
+                .to_lowercase()
+                .split(';')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_owned();
             let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(u64::MAX);
-            if IMAGE_TYPES.contains(&mime.as_str()) && take(size, MAX_IMAGE_BYTES)
+            if IMAGE_TYPES.contains(&mime.as_str())
+                && take(size, MAX_IMAGE_BYTES)
                 && let Ok(bytes) = std::fs::read(path)
             {
+                let mime = image_mime_from_bytes(&bytes).unwrap_or(&mime);
                 blocks.push(json!({ "type": "image", "mimeType": mime, "data": base64::engine::general_purpose::STANDARD.encode(bytes) }));
             }
         }
     }
     for (name, mime, path) in files {
-        let mime = mime.to_lowercase().split(';').next().unwrap_or_default().trim().to_owned();
+        let mime = mime
+            .to_lowercase()
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
         let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(u64::MAX);
         if AUDIO_TYPES.contains(&mime.as_str()) && caps["audio"] == true {
             if take(size, MAX_AUDIO_BYTES)
@@ -619,16 +993,27 @@ pub fn attachment_blocks(images: &[(String, PathBuf)], files: &[(String, String,
             {
                 blocks.push(json!({ "type": "audio", "mimeType": mime, "data": base64::engine::general_purpose::STANDARD.encode(bytes) }));
             }
-        } else if mime == "application/pdf" && caps["embeddedContext"] == true && take(size, MAX_TOTAL_BYTES)
+        } else if mime == "application/pdf"
+            && caps["embeddedContext"] == true
+            && take(size, MAX_TOTAL_BYTES)
             && let Some(uri) = file_url(path)
         {
             blocks.push(json!({ "type": "resource_link", "uri": uri, "name": name, "mimeType": mime, "size": size }));
-        } else if text_file(name, &mime) && caps["embeddedContext"] == true && size > INLINED_TEXT_BYTES && take(size, MAX_TEXT_BYTES)
+        } else if text_file(name, &mime)
+            && caps["embeddedContext"] == true
+            && size > INLINED_TEXT_BYTES
+            && take(size, MAX_TEXT_BYTES)
             && let Some(uri) = file_url(path)
-            && let Some(text) = std::fs::read(path).ok().and_then(|b| String::from_utf8(b).ok()).filter(|t| !t.contains('\0'))
+            && let Some(text) = std::fs::read(path)
+                .ok()
+                .and_then(|b| decode_text_bytes(&b))
         {
             // Larger than Domovoi inlines in the text: the file itself, as an embedded resource.
-            let mime = if mime.is_empty() || mime == "application/octet-stream" { "text/plain".to_owned() } else { mime };
+            let mime = if mime.is_empty() || mime == "application/octet-stream" {
+                "text/plain".to_owned()
+            } else {
+                mime
+            };
             blocks.push(json!({ "type": "resource", "resource": { "uri": uri, "mimeType": mime, "text": text } }));
         }
     }
@@ -650,6 +1035,11 @@ pub struct Failure {
     /// A usage limit: the turn waits for it to reset.
     pub usage_limit: bool,
     pub reset_at: Option<String>,
+    /// True when the native session is permanently poisoned (e.g. INVALID_THINKING_SIGNATURE)
+    /// and the next turn must start a fresh session.
+    pub broken_session: bool,
+    /// True when a transient upstream error happened after the model responded.
+    pub retryable: bool,
 }
 
 /// `path` below the profile, every part a real entry (no link: one could
@@ -660,7 +1050,13 @@ fn managed_path(root: &Path, parts: &[&str], file: bool) -> Option<PathBuf> {
         current.push(part);
         let meta = std::fs::symlink_metadata(&current).ok()?;
         let last_is_file = file && i == parts.len() - 1;
-        if meta.file_type().is_symlink() || (if last_is_file { !meta.is_file() } else { !meta.is_dir() }) {
+        if meta.file_type().is_symlink()
+            || (if last_is_file {
+                !meta.is_file()
+            } else {
+                !meta.is_dir()
+            })
+        {
             return None;
         }
     }
@@ -669,17 +1065,39 @@ fn managed_path(root: &Path, parts: &[&str], file: bool) -> Option<PathBuf> {
 
 /// The session's log, when it is the session's own file.
 fn session_log(profile_home: &Path, session_id: &str) -> Option<PathBuf> {
-    if session_id.is_empty() || !session_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+    if session_id.is_empty()
+        || !session_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
         return None;
     }
     let root = std::fs::canonicalize(profile_home).ok()?;
-    managed_path(&root, &["antigravity-acp", "conversations", &format!("{session_id}.db")], true)
+    managed_path(
+        &root,
+        &[
+            "antigravity-acp",
+            "conversations",
+            &format!("{session_id}.db"),
+        ],
+        true,
+    )
 }
 
 fn open_log(path: &Path) -> Option<rusqlite::Connection> {
-    let db = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX).ok()?;
+    let db = rusqlite::Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
     let _ = db.busy_timeout(std::time::Duration::from_millis(100));
-    let has_steps: bool = db.query_row("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'steps'", [], |_| Ok(true)).unwrap_or(false);
+    let has_steps: bool = db
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'steps'",
+            [],
+            |_| Ok(true),
+        )
+        .unwrap_or(false);
     has_steps.then_some(db)
 }
 
@@ -689,11 +1107,18 @@ pub fn log_mark(profile_home: &Path, session_id: &str) -> Option<i64> {
     let Some(path) = session_log(profile_home, session_id) else {
         // No log yet is a start; a log that is a link or not a file is not the session's.
         let root = std::fs::canonicalize(profile_home).ok()?;
-        let at = root.join("antigravity-acp").join("conversations").join(format!("{session_id}.db"));
+        let at = root
+            .join("antigravity-acp")
+            .join("conversations")
+            .join(format!("{session_id}.db"));
         return std::fs::symlink_metadata(at).is_err().then_some(-1);
     };
     let db = open_log(&path)?;
-    db.query_row("SELECT max(idx) FROM steps", [], |r| r.get::<_, Option<i64>>(0)).ok().map(|i| i.unwrap_or(-1))
+    db.query_row("SELECT max(idx) FROM steps", [], |r| {
+        r.get::<_, Option<i64>>(0)
+    })
+    .ok()
+    .map(|i| i.unwrap_or(-1))
 }
 
 /// The newest step the prompt added: (type, the start of its payload).
@@ -712,9 +1137,11 @@ fn last_step_after(profile_home: &Path, session_id: &str, mark: i64) -> Option<(
 
 /// A Go duration (`1h2m3.5s`) in milliseconds.
 fn go_duration_ms(text: &str) -> Option<f64> {
-    let re = regex::Regex::new(r"(\d+(?:\.\d+)?)(ns|us|µs|μs|ms|h|m|s)").ok()?;
+    static RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(\d+(?:\.\d+)?)(ns|us|µs|μs|ms|h|m|s)").expect("valid regex")
+    });
     let mut total = 0.0;
-    for c in re.captures_iter(text) {
+    for c in RE.captures_iter(text) {
         let amount: f64 = c[1].parse().ok()?;
         total += amount
             * match &c[2] {
@@ -729,41 +1156,168 @@ fn go_duration_ms(text: &str) -> Option<f64> {
     (total > 0.0).then_some(total)
 }
 
-/// When a quota resets: its timestamp, else now plus its delay.
+/// When a quota resets: its timestamp, else now plus its delay or "Resets in <dur>".
 fn reset_at(text: &str, now_ms: i64) -> Option<String> {
-    if let Some(ts) = regex::Regex::new(r"\bquotaResetTimeStamp:([^\s\]]+)").ok()?.captures(text).map(|c| c[1].to_owned())
+    static TS_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?:"quotaResetTimeStamp"\s*:\s*"([^"]+)"|\bquotaResetTimeStamp:([^\s\]]+))"#)
+            .expect("valid regex")
+    });
+    static DELAY_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r#"(?:"(?:quotaResetDelay|retryDelay)"\s*:\s*"((?:\d+(?:\.\d+)?(?:ns|us|µs|μs|ms|h|m|s))+)"|\b(?:quotaResetDelay|retryDelay):((?:\d+(?:\.\d+)?(?:ns|us|µs|μs|ms|h|m|s))+)(?:[\s\]]|$))"#,
+        )
+        .expect("valid regex")
+    });
+    static RESETS_IN_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\bresets in\s+((?:\d+(?:\.\d+)?\s*(?:h|m|ms|s)\s*)+)")
+            .expect("valid regex")
+    });
+    if let Some(c) = TS_RE.captures(text)
+        && let Some(ts) = c.get(1).or_else(|| c.get(2)).map(|m| m.as_str())
         && ts.parse::<jiff::Timestamp>().is_ok()
     {
-        return Some(ts);
+        return Some(ts.to_owned());
     }
-    let delay = regex::Regex::new(r"\b(?:quotaResetDelay|retryDelay):((?:\d+(?:\.\d+)?(?:ns|us|µs|μs|ms|h|m|s))+)(?:[\s\]]|$)").ok()?.captures(text).map(|c| c[1].to_owned())?;
-    let ms = go_duration_ms(&delay)?;
-    Some(crate::time_fmt::iso_from_millis(now_ms + ms as i64))
+    if let Some(c) = DELAY_RE.captures(text)
+        && let Some(delay) = c.get(1).or_else(|| c.get(2)).map(|m| m.as_str())
+        && let Some(ms) = go_duration_ms(delay)
+    {
+        return Some(crate::time_fmt::iso_from_millis(now_ms + ms as i64));
+    }
+    if let Some(c) = RESETS_IN_RE.captures(text) {
+        let compact: String = c[1].chars().filter(|ch| !ch.is_whitespace()).collect();
+        if let Some(ms) = go_duration_ms(&compact) {
+            return Some(crate::time_fmt::iso_from_millis(now_ms + ms as i64));
+        }
+    }
+    None
+}
+
+/// Extracts a safe `validation_url` from a `VALIDATION_REQUIRED` JSON payload if present.
+fn validation_url(text: &str) -> Option<String> {
+    static RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#""validation_url"\s*:\s*"(https://[^"\s]+)""#).expect("valid regex")
+    });
+    let url = RE.captures(text)?[1].to_owned();
+    let parsed = url::Url::parse(&url).ok()?;
+    (parsed.scheme() == "https" && parsed.host_str().is_some()).then_some(url)
 }
 
 /// The failure a turn's last step (and the answer's stop reason) shows.
-pub fn failure(stop_reason: Option<&str>, step: Option<(i64, &[u8])>, now_ms: i64) -> Option<Failure> {
-    let error = step.filter(|(t, _)| *t == ERROR_STEP).map(|(_, p)| String::from_utf8_lossy(p).into_owned());
+pub fn failure(
+    stop_reason: Option<&str>,
+    step: Option<(i64, &[u8])>,
+    now_ms: i64,
+) -> Option<Failure> {
+    static API_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?s)Error (\d{3}), Message: (.+?), Status: ([A-Z_]+)")
+            .expect("valid regex")
+    });
+    static STATUS_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"\b([A-Z][A-Z0-9_]+)\s*\(code\s+(\d{3})\):\s*([^\n]+)")
+            .expect("valid regex")
+    });
+    static HTTP_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"\b(400|401|403|404|408|429|500|502|503|504)\s+([A-Za-z][A-Za-z ]{2,40})")
+            .expect("valid regex")
+    });
+    let error = step
+        .filter(|(t, _)| *t == ERROR_STEP)
+        .map(|(_, p)| String::from_utf8_lossy(p).into_owned());
     let refusal = stop_reason == Some("refusal");
     if error.is_none() && !refusal {
         return None;
     }
     let text = error.unwrap_or_default();
-    let api = regex::Regex::new(r"(?s)Error (\d{3}), Message: (.+?), Status: ([A-Z_]+)").ok()?.captures(&text).map(|c| (c[1].to_owned(), c[2].trim().to_owned(), c[3].to_owned()));
-    if refusal || text.contains("reason:QUOTA_EXHAUSTED") {
-        return Some(Failure { message: "You have reached your Antigravity quota for this period.".into(), usage_limit: true, reset_at: reset_at(&text, now_ms) });
+    if text.contains("INVALID_THINKING_SIGNATURE") {
+        return Some(Failure {
+            message: "Antigravity's thinking signature became invalid for this session. Send your message again to continue in a fresh session.".into(),
+            usage_limit: false,
+            reset_at: None,
+            broken_session: true,
+            retryable: false,
+        });
     }
-    let Some((http, message, status)) = api else {
-        return Some(Failure { message: "Antigravity stopped this turn because of an error.".into(), usage_limit: false, reset_at: None });
+    if text.contains("VALIDATION_REQUIRED") {
+        let msg = match validation_url(&text) {
+            Some(url) => format!(
+                "Google requires account verification before Antigravity can continue: {url}"
+            ),
+            None => {
+                "Google requires account verification before Antigravity can continue.".into()
+            }
+        };
+        return Some(Failure {
+            message: msg,
+            usage_limit: false,
+            reset_at: None,
+            broken_session: false,
+            retryable: false,
+        });
+    }
+    let quota_exhausted =
+        text.contains("reason:QUOTA_EXHAUSTED") || text.contains("\"QUOTA_EXHAUSTED\"");
+    if refusal || quota_exhausted {
+        return Some(Failure {
+            message: "You have reached your Antigravity quota for this period.".into(),
+            usage_limit: true,
+            reset_at: reset_at(&text, now_ms),
+            broken_session: false,
+            retryable: false,
+        });
+    }
+    let parsed = API_RE
+        .captures(&text)
+        .map(|c| (c[1].to_owned(), c[2].trim().to_owned(), c[3].to_owned()))
+        .or_else(|| {
+            STATUS_RE
+                .captures(&text)
+                .map(|c| (c[2].to_owned(), c[3].trim().to_owned(), c[1].to_owned()))
+        })
+        .or_else(|| {
+            HTTP_RE.captures(&text).map(|c| {
+                let code = c[1].to_owned();
+                let label = c[2].trim().to_owned();
+                (code.clone(), format!("{code} {label}"), String::new())
+            })
+        });
+    let Some((http, message, status)) = parsed else {
+        return Some(Failure {
+            message: "Antigravity stopped this turn because of an error.".into(),
+            usage_limit: false,
+            reset_at: None,
+            broken_session: false,
+            retryable: false,
+        });
     };
     let limited = http == "429" || status == "RESOURCE_EXHAUSTED";
-    Some(Failure { message, usage_limit: limited, reset_at: if limited { reset_at(&text, now_ms) } else { None } })
+    let retryable = matches!(http.as_str(), "404" | "408" | "500" | "502" | "503" | "504");
+    Some(Failure {
+        message,
+        usage_limit: limited,
+        reset_at: if limited {
+            reset_at(&text, now_ms)
+        } else {
+            None
+        },
+        broken_session: false,
+        retryable,
+    })
 }
 
 /// The real outcome of a turn: what its last step after `mark` shows.
-pub fn outcome(profile_home: &Path, session_id: &str, mark: Option<i64>, stop_reason: Option<&str>) -> Option<Failure> {
+pub fn outcome(
+    profile_home: &Path,
+    session_id: &str,
+    mark: Option<i64>,
+    stop_reason: Option<&str>,
+) -> Option<Failure> {
     let step = mark.and_then(|m| last_step_after(profile_home, session_id, m));
-    failure(stop_reason, step.as_ref().map(|(t, p)| (*t, p.as_slice())), crate::time_fmt::now_millis())
+    failure(
+        stop_reason,
+        step.as_ref().map(|(t, p)| (*t, p.as_slice())),
+        crate::time_fmt::now_millis(),
+    )
 }
 
 #[cfg(test)]
@@ -771,16 +1325,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_command_that_exits_non_zero_failed_though_agy_says_completed() {
+        let ended = |code: i64| {
+            let call = json!({ "kind": "execute", "title": "false", "status": "completed",
+                "rawInput": { "CommandLine": "false" }, "rawOutput": { "exit_code": code } });
+            work_status(&tool_work(&call, None), TurnItemStatus::Completed)
+        };
+        assert_eq!(ended(1), TurnItemStatus::Failed);
+        assert_eq!(ended(0), TurnItemStatus::Completed);
+    }
+
+    #[test]
     fn long_tool_output_keeps_its_tail() {
         let long = "x".repeat(9_000) + "END";
         let bounded = bound_text(&long, TEXT_LIMIT);
         assert!(bounded.starts_with(TRUNCATED) && bounded.ends_with("END"));
-        assert_eq!(bounded.chars().count(), TEXT_LIMIT + TRUNCATED.chars().count());
+        assert_eq!(
+            bounded.chars().count(),
+            TEXT_LIMIT + TRUNCATED.chars().count()
+        );
         let mut u = json!({ "sessionUpdate": "tool_call_update", "toolCallId": "c", "rawOutput": { "combinedOutput": long, "formattedOutput": long, "x": "data:image/png;base64,AAAA" },
             "content": [{ "type": "image", "data": "AAAA", "mimeType": "image/png" }, { "type": "content", "content": { "type": "text", "text": "ok" } }] });
         normalize_update(&mut u);
-        assert!(u["rawOutput"]["combinedOutput"].as_str().unwrap().starts_with(TRUNCATED));
-        assert!(u["rawOutput"].get("formattedOutput").is_none(), "the copy of the output goes");
+        assert!(
+            u["rawOutput"]["combinedOutput"]
+                .as_str()
+                .unwrap()
+                .starts_with(TRUNCATED)
+        );
+        assert!(
+            u["rawOutput"].get("formattedOutput").is_none(),
+            "the copy of the output goes"
+        );
         assert!(u["rawOutput"].get("x").is_none(), "image data goes");
         assert!(u["content"][0].get("data").is_none());
     }
@@ -789,40 +1365,93 @@ mod tests {
     fn native_command_fields_are_read() {
         let call = json!({ "toolCallId": "c", "title": "Running run_command", "status": "completed",
             "rawInput": { "CommandLine": " cargo test ", "Cwd": "/w" }, "rawOutput": { "combined_output": "ok\n", "exit_code": 3 } });
-        let Work::Command { input, output, exit_code } = tool_work(&call, None) else { panic!("a command") };
-        assert_eq!((input.as_str(), output.as_deref(), exit_code), ("cargo test", Some("ok\n"), Some(3)));
+        let Work::Command {
+            input,
+            output,
+            exit_code,
+        } = tool_work(&call, None)
+        else {
+            panic!("a command")
+        };
+        assert_eq!(
+            (input.as_str(), output.as_deref(), exit_code),
+            ("cargo test", Some("ok\n"), Some(3))
+        );
         let viewed = json!({ "toolCallId": "v", "title": "View", "kind": "other", "rawOutput": { "imagePath": "/w/shot.png" } });
-        assert!(matches!(tool_work(&viewed, None), Work::Tool { viewed_image_path: Some(p), .. } if p == "/w/shot.png"));
+        assert!(
+            matches!(tool_work(&viewed, None), Work::Tool { viewed_image_path: Some(p), .. } if p == "/w/shot.png")
+        );
         let remote = json!({ "toolCallId": "v", "kind": "other", "rawOutput": { "imagePath": "https://x/y.png" } });
-        assert!(matches!(tool_work(&remote, None), Work::Tool { viewed_image_path: None, .. }));
+        assert!(matches!(
+            tool_work(&remote, None),
+            Work::Tool {
+                viewed_image_path: None,
+                ..
+            }
+        ));
     }
 
     #[test]
     fn edits_are_placed_at_their_only_match() {
         let file = "one\ntwo\nthree\nfour\n";
         let input = json!({ "TargetContent": "three\n", "ReplacementContent": "THREE\n" });
-        let Some(EditPatch::Placed(p)) = edit_patch("/w/a.txt", &input, &Value::Null, Some(file)) else { panic!("placed") };
+        let Some(EditPatch::Placed(p)) = edit_patch("/w/a.txt", &input, &Value::Null, Some(file))
+        else {
+            panic!("placed")
+        };
         // The hunk is the snippet's, numbered where it is in the file.
-        assert_eq!(p, "--- /w/a.txt\n+++ /w/a.txt\n@@ -3,1 +3,1 @@\n-three\n+THREE\n");
+        assert_eq!(
+            p,
+            "--- /w/a.txt\n+++ /w/a.txt\n@@ -3,1 +3,1 @@\n-three\n+THREE\n"
+        );
         // Two matches: no place; with no file at all, a snippet.
         let twice = "a\nx\nb\nx\n";
         let x = json!({ "target_content": "x\n", "replacement_content": "y\n" });
-        let Some(EditPatch::Snippet(s)) = edit_patch("/w/b.txt", &x, &Value::Null, Some(twice)) else { panic!("snippet") };
+        let Some(EditPatch::Snippet(s)) = edit_patch("/w/b.txt", &x, &Value::Null, Some(twice))
+        else {
+            panic!("snippet")
+        };
         assert!(s.contains("@@ -1,1 +1,1 @@ snippet, line unknown"), "{s}");
         // StartLine narrows the search to the second.
         let ranged = json!({ "TargetContent": "x\n", "ReplacementContent": "y\n", "StartLine": 3 });
-        assert!(matches!(edit_patch("/w/b.txt", &ranged, &Value::Null, Some(twice)), Some(EditPatch::Placed(p)) if p.contains("@@ -4,1 +4,1 @@")));
+        assert!(
+            matches!(edit_patch("/w/b.txt", &ranged, &Value::Null, Some(twice)), Some(EditPatch::Placed(p)) if p.contains("@@ -4,1 +4,1 @@"))
+        );
         // A changed line break is uncertain.
         let joined = json!({ "TargetContent": "two\n", "ReplacementContent": "two" });
-        assert_eq!(edit_patch("/w/a.txt", &joined, &Value::Null, Some(file)), Some(EditPatch::Omitted));
+        assert_eq!(
+            edit_patch("/w/a.txt", &joined, &Value::Null, Some(file)),
+            Some(EditPatch::Omitted)
+        );
         // Several chunks, shifted by the lines earlier ones add.
         let multi = json!({ "ReplacementChunks": [
             { "TargetContent": "one\n", "ReplacementContent": "one\nhalf\n" },
             { "TargetContent": "four\n", "ReplacementContent": "FOUR\n" }] });
-        let long = (1..=20).map(|i| if i == 1 { "one".into() } else if i == 20 { "four".into() } else { format!("l{i}") }).collect::<Vec<_>>().join("\n") + "\n";
-        let Some(EditPatch::Placed(p)) = edit_patch("/w/c.txt", &multi, &Value::Null, Some(&long)) else { panic!("placed") };
-        assert!(p.contains("@@ -1,1 +1,2 @@") && p.contains("@@ -20,1 +21,1 @@"), "{p}");
-        assert_eq!(edit_patch("/w/a.txt", &json!({ "Other": 1 }), &Value::Null, Some(file)), None);
+        let long = (1..=20)
+            .map(|i| {
+                if i == 1 {
+                    "one".into()
+                } else if i == 20 {
+                    "four".into()
+                } else {
+                    format!("l{i}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        let Some(EditPatch::Placed(p)) = edit_patch("/w/c.txt", &multi, &Value::Null, Some(&long))
+        else {
+            panic!("placed")
+        };
+        assert!(
+            p.contains("@@ -1,1 +1,2 @@") && p.contains("@@ -20,1 +21,1 @@"),
+            "{p}"
+        );
+        assert_eq!(
+            edit_patch("/w/a.txt", &json!({ "Other": 1 }), &Value::Null, Some(file)),
+            None
+        );
     }
 
     #[test]
@@ -831,11 +1460,25 @@ mod tests {
         let call = json!({ "toolCallId": "e", "kind": "edit", "status": "completed", "title": "File notes.txt",
             "rawInput": { "Path": "/w/notes.txt", "Target": "charlie", "Replacement": "CHARLIE" },
             "content": [{ "type": "diff", "path": "/w/notes.txt", "oldText": "alpha\nbravo\ncharlie\ndelta\n", "newText": "alpha\nbravo\nCHARLIE\ndelta\n" }] });
-        let Some(EditPatch::Placed(p)) = patch_for(&call) else { panic!("placed") };
-        assert_eq!(p, "--- /w/notes.txt\n+++ /w/notes.txt\n@@ -1,4 +1,4 @@\n alpha\n bravo\n-charlie\n+CHARLIE\n delta\n");
+        let Some(EditPatch::Placed(p)) = patch_for(&call) else {
+            panic!("placed")
+        };
+        assert_eq!(
+            p,
+            "--- /w/notes.txt\n+++ /w/notes.txt\n@@ -1,4 +1,4 @@\n alpha\n bravo\n-charlie\n+CHARLIE\n delta\n"
+        );
         let new_file = json!({ "kind": "edit", "rawInput": { "Path": "/w/n.txt" }, "content": [{ "type": "diff", "path": "/w/n.txt", "oldText": null, "newText": "x\n" }] });
-        assert!(matches!(patch_for(&new_file), Some(EditPatch::Placed(p)) if p.contains("@@ -0,0 +1,1 @@\n+x")));
-        assert!(matches!(tool_work(&call, patch_for(&call).as_ref()), Work::FileChange { patch: Some(_), texts: None, .. }));
+        assert!(
+            matches!(patch_for(&new_file), Some(EditPatch::Placed(p)) if p.contains("@@ -0,0 +1,1 @@\n+x"))
+        );
+        assert!(matches!(
+            tool_work(&call, patch_for(&call).as_ref()),
+            Work::FileChange {
+                patch: Some(_),
+                texts: None,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -848,8 +1491,13 @@ mod tests {
             "content": [{ "type": "diff", "path": "/w/runtime.rs", "oldText": text, "newText": text.replace("{}", "{ run() }") }] });
         normalize_update(&mut u);
         assert_eq!(u["content"][0]["oldText"], text);
-        assert!(matches!(patch_for(&u), Some(EditPatch::Placed(p)) if p.contains("+fn main() { run() }")));
-        assert_eq!(sanitize_payload(&json!(["façade1234é", "DATA:IMAGE/png;base64,AA"])), json!(["façade1234é"]));
+        assert!(
+            matches!(patch_for(&u), Some(EditPatch::Placed(p)) if p.contains("+fn main() { run() }"))
+        );
+        assert_eq!(
+            sanitize_payload(&json!(["façade1234é", "DATA:IMAGE/png;base64,AA"])),
+            json!(["façade1234é"])
+        );
     }
 
     #[test]
@@ -877,28 +1525,80 @@ mod tests {
     fn attachments_go_as_the_agent_takes_them() {
         let dir = std::env::temp_dir().join(format!("domovoi-ag-att-{}", crate::util::new_uuid()));
         std::fs::create_dir_all(&dir).unwrap();
-        for (name, bytes) in [("a.png", &b"png"[..]), ("a.gif", b"gif"), ("s.mp3", b"mp3"), ("d.pdf", b"%PDF"), ("n.zip", b"zip")] {
+        for (name, bytes) in [
+            ("a.png", &b"png"[..]),
+            ("a.gif", b"gif"),
+            ("s.mp3", b"mp3"),
+            ("d.pdf", b"%PDF"),
+            ("n.zip", b"zip"),
+        ] {
             std::fs::write(dir.join(name), bytes).unwrap();
         }
-        let images = vec![("image/png".to_owned(), dir.join("a.png")), ("image/gif".to_owned(), dir.join("a.gif"))];
-        let files = vec![("s.mp3".to_owned(), "audio/mpeg".to_owned(), dir.join("s.mp3")), ("d.pdf".to_owned(), "application/pdf".to_owned(), dir.join("d.pdf")), ("n.zip".to_owned(), "application/zip".to_owned(), dir.join("n.zip"))];
+        let images = vec![
+            ("image/png".to_owned(), dir.join("a.png")),
+            ("image/gif".to_owned(), dir.join("a.gif")),
+        ];
+        let files = vec![
+            (
+                "s.mp3".to_owned(),
+                "audio/mpeg".to_owned(),
+                dir.join("s.mp3"),
+            ),
+            (
+                "d.pdf".to_owned(),
+                "application/pdf".to_owned(),
+                dir.join("d.pdf"),
+            ),
+            (
+                "n.zip".to_owned(),
+                "application/zip".to_owned(),
+                dir.join("n.zip"),
+            ),
+        ];
         let caps = json!({ "image": true, "audio": true, "embeddedContext": true });
         let blocks = attachment_blocks(&images, &files, &caps);
         let types: Vec<&str> = blocks.iter().filter_map(|b| b["type"].as_str()).collect();
-        assert_eq!(types, ["image", "audio", "resource_link"], "a GIF and a zip stay named in the text only");
+        assert_eq!(
+            types,
+            ["image", "audio", "resource_link"],
+            "a GIF and a zip stay named in the text only"
+        );
         assert!(blocks[2]["uri"].as_str().unwrap().starts_with("file:///"));
-        assert_eq!(attachment_blocks(&images, &files, &json!({ "image": true })).len(), 1, "what the agent can't take isn't sent");
+        assert_eq!(
+            attachment_blocks(&images, &files, &json!({ "image": true })).len(),
+            1,
+            "what the agent can't take isn't sent"
+        );
         // A text file too large to inline goes as a resource; a small one is already in the text.
         std::fs::write(dir.join("big.rs"), "fn main() {}\n".repeat(4_000)).unwrap();
         std::fs::write(dir.join("small.rs"), "fn main() {}\n").unwrap();
-        let texts = vec![("big.rs".to_owned(), "application/octet-stream".to_owned(), dir.join("big.rs")), ("small.rs".to_owned(), String::new(), dir.join("small.rs"))];
+        let texts = vec![
+            (
+                "big.rs".to_owned(),
+                "application/octet-stream".to_owned(),
+                dir.join("big.rs"),
+            ),
+            ("small.rs".to_owned(), String::new(), dir.join("small.rs")),
+        ];
         let blocks = attachment_blocks(&[], &texts, &caps);
         assert_eq!(blocks.len(), 1, "{blocks:?}");
-        assert_eq!((blocks[0]["type"].as_str(), blocks[0]["resource"]["mimeType"].as_str()), (Some("resource"), Some("text/plain")));
-        assert!(goal_control("/goal", false).is_some() && goal_control("/goal PAUSE", false).is_some());
+        assert_eq!(
+            (
+                blocks[0]["type"].as_str(),
+                blocks[0]["resource"]["mimeType"].as_str()
+            ),
+            (Some("resource"), Some("text/plain"))
+        );
+        assert!(
+            goal_control("/goal", false).is_some() && goal_control("/goal PAUSE", false).is_some()
+        );
         assert_eq!(goal_control("/goal ship the release", false), None);
         assert_eq!(goal_control("/goals", false), None);
-        assert_eq!(goal_control("/goal clear", true), None, "with attachments it is no command");
+        assert_eq!(
+            goal_control("/goal clear", true),
+            None,
+            "with attachments it is no command"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -910,14 +1610,79 @@ mod tests {
         let quota = b"Error 429, Message: Quota exceeded, Status: RESOURCE_EXHAUSTED [reason:QUOTA_EXHAUSTED quotaResetDelay:1h30m0s]";
         let f = failure(Some("end_turn"), Some((17, quota)), now).unwrap();
         assert!(f.usage_limit && f.message.contains("quota"));
-        assert_eq!(f.reset_at.as_deref(), Some(crate::time_fmt::iso_from_millis(now + 90 * 60_000).as_str()));
-        let rate = b"Error 429, Message: Too many requests, Status: RESOURCE_EXHAUSTED [retryDelay:30s]";
-        assert!(failure(Some("end_turn"), Some((17, rate)), now).unwrap().usage_limit);
+        assert_eq!(
+            f.reset_at.as_deref(),
+            Some(crate::time_fmt::iso_from_millis(now + 90 * 60_000).as_str())
+        );
+        let rate =
+            b"Error 429, Message: Too many requests, Status: RESOURCE_EXHAUSTED [retryDelay:30s]";
+        assert!(
+            failure(Some("end_turn"), Some((17, rate)), now)
+                .unwrap()
+                .usage_limit
+        );
         let server = b"Error 503, Message: The model is overloaded, Status: UNAVAILABLE";
         let f = failure(Some("end_turn"), Some((17, server)), now).unwrap();
-        assert_eq!((f.message.as_str(), f.usage_limit), ("The model is overloaded", false));
+        assert_eq!(
+            (f.message.as_str(), f.usage_limit),
+            ("The model is overloaded", false)
+        );
         assert!(failure(Some("refusal"), None, now).unwrap().usage_limit);
-        assert_eq!(failure(Some("end_turn"), Some((17, b"panic: x")), now).unwrap().message, "Antigravity stopped this turn because of an error.");
+        assert_eq!(
+            failure(Some("end_turn"), Some((17, b"panic: x")), now)
+                .unwrap()
+                .message,
+            "Antigravity stopped this turn because of an error."
+        );
+        // Antigravity 1.5 STATUS (code NNN): message format
+        let f = failure(
+            Some("end_turn"),
+            Some((17, b"UNAVAILABLE (code 503): Service temporarily unavailable\n")),
+            now,
+        )
+        .unwrap();
+        assert_eq!(f.message, "Service temporarily unavailable");
+        assert!(f.retryable);
+        // HTTP status line fallback (e.g. 502 Bad Gateway)
+        let f = failure(Some("end_turn"), Some((17, b"upstream 502 Bad Gateway")), now).unwrap();
+        assert_eq!(f.message, "502 Bad Gateway");
+        assert!(f.retryable);
+        // INVALID_THINKING_SIGNATURE marks the session broken
+        let f = failure(
+            Some("end_turn"),
+            Some((17, b"INVALID_THINKING_SIGNATURE in history")),
+            now,
+        )
+        .unwrap();
+        assert!(f.broken_session);
+        // VALIDATION_REQUIRED surfaces verification URL
+        let f = failure(
+            Some("end_turn"),
+            Some((
+                17,
+                br#"{"reason":"VALIDATION_REQUIRED","validation_url":"https://accounts.google.com/verify"}"#,
+            )),
+            now,
+        )
+        .unwrap();
+        assert!(f.message.contains("https://accounts.google.com/verify"));
+        // Quoted JSON QUOTA_EXHAUSTED + "Resets in 2m30s"
+        let f = failure(
+            Some("end_turn"),
+            Some((17, br#"{"reason": "QUOTA_EXHAUSTED", "message": "Resets in 2m 30s"}"#)),
+            now,
+        )
+        .unwrap();
+        assert!(f.usage_limit);
+        assert_eq!(
+            f.reset_at.as_deref(),
+            Some(crate::time_fmt::iso_from_millis(now + 150_000).as_str())
+        );
+        // Command line keeps head, not tail
+        let cmd = format!("cargo test {}", "a".repeat(20));
+        let cut = bound_command_line(&cmd, 12);
+        assert!(cut.starts_with("cargo test "));
+        assert!(cut.contains(TRUNCATED));
     }
 
     #[test]
@@ -931,13 +1696,32 @@ mod tests {
         db.execute_batch("CREATE TABLE steps (idx INTEGER, step_type INTEGER, step_payload BLOB); INSERT INTO steps VALUES (0, 5, x'00');").unwrap();
         let mark = log_mark(&home, id);
         assert_eq!(mark, Some(0));
-        db.execute("INSERT INTO steps VALUES (1, 17, ?1)", [&b"Error 503, Message: Down, Status: UNAVAILABLE"[..]]).unwrap();
-        assert_eq!(outcome(&home, id, mark, Some("end_turn")).unwrap().message, "Down");
-        assert_eq!(outcome(&home, "../x", mark, Some("end_turn")), None, "an id that is no file name");
+        db.execute(
+            "INSERT INTO steps VALUES (1, 17, ?1)",
+            [&b"Error 503, Message: Down, Status: UNAVAILABLE"[..]],
+        )
+        .unwrap();
+        assert_eq!(
+            outcome(&home, id, mark, Some("end_turn")).unwrap().message,
+            "Down"
+        );
+        assert_eq!(
+            outcome(&home, "../x", mark, Some("end_turn")),
+            None,
+            "an id that is no file name"
+        );
         #[cfg(unix)]
         {
-            std::os::unix::fs::symlink(conversations.join(format!("{id}.db")), conversations.join("other.db")).unwrap();
-            assert_eq!(log_mark(&home, "other"), None, "a link is not the session's own log");
+            std::os::unix::fs::symlink(
+                conversations.join(format!("{id}.db")),
+                conversations.join("other.db"),
+            )
+            .unwrap();
+            assert_eq!(
+                log_mark(&home, "other"),
+                None,
+                "a link is not the session's own log"
+            );
         }
         let _ = std::fs::remove_dir_all(&home);
     }

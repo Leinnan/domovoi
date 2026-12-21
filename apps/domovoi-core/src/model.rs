@@ -4,19 +4,21 @@
 //! and the pages as the records their RPCs answer with. Everything the UI
 //! needs is derived from them in `present.rs`.
 
+use crate::client::{ClientSurface, PanelTab, ScreenRoute};
 use crate::rpc::RpcClient;
 use crate::terminal::Session;
 use crate::view::ModelOption;
+use domovoi_model::typed::{
+    AgentSessionProjectCandidate, AuthAccessSnapshot, DatabaseStorageStatus,
+    ExecutionEnvironmentDescriptor, FilesystemBrowseEntry, FindInThreadResult,
+    HostResourcesSnapshot, InteractionMode, LastUsedModelSelection, ProjectEntry, ProjectShell,
+    PullRequestListEntry, PullRequestSummary, RemoteAccessStatus, RemotePairingLink,
+    ResolvedKeybindingRule, RuntimeMode, ScheduledTask, ServerProcessDiagnosticsResult,
+    ServerProvider, ServerSettings, ShellStatus, StorageCleanupReport, TerminalSummary, Thread,
+    ThreadSearchMatch, ThreadShell, UsageSummary, VcsStatusLocal, VcsStatusRemote,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
-use domovoi_model::typed::{
-    AgentSessionProjectCandidate, AuthAccessSnapshot, ConversationMessage, DatabaseStorageStatus, ExecutionEnvironmentDescriptor,
-    FilesystemBrowseEntry, FindInThreadResult, HostResourcesSnapshot, LastUsedModelSelection, ProjectEntry, ProjectShell, PullRequestListEntry,
-    PullRequestSummary, RemoteAccessStatus, RemotePairingLink, ResolvedKeybindingRule, ScheduledTask, ServerProcessDiagnosticsResult,
-    ServerProvider, ServerSettings, ShellStatus, StorageCleanupReport, TerminalSummary, Thread, ThreadSearchMatch, ThreadShell, TurnItem,
-    TurnItemId, UsageSummary, VcsStatusLocal, VcsStatusRemote,
-};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum Connection {
@@ -59,7 +61,9 @@ pub struct LinkRequest {
 /// clients of a restarted server do not all come back at once.
 pub fn retry_delay(attempts: u32, jitter: f64) -> u32 {
     let base = (1u32 << attempts.clamp(1, 5)).min(30) as f64;
-    (base * (0.75 + 0.5 * jitter.clamp(0.0, 1.0))).round().max(1.0) as u32
+    (base * (0.75 + 0.5 * jitter.clamp(0.0, 1.0)))
+        .round()
+        .max(1.0) as u32
 }
 
 impl Environment {
@@ -115,8 +119,8 @@ pub struct Model {
     pub time_zone: String,
     pub utc_offset_secs: i32,
     pub focused: bool,
-    /// `desktop` | `mobile`
-    pub surface: String,
+    /// The kind of shell this core runs in.
+    pub surface: ClientSurface,
     pub device_label: String,
     pub device_os: String,
 
@@ -182,6 +186,8 @@ pub struct Model {
     pub shell_sequence: Option<u64>,
     /// Drafts and unsent messages of the other servers, by environment id.
     pub parked: HashMap<String, Parked>,
+    /// What the next commit of each workspace says.
+    pub commits: crate::commit_draft::CommitDrafts,
     /// Settings before a change the server has not confirmed yet.
     pub settings_before: Option<Option<ServerSettings>>,
     /// When the last tick rendered (ticks every few seconds; relative times
@@ -198,6 +204,16 @@ pub struct Model {
     pub activity_tokens: Vec<ActivityRegistration>,
     /// This device's token that starts Live Activities, and its APNs host.
     pub activity_start_token: Option<(String, String)>,
+    /// Serialized `DevicePushPrefs` JSON synced to connected servers.
+    pub push_prefs_json: Option<String>,
+    /// Device's base64url uncompressed P-256 public key for E2EE alert pushes.
+    pub push_e2ee_public_key: Option<String>,
+    /// Active Fleet ("Mission Control") Live Activity tokens `(server_id, token, environment)`.
+    pub fleet_activity_tokens: Vec<(String, String, String)>,
+    /// Device's Fleet push-to-start token `(token, environment)`.
+    pub fleet_start_token: Option<(String, String)>,
+    /// Last confirmed outcome of a headless `BackgroundAction`.
+    pub last_background_action: Option<crate::view::BackgroundActionResultView>,
     /// Whether the server in use can push (it says so when a token is
     /// registered); `None` until it has.
     pub push_configured: Option<bool>,
@@ -228,11 +244,19 @@ pub struct Model {
     /// The server's settings, once its config has come.
     pub settings: Option<ServerSettings>,
     pub last_used_model_selections: Option<Vec<LastUsedModelSelection>>,
+    /// The model last picked or used in each (environment, project). Kept
+    /// across server switches so returning to a project restores its model.
+    pub project_models: HashMap<(String, String), ModelOption>,
     /// Values typed into settings that their records cannot hold (words
     /// where a number goes), shown until the server answers.
     pub setting_misfits: Vec<(String, crate::settings::Typed)>,
     pub providers: Vec<ServerProvider>,
+    /// Configured model services on the active server, with credentials
+    /// reduced to whether one is stored.
+    pub model_services: Vec<domovoi_model::typed::ModelService>,
     pub open_code: crate::opencode::State,
+    /// Model service presets, defaults and the service editor.
+    pub services: crate::services::State,
     pub keybindings: Vec<ResolvedKeybindingRule>,
     /// The server's own description of itself (from its welcome).
     pub environment: Option<ExecutionEnvironmentDescriptor>,
@@ -247,7 +271,7 @@ pub struct Model {
     pub misrouted: u32,
 
     // Navigation
-    pub route: String,
+    pub route: ScreenRoute,
     pub selected_project: Option<String>,
     pub selected_thread: Option<String>,
     pub thread: Option<Thread>,
@@ -262,14 +286,23 @@ pub struct Model {
     pub thread_loading: bool,
     pub supports_thread_windows: bool,
     pub supports_thread_handoffs: bool,
+    /// The server can move a thread to another project or folder.
+    pub supports_thread_moves: bool,
+    /// How short the server's machine is of memory and disk.
+    pub host_pressure: domovoi_model::typed::HostPressure,
+    /// The shortages whose warning was hidden, by when each began.
+    pub hidden_pressure: domovoi_model::typed::HostPressureSevereSince,
     pub handoff: crate::handoff::State,
+    pub thread_move: crate::thread_move::State,
+    /// The server keeps MCP servers and skill switches for every agent.
+    pub supports_agent_tools: bool,
+    pub agent_tools: crate::agent_tools::State,
     pub thread_windowed: bool,
     pub thread_force_full: bool,
     pub defer_artifact_history: bool,
     pub history_before: Option<String>,
     pub history_loading: bool,
     pub history_generation: u64,
-    pub thread_window_bytes: usize,
     /// Signed URLs (relative to the server) of attachments, by id; ones
     /// asked for are in `asset_urls` as empty until the answer comes.
     pub asset_urls: HashMap<String, String>,
@@ -283,6 +316,8 @@ pub struct Model {
     pub diagrams: crate::diagrams::State,
     /// How this device lays out the thread list (saved on the device).
     pub sidebar_layout: crate::sidebar::SidebarLayout,
+    /// What this device is notified of (saved on the device).
+    pub notification_prefs: crate::notification_prefs::NotificationPrefs,
     /// The thread list shows only unread threads (and ones waiting on you).
     pub unread_only: bool,
     pub show_all_projects: HashSet<String>,
@@ -295,6 +330,8 @@ pub struct Model {
     /// The side chat open beside the selected thread (the panel's
     /// `side-chat` tab), with its own stream and records.
     pub side_chat: Option<SideChat>,
+    /// Cached subagent family, Antigravity native child work, and open-target pref.
+    pub subagents: crate::subagents::State,
     /// Side chats being made, by their fork's command id: the first message
     /// goes once the server has made the thread (even if the pane closed).
     pub side_forks: HashMap<String, SideFork>,
@@ -305,28 +342,20 @@ pub struct Model {
     pub find: Find,
     pub composer: Composer,
     pub panel: Panel,
+    /// The selected server's Terminals workspace.
+    pub workspace: crate::host_terminals::Workspace,
     pub palette: Option<Palette>,
     pub pages: Pages,
     pub sessions: AgentSessions,
     pub browser: FolderBrowser,
 
-    /// Rows already built for the transcript, by item id with what each was
-    /// built from: a render only builds the rows that changed (markdown
-    /// parsing and edit diffs are the costly part).
-    pub item_cache: std::sync::Mutex<rustc_hash::FxHashMap<TurnItemId, BuiltRow>>,
-    /// The change an edit waiting for approval would make, by request, with
-    /// the edits it was worked out from (a line diff is costly).
-    pub approval_diffs: std::sync::Mutex<HashMap<String, (Vec<Arc<TurnItem>>, Vec<crate::view::DiffFileView>)>>,
-    /// The settled start of each streaming reply's markdown, by item id.
-    pub markdown_prefixes: std::sync::Mutex<rustc_hash::FxHashMap<String, crate::markdown::Prefix>>,
+    /// Parsed transcript views and the records kept across thread switches.
+    pub transcript_cache: crate::thread_session::TranscriptCache,
     /// Rows whose long output is shown in full.
     pub expanded: HashSet<String>,
     /// Secret requests (`secret_request` item ids) answered and waiting for
     /// the server; never what was answered.
     pub secrets_answering: HashSet<String>,
-    /// Threads opened lately, newest last, with the rows built for them: one
-    /// opened again shows at once and only catches up on what happened since.
-    pub recent_threads: std::collections::VecDeque<RecentThread>,
     /// The thread being started: shown, open and listed, from the moment it is
     /// sent until the server has it (its shell and its first message).
     pub starting_thread: Option<Launching>,
@@ -336,13 +365,6 @@ pub struct Model {
     pub companion_beat: (String, u64),
 }
 
-/// A transcript row as it was last built, with what it was built from.
-///
-/// A record that changes is replaced in its thread by a new one, so a row is
-/// current exactly while the thread still holds the records named here.
-/// They are kept, not just their addresses: a record that left the thread
-/// stays where it is, and no later one can be mistaken for it.
-/// A thread sent to be started, before the server has it (`Model::starting_thread`).
 /// A pull request prepared for a new thread, linked once the thread is created.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingPrLink {
@@ -367,125 +389,16 @@ impl Model {
     /// The thread being started, while `id` is it and the server's copy is not
     /// shown yet: no shell, or no first message in the open thread.
     pub fn launching_shown(&self, id: &str) -> Option<&Launching> {
-        self.starting_thread.as_ref().filter(|l| l.id == id).filter(|l| !self.thread.as_ref().is_some_and(|t| t.messages.contains(l.message_id.as_str())))
+        self.starting_thread
+            .as_ref()
+            .filter(|l| l.id == id)
+            .filter(|l| {
+                !self
+                    .thread
+                    .as_ref()
+                    .is_some_and(|t| t.messages.contains(l.message_id.as_str()))
+            })
     }
-}
-
-/// A thread no longer open, as it was when it was left (`Model::recent_threads`).
-pub struct RecentThread {
-    pub id: String,
-    pub thread: domovoi_model::typed::Thread,
-    /// The last event of it applied: the stream resumes after it.
-    pub sequence: u64,
-    /// Its transcript's rows, as built.
-    pub rows: Vec<(TurnItemId, BuiltRow)>,
-    pub windowed: bool,
-    pub history_before: Option<String>,
-    pub window_bytes: usize,
-    pub cache_weight: usize,
-}
-
-/// At most this many threads are kept once left ...
-pub const RECENT_THREADS: usize = 24;
-/// Budget for the wire payload retained by recent threads and their built rows.
-const RECENT_THREAD_BYTES: usize = 48 * 1024 * 1024;
-
-impl Model {
-    /// Keeps the open thread, with its rows, among the recent ones, before
-    /// another is opened. One with gaps in its events, or not from a stream,
-    /// is not kept: it would be shown as it should not be.
-    pub fn keep_open_thread(&mut self) {
-        let Some(thread) = self.thread.take() else { return };
-        // Kept under its own id, and only if it is the one selected: a thread
-        // held under another's selection is not that thread.
-        let id = thread.record.id.as_str().to_owned();
-        if self.selected_thread.as_deref() != Some(id.as_str()) || self.thread_sequence == 0 || self.thread_gaps > 0 {
-            return;
-        }
-        let rows: Vec<(TurnItemId, BuiltRow)> = self.item_cache.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).drain().collect();
-        self.recent_threads.retain(|r| r.id != id);
-        let window_bytes = self.thread_window_bytes;
-        // Allow for both the records and the built view, including their
-        // per-item allocation overhead. Arc-backed payloads are shared.
-        let cache_weight = window_bytes.saturating_mul(2).saturating_add(thread.turn_items.len().saturating_mul(1024));
-        if cache_weight > RECENT_THREAD_BYTES {
-            return;
-        }
-        self.recent_threads.push_back(RecentThread {
-            id, thread, sequence: self.thread_sequence, rows, windowed: self.thread_windowed,
-            history_before: self.history_before.take(), window_bytes, cache_weight,
-        });
-        let mut bytes: usize = self.recent_threads.iter().map(|recent| recent.cache_weight).sum();
-        while self.recent_threads.len() > RECENT_THREADS || bytes > RECENT_THREAD_BYTES {
-            if let Some(oldest) = self.recent_threads.pop_front() {
-                bytes -= oldest.cache_weight;
-            }
-        }
-    }
-
-    /// Makes `id` (or none) the open thread. This is the one way the
-    /// selection changes: everything held for the thread left goes with it
-    /// (kept among the recent ones when it can be), so nothing of it is shown
-    /// as, or resumed into, the next one. One opened lately comes back as it
-    /// was, with the sequence to resume its stream after.
-    pub fn open_thread(&mut self, id: Option<String>) {
-        self.keep_open_thread();
-        self.history_before = None;
-        self.thread_windowed = false;
-        self.thread_force_full = false;
-        self.defer_artifact_history = false;
-        self.thread_window_bytes = 0;
-        self.invalidate_history_requests();
-        let (thread, sequence) = match id.as_deref().and_then(|id| self.take_recent_thread(id)) {
-            Some((thread, sequence)) => (Some(thread), sequence),
-            None => (None, 0),
-        };
-        if thread.is_none() {
-            // Rows built for the thread left are of no use to this one.
-            self.item_cache.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
-        }
-        self.selected_thread = id;
-        self.thread = thread;
-        self.thread_sequence = sequence;
-        self.thread_gaps = 0;
-        self.find = Default::default();
-        self.panel.diff = Default::default();
-        self.composer.steer_next = false;
-        self.composer.recall = None;
-    }
-
-    pub fn invalidate_history_requests(&mut self) {
-        self.history_generation = self.history_generation.wrapping_add(1);
-        self.history_loading = false;
-    }
-
-    /// The open thread, if what is held is `id`'s own.
-    pub fn held_thread(&self, id: &str) -> Option<&domovoi_model::typed::Thread> {
-        self.thread.as_ref().filter(|thread| thread.record.id.as_str() == id && self.selected_thread.as_deref() == Some(id))
-    }
-
-    /// The thread `id` as it was left, with its rows back in the cache.
-    pub fn take_recent_thread(&mut self, id: &str) -> Option<(domovoi_model::typed::Thread, u64)> {
-        let at = self.recent_threads.iter().position(|r| r.id == id)?;
-        let recent = self.recent_threads.remove(at)?;
-        let cache = self.item_cache.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache.clear();
-        cache.extend(recent.rows);
-        self.thread_windowed = recent.windowed;
-        self.history_before = recent.history_before;
-        self.thread_window_bytes = recent.window_bytes;
-        Some((recent.thread, recent.sequence))
-    }
-}
-
-pub struct BuiltRow {
-    pub item: Arc<TurnItem>,
-    /// The message the item shows, if it shows one the thread holds.
-    pub message: Option<Arc<ConversationMessage>>,
-    /// Whether the row's long output was shown in full.
-    pub expanded: bool,
-    /// The row, before what the page writes on it from the rows around it.
-    pub row: crate::view::ItemView,
 }
 
 /// What a server's composer keeps while another server is active.
@@ -495,6 +408,7 @@ pub struct Parked {
     pub outbox: Vec<Outgoing>,
     pub model_edits: HashMap<ModelEditKey, HashMap<String, ModelOptionEdit>>,
     pub accepted_model_edits: Vec<(u64, UsedModelEdits)>,
+    pub commits: HashMap<String, crate::commit_draft::CommitDraft>,
 }
 
 /// The import picker: Claude Code, Codex and Pi sessions the server found.
@@ -592,8 +506,8 @@ pub struct Composer {
     pub model_edit_revision: u64,
     /// Accepted sends whose selections are still on their way through the config stream.
     pub accepted_model_edits: Vec<(u64, UsedModelEdits)>,
-    pub runtime_mode: String,
-    pub interaction_mode: String,
+    pub runtime_mode: RuntimeMode,
+    pub interaction_mode: InteractionMode,
     pub workspace_mode: String,
     /// A new thread goes into this checked-out worktree (a pull request's):
     /// path, branch, and how the composer names it.
@@ -604,6 +518,7 @@ pub struct Composer {
     pub branches: Vec<String>,
     pub branches_cwd: String,
     pub mention: Option<Mention>,
+    pub linked_machines: Option<LinkedMachines>,
     /// Where the `@` of a mention the user dismissed (Escape) is: typing on
     /// after it doesn't open the list again until a new `@` starts.
     pub mention_dismissed_at: Option<usize>,
@@ -632,6 +547,12 @@ pub struct Composer {
     pub worktrees: Vec<(String, String)>,
     /// Bumped by `/model` for the shell to open its model picker.
     pub model_picker_requested: u32,
+    /// The provider's predicted next prompt, tied to one completed run.
+    pub prompt_suggestion: Option<domovoi_model::typed::PromptSuggestion>,
+    /// Runs whose suggestion the user dismissed in this app session.
+    pub prompt_suggestion_dismissed: std::collections::HashSet<String>,
+    /// The thread currently subscribed to provider predictions.
+    pub prompt_suggestion_thread: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -669,25 +590,72 @@ pub struct Outgoing {
     /// When it was last sent.
     pub sent_ms: i64,
     pub model_edits: Option<UsedModelEdits>,
+    /// The project model to remember once the server accepts this send.
+    pub project_model: Option<UsedProjectModel>,
+}
+
+/// The model an accepted send used, for its project's remembered choice.
+#[derive(Debug, Clone)]
+pub struct UsedProjectModel {
+    pub environment_id: String,
+    pub project_id: String,
+    pub model: ModelOption,
 }
 
 #[derive(Default)]
 pub struct Mention {
     pub query: String,
     pub revision: u32,
+    /// Threads, machines and models the query names, found when it changed.
+    pub picks: Vec<MentionPick>,
+    /// Files and folders the server found.
     pub results: Vec<ProjectEntry>,
+    /// Into `picks` then `results`.
     pub highlighted: usize,
+}
+
+impl Mention {
+    pub fn len(&self) -> usize {
+        self.picks.len() + self.results.len()
+    }
+}
+
+/// A thread, machine or model in the `@` list: what picking it writes
+/// (`domovoi_model::mentions`) and how it is shown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MentionPick {
+    /// `thread` | `machine` | `model`
+    pub kind: &'static str,
+    pub token: String,
+    pub label: String,
+    pub detail: String,
+    /// A model's provider driver, for its icon.
+    pub provider: String,
+}
+
+/// The machines the active server is linked to (`peerLinks.list`), for
+/// `@` mentions and their chips.
+#[derive(Clone, Debug, Default)]
+pub struct LinkedMachines {
+    pub environment: String,
+    pub fetched_ms: i64,
+    /// Environment id, label, and whether it answers (`reachable`…).
+    pub machines: Vec<(String, String, String)>,
 }
 
 #[derive(Default)]
 pub struct Panel {
     pub open: bool,
-    pub tab: String,
+    pub tab: PanelTab,
+    /// The Files tab has two views; this is the one shown.
+    pub files_mode: crate::client::FilesMode,
     pub diff: DiffState,
     pub terminals: Vec<Session>,
     pub terminal_owner: Option<String>,
     pub active_terminal: Option<String>,
     pub focus_terminal: Option<String>,
+    /// Claude Code is being opened in a terminal: the panel opens no shell meanwhile.
+    pub opening_claude_code: bool,
     pub terminal_counter: u32,
     pub terminal_splits: Vec<crate::terminal::SplitPreference>,
     pub interactive_terminals: std::collections::HashSet<(String, String, String)>,
@@ -713,6 +681,10 @@ pub struct ArtifactsState {
     pub file_read: Option<ArtifactRead>,
     /// Signed server preview URL (`artifact-bundle`, `artifact-react`, `mermaid-diagram-svg`).
     pub preview_url: Option<ArtifactPreviewUrl>,
+    /// The server's pages of this thread's artifact metadata.
+    pub gallery: crate::gallery::State,
+    /// Whether the open session has an artifact gallery to offer.
+    pub presence: crate::gallery::PresenceState,
 }
 
 pub struct ArtifactPreviewUrl {
@@ -735,6 +707,9 @@ impl ArtifactPreviewUrl {
 
 #[derive(Default)]
 pub struct DiffState {
+    /// A successful answer has been shown for the current thread; switching
+    /// views does not ask again.
+    pub loaded: bool,
     pub source: String,
     pub loading: bool,
     pub error: Option<String>,
@@ -813,6 +788,27 @@ pub struct GitState {
     pub busy: bool,
     pub progress: Vec<String>,
     pub error: Option<String>,
+    /// Files whose changes can be opened in the Git view, by path.
+    pub file_diffs: HashMap<String, GitFileDiffState>,
+}
+
+/// One file's change in the Git view. `wanted` moves on when the working tree
+/// changes or the file is asked for again; `at` is the version the file or
+/// error belongs to, so an answer for an old version is known to be stale.
+#[derive(Default)]
+pub struct GitFileDiffState {
+    pub expanded: bool,
+    pub error: Option<String>,
+    pub file: Option<crate::view::DiffFileView>,
+    pub truncated: bool,
+    pub at: Option<u64>,
+    pub wanted: u64,
+    pub request: Option<GitFileDiffRequest>,
+}
+
+pub struct GitFileDiffRequest {
+    pub id: String,
+    pub wanted: u64,
 }
 
 #[derive(Default)]
@@ -872,7 +868,8 @@ pub struct Pages {
     pub issue_trackers: domovoi_model::typed::IssueTrackerConnectionList,
     /// Each provider instance's sign-in and managed install, as last reported.
     pub provider_auth: std::collections::BTreeMap<String, domovoi_model::typed::ProviderAuthState>,
-    pub provider_install: std::collections::BTreeMap<String, domovoi_model::typed::ProviderInstallState>,
+    pub provider_install:
+        std::collections::BTreeMap<String, domovoi_model::typed::ProviderInstallState>,
     /// Each provider instance's imported threads, as last counted or removed.
     pub provider_imported: std::collections::BTreeMap<String, ImportedSessions>,
     pub scheduled: Vec<ScheduledTask>,
@@ -880,6 +877,11 @@ pub struct Pages {
     /// Set once `LoadSettings("scheduled")` has been requested, gating the
     /// full-thread scan for `scheduled_thread_choices`.
     pub scheduled_choices_loaded: bool,
+    /// Set once `LoadSettings("models")` has been requested: the Models page
+    /// lists every model of every provider, so it is made only for those who open it.
+    pub models_loaded: bool,
+    /// The Models page's search.
+    pub models_query: String,
     /// The deliveries of the webhook task last opened: its id and its log.
     pub webhook_deliveries: Option<(String, Vec<WebhookDelivery>)>,
     /// Every scheduled task's latest run (a server without run history sends none).
@@ -933,7 +935,8 @@ pub struct Pages {
     pub pr_review_busy: bool,
     pub pr_review_phase_message: Option<String>,
     pub failover_status: Option<domovoi_model::typed::FailoverStatusResult>,
-    pub project_indexes: std::collections::BTreeMap<String, domovoi_model::typed::ProjectIndexStatus>,
+    pub project_indexes:
+        std::collections::BTreeMap<String, domovoi_model::typed::ProjectIndexStatus>,
     pub usage_loading: bool,
     pub usage_error: Option<String>,
     pub usage: Option<UsageSummary>,
@@ -995,15 +998,17 @@ pub struct SideChat {
     /// What was selected to ask about, until the first message takes it.
     pub quote: Option<SideQuote>,
     /// The interaction mode it is made with (`plan` unless changed first).
-    pub interaction_mode: String,
+    pub interaction_mode: InteractionMode,
     /// Whether the panel was open, and its tab, before the side chat took it.
-    pub pane_before: Option<(bool, String)>,
+    pub pane_before: Option<(bool, PanelTab)>,
 }
 
 impl SideChat {
     /// Where its draft is kept: under its thread, or under its parent before it exists.
     pub fn draft_key(&self) -> String {
-        self.thread_id.clone().unwrap_or_else(|| format!("side:{}", self.parent_id))
+        self.thread_id
+            .clone()
+            .unwrap_or_else(|| format!("side:{}", self.parent_id))
     }
 }
 
@@ -1132,27 +1137,52 @@ impl Model {
 
     /// A sign-in to this machine's server is under way for the current attempt.
     pub fn local_signing_in(&self) -> bool {
-        self.local_attempt.as_ref().is_some_and(|local| local.attempt == self.attempt)
+        self.local_attempt
+            .as_ref()
+            .is_some_and(|local| local.attempt == self.attempt)
     }
 
     /// Forgets everything learned from the server (switching environments).
     pub fn clear_server_state(&mut self) {
         // This server's unsent work waits for it to be active again.
         let mut parked = std::mem::take(&mut self.parked);
+        let commits = self.commits.park();
         if let Some(id) = self.active_env.clone() {
-            let drafts: HashMap<String, String> = std::mem::take(&mut self.composer.drafts).into_iter().filter(|(_, v)| !v.trim().is_empty()).collect();
+            let drafts: HashMap<String, String> = std::mem::take(&mut self.composer.drafts)
+                .into_iter()
+                .filter(|(_, v)| !v.trim().is_empty())
+                .collect();
             let outbox = std::mem::take(&mut self.composer.outbox);
             let model_edits = std::mem::take(&mut self.composer.model_edits);
             let accepted_model_edits = std::mem::take(&mut self.composer.accepted_model_edits);
-            if drafts.is_empty() && outbox.is_empty() && model_edits.is_empty() && accepted_model_edits.is_empty() {
+            if drafts.is_empty()
+                && outbox.is_empty()
+                && model_edits.is_empty()
+                && accepted_model_edits.is_empty()
+                && commits.is_empty()
+            {
                 parked.remove(&id);
             } else {
-                parked.insert(id, Parked { drafts, outbox, model_edits, accepted_model_edits });
+                parked.insert(
+                    id,
+                    Parked {
+                        drafts,
+                        outbox,
+                        model_edits,
+                        accepted_model_edits,
+                        commits,
+                    },
+                );
             }
         }
         let keep = Model {
             parked,
-            composer: Composer { model_edit_revision: self.composer.model_edit_revision, ..Default::default() },
+            commits: std::mem::take(&mut self.commits),
+            composer: Composer {
+                model_edit_revision: self.composer.model_edit_revision,
+                ..Default::default()
+            },
+            project_models: std::mem::take(&mut self.project_models),
             offline: self.offline,
             now_ms: self.now_ms,
             shown_ms: self.shown_ms,
@@ -1188,6 +1218,10 @@ impl Model {
             // Other servers' activities go on, and are theirs again on the way back.
             activity_tokens: std::mem::take(&mut self.activity_tokens),
             activity_start_token: self.activity_start_token.take(),
+            push_prefs_json: self.push_prefs_json.take(),
+            push_e2ee_public_key: self.push_e2ee_public_key.take(),
+            fleet_activity_tokens: std::mem::take(&mut self.fleet_activity_tokens),
+            fleet_start_token: self.fleet_start_token.take(),
             toast_counter: self.toast_counter,
             companion_beat: (String::new(), self.companion_beat.1),
             // Counters keep counting, so no stale reply can match a new attempt.
@@ -1196,6 +1230,7 @@ impl Model {
             launching: self.launching,
             deferred: std::mem::take(&mut self.deferred),
             sidebar_layout: std::mem::take(&mut self.sidebar_layout),
+            notification_prefs: self.notification_prefs.clone(),
             ..Default::default()
         };
         *self = keep;
@@ -1205,18 +1240,22 @@ impl Model {
     /// waiting, so its screen can offer to try again.
     pub fn socket_lost_flags(&mut self) {
         crate::project_icons::disconnected(self);
+        crate::agent_tools::disconnected(self);
         // Not sent again: the card can be answered anew.
         self.secrets_answering.clear();
         crate::diagrams::disconnected(self);
         if self.sessions.scanning {
             self.sessions.scanning = false;
             if !self.sessions.scanned {
-                self.sessions.error = Some("The connection dropped while looking for sessions.".into());
+                self.sessions.error =
+                    Some("The connection dropped while looking for sessions.".into());
             }
         }
         if self.sessions.importing() {
             let left = self.sessions.total - self.sessions.done;
-            self.sessions.failures.push(format!("{left} folder(s) not imported: the connection dropped"));
+            self.sessions.failures.push(format!(
+                "{left} folder(s) not imported: the connection dropped"
+            ));
             self.sessions.queue.clear();
             self.sessions.done = self.sessions.total;
         }
@@ -1227,18 +1266,24 @@ impl Model {
         }
         crate::issues::disconnected(self);
         crate::pull_request_sheet::disconnected(self);
+        self.commits.disconnected();
         let pages = &mut self.pages;
         if std::mem::take(&mut pages.prs_loading) {
             pages.prs_error = Some("The connection dropped while loading pull requests.".into());
         }
         if let Some(key) = pages.pr_busy.take() {
-            pages.pr_submission = Some((key, Some("The connection dropped. Refresh the pull request before retrying.".into())));
+            pages.pr_submission = Some((
+                key,
+                Some("The connection dropped. Refresh the pull request before retrying.".into()),
+            ));
         }
         if std::mem::take(&mut pages.pr_files_loading) {
-            pages.pr_files_error = Some("The connection dropped while loading changed files.".into());
+            pages.pr_files_error =
+                Some("The connection dropped while loading changed files.".into());
         }
         if std::mem::take(&mut pages.pr_guide_loading) {
-            pages.pr_guide_error = Some("The connection dropped while loading the review guide.".into());
+            pages.pr_guide_error =
+                Some("The connection dropped while loading the review guide.".into());
         }
         if pages.pr_selected.is_some() {
             if pages.pr_detail.is_none() && pages.pr_detail_error.is_none() {
@@ -1248,7 +1293,11 @@ impl Model {
                 pages.pr_conversation_error = Some("The connection to the server dropped.".into());
             }
         }
-        if let Some(integration) = pages.integration.as_mut().filter(|status| status.status == "checking") {
+        if let Some(integration) = pages
+            .integration
+            .as_mut()
+            .filter(|status| status.status == "checking")
+        {
             integration.status = "failed".into();
             integration.message = "The connection to the server dropped.".into();
         }
@@ -1278,7 +1327,9 @@ impl Model {
         // An upload died with the socket: nothing will finish its send, which
         // can be tried again (the draft is still there). A thread being
         // started is in the outbox and goes again on its own.
-        if self.composer.pending_send.is_some() || self.composer.attachments.iter().any(|a| a.uploading) {
+        if self.composer.pending_send.is_some()
+            || self.composer.attachments.iter().any(|a| a.uploading)
+        {
             self.composer.sending = false;
             self.composer.pending_send = None;
             self.composer.upload_target = None;
@@ -1306,11 +1357,16 @@ impl Model {
 
     /// Brings back what the now active server's composer had.
     pub fn unpark(&mut self) {
-        if let Some(p) = self.active_env.clone().and_then(|id| self.parked.remove(&id)) {
+        if let Some(p) = self
+            .active_env
+            .clone()
+            .and_then(|id| self.parked.remove(&id))
+        {
             self.composer.drafts = p.drafts;
             self.composer.outbox = p.outbox;
             self.composer.model_edits = p.model_edits;
             self.composer.accepted_model_edits = p.accepted_model_edits;
+            self.commits.unpark(p.commits);
             self.composer.draft_revision += 1;
         }
     }
@@ -1320,20 +1376,29 @@ impl Model {
     }
 
     pub fn thread_shell(&self, id: &str) -> Option<&ThreadShell> {
-        self.threads.iter().find(|t| t.id.as_str() == id).or_else(|| self.archived.iter().find(|t| t.id.as_str() == id))
+        self.threads
+            .iter()
+            .find(|t| t.id.as_str() == id)
+            .or_else(|| self.archived.iter().find(|t| t.id.as_str() == id))
     }
 
     /// The working directory of a thread: its worktree, else its project root.
     pub fn thread_cwd(&self, id: &str) -> Option<String> {
         let t = self.thread_shell(id)?;
-        t.worktree_path.clone().or_else(|| Some(self.project(t.project_id.as_str())?.workspace_root.clone()))
+        t.worktree_path
+            .clone()
+            .or_else(|| Some(self.project(t.project_id.as_str())?.workspace_root.clone()))
     }
 
     /// The directory the panel tools (files, git, terminals) act on.
     pub fn active_cwd(&self) -> Option<String> {
         match &self.selected_thread {
             Some(t) => self.thread_cwd(t),
-            None => self.selected_project.as_deref().and_then(|p| self.project(p)).map(|p| p.workspace_root.clone()),
+            None => self
+                .selected_project
+                .as_deref()
+                .and_then(|p| self.project(p))
+                .map(|p| p.workspace_root.clone()),
         }
     }
 
@@ -1345,7 +1410,11 @@ impl Model {
     }
 
     pub fn draft(&self) -> String {
-        self.composer.drafts.get(&self.draft_key()).cloned().unwrap_or_default()
+        self.composer
+            .drafts
+            .get(&self.draft_key())
+            .cloned()
+            .unwrap_or_default()
     }
 
     pub fn toast(&mut self, kind: &str, message: impl Into<String>) {
@@ -1354,11 +1423,25 @@ impl Model {
 
     /// Shows a toast, or queues it behind the one showing (the same message
     /// twice is shown once; at most three wait).
-    pub fn toast_with_action(&mut self, kind: &str, message: impl Into<String>, action_label: &str, action: &str) {
+    pub fn toast_with_action(
+        &mut self,
+        kind: &str,
+        message: impl Into<String>,
+        action_label: &str,
+        action: &str,
+    ) {
         self.toast_counter += 1;
-        let toast = Toast { id: self.toast_counter, kind: kind.into(), message: message.into(), action_label: action_label.into(), action: action.into() };
+        let toast = Toast {
+            id: self.toast_counter,
+            kind: kind.into(),
+            message: message.into(),
+            action_label: action_label.into(),
+            action: action.into(),
+        };
         let shown = self.toast.as_ref().map(|t| t.message.as_str());
-        if shown == Some(toast.message.as_str()) || self.toast_queue.iter().any(|t| t.message == toast.message) {
+        if shown == Some(toast.message.as_str())
+            || self.toast_queue.iter().any(|t| t.message == toast.message)
+        {
             return;
         }
         if self.toast.is_none() {

@@ -95,27 +95,53 @@ pub async fn issue(
 /// SVG, ICO, BMP or TIFF is drawn as PNG first. The client asks again after
 /// [`TTL_MS`], so a file that changed is shown as it is now. `None` when it
 /// is gone or is no image.
-pub async fn issue_media(userdata: &Path, path: &str) -> Result<Option<AssetCreateUrlResult>, String> {
+pub async fn issue_media(
+    userdata: &Path,
+    path: &str,
+) -> Result<Option<AssetCreateUrlResult>, String> {
     let given = Path::new(path);
     // A network path (`//host/share`) is never read on a link's behalf.
-    if !given.is_absolute() || path.starts_with("//") || path.starts_with("\\\\") || image_extension(given).is_none() {
+    if !given.is_absolute()
+        || path.starts_with("//")
+        || path.starts_with("\\\\")
+        || image_extension(given).is_none()
+    {
         return Ok(None);
     }
-    let Ok(resolved) = fs::canonicalize(given).await else { return Ok(None) };
-    let Some(name) = resolved.file_name().and_then(|n| n.to_str()).map(str::to_owned) else { return Ok(None) };
+    let Ok(resolved) = fs::canonicalize(given).await else {
+        return Ok(None);
+    };
+    let Some(name) = resolved
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_owned)
+    else {
+        return Ok(None);
+    };
     if !fs::metadata(&resolved).await.is_ok_and(|m| m.is_file()) {
         return Ok(None);
     }
     let refresh_at = crate::time_fmt::now_millis() + TTL_MS;
-    let answer = |blob: blobs::Blob| blobs::asset(userdata, &blob, Some(refresh_at), Some(path.to_owned())).map(Some).map_err(|_| "Could not open an image preview.".to_owned());
+    let answer = |blob: blobs::Blob| {
+        blobs::asset(userdata, &blob, Some(refresh_at), Some(path.to_owned()))
+            .map(Some)
+            .map_err(|_| "Could not open an image preview.".to_owned())
+    };
     // A PNG, JPEG, GIF or WebP stored before and unchanged since is not read again.
     if let Some(mime) = image_extension(&resolved).and_then(blobs::web_mime) {
         let (userdata, file) = (userdata.to_owned(), resolved.clone());
-        if let Ok(Ok(blob)) = tokio::task::spawn_blocking(move || blobs::put_file(&userdata, &file, mime)).await {
+        if let Ok(Ok(blob)) =
+            tokio::task::spawn_blocking(move || blobs::put_file(&userdata, &file, mime)).await
+        {
             return answer(blob);
         }
     }
-    let Some(image) = load(&resolved, Path::new(&name), false).await.map_err(ImageError::message)? else { return Ok(None) };
+    let Some(image) = load(&resolved, Path::new(&name), false)
+        .await
+        .map_err(ImageError::message)?
+    else {
+        return Ok(None);
+    };
     let owned = userdata.to_owned();
     let blob = tokio::task::spawn_blocking(move || {
         if drawn_as_png(image.mime) {
@@ -132,12 +158,19 @@ pub async fn issue_media(userdata: &Path, path: &str) -> Result<Option<AssetCrea
 }
 
 pub async fn issue_icon(
-    userdata: &Path, root: &Path, resolved: &Path, relative_path: &str,
+    userdata: &Path,
+    root: &Path,
+    resolved: &Path,
+    relative_path: &str,
 ) -> Option<(String, String, i64)> {
-    let image = load(resolved, Path::new(relative_path), true).await.ok()??;
+    let image = load(resolved, Path::new(relative_path), true)
+        .await
+        .ok()??;
     let digest = image.digest.clone();
     // Verify that the source can be rendered before returning it as an automatic choice.
-    tokio::task::spawn_blocking(move || raster_png(&image, Some(ICON_SIDE))).await.ok()??;
+    tokio::task::spawn_blocking(move || raster_png(&image, Some(ICON_SIDE)))
+        .await
+        .ok()??;
     let expires_at = crate::time_fmt::now_millis() + TTL_MS;
     let claims = Claims {
         kind: KIND.into(),
@@ -183,7 +216,10 @@ fn raster_png(source: &Image, side: Option<u32>) -> Option<Vec<u8>> {
 
 /// Formats not every client draws: served as PNG.
 fn drawn_as_png(mime: &str) -> bool {
-    matches!(mime, "image/svg+xml" | "image/x-icon" | "image/bmp" | "image/tiff")
+    matches!(
+        mime,
+        "image/svg+xml" | "image/x-icon" | "image/bmp" | "image/tiff"
+    )
 }
 
 pub async fn read(userdata: &Path, token: &str) -> Option<(&'static str, Vec<u8>)> {
@@ -201,9 +237,19 @@ pub async fn read(userdata: &Path, token: &str) -> Option<(&'static str, Vec<u8>
         return None;
     }
     if claims.icon {
-        Some(("image/png", tokio::task::spawn_blocking(move || raster_png(&image, Some(ICON_SIDE))).await.ok()??))
+        Some((
+            "image/png",
+            tokio::task::spawn_blocking(move || raster_png(&image, Some(ICON_SIDE)))
+                .await
+                .ok()??,
+        ))
     } else if drawn_as_png(image.mime) {
-        Some(("image/png", tokio::task::spawn_blocking(move || raster_png(&image, None)).await.ok()??))
+        Some((
+            "image/png",
+            tokio::task::spawn_blocking(move || raster_png(&image, None))
+                .await
+                .ok()??,
+        ))
     } else {
         Some((image.mime, image.bytes))
     }
@@ -233,17 +279,19 @@ pub fn image_extension(path: &Path) -> Option<&'static str> {
 /// The image `head` starts, by its signature. ICO, BMP and TIFF signatures
 /// are short, so they only count with their file extension.
 fn image_mime(head: &[u8], extension: Option<&'static str>) -> Option<&'static str> {
-    sniff_mime(head).filter(|mime| mime.starts_with("image/")).or_else(|| {
-        let expected = extension?;
-        let matches = match expected {
-            "image/svg+xml" => true,
-            "image/x-icon" => head.starts_with(&[0, 0, 1, 0]),
-            "image/bmp" => head.starts_with(b"BM"),
-            "image/tiff" => head.starts_with(b"II*\0") || head.starts_with(b"MM\0*"),
-            _ => false,
-        };
-        matches.then_some(expected)
-    })
+    sniff_mime(head)
+        .filter(|mime| mime.starts_with("image/"))
+        .or_else(|| {
+            let expected = extension?;
+            let matches = match expected {
+                "image/svg+xml" => true,
+                "image/x-icon" => head.starts_with(&[0, 0, 1, 0]),
+                "image/bmp" => head.starts_with(b"BM"),
+                "image/tiff" => head.starts_with(b"II*\0") || head.starts_with(b"MM\0*"),
+                _ => false,
+            };
+            matches.then_some(expected)
+        })
 }
 
 async fn load(resolved: &Path, path: &Path, icon: bool) -> Result<Option<Image>, ImageError> {
@@ -255,7 +303,9 @@ async fn load(resolved: &Path, path: &Path, icon: bool) -> Result<Option<Image>,
             image_mime(bytes, extension)
         }
     };
-    let mut file = File::open(resolved).await.map_err(|e| ImageError::Message(e.to_string()))?;
+    let mut file = File::open(resolved)
+        .await
+        .map_err(|e| ImageError::Message(e.to_string()))?;
     let mut bytes = Vec::new();
     (&mut file)
         .take(lfs::POINTER_LIMIT as u64)
@@ -265,8 +315,12 @@ async fn load(resolved: &Path, path: &Path, icon: bool) -> Result<Option<Image>,
 
     let pointer = extension.and_then(|_| lfs::parse_pointer(&bytes));
     let (mime, digest) = if let Some(pointer) = pointer {
-        let directory = resolved.parent().ok_or(ImageError::Lfs(LfsObjectState::Missing))?;
-        bytes = lfs::read_object(directory, &pointer, MAX_BYTES).await.map_err(ImageError::Lfs)?;
+        let directory = resolved
+            .parent()
+            .ok_or(ImageError::Lfs(LfsObjectState::Missing))?;
+        bytes = lfs::read_object(directory, &pointer, MAX_BYTES)
+            .await
+            .map_err(ImageError::Lfs)?;
         (detect(&bytes).ok_or(BAD_IMAGE)?, pointer.oid)
     } else {
         let mime = match detect(&bytes) {
@@ -274,7 +328,13 @@ async fn load(resolved: &Path, path: &Path, icon: bool) -> Result<Option<Image>,
             None if extension.is_some() => return Err(BAD_IMAGE.into()),
             None => return Ok(None),
         };
-        if file.metadata().await.map_err(|e| ImageError::Message(e.to_string()))?.len() > MAX_BYTES {
+        if file
+            .metadata()
+            .await
+            .map_err(|e| ImageError::Message(e.to_string()))?
+            .len()
+            > MAX_BYTES
+        {
             return Err(TOO_LARGE.into());
         }
         file.take(MAX_BYTES + 1 - bytes.len() as u64)
@@ -360,20 +420,57 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("domovoi-media-{}", crate::util::new_uuid()));
         std::fs::create_dir(&dir).unwrap();
         let shot = dir.join("shot.svg");
-        std::fs::write(&shot, r#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#).unwrap();
+        std::fs::write(
+            &shot,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#,
+        )
+        .unwrap();
         std::fs::write(dir.join("notes.txt"), "text").unwrap();
-        let asset = issue_media(&dir, shot.to_str().unwrap()).await.unwrap().expect("a link");
-        let token = asset.relative_url.strip_prefix(&format!("{}/", blobs::ROUTE_PREFIX)).unwrap().strip_suffix("/display").unwrap();
-        let (_, mime, sha) = blobs::read(&dir, token, blobs::Variant::Display).expect("served from the image store");
+        let asset = issue_media(&dir, shot.to_str().unwrap())
+            .await
+            .unwrap()
+            .expect("a link");
+        let token = asset
+            .relative_url
+            .strip_prefix(&format!("{}/", blobs::ROUTE_PREFIX))
+            .unwrap()
+            .strip_suffix("/display")
+            .unwrap();
+        let (_, mime, sha) =
+            blobs::read(&dir, token, blobs::Variant::Display).expect("served from the image store");
         assert_eq!(mime, "image/png", "drawn as PNG");
         assert_eq!(asset.file_revision.as_deref(), Some(sha.as_str()));
-        assert!(asset.expires_at.as_i64().unwrap() <= crate::time_fmt::now_millis() + TTL_MS, "asked for again soon: the file may change");
-        assert!(issue_media(&dir, dir.join("notes.txt").to_str().unwrap()).await.unwrap().is_none(), "not an image");
-        assert!(issue_media(&dir, "shot.svg").await.unwrap().is_none(), "not an absolute path");
-        assert!(issue_media(&dir, dir.join("gone.png").to_str().unwrap()).await.unwrap().is_none());
+        assert!(
+            asset.expires_at.as_i64().unwrap() <= crate::time_fmt::now_millis() + TTL_MS,
+            "asked for again soon: the file may change"
+        );
+        assert!(
+            issue_media(&dir, dir.join("notes.txt").to_str().unwrap())
+                .await
+                .unwrap()
+                .is_none(),
+            "not an image"
+        );
+        assert!(
+            issue_media(&dir, "shot.svg").await.unwrap().is_none(),
+            "not an absolute path"
+        );
+        assert!(
+            issue_media(&dir, dir.join("gone.png").to_str().unwrap())
+                .await
+                .unwrap()
+                .is_none()
+        );
         // The file changed: asked for again, it is another image.
-        std::fs::write(&shot, r#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"/>"#).unwrap();
-        let changed = issue_media(&dir, shot.to_str().unwrap()).await.unwrap().expect("a link");
+        std::fs::write(
+            &shot,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"/>"#,
+        )
+        .unwrap();
+        let changed = issue_media(&dir, shot.to_str().unwrap())
+            .await
+            .unwrap()
+            .expect("a link");
         assert_ne!(changed.file_revision, asset.file_revision);
         std::fs::remove_dir_all(dir).unwrap();
     }

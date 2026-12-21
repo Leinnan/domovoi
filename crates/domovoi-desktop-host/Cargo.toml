@@ -1,6 +1,6 @@
 [package]
 name = "domovoi-desktop-host"
-description = "Runs domovoi-core on Tokio for the Rust desktop clients (Iced, WinUI): its effects, secure storage and domovoi:// links"
+description = "Runs domovoi-core on Tokio for the Rust desktop client (Raven): its effects, secure storage and domovoi:// links"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -28,15 +28,22 @@ hostname = "0.4"
 iana-time-zone = "0.1"
 notify-rust = "4"
 keyring = { version = "3", features = ["apple-native", "windows-native", "linux-native"] }
+arboard = "3"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString"] }
 ring = "0.17.14"
 security-framework = "3.7"
 tempfile = "3"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# The light or dark setting, from the settings portal. Raven's file dialogs (`rfd`) bring the same one.
+ashpd = { version = "0.11", default-features = false, features = ["async-std"] }
+
 [target.'cfg(windows)'.dependencies]
-# The AppUserModelID (taskbar grouping, toasts), its registry entries and the links pipe's permissions.
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Shell"] }
+# The AppUserModelID (taskbar grouping, toasts), its registry entries, the links pipe's permissions and opening web pages.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
 tempfile = "3"

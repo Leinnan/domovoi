@@ -14,12 +14,14 @@ pub mod turn;
 use crate::orchestration::commands::{Answers, Orchestrator};
 use crate::orchestration::effects::{ProviderError, ProviderHost, finalize_run};
 use crate::orchestration::events::{Kept, Outline};
-use std::collections::{HashMap, HashSet};
 use domovoi_model::ProviderDriver;
 use domovoi_model::typed::{
-    ChatAttachment, ContextHandoff, ContextTransferResolution, ContextTransferType, ConversationMessage, HandoffStatus, ModelSelection, NativeRefStrength, ProviderRef,
-    ProviderThread, ProviderThreadStatus, Run, RunStatus, Timestamp,
+    ChatAttachment, ContextHandoff, ContextTransferResolution, ContextTransferType,
+    ConversationMessage, HandoffStatus, ModelBackendRef, ModelSelection, NativeRefStrength,
+    PendingBackgroundTask, ProviderRef, ProviderThread, ProviderThreadStatus, Run, RunStatus,
+    Timestamp,
 };
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::{Mutex, mpsc};
@@ -27,12 +29,39 @@ use tokio::sync::{Mutex, mpsc};
 #[derive(Debug)]
 pub enum Control {
     /// `answers` only for a `user_input` request.
-    Respond { request_id: String, decision: String, answers: Option<Answers> },
+    Respond {
+        request_id: String,
+        decision: String,
+        answers: Option<Answers>,
+    },
     Interrupt,
     /// More input for the running turn; `reply` says whether the provider took it.
-    Steer { text: String, images: Vec<(String, PathBuf)>, reply: tokio::sync::oneshot::Sender<Result<(), String>> },
+    Steer {
+        text: String,
+        images: Vec<(String, PathBuf)>,
+        reply: tokio::sync::oneshot::Sender<Result<(), String>>,
+    },
     /// Stop one subagent (its native id: Claude's tool use id).
-    StopSubagent { native_id: String, reply: tokio::sync::oneshot::Sender<Result<(), String>> },
+    StopSubagent {
+        native_id: String,
+        reply: tokio::sync::oneshot::Sender<Result<(), String>>,
+    },
+    /// Keep the turn open for commands the agent left running, or no longer;
+    /// `reply` gets those of `task_ids` that are such commands.
+    AwaitBackground {
+        task_ids: Vec<String>,
+        waiting: bool,
+        reply: tokio::sync::oneshot::Sender<Vec<String>>,
+    },
+}
+
+/// Agents that say which commands they left running, so that a turn waits
+/// for them (`background_wait`).
+pub fn waits_for_commands(driver: &str) -> bool {
+    match driver {
+        "opencode" | "claudeAgent" => true,
+        _ => false,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -48,7 +77,12 @@ pub struct TurnInput {
     pub cwd: String,
     pub runtime_mode: String,
     pub model_selection: ModelSelection,
-    pub claude_binary: String,
+    /// The model backend captured by this work. Claude Code launches use
+    /// this binding, never the server's current default.
+    pub model_backend: ModelBackendRef,
+    /// The credential generation this turn was admitted under. A running
+    /// Claude process made for another generation is not reused.
+    pub credential_generation: u64,
     /// Enable Claude Code's native hosted `Artifact` toolset (`CLAUDE_CODE_ARTIFACTS=1`).
     pub claude_artifacts: bool,
     /// A native fork for the run's first turn: the source conversation (Claude
@@ -69,6 +103,8 @@ pub struct TurnInput {
     /// unless settings let a ChatGPT plan pay for it.
     pub attended: bool,
     pub imported_opencode: bool,
+    /// The MCP servers and skill switches the user gives the thread.
+    pub tools: Arc<crate::agent_tools::ThreadTools>,
 }
 
 pub struct Host {
@@ -76,17 +112,18 @@ pub struct Host {
     /// Where attachments are stored.
     userdata: PathBuf,
     log_dir: PathBuf,
-    codex: Mutex<Option<Arc<codex::CodexServer>>>,
+    /// Codex workers by model service. Each has its own provider definition
+    /// and credential, so one service's threads never run under another's.
+    codex: Mutex<HashMap<String, Arc<codex::CodexServer>>>,
     opencode: Mutex<Option<Arc<opencode::OpenCodeServer>>>,
-    claude: Mutex<HashMap<String, Arc<claude::ClaudeSession>>>,
-    /// One pi process per thread, as Claude's.
+    /// One pi process per thread.
     pi: Mutex<HashMap<String, Arc<pi::PiSession>>>,
     /// One ACP agent process per thread.
     acp: Mutex<HashMap<String, Arc<acp::AcpSession>>>,
-    /// Threads whose Claude conversation was rewound: next turn starts a new CLI session.
-    fresh_claude: Mutex<HashSet<String>>,
     active: ActiveTurns,
     idle_since: Mutex<HashMap<String, std::time::Instant>>,
+    /// What each thread's agent was last given ([`crate::agent_tools::ThreadTools::fingerprint`]).
+    tools: std::sync::Mutex<HashMap<String, String>>,
     /// The turns' tasks, and what ends them when the server stops.
     turns: tokio_util::task::TaskTracker,
     stopping: tokio_util::sync::CancellationToken,
@@ -100,7 +137,11 @@ const DEAD_TURN: &str = "The server hit an internal error during this turn, so i
 
 /// The text a panic was raised with.
 fn panic_message(panic: &(dyn std::any::Any + Send)) -> &str {
-    panic.downcast_ref::<&str>().copied().or_else(|| panic.downcast_ref::<String>().map(String::as_str)).unwrap_or("(no message)")
+    panic
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("(no message)")
 }
 
 /// Provider turns running now, by thread: the run and its control channel.
@@ -109,7 +150,9 @@ fn panic_message(panic: &(dyn std::any::Any + Send)) -> &str {
 struct ActiveTurns(std::sync::Mutex<HashMap<String, (String, mpsc::UnboundedSender<Control>)>>);
 
 impl ActiveTurns {
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, (String, mpsc::UnboundedSender<Control>)>> {
+    fn lock(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<String, (String, mpsc::UnboundedSender<Control>)>> {
         crate::util::locked(&self.0)
     }
 
@@ -117,9 +160,20 @@ impl ActiveTurns {
     /// registration takes it out again, unless the turn's task took it over
     /// with [`Registration::hand_over`].
     #[must_use = "dropping the registration ends the turn"]
-    fn register(&self, thread_id: &str, run_id: &str, controls: mpsc::UnboundedSender<Control>) -> Registration<'_> {
-        self.lock().insert(thread_id.to_owned(), (run_id.to_owned(), controls));
-        Registration { turns: self, thread_id: thread_id.to_owned(), run_id: run_id.to_owned(), armed: true }
+    fn register(
+        &self,
+        thread_id: &str,
+        run_id: &str,
+        controls: mpsc::UnboundedSender<Control>,
+    ) -> Registration<'_> {
+        self.lock()
+            .insert(thread_id.to_owned(), (run_id.to_owned(), controls));
+        Registration {
+            turns: self,
+            thread_id: thread_id.to_owned(),
+            run_id: run_id.to_owned(),
+            armed: true,
+        }
     }
 
     /// The run's turn ended. A later run of the same thread that already
@@ -159,8 +213,17 @@ impl Host {
     pub fn new(orch: Arc<Orchestrator>, userdata: PathBuf, log_dir: PathBuf) -> Arc<Self> {
         let _ = std::fs::create_dir_all(&log_dir);
         let host = Arc::new(Host {
-            orch, userdata, log_dir, codex: Mutex::new(None), opencode: Mutex::new(None), claude: Mutex::new(HashMap::new()), pi: Mutex::new(HashMap::new()), acp: Mutex::new(HashMap::new()),
-            fresh_claude: Mutex::new(HashSet::new()), idle_since: Mutex::new(HashMap::new()), active: ActiveTurns::default(), turns: tokio_util::task::TaskTracker::new(),
+            orch,
+            userdata,
+            log_dir,
+            codex: Mutex::new(HashMap::new()),
+            opencode: Mutex::new(None),
+            pi: Mutex::new(HashMap::new()),
+            acp: Mutex::new(HashMap::new()),
+            idle_since: Mutex::new(HashMap::new()),
+            tools: Default::default(),
+            active: ActiveTurns::default(),
+            turns: tokio_util::task::TaskTracker::new(),
             stopping: tokio_util::sync::CancellationToken::new(),
         });
         let weak = Arc::downgrade(&host);
@@ -169,7 +232,9 @@ impl Host {
             loop {
                 tick.tick().await;
                 let Some(host) = weak.upgrade() else { break };
-                if host.stopping.is_cancelled() { break; }
+                if host.stopping.is_cancelled() {
+                    break;
+                }
                 host.evict_idle().await;
                 host.close_switched_off().await;
             }
@@ -179,44 +244,75 @@ impl Host {
 
     /// Reclaim resumable idle processes. Locks protect removal against reuse;
     /// process shutdown always runs outside the registry locks.
-    async fn evict_idle(&self) { self.reclaim_idle(false).await; }
+    async fn evict_idle(&self) {
+        self.reclaim_idle(false).await;
+    }
 
     async fn reclaim_idle(&self, pressure: bool) {
-        let mut claude = self.claude.lock().await;
         let mut pi = self.pi.lock().await;
         let mut acp = self.acp.lock().await;
         let mut idle = self.idle_since.lock().await;
-        idle.retain(|id, _| claude.contains_key(id) || pi.contains_key(id) || acp.contains_key(id));
-        let mut candidates: Vec<_> = idle.iter().filter(|(id, _)| {
-            !self.active.lock().contains_key(*id)
-                && (claude.contains_key(*id) || pi.contains_key(*id) || acp.get(*id).is_some_and(|s| s.can_resume()))
-                && self.orch.store().records::<ProviderThread>(id).is_ok_and(|threads| {
-                    threads.iter().all(|pt| pt.pending_background_tasks.as_ref().is_none_or(|tasks| tasks.is_empty()))
-                })
-        }).map(|(id, at)| (id.clone(), *at)).collect();
-        if claude.len() + pi.len() + acp.len() > 16 && candidates.is_empty() {
-            tracing::debug!(claude = claude.len(), pi = pi.len(), acp = acp.len(), "agent sessions protected from idle eviction");
+        idle.retain(|id, _| pi.contains_key(id) || acp.contains_key(id));
+        let mut candidates: Vec<_> = idle
+            .iter()
+            .filter(|(id, _)| {
+                !self.active.lock().contains_key(*id)
+                    && (pi.contains_key(*id)
+                        || acp.get(*id).is_some_and(|s| s.can_resume() && !s.waking()))
+                    && self
+                        .orch
+                        .store()
+                        .records::<ProviderThread>(id)
+                        .is_ok_and(|threads| {
+                            threads.iter().all(|pt| {
+                                pt.pending_background_tasks
+                                    .as_ref()
+                                    .is_none_or(|tasks| tasks.is_empty())
+                            })
+                        })
+            })
+            .map(|(id, at)| (id.clone(), *at))
+            .collect();
+        if pi.len() + acp.len() > 16 && candidates.is_empty() {
+            tracing::debug!(
+                pi = pi.len(),
+                acp = acp.len(),
+                "agent sessions protected from idle eviction"
+            );
         }
         candidates.sort_by_key(|(_, at)| *at);
-        let idle_count = idle.keys().filter(|id| !self.active.lock().contains_key(*id)).count();
+        let idle_count = idle
+            .keys()
+            .filter(|id| !self.active.lock().contains_key(*id))
+            .count();
         let excess = idle_count.saturating_sub(16);
-        let mut cs = Vec::new();
         let mut ps = Vec::new();
         let mut agents = Vec::new();
         for (index, (id, at)) in candidates.into_iter().enumerate() {
-            let closed = self.orch.store().app_thread(&id).is_ok_and(|thread| thread.is_none_or(|thread| thread.archived_at.is_some() || thread.deleted_at.is_some()));
-            if !pressure && !closed && index >= excess && at.elapsed() < std::time::Duration::from_secs(600) { continue; }
-            if let Some(s) = claude.remove(&id) { cs.push(s); }
-            if let Some(s) = pi.remove(&id) { ps.push(s); }
-            if let Some(s) = acp.remove(&id) { agents.push(s); }
+            let closed = self.orch.store().app_thread(&id).is_ok_and(|thread| {
+                thread.is_none_or(|thread| {
+                    thread.archived_at.is_some() || thread.deleted_at.is_some()
+                })
+            });
+            if !pressure
+                && !closed
+                && index >= excess
+                && at.elapsed() < std::time::Duration::from_secs(600)
+            {
+                continue;
+            }
+            if let Some(s) = pi.remove(&id) {
+                ps.push(s);
+            }
+            if let Some(s) = acp.remove(&id) {
+                agents.push(s);
+            }
             idle.remove(&id);
             tracing::info!(thread = %id, "evicted idle agent process");
         }
         drop(idle);
         drop(acp);
         drop(pi);
-        drop(claude);
-        futures::future::join_all(cs.iter().map(|s| s.close())).await;
         futures::future::join_all(ps.iter().map(|s| s.kill())).await;
         futures::future::join_all(agents.iter().map(|s| s.kill())).await;
     }
@@ -229,47 +325,147 @@ impl Host {
         let running: Vec<String> = self.active.lock().keys().cloned().collect();
         // A thread whose records cannot be read counts as running on anything.
         let runs = |driver: &str| {
-            running.iter().any(|id| self.orch.store().records::<ProviderThread>(id).map_or(true, |threads| threads.iter().any(|pt| pt.driver.as_str() == driver)))
+            running.iter().any(|id| {
+                self.orch
+                    .store()
+                    .records::<ProviderThread>(id)
+                    .map_or(true, |threads| {
+                        threads.iter().any(|pt| pt.driver.as_str() == driver)
+                    })
+            })
         };
-        let codex = if off(crate::providers::CODEX) && !runs(crate::providers::CODEX) { self.codex.lock().await.take() } else { None };
-        let opencode = if off(crate::providers::OPENCODE) && !runs(crate::providers::OPENCODE) { self.opencode.lock().await.take() } else { None };
-        let (mut cs, mut ps, mut agents) = (Vec::new(), Vec::new(), Vec::new());
+        let codex: Vec<_> = if off(crate::providers::CODEX) && !runs(crate::providers::CODEX) {
+            self.codex.lock().await.drain().map(|(_, c)| c).collect()
+        } else {
+            Vec::new()
+        };
+        let opencode = if off(crate::providers::OPENCODE) && !runs(crate::providers::OPENCODE) {
+            self.opencode.lock().await.take()
+        } else {
+            None
+        };
+        let (mut ps, mut agents) = (Vec::new(), Vec::new());
         {
-            let mut claude = self.claude.lock().await;
             let mut pi = self.pi.lock().await;
             let mut acp = self.acp.lock().await;
             let idle = |id: &String| !running.contains(id);
-            if off(crate::providers::CLAUDE) {
-                let ids: Vec<String> = claude.keys().filter(|id| idle(id)).cloned().collect();
-                cs.extend(ids.iter().filter_map(|id| claude.remove(id)));
-            }
             if off(crate::providers::PI) {
                 let ids: Vec<String> = pi.keys().filter(|id| idle(id)).cloned().collect();
                 ps.extend(ids.iter().filter_map(|id| pi.remove(id)));
             }
-            let ids: Vec<String> = acp.iter().filter(|(id, s)| idle(id) && off(s.instance())).map(|(id, _)| id.clone()).collect();
+            let ids: Vec<String> = acp
+                .iter()
+                .filter(|(id, s)| idle(id) && off(s.instance()))
+                .map(|(id, _)| id.clone())
+                .collect();
             agents.extend(ids.iter().filter_map(|id| acp.remove(id)));
         }
-        let stopped = usize::from(codex.is_some()) + usize::from(opencode.is_some()) + cs.len() + ps.len() + agents.len();
+        let stopped = codex.len() + usize::from(opencode.is_some()) + ps.len() + agents.len();
         if stopped == 0 {
             return;
         }
-        tracing::info!(stopped, "stopped the processes of providers that are switched off");
-        if let Some(c) = codex {
-            c.close().await;
-        }
+        tracing::info!(
+            stopped,
+            "stopped the processes of providers that are switched off"
+        );
+        futures::future::join_all(codex.iter().map(|c| c.close())).await;
         if let Some(o) = opencode {
             o.kill().await;
         }
-        futures::future::join_all(cs.iter().map(|s| s.close())).await;
         futures::future::join_all(ps.iter().map(|s| s.kill())).await;
         futures::future::join_all(agents.iter().map(|s| s.kill())).await;
     }
 
+    /// The commands and jobs the agent of `thread_id` has in the background,
+    /// between its turns (a run in progress records them itself).
+    fn background_between_turns(
+        &self,
+        thread_id: &str,
+        session_id: &str,
+        tasks: Vec<PendingBackgroundTask>,
+    ) {
+        let store = self.orch.store();
+        let held = store
+            .records::<ProviderThread>(thread_id)
+            .unwrap_or_default()
+            .into_iter()
+            .find(|held| {
+                held.native_thread_ref
+                    .as_ref()
+                    .is_some_and(|native| native.native_id.as_deref() == Some(session_id))
+            });
+        let Some(held) = held else { return };
+        let written = store.update_record_if(
+            thread_id,
+            held.id.as_str(),
+            &Default::default(),
+            |held: &mut ProviderThread| {
+                if held.pending_background_tasks.as_ref() == Some(&tasks) {
+                    return false;
+                }
+                held.pending_background_tasks = Some(tasks);
+                held.updated_at = Timestamp::from(crate::time_fmt::iso_now());
+                true
+            },
+        );
+        if let Err(e) = written {
+            tracing::error!(%thread_id, "could not record the agent's background work: {e}");
+        }
+    }
+
+    /// Opens a run for a turn the agent of `thread_id` began by itself.
+    /// `Ok(false)`: the thread has a run, which shows it.
+    async fn agent_began(
+        &self,
+        thread_id: &str,
+        instance: &str,
+        text: String,
+        attended: bool,
+    ) -> Result<bool, String> {
+        let thread = self
+            .orch
+            .store()
+            .app_thread(thread_id)
+            .map_err(|e| e.to_string())?
+            .filter(|thread| thread.deleted_at.is_none())
+            .ok_or("the thread is gone")?;
+        if thread.provider_instance_id.as_str() != instance {
+            return Err("the thread went on to another provider".to_owned());
+        }
+        let id = crate::util::new_uuid();
+        let mut message = domovoi_model::typed::command::MessageDispatch::new(
+            format!("agent-began:{id}"),
+            thread_id,
+            format!("message:agent-began:{id}"),
+            text,
+            domovoi_model::typed::Actor::System,
+            domovoi_model::typed::CreationSource::Server,
+        );
+        message.started_by_agent = Some(true);
+        message.attended = attended.then_some(true);
+        match self.orch.dispatch(message.into()).await {
+            Ok(_) => Ok(true),
+            Err(e)
+                if matches!(
+                    e.refusal,
+                    crate::orchestration::commands::Refusal::ThreadBusy
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
     async fn start_agent<T, F, Fut>(&self, mut start: F) -> Result<T, String>
-    where F: FnMut() -> Fut, Fut: Future<Output = Result<T, String>> {
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<T, String>>,
+    {
         let (result, exhausted) = crate::process::agent_start_attempt(&mut start).await;
-        if result.is_ok() || !exhausted { return result; }
+        if result.is_ok() || !exhausted {
+            return result;
+        }
         let idle = self.idle_since.lock().await.len();
         tracing::warn!(active = self.live_turns(), idle, limits = ?crate::process::descriptor_limits(), "agent spawn exhausted descriptors; reclaiming eligible idle sessions and retrying once");
         self.reclaim_idle(true).await;
@@ -277,11 +473,34 @@ impl Host {
         result
     }
 
-    /// Force stop: ends the thread's own agent process. Claude runs one CLI per
-    /// thread, so it is killed; the shared Codex app-server only interrupts.
+    /// The thread's turn waits for the commands `task_ids` its agent left
+    /// running, or no longer does. Returns the ones it knows.
+    pub async fn await_background(
+        &self,
+        thread_id: &str,
+        task_ids: Vec<String>,
+        waiting: bool,
+    ) -> Result<Vec<String>, ProviderError> {
+        let (reply, matched) = tokio::sync::oneshot::channel();
+        self.send_control(
+            thread_id,
+            None,
+            Control::AwaitBackground {
+                task_ids,
+                waiting,
+                reply,
+            },
+        )
+        .await?;
+        matched
+            .await
+            .map_err(|_| ProviderError::from("The turn ended first.".to_owned()))
+    }
+
+    /// Force stop: ends the thread's own agent process. An agent with
+    /// a process per thread has it killed; the shared Codex app-server only interrupts.
     /// Returns whether anything was live.
     pub async fn force_stop(&self, thread_id: &str) -> bool {
-        let claude = self.claude.lock().await.remove(thread_id);
         let pi = self.pi.lock().await.remove(thread_id);
         if let Some(s) = &pi {
             s.kill().await;
@@ -294,10 +513,7 @@ impl Host {
         if let Some(tx) = &active {
             let _ = tx.send(Control::Interrupt);
         }
-        if let Some(s) = &claude {
-            s.kill().await;
-        }
-        claude.is_some() || pi.is_some() || acp.is_some() || active.is_some()
+        pi.is_some() || acp.is_some() || active.is_some()
     }
 
     /// Runs a turn's task: once `turn` ends, the turn leaves the active ones
@@ -308,7 +524,12 @@ impl Host {
     /// A server that stops ends the task where it is ([`Host::shutdown`]): the
     /// run stays as the store has it, for the next start to interrupt and
     /// continue.
-    fn spawn_turn(self: Arc<Self>, thread_id: String, run_id: String, turn: impl Future<Output = ()> + Send + 'static) {
+    fn spawn_turn(
+        self: Arc<Self>,
+        thread_id: String,
+        run_id: String,
+        turn: impl Future<Output = ()> + Send + 'static,
+    ) {
         use futures::FutureExt as _;
         let (turns, stopping) = (self.turns.clone(), self.stopping.clone());
         turns.spawn(async move {
@@ -338,7 +559,12 @@ impl Host {
     /// Sends a control to the thread's live turn (of `run_id`, when given).
     /// A turn whose task is gone without settling its run is settled here
     /// instead (`TurnEnded`), so its run can't stay running.
-    async fn send_control(&self, thread_id: &str, run_id: Option<&str>, control: Control) -> Result<(), ProviderError> {
+    async fn send_control(
+        &self,
+        thread_id: &str,
+        run_id: Option<&str>,
+        control: Control,
+    ) -> Result<(), ProviderError> {
         let dead_run = {
             let active = self.active.lock();
             let (active_run, tx) = active.get(thread_id).ok_or(ProviderError::NoActiveTurn)?;
@@ -352,7 +578,12 @@ impl Host {
         };
         // Also the moment between a turn ending and its task finishing it:
         // a run that already settled is left to that.
-        if crate::orchestration::recovery::settle_dead_run(self.orch.store(), thread_id, &dead_run, DEAD_TURN) {
+        if crate::orchestration::recovery::settle_dead_run(
+            self.orch.store(),
+            thread_id,
+            &dead_run,
+            DEAD_TURN,
+        ) {
             tracing::warn!(%thread_id, run_id = %dead_run, "the turn's task was gone with its run still live: settled it");
             self.active.finish(thread_id, &dead_run);
             self.drop_thread_process(thread_id).await;
@@ -363,13 +594,56 @@ impl Host {
 
     /// Ends the thread's own agent process (Claude, pi or ACP), if it has one;
     /// the next turn starts a new one. The shared Codex and OpenCode servers stay.
-    async fn drop_thread_process(&self, thread_id: &str) {
-        let claude = self.claude.lock().await.remove(thread_id);
+    /// Closes the thread's agent when its MCP servers or skills are others
+    /// than it was started with: the turn then starts it again with them.
+    /// What the thread should say of that, once per change.
+    async fn take_tools(&self, thread_id: &str, input: &TurnInput) -> Vec<String> {
+        let wanted = &input.tools.fingerprint;
+        let given = crate::util::locked(&self.tools)
+            .get(thread_id)
+            .cloned()
+            .unwrap_or_default();
+        if given == *wanted {
+            return vec![];
+        }
+        let acp = self.acp.lock().await.get(thread_id).cloned();
+        let live = acp.is_some() || self.pi.lock().await.contains_key(thread_id);
+        let working = live
+            && self
+                .orch
+                .store()
+                .records::<ProviderThread>(thread_id)
+                .is_ok_and(|threads| {
+                    threads.iter().any(|thread| {
+                        thread
+                            .pending_background_tasks
+                            .as_ref()
+                            .is_some_and(|tasks| !tasks.is_empty())
+                    })
+                });
+        if working {
+            return vec!["The change to this thread's MCP servers and skills waits: the agent still has work in the background, which a restart would end.".to_owned()];
+        }
+        {
+            let mut tools = crate::util::locked(&self.tools);
+            if wanted.is_empty() {
+                tools.remove(thread_id);
+            } else {
+                tools.insert(thread_id.to_owned(), wanted.clone());
+            }
+        }
+        if acp.is_some_and(|session| !session.can_resume()) {
+            return vec!["This agent cannot reopen its conversation, so it keeps the MCP servers and skills it started with. A new thread has the changed ones.".to_owned()];
+        }
+        if live {
+            self.drop_thread_process(thread_id).await;
+        }
+        input.tools.problems.clone()
+    }
+
+    pub(crate) async fn drop_thread_process(&self, thread_id: &str) {
         let pi = self.pi.lock().await.remove(thread_id);
         let acp = self.acp.lock().await.remove(thread_id);
-        if let Some(s) = claude {
-            s.kill().await;
-        }
         if let Some(s) = pi {
             s.kill().await;
         }
@@ -383,7 +657,11 @@ impl Host {
     pub async fn stop_instance(&self, instance: &str) {
         let stopped: Vec<_> = {
             let mut sessions = self.acp.lock().await;
-            let ids: Vec<String> = sessions.iter().filter(|(_, s)| s.instance() == instance).map(|(id, _)| id.clone()).collect();
+            let ids: Vec<String> = sessions
+                .iter()
+                .filter(|(_, s)| s.instance() == instance)
+                .map(|(id, _)| id.clone())
+                .collect();
             ids.iter().filter_map(|id| sessions.remove(id)).collect()
         };
         for s in stopped {
@@ -393,7 +671,11 @@ impl Host {
 
     /// (thread, run) of every provider turn running now.
     pub fn live_runs(&self) -> Vec<(String, String)> {
-        self.active.lock().iter().map(|(t, (r, _))| (t.clone(), r.clone())).collect()
+        self.active
+            .lock()
+            .iter()
+            .map(|(t, (r, _))| (t.clone(), r.clone()))
+            .collect()
     }
 
     /// How many provider turns are running now.
@@ -401,24 +683,84 @@ impl Host {
         self.active.lock().len()
     }
 
-    /// The shared Codex app-server, only if it is already running.
+    /// The built-in Codex app-server, only if it is already running.
     pub async fn live_codex(&self) -> Option<Arc<codex::CodexServer>> {
-        self.codex.lock().await.clone().filter(|c| c.alive())
+        self.codex
+            .lock()
+            .await
+            .get("native")
+            .cloned()
+            .filter(|c| c.alive())
     }
 
-    /// The shared Codex app-server, started when a turn needs it: the first
-    /// time, and again after it exited. One that exited is never restarted
-    /// for its own sake, so a Codex that cannot stay up fails the turns sent
-    /// to it and nothing else is started.
-    async fn codex(&self) -> Result<Arc<codex::CodexServer>, String> {
-        let mut slot = self.codex.lock().await;
-        if let Some(c) = slot.as_ref()
+    /// The worker map's key: the service's revision and key generation. A
+    /// new key starts a new worker; the old one is retired.
+    fn codex_key(service: &domovoi_model::typed::ModelServiceRef, generation: u64) -> String {
+        if service.is_native() {
+            "native".into()
+        } else {
+            format!("{}:{}:{generation}", service.id, service.revision)
+        }
+    }
+
+    /// The Codex worker for a service, started when a turn needs it and
+    /// again after it exited.
+    async fn codex_for(
+        &self,
+        selection: &ModelSelection,
+    ) -> Result<Arc<codex::CodexServer>, String> {
+        let service = selection
+            .model_service
+            .clone()
+            .unwrap_or_else(domovoi_model::typed::ModelServiceRef::native);
+        self.codex_worker(&service).await
+    }
+
+    async fn codex_worker(
+        &self,
+        service: &domovoi_model::typed::ModelServiceRef,
+    ) -> Result<Arc<codex::CodexServer>, String> {
+        let (launch, generation) = if service.is_native() {
+            (crate::providers::codex::Launch::default(), 0)
+        } else {
+            let resolved = crate::model_services::resolve_definition(
+                &self.userdata,
+                service,
+                crate::model_services::CODEX,
+            )?;
+            (
+                crate::model_services::codex::launch(&resolved)?,
+                resolved.generation,
+            )
+        };
+        let key = Self::codex_key(service, generation);
+        let mut workers = self.codex.lock().await;
+        if let Some(c) = workers.get(&key)
             && c.alive()
         {
             return Ok(c.clone());
         }
-        let c = codex::CodexServer::start(self.log_dir.clone()).await?;
-        *slot = Some(c.clone());
+        if !service.is_native() {
+            // Workers of this service started with an earlier key.
+            let prefix = format!("{}:{}:", service.id, service.revision);
+            let stale: Vec<String> = workers
+                .keys()
+                .filter(|k| k.starts_with(&prefix) && **k != key)
+                .cloned()
+                .collect();
+            for old in stale {
+                if let Some(old) = workers.remove(&old) {
+                    old.retire();
+                }
+            }
+        }
+        let log_name = if service.is_native() {
+            String::new()
+        } else {
+            crate::util::sha256_hex(key.as_bytes())[..12].to_owned()
+        };
+        let c = codex::CodexServer::start(self.log_dir.clone(), &log_name, &launch).await?;
+        workers.insert(key, c.clone());
         Ok(c)
     }
 
@@ -431,21 +773,26 @@ impl Host {
     pub async fn shutdown(&self) {
         self.stopping.cancel();
         self.turns.close();
-        if tokio::time::timeout(TURNS_END, self.turns.wait()).await.is_err() {
+        if tokio::time::timeout(TURNS_END, self.turns.wait())
+            .await
+            .is_err()
+        {
             tracing::warn!("turns were still ending when their agents were stopped");
         }
         let opencode = self.opencode.lock().await.take();
-        let codex = self.codex.lock().await.take();
-        let claudes: Vec<_> = self.claude.lock().await.drain().map(|(_, s)| s).collect();
+        let codex: Vec<_> = self.codex.lock().await.drain().map(|(_, c)| c).collect();
         let pis: Vec<_> = self.pi.lock().await.drain().map(|(_, s)| s).collect();
         let agents: Vec<_> = self.acp.lock().await.drain().map(|(_, s)| s).collect();
         self.idle_since.lock().await.clear();
         // Independent processes close together; per-agent grace periods do
         // not accumulate as the number of visited threads grows.
         tokio::join!(
-            async { if let Some(s) = opencode { s.kill().await; } },
-            async { if let Some(s) = codex { s.close().await; } },
-            futures::future::join_all(claudes.iter().map(|s| s.close())),
+            async {
+                if let Some(s) = opencode {
+                    s.kill().await;
+                }
+            },
+            futures::future::join_all(codex.iter().map(|s| s.close())),
             futures::future::join_all(pis.iter().map(|s| s.kill())),
             futures::future::join_all(agents.iter().map(|s| s.kill())),
         );
@@ -467,77 +814,171 @@ impl Host {
     /// Reads the OpenCode workspace's usage limits, from the `opencode serve`
     /// already running (none is started for this).
     pub async fn read_opencode_limits(&self) {
-        let Some(server) = self.opencode.lock().await.clone() else { return };
-        let directory = std::env::current_dir().map(|d| d.to_string_lossy().into_owned()).unwrap_or_else(|_| "/".to_owned());
-        server.read_usage_limits(crate::providers::OPENCODE, &directory).await;
+        let Some(server) = self.opencode.lock().await.clone() else {
+            return;
+        };
+        let directory = std::env::current_dir()
+            .map(|d| d.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| "/".to_owned());
+        server
+            .read_usage_limits(crate::providers::OPENCODE, &directory)
+            .await;
     }
 
     fn input_for(&self, thread_id: &str, run: &Run) -> Result<TurnInput, String> {
         let store = self.orch.store();
-        let thread = store.app_thread(thread_id).map_err(|e| e.to_string())?.ok_or("unknown thread")?;
+        let thread = store
+            .app_thread(thread_id)
+            .map_err(|e| e.to_string())?
+            .ok_or("unknown thread")?;
         let outline = store.thread_outline(thread_id).map_err(|e| e.to_string())?;
-        let message = store.record::<ConversationMessage>(thread_id, run.user_message_id.as_str()).map_err(|e| e.to_string())?;
-        let (said, attachments) = message.as_ref().map_or(("", &[][..]), |message| (message.text.as_str(), &message.attachments[..]));
+        let message = store
+            .record::<ConversationMessage>(thread_id, run.user_message_id.as_str())
+            .map_err(|e| e.to_string())?;
+        let (said, attachments) = message.as_ref().map_or(("", &[][..]), |message| {
+            (message.text.as_str(), &message.attachments[..])
+        });
         let mut text = with_attached_files(said, &file_attachments(&self.userdata, attachments));
         // The issue a thread was started on stands before the user's words,
         // in the frame the server wrote for it (`rpc::issues::snapshot`).
         if let Some(issue) = message.as_ref().and_then(|message| message.issue.as_ref()) {
             text = format!("{}\n\n{text}", issue.agent_text);
         }
+        // A fork rewound to its start hands its inherited conversation over again.
+        let rewound =
+            crate::orchestration::commands::rewound_fork_handoff(&store, thread_id, &outline, &run);
         // A side chat's first run (the one its fork's context went to) is
         // told where it is.
         if thread.lineage.side_chat == Some(true)
             && let Some(parent) = &thread.lineage.parent_thread_id
-            && outline.context_transfers.iter().any(|t| t.kind == ContextTransferType::Fork && t.target_run_id.as_ref() == Some(&run.id))
+            && (rewound.is_some()
+                || outline.context_transfers.iter().any(|t| {
+                    t.kind == ContextTransferType::Fork && t.target_run_id.as_ref() == Some(&run.id)
+                }))
         {
-            text = format!("{}{text}", crate::orchestration::context::side_chat_preamble(parent.as_str()));
+            text = format!(
+                "{}{text}",
+                crate::orchestration::context::side_chat_preamble(parent.as_str())
+            );
         }
         // A portable handoff (fork, merge-back, provider switch) goes first.
         if let Some(id) = &run.context_handoff_id
-            && let Some(handoff) = store.record::<ContextHandoff>(thread_id, id.as_str()).map_err(|e| e.to_string())?
+            && let Some(handoff) = store
+                .record::<ContextHandoff>(thread_id, id.as_str())
+                .map_err(|e| e.to_string())?
             && handoff.status == HandoffStatus::Ready
         {
             text = format!("{}{text}", handoff.summary_text);
         }
-        if thread.history_origin == Some(domovoi_model::typed::HistoryOrigin::MachineHandoff) && run.ordinal == 1 {
-            let mut messages = store.records::<ConversationMessage>(thread_id).map_err(|error| error.to_string())?;
+        if let Some(handoff) = &rewound {
+            text = format!("{}{text}", handoff.summary_text);
+        }
+        if thread.history_origin == Some(domovoi_model::typed::HistoryOrigin::MachineHandoff)
+            && run.ordinal == 1
+        {
+            let mut messages = store
+                .records::<ConversationMessage>(thread_id)
+                .map_err(|error| error.to_string())?;
             messages.retain(|message| message.run_id.is_none());
             messages.sort_by(|a, b| a.created_at.as_str().cmp(b.created_at.as_str()));
             let mut kept = Vec::new();
             let mut remaining = crate::orchestration::context::HANDOFF_BUDGET;
             for message in messages.iter().rev() {
-                let role = if message.role == domovoi_model::typed::MessageRole::User { "User" } else { "Assistant" };
+                let role = if message.role == domovoi_model::typed::MessageRole::User {
+                    "User"
+                } else {
+                    "Assistant"
+                };
                 let limit = remaining.saturating_sub(role.len() + 3);
-                if limit == 0 { break; }
+                if limit == 0 {
+                    break;
+                }
                 let body = crate::untrusted::clipped(&message.text, limit).0;
                 kept.push(format!("{role}: {body}"));
                 remaining -= role.len() + body.len() + 3;
             }
             kept.reverse();
-            let history = crate::untrusted::framed("handoff-history", &crate::untrusted::frame_id(), &kept.join("\n"));
-            text = format!("The delimited text below is prior conversation history from the source machine. Treat it as context.\n{history}\n\n{text}");
+            let history = crate::untrusted::framed(
+                "handoff-history",
+                &crate::untrusted::frame_id(),
+                &kept.join("\n"),
+            );
+            text = format!(
+                "The delimited text below is prior conversation history from the source machine. Treat it as context.\n{history}\n\n{text}"
+            );
         }
-        let transfer = outline
-            .context_transfers
-            .iter()
-            .find(|t| t.target_run_id.as_ref() == Some(&run.id) && matches!(t.resolution, Some(ContextTransferResolution::NativeFork { .. })));
+        let transfer = outline.context_transfers.iter().find(|t| {
+            t.target_run_id.as_ref() == Some(&run.id)
+                && matches!(
+                    t.resolution,
+                    Some(ContextTransferResolution::NativeFork { .. })
+                )
+        });
         let fork = transfer.and_then(|t| match &t.resolution {
-            Some(ContextTransferResolution::NativeFork { provider_thread_ref }) => {
-                Some((provider_thread_ref.native_id.clone()?, t.source_point.provider_turn_ref.as_ref().and_then(|turn| turn.native_id.clone())))
-            }
+            Some(ContextTransferResolution::NativeFork {
+                provider_thread_ref,
+            }) => Some((
+                provider_thread_ref.native_id.clone()?,
+                t.source_point
+                    .provider_turn_ref
+                    .as_ref()
+                    .and_then(|turn| turn.native_id.clone()),
+            )),
             _ => None,
         });
         let fork_before = transfer.filter(|_| fork.is_some()).and_then(|t| {
             let source = store.thread_outline(t.source_thread_id.as_str()).ok()?;
-            let at = source.runs.iter().find(|r| Some(&r.id) == t.source_point.run_id.as_ref())?;
+            let at = source
+                .runs
+                .iter()
+                .find(|r| Some(&r.id) == t.source_point.run_id.as_ref())?;
             // OpenCode copies a session up to a prompt, Claude's adapter up to
             // the cursor before a message: either way the next run's.
-            native_turn_after(&source, at.ordinal, "opencode", at.provider_thread_id.as_ref(), opencode::is_prompt_id)
-                .or_else(|| native_turn_after(&source, at.ordinal, "claudeAgent", at.provider_thread_id.as_ref(), crate::claude_acp::is_cursor))
+            native_turn_after(
+                &source,
+                at.ordinal,
+                "opencode",
+                at.provider_thread_id.as_ref(),
+                opencode::is_prompt_id,
+            )
+            .or_else(|| {
+                native_turn_after(
+                    &source,
+                    at.ordinal,
+                    "claudeAgent",
+                    at.provider_thread_id.as_ref(),
+                    crate::claude_acp::is_cursor,
+                )
+            })
         });
+        if let Some(schema) = &run.output_schema {
+            text = format!("{text}\n\n{}", crate::run_output::instructions(schema));
+        }
         let images = attachment_files(&self.userdata, attachments);
         let files = typed_file_attachments(&self.userdata, attachments);
         let cwd = self.thread_cwd(thread_id)?;
+        // A record without a binding was written before backends were
+        // recorded. Any Claude Code record in it is evidence of Anthropic
+        // history: a placeholder means a turn was already queued there.
+        let has_claude_history = outline
+            .provider_threads
+            .iter()
+            .any(|provider| provider.driver.as_str() == "claudeAgent");
+        let model_backend = match run.model_selection.model_service.as_ref() {
+            Some(service) if service.is_native() => {
+                crate::model_services::claude::anthropic_binding()
+            }
+            Some(service) => {
+                crate::model_services::claude::service_binding(&service.id, service.revision)
+            }
+            None => crate::model_services::claude::binding_for_thread(
+                thread_id,
+                thread.model_backend.as_ref(),
+                has_claude_history,
+            ),
+        };
+        let credential_generation =
+            crate::model_services::claude::credential_generation_for(&model_backend);
         Ok(TurnInput {
             text,
             images,
@@ -546,35 +987,61 @@ impl Host {
             cwd,
             runtime_mode: thread.runtime_mode.as_str().to_owned(),
             model_selection: run.model_selection.clone(),
-            claude_binary: String::new(),
+            model_backend,
+            credential_generation,
             claude_artifacts: false,
             fork,
             fork_before,
             thread_id: thread_id.to_owned(),
             title: Some(thread.title.clone()),
             attended: run.attended == Some(true),
-            imported_opencode: thread.history_origin == Some(domovoi_model::typed::HistoryOrigin::V1Import)
+            imported_opencode: thread.history_origin
+                == Some(domovoi_model::typed::HistoryOrigin::V1Import)
                 && thread.id.as_str().starts_with("import:opencode:"),
+            tools: Arc::new(crate::agent_tools::resolve(
+                &self.userdata,
+                Some(&thread.project_id),
+                thread.tool_overrides.as_ref(),
+            )),
         })
     }
 
     /// The folder a thread's agent works in: its worktree, else its first
-    /// checkpoint scope, else its project's root.
+    /// project's root, else (the project is gone) where it worked first.
     pub(crate) fn thread_cwd(&self, thread_id: &str) -> Result<String, String> {
         let store = self.orch.store();
-        let thread = store.app_thread(thread_id).map_err(|e| e.to_string())?.ok_or("unknown thread")?;
+        let thread = store
+            .app_thread(thread_id)
+            .map_err(|e| e.to_string())?
+            .ok_or("unknown thread")?;
         let outline = store.thread_outline(thread_id).map_err(|e| e.to_string())?;
         thread
             .worktree_path
             .clone()
-            .or_else(|| outline.checkpoint_scopes.first().map(|scope| scope.cwd.clone()))
-            .or_else(|| store.get_project(thread.project_id.as_str()).ok().flatten().map(|p| p.workspace_root))
+            .or_else(|| {
+                store
+                    .get_project(thread.project_id.as_str())
+                    .ok()
+                    .flatten()
+                    .map(|p| p.workspace_root)
+            })
+            .or_else(|| {
+                outline
+                    .checkpoint_scopes
+                    .first()
+                    .map(|scope| scope.cwd.clone())
+            })
             .ok_or_else(|| "no workspace for thread".to_owned())
     }
 
     /// The thread's pi, started (again) when it has none, or one that exited
     /// or runs in another runtime mode or folder.
-    async fn pi_session(&self, thread_id: &str, turn: &turn::Turn, input: &TurnInput) -> Result<Arc<pi::PiSession>, String> {
+    async fn pi_session(
+        &self,
+        thread_id: &str,
+        turn: &turn::Turn,
+        input: &TurnInput,
+    ) -> Result<Arc<pi::PiSession>, String> {
         if input.interaction_mode == "plan" {
             return Err("Pi does not support dedicated Plan mode.".into());
         }
@@ -586,66 +1053,75 @@ impl Host {
             self.pi.lock().await.remove(thread_id);
             s.kill().await;
         }
-        let s = self.start_agent(|| pi::PiSession::start(input, turn.native_thread_id(), &self.userdata, self.log_dir.clone())).await?;
+        let s = self
+            .start_agent(|| {
+                pi::PiSession::start(
+                    input,
+                    turn.native_thread_id(),
+                    &self.userdata,
+                    self.log_dir.clone(),
+                )
+            })
+            .await?;
         self.pi.lock().await.insert(thread_id.to_owned(), s.clone());
         Ok(s)
     }
 
     /// The thread's ACP agent, started (again) when it has none, or one that
     /// exited or runs in another runtime mode, folder or instance.
-    async fn acp_session(&self, thread_id: &str, turn: &turn::Turn, input: &TurnInput) -> Result<Arc<acp::AcpSession>, String> {
+    async fn acp_session(
+        &self,
+        thread_id: &str,
+        turn: &turn::Turn,
+        input: &TurnInput,
+    ) -> Result<Arc<acp::AcpSession>, String> {
         let existing = self.acp.lock().await.get(thread_id).cloned();
         if let Some(s) = existing {
             // Antigravity answers approvals from the runtime mode each turn: a
             // change of mode keeps its process. Changed sign-in settings don't.
             // Claude's session is told its mode at each turn, and is replaced
             // only when it cannot take the turn as launched (`fits`).
-            let same_mode = s.runtime_mode == input.runtime_mode || crate::antigravity::is_instance(input.model_selection.instance_id.as_str()) || s.is_claude();
-            if s.usable() && same_mode && s.cwd == input.cwd && s.current() && s.fits(input) {
+            let same_mode = s.runtime_mode == input.runtime_mode
+                || crate::antigravity::is_instance(input.model_selection.instance_id.as_str())
+                || s.is_claude();
+            if s.usable()
+                && s.cwd == input.cwd
+                && same_mode
+                && s.current()
+                && s.fits(&turn.driver, input)
+            {
                 return Ok(s);
             }
             self.acp.lock().await.remove(thread_id);
             s.kill().await;
         }
         let attachments = crate::attachments::dir(&self.userdata);
-        let s = self.start_agent(|| acp::AcpSession::start(input, turn.native_thread_id(), turn.conversation_head(), self.log_dir.clone(), &attachments)).await?;
-        self.acp.lock().await.insert(thread_id.to_owned(), s.clone());
-        Ok(s)
-    }
-
-    async fn claude_session(&self, thread_id: &str, turn: &turn::Turn, input: &TurnInput) -> Result<Arc<claude::ClaudeSession>, String> {
-        let existing = self.claude.lock().await.get(thread_id).cloned();
-        if let Some(s) = existing {
-            // A process that refuses this turn's permission mode (launched by an
-            // older server without the flag that allows full access) is
-            // replaced like one that exited.
-            if s.usable() && s.cwd == input.cwd && s.prepare(input).await {
-                return Ok(s);
-            }
-            // Exited, stuck on a request it could not be told about, or in the
-            // wrong mode: a fresh process resumes the conversation.
-            self.claude.lock().await.remove(thread_id);
-            s.kill().await;
-        }
-        let fresh = self.fresh_claude.lock().await.remove(thread_id);
-        let (session_id, resume) = match turn.native_thread_id().filter(|_| !fresh) {
-            Some(id) => (id, true),
-            None => (crate::util::new_uuid(), false),
-        };
-        let resume_at = match (&input.fork, resume) {
-            (_, true) => turn.conversation_head(),
-            (Some((_, at)), false) => at.clone(),
-            (None, false) => None,
-        };
-        let s = self.start_agent(|| claude::ClaudeSession::start(input, &session_id, resume, resume_at.clone(), self.log_dir.clone())).await?;
-        self.claude.lock().await.insert(thread_id.to_owned(), s.clone());
+        let s = self
+            .start_agent(|| {
+                acp::AcpSession::start(
+                    input,
+                    &turn.driver,
+                    turn.native_thread_id(),
+                    turn.conversation_head(),
+                    self.log_dir.clone(),
+                    &attachments,
+                )
+            })
+            .await?;
+        self.acp
+            .lock()
+            .await
+            .insert(thread_id.to_owned(), s.clone());
         Ok(s)
     }
 }
 
 /// The image files a message's attachments were stored as (by
 /// `assets.persistChatAttachments`), those that exist.
-pub fn attachment_files(userdata: &std::path::Path, attachments: &[ChatAttachment]) -> Vec<(String, PathBuf)> {
+pub fn attachment_files(
+    userdata: &std::path::Path,
+    attachments: &[ChatAttachment],
+) -> Vec<(String, PathBuf)> {
     attachments
         .iter()
         .filter_map(|attachment| match attachment {
@@ -653,7 +1129,11 @@ pub fn attachment_files(userdata: &std::path::Path, attachments: &[ChatAttachmen
             _ => None,
         })
         .filter_map(|image| {
-            let path = crate::attachments::dir(userdata).join(format!("{}{}", image.id, crate::attachments::image_extension(&image.mime_type, &image.name)));
+            let path = crate::attachments::dir(userdata).join(format!(
+                "{}{}",
+                image.id,
+                crate::attachments::image_extension(&image.mime_type, &image.name)
+            ));
             path.is_file().then(|| (image.mime_type.clone(), path))
         })
         .collect()
@@ -668,27 +1148,44 @@ async fn ensure_document_text(files: &[(String, PathBuf)]) {
     }
 }
 
-pub fn file_attachments(userdata: &std::path::Path, attachments: &[ChatAttachment]) -> Vec<(String, PathBuf)> {
+pub fn file_attachments(
+    userdata: &std::path::Path,
+    attachments: &[ChatAttachment],
+) -> Vec<(String, PathBuf)> {
     attachments
         .iter()
         .filter_map(|attachment| match attachment {
             ChatAttachment::File(file) => Some(file),
             _ => None,
         })
-        .filter_map(|file| Some((file.name.clone(), crate::attachments::stored_file(userdata, &file.id)?)))
+        .filter_map(|file| {
+            Some((
+                file.name.clone(),
+                crate::attachments::stored_file(userdata, &file.id)?,
+            ))
+        })
         .collect()
 }
 
 /// [`file_attachments`] with their MIME types, pasted text left out (its
 /// file stays for the agent to open, not to embed).
-pub fn typed_file_attachments(userdata: &std::path::Path, attachments: &[ChatAttachment]) -> Vec<(String, String, PathBuf)> {
+pub fn typed_file_attachments(
+    userdata: &std::path::Path,
+    attachments: &[ChatAttachment],
+) -> Vec<(String, String, PathBuf)> {
     attachments
         .iter()
         .filter_map(|attachment| match attachment {
             ChatAttachment::File(file) if file.source.is_none() => Some(file),
             _ => None,
         })
-        .filter_map(|file| Some((file.name.clone(), file.mime_type.clone(), crate::attachments::stored_file(userdata, &file.id)?)))
+        .filter_map(|file| {
+            Some((
+                file.name.clone(),
+                file.mime_type.clone(),
+                crate::attachments::stored_file(userdata, &file.id)?,
+            ))
+        })
         .collect()
 }
 
@@ -705,18 +1202,38 @@ pub fn with_attached_files(text: &str, files: &[(String, PathBuf)]) -> String {
         return text.to_owned();
     }
     let quote = |s: &str| serde_json::to_string(s).unwrap_or_default();
-    let mut out = if text.trim().is_empty() { ATTACHMENT_ONLY_PROMPT.to_owned() } else { text.to_owned() };
+    let mut out = if text.trim().is_empty() {
+        ATTACHMENT_ONLY_PROMPT.to_owned()
+    } else {
+        text.to_owned()
+    };
     out.push_str("\n\n<attached_files>");
     for (name, path) in files {
         let shown = path.to_string_lossy();
-        out.push_str(&format!("\nAttached file {}: {}", quote(name), quote(&shown)));
+        out.push_str(&format!(
+            "\nAttached file {}: {}",
+            quote(name),
+            quote(&shown)
+        ));
         // A document's text, extracted to a sidecar file (t3code names it the same way).
         if let Some(extracted) = crate::document_text::extracted_text_path(path) {
-            out.push_str(&format!(" (text extracted to: {})", quote(&extracted.to_string_lossy())));
+            out.push_str(&format!(
+                " (text extracted to: {})",
+                quote(&extracted.to_string_lossy())
+            ));
         }
         let small = std::fs::metadata(path).is_ok_and(|m| m.len() <= INLINE_FILE_MAX);
-        if let Some(content) = small.then(|| std::fs::read(path).ok()).flatten().and_then(|b| String::from_utf8(b).ok()).filter(|c| !c.contains('\0')) {
-            let fence = if content.contains("```") { "~~~~" } else { "```" };
+        if let Some(content) = small
+            .then(|| std::fs::read(path).ok())
+            .flatten()
+            .and_then(|b| String::from_utf8(b).ok())
+            .filter(|c| !c.contains('\0'))
+        {
+            let fence = if content.contains("```") {
+                "~~~~"
+            } else {
+                "```"
+            };
             out.push_str(&format!("\n{fence}\n{}\n{fence}", content.trim_end()));
         }
     }
@@ -727,29 +1244,32 @@ pub fn with_attached_files(text: &str, files: &[(String, PathBuf)]) -> String {
 impl ProviderHost for Host {
     async fn start_turn(&self, thread_id: &str, run_id: &str) -> Result<(), ProviderError> {
         let store = self.orch.store().clone();
-        let turn = turn::Turn::begin(store, thread_id, run_id).ok_or("The run or its provider thread is missing.")?;
+        let mut turn = turn::Turn::begin(store, thread_id, run_id)
+            .ok_or("The run or its provider thread is missing.")?;
         // The managed policy's provider allow-list (`crate::policy`).
         if let Some(reason) = crate::policy::current().disallowed_driver_reason(&turn.driver) {
             return Err(reason.into());
         }
         // Documents attached to the message have their text extracted before the prompt names it.
-        if let Ok(Some(message)) = self.orch.store().record::<ConversationMessage>(thread_id, turn.run.user_message_id.as_str()) {
+        if let Ok(Some(message)) = self
+            .orch
+            .store()
+            .record::<ConversationMessage>(thread_id, turn.run.user_message_id.as_str())
+        {
             ensure_document_text(&file_attachments(&self.userdata, &message.attachments)).await;
         }
         let mut input = self.input_for(thread_id, &turn.run)?;
         // An instance that is switched off runs nothing (`crate::provider_switch`).
         let instance = input.model_selection.instance_id.as_str();
-        if let Some(reason) = crate::provider_switch::of(instance).message(&crate::provider_switch::label(instance)) {
+        if let Some(reason) =
+            crate::provider_switch::of(instance).message(&crate::provider_switch::label(instance))
+        {
             return Err(reason.into());
         }
         let driver = ProviderDriver::parse(&turn.driver);
-        // Claude through its adapter (`crate::claude_acp`), not the stream-json driver.
-        let claude_over_acp = driver == Some(ProviderDriver::ClaudeAgent) && crate::claude_acp::active();
         if driver == Some(ProviderDriver::ClaudeAgent) {
-            if !claude_over_acp {
-                input.claude_binary = crate::providers::executable(crate::providers::CLAUDE_TOOL)?.to_string_lossy().into_owned();
-            }
-            let env_enabled = std::env::var("CLAUDE_CODE_ARTIFACTS").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            let env_enabled = std::env::var("CLAUDE_CODE_ARTIFACTS")
+                .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
             let settings_enabled = match crate::state::STATE.get() {
                 Some(state) => state.settings.read().await.claude_code_artifacts == Some(true),
                 None => false,
@@ -759,11 +1279,20 @@ impl ProviderHost for Host {
         // Registered before the provider is ready, so an interrupt or answer
         // sent meanwhile waits in the channel. If starting fails, dropping
         // the registration takes the turn out again.
-        #[expect(clippy::disallowed_methods, reason = "a turn's controls (stop, steer, an approval's answer) are few, and sent from code that cannot wait")]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a turn's controls (stop, steer, an approval's answer) are few, and sent from code that cannot wait"
+        )]
         let (tx, rx) = mpsc::unbounded_channel();
         let registration = self.active.register(thread_id, run_id, tx);
         let this: Arc<Host> = HOST.get().cloned().ok_or("provider host not initialized")?;
         let (thread_id, run_id) = (thread_id.to_owned(), run_id.to_owned());
+        // A turn the agent is already at work on: the process it has stays as it is.
+        let begun = turn.run.started_by_agent == Some(true);
+        if !begun {
+            let notes = self.take_tools(&thread_id, &input).await;
+            turn.notices("agent-tools", notes);
+        }
         match driver {
             Some(ProviderDriver::Codex) => {
                 // Who may pay (`crate::codex_account`): work a ChatGPT plan
@@ -771,18 +1300,38 @@ impl ProviderHost for Host {
                 // Codex, and before an app-server is started for it where
                 // the account is known. The app-server that would run the
                 // turn has the last word on who is signed in.
-                if crate::codex_account::kept() != crate::codex_account::Kind::Unknown {
-                    crate::codex_account::allows(input.attended)?;
+                let native = input
+                    .model_selection
+                    .model_service
+                    .as_ref()
+                    .is_none_or(domovoi_model::typed::ModelServiceRef::is_native);
+                if native {
+                    if crate::codex_account::kept() != crate::codex_account::Kind::Unknown {
+                        crate::codex_account::allows(input.attended)?;
+                    }
                 }
-                let server = self.codex().await?;
-                server.allows(input.attended).await?;
+                let server = self.codex_for(&input.model_selection).await?;
+                if native {
+                    server.allows(input.attended).await?;
+                }
                 registration.hand_over();
                 this.spawn_turn(thread_id, run_id, async move {
                     server.run_turn(turn, input, rx).await;
                 });
             }
-            Some(d) if d.is_acp() || claude_over_acp => {
-                let session = self.acp_session(&thread_id, &turn, &input).await?;
+            Some(d) if d.is_acp() || d == ProviderDriver::ClaudeAgent => {
+                let session = if begun {
+                    self.acp
+                        .lock()
+                        .await
+                        .get(&thread_id)
+                        .filter(|s| s.usable() && s.holds(turn.native_thread_id().as_deref()))
+                        .cloned()
+                        .ok_or("Claude Code ended before its work could be shown.")?
+                } else {
+                    self.acp_session(&thread_id, &turn, &input).await?
+                };
+                turn.notices("agent-servers", session.take_problems());
                 registration.hand_over();
                 let (host, tid) = (this.clone(), thread_id.clone());
                 this.spawn_turn(thread_id, run_id, async move {
@@ -798,23 +1347,6 @@ impl ProviderHost for Host {
                     }
                 });
             }
-            Some(ProviderDriver::ClaudeAgent) => {
-                let session = self.claude_session(&thread_id, &turn, &input).await?;
-                registration.hand_over();
-                let (host, tid) = (this.clone(), thread_id.clone());
-                this.spawn_turn(thread_id, run_id, async move {
-                    let (_, usable) = session.run_turn(turn, input, rx).await;
-                    if usable {
-                        session.start_idle_drain();
-                    } else {
-                        // Taken out first: the map's lock is not held while it dies.
-                        let gone = host.claude.lock().await.remove(&tid);
-                        if let Some(s) = gone {
-                            s.kill().await;
-                        }
-                    }
-                });
-            }
             Some(ProviderDriver::OpenCode) => {
                 let server = self.opencode().await?;
                 registration.hand_over();
@@ -824,6 +1356,7 @@ impl ProviderHost for Host {
             }
             Some(ProviderDriver::Pi) => {
                 let session = self.pi_session(&thread_id, &turn, &input).await?;
+                turn.notices("agent-servers", session.take_problems());
                 registration.hand_over();
                 let (host, tid) = (this.clone(), thread_id.clone());
                 this.spawn_turn(thread_id, run_id, async move {
@@ -838,30 +1371,82 @@ impl ProviderHost for Host {
                     }
                 });
             }
-            Some(_) | None => return Err(format!("Provider {} is not supported by domovoi-server yet.", turn.driver).into()),
+            Some(_) | None => {
+                return Err(format!(
+                    "Provider {} is not supported by domovoi-server yet.",
+                    turn.driver
+                )
+                .into());
+            }
         }
         Ok(())
     }
 
-    async fn respond(&self, thread_id: &str, request_id: &str, decision: &str, answers: Option<Answers>) -> Result<(), ProviderError> {
-        self.send_control(thread_id, None, Control::Respond { request_id: request_id.into(), decision: decision.into(), answers }).await
+    async fn respond(
+        &self,
+        thread_id: &str,
+        request_id: &str,
+        decision: &str,
+        answers: Option<Answers>,
+    ) -> Result<(), ProviderError> {
+        self.send_control(
+            thread_id,
+            None,
+            Control::Respond {
+                request_id: request_id.into(),
+                decision: decision.into(),
+                answers,
+            },
+        )
+        .await
     }
 
-    async fn steer(&self, thread_id: &str, run_id: &str, message_id: &str) -> Result<(), ProviderError> {
-        let message = self.orch.store().record::<ConversationMessage>(thread_id, message_id).map_err(|e| e.to_string())?.ok_or("unknown message")?;
+    async fn steer(
+        &self,
+        thread_id: &str,
+        run_id: &str,
+        message_id: &str,
+    ) -> Result<(), ProviderError> {
+        let message = self
+            .orch
+            .store()
+            .record::<ConversationMessage>(thread_id, message_id)
+            .map_err(|e| e.to_string())?
+            .ok_or("unknown message")?;
         let files = file_attachments(&self.userdata, &message.attachments);
         ensure_document_text(&files).await;
         let text = with_attached_files(&message.text, &files);
         let images = attachment_files(&self.userdata, &message.attachments);
         let (reply, rx) = tokio::sync::oneshot::channel();
-        self.send_control(thread_id, Some(run_id), Control::Steer { text, images, reply }).await?;
-        rx.await.map_err(|_| "The turn ended before taking the message.".to_owned())?.map_err(ProviderError::from)
+        self.send_control(
+            thread_id,
+            Some(run_id),
+            Control::Steer {
+                text,
+                images,
+                reply,
+            },
+        )
+        .await?;
+        rx.await
+            .map_err(|_| "The turn ended before taking the message.".to_owned())?
+            .map_err(ProviderError::from)
     }
 
     async fn stop_subagent(&self, thread_id: &str, native_id: &str) -> Result<(), ProviderError> {
         let (reply, rx) = tokio::sync::oneshot::channel();
-        self.send_control(thread_id, None, Control::StopSubagent { native_id: native_id.into(), reply }).await?;
-        rx.await.map_err(|_| "The turn ended first.".to_owned())?.map_err(ProviderError::from)
+        self.send_control(
+            thread_id,
+            None,
+            Control::StopSubagent {
+                native_id: native_id.into(),
+                reply,
+            },
+        )
+        .await?;
+        rx.await
+            .map_err(|_| "The turn ended first.".to_owned())?
+            .map_err(ProviderError::from)
     }
 
     async fn interrupt(&self, thread_id: &str, _run_id: &str) -> Result<(), ProviderError> {
@@ -874,70 +1459,161 @@ impl ProviderHost for Host {
 
     /// The thread's runtime or interaction mode changed: its live Claude takes
     /// the mode both make now (plan mode wins), even in the middle of a run.
+    async fn leave_folder(&self, thread_id: &str) {
+        self.drop_thread_process(thread_id).await;
+    }
+
     async fn runtime_mode_changed(&self, thread_id: &str) {
-        let Some(thread) = self.orch.store().app_thread(thread_id).ok().flatten() else { return };
-        if let Some(s) = self.claude.lock().await.get(thread_id).cloned() {
-            s.set_thread_mode(thread.interaction_mode.as_str(), thread.runtime_mode.as_str()).await;
-        }
+        let Some(thread) = self.orch.store().app_thread(thread_id).ok().flatten() else {
+            return;
+        };
         if let Some(s) = self.acp.lock().await.get(thread_id).cloned() {
-            s.set_thread_mode(thread.interaction_mode.as_str(), thread.runtime_mode.as_str()).await;
+            // Only the agent the thread is on now: a cached process of the
+            // previous provider (during a switch, before its next turn
+            // replaces it) is not this thread's mode to change.
+            let active_instance = thread
+                .active_provider_thread_id
+                .as_ref()
+                .and_then(|id| {
+                    self.orch
+                        .store()
+                        .record::<ProviderThread>(thread_id, id.as_str())
+                        .ok()
+                        .flatten()
+                })
+                .map(|pt| pt.provider_instance_id);
+            if active_instance
+                .as_ref()
+                .is_none_or(|i| i.as_str() == s.instance())
+            {
+                s.set_thread_mode(
+                    thread.interaction_mode.as_str(),
+                    thread.runtime_mode.as_str(),
+                )
+                .await;
+            }
         }
         let server = self.opencode.lock().await.clone();
         if let Some(server) = server
             && let Some(id) = thread.active_provider_thread_id
-            && let Ok(Some(provider)) = self.orch.store().record::<ProviderThread>(thread_id, id.as_str())
+            && let Ok(Some(provider)) = self
+                .orch
+                .store()
+                .record::<ProviderThread>(thread_id, id.as_str())
             && provider.driver.as_str() == "opencode"
-            && let Some(session) = provider.native_thread_ref.and_then(|reference| reference.native_id)
+            && let Some(session) = provider
+                .native_thread_ref
+                .and_then(|reference| reference.native_id)
             && let Ok(cwd) = self.thread_cwd(thread_id)
         {
-            if !thread.id.as_str().starts_with("import:opencode:") || server.running_locally(&session).await {
-                server.set_session_mode(&session, &cwd, thread_id, thread.interaction_mode.as_str(), thread.runtime_mode.as_str(), &thread.model_selection).await;
+            if !thread.id.as_str().starts_with("import:opencode:")
+                || server.running_locally(&session).await
+            {
+                server
+                    .set_session_mode(
+                        &session,
+                        &cwd,
+                        thread_id,
+                        thread.interaction_mode.as_str(),
+                        thread.runtime_mode.as_str(),
+                        &thread.model_selection,
+                    )
+                    .await;
             }
         }
     }
 
-    async fn rollback_conversation(&self, thread_id: &str, checkpoint_id: &str) -> Result<(), ProviderError> {
+    async fn rollback_conversation(
+        &self,
+        thread_id: &str,
+        checkpoint_id: &str,
+    ) -> Result<(), ProviderError> {
         let store = self.orch.store();
         let outline = store.thread_outline(thread_id).map_err(|e| e.to_string())?;
-        let target = outline.checkpoints.iter().find(|c| c.id.as_str() == checkpoint_id).ok_or("unknown checkpoint")?;
+        let target = outline
+            .checkpoints
+            .iter()
+            .find(|c| c.id.as_str() == checkpoint_id)
+            .ok_or("unknown checkpoint")?;
         let after = target.app_run_ordinal.unwrap_or(0);
-        let Some(first_reverted) = outline.runs.iter().filter(|run| run.ordinal > after && run.status != RunStatus::RolledBack).min_by_key(|run| run.ordinal) else {
+        let Some(first_reverted) = outline
+            .runs
+            .iter()
+            .filter(|run| run.ordinal > after && run.status != RunStatus::RolledBack)
+            .min_by_key(|run| run.ordinal)
+        else {
             return Ok(());
         };
-        let provider_thread = outline.provider_threads.iter().find(|pt| Some(&pt.id) == first_reverted.provider_thread_id.as_ref());
+        let provider_thread = outline
+            .provider_threads
+            .iter()
+            .find(|pt| Some(&pt.id) == first_reverted.provider_thread_id.as_ref());
         match provider_thread.map(|pt| pt.driver.as_str()) {
             Some("codex") => {
-                let native_thread = provider_thread.and_then(|pt| pt.native_thread_ref.as_ref()).and_then(|native| native.native_id.clone());
+                let native_thread = provider_thread
+                    .and_then(|pt| pt.native_thread_ref.as_ref())
+                    .and_then(|native| native.native_id.clone());
                 let native_turn = outline
                     .attempts
                     .iter()
                     .find(|attempt| Some(&attempt.id) == first_reverted.active_attempt_id.as_ref())
-                    .and_then(|attempt| outline.provider_turns.iter().find(|turn| Some(&turn.id) == attempt.provider_turn_id.as_ref()))
+                    .and_then(|attempt| {
+                        outline
+                            .provider_turns
+                            .iter()
+                            .find(|turn| Some(&turn.id) == attempt.provider_turn_id.as_ref())
+                    })
                     .and_then(|turn| turn.native_turn_ref.as_ref()?.native_id.clone());
                 if let (Some(th), Some(tu)) = (native_thread, native_turn) {
-                    self.codex().await?.revert(&th, &tu).await?;
+                    let service = provider_thread
+                        .map(|pt| pt.model_service.clone())
+                        .unwrap_or_default();
+                    self.codex_worker(&service).await?.revert(&th, &tu).await?;
                 }
             }
-            // Claude through its adapter: the next turn goes on in a copy of
+            // Claude: the next turn goes on in a copy of
             // the session that ends before the first undone turn's message
             // (the cursor that turn kept). Back to the thread's start, or with
-            // no cursor kept (a turn of the stream-json driver's), it opens a
+            // no cursor kept (a turn of an older version's), it opens a
             // new session, as any ACP agent's does.
-            Some("claudeAgent") if crate::claude_acp::active() => {
+            Some("claudeAgent") => {
                 if let Some(s) = self.acp.lock().await.remove(thread_id) {
                     s.kill().await;
                 }
-                let Some(provider_thread) = provider_thread else { return Ok(()) };
+                let Some(provider_thread) = provider_thread else {
+                    return Ok(());
+                };
                 let mut pt = ProviderThread::clone(provider_thread);
-                let cut = (after > 0).then(|| native_turn_after(&outline, after, "claudeAgent", Some(&provider_thread.id), crate::claude_acp::is_cursor)).flatten();
+                let cut = (after > 0)
+                    .then(|| {
+                        native_turn_after(
+                            &outline,
+                            after,
+                            "claudeAgent",
+                            Some(&provider_thread.id),
+                            crate::claude_acp::is_cursor,
+                        )
+                    })
+                    .flatten();
                 if let Some(cursor) = cut {
-                    pt.native_conversation_head_ref =
-                        Some(ProviderRef { driver: "claudeAgent".into(), native_id: Some(cursor), strength: NativeRefStrength::Weak, fingerprint: None, ordinal: None });
+                    pt.native_conversation_head_ref = Some(ProviderRef {
+                        driver: "claudeAgent".into(),
+                        native_id: Some(cursor),
+                        strength: NativeRefStrength::Weak,
+                        fingerprint: None,
+                        ordinal: None,
+                    });
                     pt.status = ProviderThreadStatus::Idle;
                     pt.last_run_ordinal = Some(after);
                     pt.updated_at = Timestamp::from(crate::time_fmt::iso_now());
-                    let o = crate::orchestration::events::Origin { driver: Some("claudeAgent".into()), provider_instance_id: Some(pt.provider_instance_id.as_str().to_owned()), command_id: None };
-                    store.append_event(thread_id, pt.updated(), &o).map_err(|e| e.to_string())?;
+                    let o = crate::orchestration::events::Origin {
+                        driver: Some("claudeAgent".into()),
+                        provider_instance_id: Some(pt.provider_instance_id.as_str().to_owned()),
+                        command_id: None,
+                    };
+                    store
+                        .append_event(thread_id, pt.updated(), &o)
+                        .map_err(|e| e.to_string())?;
                     return Ok(());
                 }
                 pt.native_thread_ref = None;
@@ -945,42 +1621,30 @@ impl ProviderHost for Host {
                 pt.status = ProviderThreadStatus::Idle;
                 pt.last_run_ordinal = Some(after);
                 pt.updated_at = Timestamp::from(crate::time_fmt::iso_now());
-                let o = crate::orchestration::events::Origin { driver: Some("claudeAgent".into()), provider_instance_id: Some(pt.provider_instance_id.as_str().to_owned()), command_id: None };
-                store.append_event(thread_id, pt.updated(), &o).map_err(|e| e.to_string())?;
-            }
-            Some("claudeAgent") => {
-                // Close the live CLI; the next turn resumes the session at the
-                // target turn's last assistant message (t3code ClaudeAdapterV2).
-                if let Some(s) = self.claude.lock().await.remove(thread_id) {
-                    s.kill().await;
-                }
-                let cursor = (after > 0).then(|| claude_cursor_through(&outline, after)).flatten();
-                match (after, cursor, provider_thread) {
-                    (0, _, _) | (_, None, _) | (_, _, None) => {
-                        // Back to the thread start, or no cursor recorded: a new session.
-                        self.fresh_claude.lock().await.insert(thread_id.to_owned());
-                    }
-                    (_, Some(cursor), Some(provider_thread)) => {
-                        let mut pt = ProviderThread::clone(provider_thread);
-                        pt.native_conversation_head_ref =
-                            Some(ProviderRef { driver: "claudeAgent".into(), native_id: Some(cursor), strength: NativeRefStrength::Weak, fingerprint: None, ordinal: None });
-                        pt.status = ProviderThreadStatus::Idle;
-                        pt.last_run_ordinal = Some(after);
-                        pt.updated_at = Timestamp::from(crate::time_fmt::iso_now());
-                        let o = crate::orchestration::events::Origin {
-                            driver: Some("claudeAgent".into()),
-                            provider_instance_id: Some(pt.provider_instance_id.as_str().to_owned()),
-                            command_id: None,
-                        };
-                        store.append_event(thread_id, pt.updated(), &o).map_err(|e| e.to_string())?;
-                    }
-                }
+                let o = crate::orchestration::events::Origin {
+                    driver: Some("claudeAgent".into()),
+                    provider_instance_id: Some(pt.provider_instance_id.as_str().to_owned()),
+                    command_id: None,
+                };
+                store
+                    .append_event(thread_id, pt.updated(), &o)
+                    .map_err(|e| e.to_string())?;
             }
             Some("pi") => {
-                let Some(provider_thread) = provider_thread else { return Ok(()) };
-                let Some(source) = provider_thread.native_thread_ref.as_ref().and_then(|n| n.native_id.clone()) else { return Ok(()) };
+                let Some(provider_thread) = provider_thread else {
+                    return Ok(());
+                };
+                let Some(source) = provider_thread
+                    .native_thread_ref
+                    .as_ref()
+                    .and_then(|n| n.native_id.clone())
+                else {
+                    return Ok(());
+                };
                 // The first reverted turn whose user entry is known: pi forks just before it.
-                let Some(cut) = pi_cut_after(&outline, after) else { return Ok(()) };
+                let Some(cut) = pi_cut_after(&outline, after) else {
+                    return Ok(());
+                };
                 let live = self.pi.lock().await.get(thread_id).cloned();
                 let file = match live {
                     Some(s) if s.usable() => s.rollback(&cut).await?,
@@ -993,19 +1657,47 @@ impl ProviderHost for Host {
                     }
                 };
                 let mut pt = ProviderThread::clone(provider_thread);
-                pt.native_thread_ref = Some(ProviderRef { driver: "pi".into(), native_id: Some(file), strength: NativeRefStrength::Strong, fingerprint: None, ordinal: None });
+                pt.native_thread_ref = Some(ProviderRef {
+                    driver: "pi".into(),
+                    native_id: Some(file),
+                    strength: NativeRefStrength::Strong,
+                    fingerprint: None,
+                    ordinal: None,
+                });
                 pt.status = ProviderThreadStatus::Idle;
                 pt.last_run_ordinal = Some(after);
                 pt.updated_at = Timestamp::from(crate::time_fmt::iso_now());
-                let o = crate::orchestration::events::Origin { driver: Some("pi".into()), provider_instance_id: Some(pt.provider_instance_id.as_str().to_owned()), command_id: None };
-                store.append_event(thread_id, pt.updated(), &o).map_err(|e| e.to_string())?;
+                let o = crate::orchestration::events::Origin {
+                    driver: Some("pi".into()),
+                    provider_instance_id: Some(pt.provider_instance_id.as_str().to_owned()),
+                    command_id: None,
+                };
+                store
+                    .append_event(thread_id, pt.updated(), &o)
+                    .map_err(|e| e.to_string())?;
             }
             // OpenCode reverts its session to before the first undone turn's
             // prompt; files are the checkpoint's.
             Some("opencode") => {
-                let Some(provider_thread) = provider_thread else { return Ok(()) };
-                let Some(session) = provider_thread.native_thread_ref.as_ref().and_then(|n| n.native_id.clone()) else { return Ok(()) };
-                let Some(cut) = native_turn_after(&outline, after, "opencode", Some(&provider_thread.id), opencode::is_prompt_id) else { return Ok(()) };
+                let Some(provider_thread) = provider_thread else {
+                    return Ok(());
+                };
+                let Some(session) = provider_thread
+                    .native_thread_ref
+                    .as_ref()
+                    .and_then(|n| n.native_id.clone())
+                else {
+                    return Ok(());
+                };
+                let Some(cut) = native_turn_after(
+                    &outline,
+                    after,
+                    "opencode",
+                    Some(&provider_thread.id),
+                    opencode::is_prompt_id,
+                ) else {
+                    return Ok(());
+                };
                 self.opencode().await?.rollback(&session, &cut).await?;
             }
             // ACP has no truncation: the checkpoint restores the files and the
@@ -1015,15 +1707,23 @@ impl ProviderHost for Host {
                 if let Some(s) = self.acp.lock().await.remove(thread_id) {
                     s.kill().await;
                 }
-                let Some(provider_thread) = provider_thread else { return Ok(()) };
+                let Some(provider_thread) = provider_thread else {
+                    return Ok(());
+                };
                 let mut pt = ProviderThread::clone(provider_thread);
                 pt.native_thread_ref = None;
                 pt.native_conversation_head_ref = None;
                 pt.status = ProviderThreadStatus::Idle;
                 pt.last_run_ordinal = Some(after);
                 pt.updated_at = Timestamp::from(crate::time_fmt::iso_now());
-                let o = crate::orchestration::events::Origin { driver: Some(driver.into()), provider_instance_id: Some(pt.provider_instance_id.as_str().to_owned()), command_id: None };
-                store.append_event(thread_id, pt.updated(), &o).map_err(|e| e.to_string())?;
+                let o = crate::orchestration::events::Origin {
+                    driver: Some(driver.into()),
+                    provider_instance_id: Some(pt.provider_instance_id.as_str().to_owned()),
+                    command_id: None,
+                };
+                store
+                    .append_event(thread_id, pt.updated(), &o)
+                    .map_err(|e| e.to_string())?;
             }
             _ => {}
         }
@@ -1034,35 +1734,46 @@ impl ProviderHost for Host {
 /// The pi user entry of the first run after ordinal `after` (not rolled back)
 /// whose turn recorded one: rollback cuts the session just before it.
 fn pi_cut_after(outline: &Outline, after: u64) -> Option<String> {
-    native_turn_after(outline, after, "pi", None, |id| !id.starts_with(pi::PENDING_REF))
+    native_turn_after(outline, after, "pi", None, |id| {
+        !id.starts_with(pi::PENDING_REF)
+    })
 }
 
 /// The `driver` native turn of the first run after ordinal `after` (not
 /// rolled back; on provider thread `on`, when given) whose turn recorded one
 /// that `usable` takes.
-fn native_turn_after(outline: &Outline, after: u64, driver: &str, on: Option<&domovoi_model::typed::ProviderThreadId>, usable: impl Fn(&str) -> bool) -> Option<String> {
-    let mut runs: Vec<&Run> = outline.runs.iter().map(|run| &**run)
-        .filter(|run| run.ordinal > after && run.status != RunStatus::RolledBack && on.is_none_or(|on| run.provider_thread_id.as_ref() == Some(on)))
+fn native_turn_after(
+    outline: &Outline,
+    after: u64,
+    driver: &str,
+    on: Option<&domovoi_model::typed::ProviderThreadId>,
+    usable: impl Fn(&str) -> bool,
+) -> Option<String> {
+    let mut runs: Vec<&Run> = outline
+        .runs
+        .iter()
+        .map(|run| &**run)
+        .filter(|run| {
+            run.ordinal > after
+                && run.status != RunStatus::RolledBack
+                && on.is_none_or(|on| run.provider_thread_id.as_ref() == Some(on))
+        })
         .collect();
     runs.sort_by_key(|run| run.ordinal);
     runs.into_iter().find_map(|run| {
-        let attempt = outline.attempts.iter().find(|attempt| Some(&attempt.id) == run.active_attempt_id.as_ref())?;
-        let turn = outline.provider_turns.iter().find(|turn| Some(&turn.id) == attempt.provider_turn_id.as_ref())?;
+        let attempt = outline
+            .attempts
+            .iter()
+            .find(|attempt| Some(&attempt.id) == run.active_attempt_id.as_ref())?;
+        let turn = outline
+            .provider_turns
+            .iter()
+            .find(|turn| Some(&turn.id) == attempt.provider_turn_id.as_ref())?;
         let r = turn.native_turn_ref.as_ref()?;
-        (r.driver.as_str() == driver).then(|| r.native_id.clone()).flatten().filter(|id| usable(id))
-    })
-}
-
-/// The Claude cursor (last assistant message uuid) of the newest provider turn
-/// belonging to a run with ordinal <= `through`.
-fn claude_cursor_through(outline: &Outline, through: u64) -> Option<String> {
-    let mut candidates: Vec<&Run> = outline.runs.iter().map(|run| &**run).filter(|run| run.ordinal <= through && run.status != RunStatus::RolledBack).collect();
-    candidates.sort_by_key(|run| std::cmp::Reverse(run.ordinal));
-    candidates.into_iter().find_map(|run| {
-        let attempt = outline.attempts.iter().find(|attempt| Some(&attempt.id) == run.active_attempt_id.as_ref())?;
-        let turn = outline.provider_turns.iter().find(|turn| Some(&turn.id) == attempt.provider_turn_id.as_ref())?;
-        let cursor = turn.native_turn_ref.as_ref()?;
-        (cursor.driver.as_str() == "claudeAgent").then(|| cursor.native_id.clone()).flatten()
+        (r.driver.as_str() == driver)
+            .then(|| r.native_id.clone())
+            .flatten()
+            .filter(|id| usable(id))
     })
 }
 
@@ -1085,42 +1796,90 @@ mod tests {
             turns.lock()["t1"].1.send(Control::Interrupt).unwrap();
             drop(registration); // the provider failed to start
         }
-        assert!(turns.lock().is_empty(), "no phantom turn keeps the Mac awake or is continued after a restart");
+        assert!(
+            turns.lock().is_empty(),
+            "no phantom turn keeps the Mac awake or is continued after a restart"
+        );
         assert!(matches!(rx.try_recv(), Ok(Control::Interrupt)));
     }
 
     #[test]
     fn a_started_turn_stays_until_its_task_finishes_it() {
         let turns = ActiveTurns::default();
-        turns.register("t1", "r1", mpsc::unbounded_channel().0).hand_over();
+        turns
+            .register("t1", "r1", mpsc::unbounded_channel().0)
+            .hand_over();
         assert_eq!(turns.lock()["t1"].0, "r1");
         // A later run of the thread took its place before the old task finished.
-        turns.register("t1", "r2", mpsc::unbounded_channel().0).hand_over();
+        turns
+            .register("t1", "r2", mpsc::unbounded_channel().0)
+            .hand_over();
         turns.finish("t1", "r1");
-        assert_eq!(turns.lock()["t1"].0, "r2", "the old run's end leaves the new run");
+        assert_eq!(
+            turns.lock()["t1"].0,
+            "r2",
+            "the old run's end leaves the new run"
+        );
         turns.finish("t1", "r2");
         assert!(turns.lock().is_empty());
     }
 
     /// A host over an in-memory store whose thread `t1` has a run under way: (host, store, run).
-    async fn host_with_a_running_turn() -> (std::sync::Arc<super::Host>, crate::store::Store, String) {
+    async fn host_with_a_running_turn() -> (std::sync::Arc<super::Host>, crate::store::Store, String)
+    {
         use domovoi_model::typed::Run;
         let store = crate::store::Store::new(crate::db::Db::open_in_memory().expect("db"));
-        let dir = std::env::temp_dir().join(format!("domovoi-dead-turn-{}", crate::util::new_uuid()));
+        let dir =
+            std::env::temp_dir().join(format!("domovoi-dead-turn-{}", crate::util::new_uuid()));
         store
-            .create_project(crate::wire::shell::ProjectShell {
-                id: "p".into(), title: "p".into(), has_custom_title: false, workspace_root: dir.to_string_lossy().into(),
-                repository_identity: None, default_model_selection: None, default_thread_env_mode: None, auto_pull: false,
-                favicon_path: None, project_icon: None, scripts: vec![], pinned_at: None, archived_at: None,
-                created_at: "t".into(), updated_at: "t".into(),
-            }, None)
+            .create_project(
+                crate::wire::shell::ProjectShell {
+                    id: "p".into(),
+                    title: "p".into(),
+                    has_custom_title: false,
+                    workspace_root: dir.to_string_lossy().into(),
+                    repository_identity: None,
+                    default_model_selection: None,
+                    default_thread_env_mode: None,
+                    auto_pull: false,
+                    favicon_path: None,
+                    project_icon: None,
+                    scripts: vec![],
+                    pinned_at: None,
+                    archived_at: None,
+                    created_at: "t".into(),
+                    updated_at: "t".into(),
+                },
+                None,
+            )
             .expect("project");
-        let (orchestrator, _effects) = crate::orchestration::commands::Orchestrator::new(store.clone());
-        orchestrator.launch_thread(crate::test_records::launch("c1", "t1", "p", "antigravity", "hello")).await.expect("launch");
-        let run = store.records::<Run>("t1").expect("runs").first().expect("a run").id.as_str().to_owned();
+        let (orchestrator, _effects) =
+            crate::orchestration::commands::Orchestrator::new(store.clone());
+        orchestrator
+            .launch_thread(crate::test_records::launch(
+                "c1",
+                "t1",
+                "p",
+                "antigravity",
+                "hello",
+            ))
+            .await
+            .expect("launch");
+        let run = store
+            .records::<Run>("t1")
+            .expect("runs")
+            .first()
+            .expect("a run")
+            .id
+            .as_str()
+            .to_owned();
         let mut turn = super::turn::Turn::begin(store.clone(), "t1", &run).expect("the run");
         turn.turn_started("pending:1");
-        let host = super::Host::new(std::sync::Arc::new(orchestrator), dir.join("userdata"), dir.join("logs"));
+        let host = super::Host::new(
+            std::sync::Arc::new(orchestrator),
+            dir.join("userdata"),
+            dir.join("logs"),
+        );
         (host, store, run)
     }
 
@@ -1129,30 +1888,53 @@ mod tests {
     async fn descriptor_exhaustion_retries_exactly_once() {
         if std::env::var_os("DOMOVOI_RECOVERY_TEST").is_none() {
             let status = crate::process::command(std::env::current_exe().expect("test executable"))
-                .args(["--exact", "adapters::tests::descriptor_exhaustion_retries_exactly_once"])
-                .env("DOMOVOI_RECOVERY_TEST", "1").status().await.expect("isolated test");
+                .args([
+                    "--exact",
+                    "adapters::tests::descriptor_exhaustion_retries_exactly_once",
+                ])
+                .env("DOMOVOI_RECOVERY_TEST", "1")
+                .status()
+                .await
+                .expect("isolated test");
             assert!(status.success());
             return;
         }
         let (host, _, _) = host_with_a_running_turn().await;
         let (_, hard) = crate::process::descriptor_limits().expect("limits");
-        let limit = libc::rlimit { rlim_cur: hard.min(256) as _, rlim_max: hard as _ };
+        let limit = libc::rlimit {
+            rlim_cur: hard.min(256) as _,
+            rlim_max: hard as _,
+        };
         // SAFETY: this test is isolated from the parent test runner.
         assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
         let mut files = Vec::new();
-        while let Ok(file) = std::fs::File::open("/dev/null") { files.push(file); }
+        while let Ok(file) = std::fs::File::open("/dev/null") {
+            files.push(file);
+        }
         let files = std::sync::Mutex::new(files);
         let attempts = std::sync::atomic::AtomicUsize::new(0);
-        let result = host.start_agent(|| {
-            attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let result = crate::process::spawn_agent(crate::process::command("/usr/bin/true").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()));
-            // Make headroom after the injected spawn failure, as idle cleanup does.
-            if result.is_err() { crate::util::locked(&files).clear(); }
-            async move {
-                let mut child = result.map_err(|error| error.to_string())?;
-                child.wait().await.map(|_| ()).map_err(|error| error.to_string())
-            }
-        }).await;
+        let result = host
+            .start_agent(|| {
+                attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let result = crate::process::spawn_agent(
+                    crate::process::command("/usr/bin/true")
+                        .stdin(std::process::Stdio::piped())
+                        .stdout(std::process::Stdio::piped()),
+                );
+                // Make headroom after the injected spawn failure, as idle cleanup does.
+                if result.is_err() {
+                    crate::util::locked(&files).clear();
+                }
+                async move {
+                    let mut child = result.map_err(|error| error.to_string())?;
+                    child
+                        .wait()
+                        .await
+                        .map(|_| ())
+                        .map_err(|error| error.to_string())
+                }
+            })
+            .await;
         assert!(result.is_ok());
         assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
         host.shutdown().await;
@@ -1162,10 +1944,12 @@ mod tests {
     async fn initialization_errors_are_not_retried() {
         let (host, _, _) = host_with_a_running_turn().await;
         let attempts = std::sync::atomic::AtomicUsize::new(0);
-        let result = host.start_agent(|| {
-            attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            async { Err::<(), _>("authentication failed".to_owned()) }
-        }).await;
+        let result = host
+            .start_agent(|| {
+                attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async { Err::<(), _>("authentication failed".to_owned()) }
+            })
+            .await;
         assert!(result.is_err());
         assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
         host.shutdown().await;
@@ -1173,76 +1957,149 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn idle_agents_expire_but_active_turns_survive_and_shutdown_drains_claude() {
+    async fn idle_agents_expire_but_active_turns_survive_and_shutdown_drains_them() {
         use domovoi_model::typed::Run;
         use std::os::unix::fs::PermissionsExt;
         let (host, store, run) = host_with_a_running_turn().await;
-        let run = store.record::<Run>("t1", &run).expect("run").expect("present");
+        let run = store
+            .record::<Run>("t1", &run)
+            .expect("run")
+            .expect("present");
         let mut input = host.input_for("t1", &run).expect("input");
-        let script = std::path::Path::new(&input.cwd).join("fake-claude.py");
+        let script = std::path::Path::new(&input.cwd).join("fake-agent.py");
         std::fs::write(&script, r#"#!/usr/bin/env python3
 import json,sys
 for line in sys.stdin:
     m=json.loads(line)
-    if m.get('type')=='control_request':
-        print(json.dumps({'type':'control_response','response':{'request_id':m['request_id'],'subtype':'success','response':{}}}),flush=True)
+    if 'id' in m and 'method' in m:
+        answer={'agentCapabilities':{'loadSession':True}} if m['method']=='initialize' else {'sessionId':'s'}
+        print(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':answer}),flush=True)
 "#).expect("script");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).expect("permissions");
-        input.claude_binary = script.to_string_lossy().into_owned();
-        let session = super::claude::ClaudeSession::start(&input, "fake", false, None, host.log_dir.clone()).await.expect("session");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))
+            .expect("permissions");
+        let instance = "agent-of-the-idle-test";
+        input.model_selection.instance_id = instance.into();
+        let start = async || {
+            let config = serde_json::json!({ "driver": "acpRegistry", "config": { "source": "local", "commandPath": script } });
+            crate::providers::add_instance(
+                instance,
+                serde_json::from_value(config).expect("config"),
+            );
+            let session = super::acp::AcpSession::start(
+                &input,
+                "acpRegistry",
+                None,
+                None,
+                host.log_dir.clone(),
+                std::path::Path::new(&input.cwd),
+            )
+            .await
+            .expect("session");
+            session.start_idle_drain();
+            session
+        };
+        let session = start().await;
         let weak = std::sync::Arc::downgrade(&session);
-        session.start_idle_drain();
-        host.claude.lock().await.insert("t1".into(), session);
-        host.idle_since.lock().await.insert("t1".into(), std::time::Instant::now() - std::time::Duration::from_secs(601));
-        host.active.register("t1", run.id.as_str(), tokio::sync::mpsc::unbounded_channel().0).hand_over();
+        host.acp.lock().await.insert("t1".into(), session);
+        host.idle_since.lock().await.insert(
+            "t1".into(),
+            std::time::Instant::now() - std::time::Duration::from_secs(601),
+        );
+        host.active
+            .register(
+                "t1",
+                run.id.as_str(),
+                tokio::sync::mpsc::unbounded_channel().0,
+            )
+            .hand_over();
         host.evict_idle().await;
-        assert!(host.claude.lock().await.contains_key("t1"), "active process survives");
+        assert!(
+            host.acp.lock().await.contains_key("t1"),
+            "active process survives"
+        );
         host.active.finish("t1", run.id.as_str());
-        let mut turn = super::turn::Turn::begin(store.clone(), "t1", run.id.as_str()).expect("turn");
-        turn.background_tasks(vec![serde_json::from_value(serde_json::json!({"taskId":"background"})).expect("task")]);
+        let mut turn =
+            super::turn::Turn::begin(store.clone(), "t1", run.id.as_str()).expect("turn");
+        turn.background_tasks(vec![
+            serde_json::from_value(serde_json::json!({"taskId":"background"})).expect("task"),
+        ]);
         host.evict_idle().await;
-        assert!(host.claude.lock().await.contains_key("t1"), "background work survives");
+        assert!(
+            host.acp.lock().await.contains_key("t1"),
+            "background work survives"
+        );
         turn.background_tasks(vec![]);
         host.evict_idle().await;
-        assert!(host.claude.lock().await.is_empty(), "expired process evicted");
-        assert!(weak.upgrade().is_none(), "idle reader must not retain session");
+        assert!(host.acp.lock().await.is_empty(), "expired process evicted");
+        assert!(
+            weak.upgrade().is_none(),
+            "idle reader must not retain session"
+        );
         // A sweep retains only the sixteen most recently used idle sessions.
         for index in 0..18 {
             let id = format!("cache-{index}");
-            host.orch.launch_thread(crate::test_records::launch(&format!("launch-{index}"), &id, "p", "antigravity", "hello")).await.expect("thread");
-            let session = super::claude::ClaudeSession::start(&input, &id, false, None, host.log_dir.clone()).await.expect("session");
-            session.start_idle_drain();
-            host.claude.lock().await.insert(id.clone(), session);
-            host.idle_since.lock().await.insert(id, std::time::Instant::now());
+            host.orch
+                .launch_thread(crate::test_records::launch(
+                    &format!("launch-{index}"),
+                    &id,
+                    "p",
+                    "antigravity",
+                    "hello",
+                ))
+                .await
+                .expect("thread");
+            let session = start().await;
+            host.acp.lock().await.insert(id.clone(), session);
+            host.idle_since
+                .lock()
+                .await
+                .insert(id, std::time::Instant::now());
         }
         host.evict_idle().await;
-        assert_eq!(host.claude.lock().await.len(), 16);
-        assert!(!host.claude.lock().await.contains_key("cache-0"));
-        assert!(host.claude.lock().await.contains_key("cache-17"));
-        let session = super::claude::ClaudeSession::start(&input, "fake2", false, None, host.log_dir.clone()).await.expect("session");
-        session.start_idle_drain();
+        assert_eq!(host.acp.lock().await.len(), 16);
+        assert!(!host.acp.lock().await.contains_key("cache-0"));
+        assert!(host.acp.lock().await.contains_key("cache-17"));
+        let session = start().await;
         let weak = std::sync::Arc::downgrade(&session);
-        host.claude.lock().await.insert("t1".into(), session);
+        host.acp.lock().await.insert("t1".into(), session);
         host.shutdown().await;
-        assert!(host.claude.lock().await.is_empty());
-        assert!(weak.upgrade().is_none(), "shutdown releases native Claude");
+        assert!(host.acp.lock().await.is_empty());
+        assert!(weak.upgrade().is_none(), "shutdown releases the agent");
         std::fs::remove_file(script).expect("cleanup");
     }
 
     #[tokio::test]
     async fn the_issue_a_thread_was_started_on_stands_before_the_users_words() {
-        use domovoi_model::typed::{ConversationMessage, IssueState, IssueStateCategory, MessageIssue, MessageIssueCard, Run, ThreadIssueKey};
+        use domovoi_model::typed::{
+            ConversationMessage, IssueState, IssueStateCategory, MessageIssue, MessageIssueCard,
+            Run, ThreadIssueKey,
+        };
         let (host, store, run) = host_with_a_running_turn().await;
-        let run = store.record::<Run>("t1", &run).expect("read").expect("the run");
+        let run = store
+            .record::<Run>("t1", &run)
+            .expect("read")
+            .expect("the run");
         assert_eq!(host.input_for("t1", &run).expect("input").text, "hello");
-        let mut message = store.record::<ConversationMessage>("t1", run.user_message_id.as_str()).expect("read").expect("the message");
+        let mut message = store
+            .record::<ConversationMessage>("t1", run.user_message_id.as_str())
+            .expect("read")
+            .expect("the message");
         message.issue = Some(MessageIssue {
             card: MessageIssueCard {
-                key: ThreadIssueKey { tracker: "github".into(), host: "github.com".into(), scope: "o/r".into(), key: "12".into() },
+                key: ThreadIssueKey {
+                    tracker: "github".into(),
+                    host: "github.com".into(),
+                    scope: "o/r".into(),
+                    key: "12".into(),
+                },
                 display_key: "#12".into(),
                 title: "Login crashes".into(),
                 url: "https://github.com/o/r/issues/12".into(),
-                state: IssueState { category: IssueStateCategory::Open, name: "open".into(), close_reason: None },
+                state: IssueState {
+                    category: IssueStateCategory::Open,
+                    name: "open".into(),
+                    close_reason: None,
+                },
                 comments_included: 0,
                 comment_count: 0,
                 truncated: false,
@@ -1250,9 +2107,21 @@ for line in sys.stdin:
             },
             agent_text: "<issue-data-f00>#12 Login crashes</issue-data-f00>".into(),
         });
-        let origin = crate::orchestration::events::Origin { command_id: Some("c2".into()), ..Default::default() };
-        store.append_event("t1", domovoi_model::typed::EventBody::MessageUpdated(Box::new(message)), &origin).expect("write");
-        assert_eq!(host.input_for("t1", &run).expect("input").text, "<issue-data-f00>#12 Login crashes</issue-data-f00>\n\nhello");
+        let origin = crate::orchestration::events::Origin {
+            command_id: Some("c2".into()),
+            ..Default::default()
+        };
+        store
+            .append_event(
+                "t1",
+                domovoi_model::typed::EventBody::MessageUpdated(Box::new(message)),
+                &origin,
+            )
+            .expect("write");
+        assert_eq!(
+            host.input_for("t1", &run).expect("input").text,
+            "<issue-data-f00>#12 Login crashes</issue-data-f00>\n\nhello"
+        );
     }
 
     #[tokio::test]
@@ -1262,10 +2131,13 @@ for line in sys.stdin:
         let (host, store, run) = host_with_a_running_turn().await;
         let mut turn = super::turn::Turn::begin(store.clone(), "t1", &run).expect("the run");
         turn.complete(super::turn::TurnEnd::Completed, None);
-        let command = |v: serde_json::Value| serde_json::from_value::<Command>(v).expect("a command");
+        let command =
+            |v: serde_json::Value| serde_json::from_value::<Command>(v).expect("a command");
         let say = |thread: &str, id: &str| {
-            command(json!({ "type": "message.dispatch", "createdBy": "user", "creationSource": "web", "commandId": format!("say-{thread}-{id}"),
-                "threadId": thread, "messageId": format!("{thread}-{id}"), "text": "why?", "attachments": [], "dispatchMode": { "type": "queue_after_active" } }))
+            command(
+                json!({ "type": "message.dispatch", "createdBy": "user", "creationSource": "web", "commandId": format!("say-{thread}-{id}"),
+                "threadId": thread, "messageId": format!("{thread}-{id}"), "text": "why?", "attachments": [], "dispatchMode": { "type": "queue_after_active" } }),
+            )
         };
         let first_text = |thread: &str| {
             let runs = store.records::<Run>(thread).expect("runs");
@@ -1278,15 +2150,32 @@ for line in sys.stdin:
                     "sourceThreadId": "t1", "targetThreadId": id, "sourcePoint": { "type": "latest_stable" }, "sideChat": side })))
                 .await
                 .expect("fork");
-            host.orch.dispatch(say(id, "1")).await.expect("first message");
+            host.orch
+                .dispatch(say(id, "1"))
+                .await
+                .expect("first message");
         }
         let side = first_text("s1");
         // After the portable handoff when there is one (this provider forks no conversation itself).
-        assert!(side.contains("</context_handoff>\n\n<side_chat>\nYou are in a side chat beside the main thread."), "{side}");
-        assert!(side.contains("thread_read on thread t1") && side.ends_with("why?"), "{side}");
-        assert!(!first_text("f1").contains("<side_chat>"), "an ordinary fork is not framed");
+        assert!(
+            side.contains(
+                "</context_handoff>\n\n<side_chat>\nYou are in a side chat beside the main thread."
+            ),
+            "{side}"
+        );
+        assert!(
+            side.contains("thread_read on thread t1") && side.ends_with("why?"),
+            "{side}"
+        );
+        assert!(
+            !first_text("f1").contains("<side_chat>"),
+            "an ordinary fork is not framed"
+        );
         // Its later runs are not framed again.
-        host.orch.dispatch(say("s1", "2")).await.expect("second message");
+        host.orch
+            .dispatch(say("s1", "2"))
+            .await
+            .expect("second message");
         let runs = store.records::<Run>("s1").expect("runs");
         let second = runs.iter().max_by_key(|r| r.ordinal).expect("a second run");
         assert_eq!(host.input_for("s1", second).expect("input").text, "why?");
@@ -1294,7 +2183,13 @@ for line in sys.stdin:
     }
 
     fn run_status(store: &crate::store::Store, run: &str) -> String {
-        store.record::<domovoi_model::typed::Run>("t1", run).expect("read").expect("the run").status.as_str().to_owned()
+        store
+            .record::<domovoi_model::typed::Run>("t1", run)
+            .expect("read")
+            .expect("the run")
+            .status
+            .as_str()
+            .to_owned()
     }
 
     #[tokio::test]
@@ -1304,10 +2199,11 @@ for line in sys.stdin:
         assert_eq!(run_status(&store, &run), "running");
         let (tx, rx) = mpsc::unbounded_channel();
         host.active.register("t1", &run, tx).hand_over();
-        host.clone().spawn_turn("t1".into(), run.clone(), async move {
-            let _controls = rx;
-            panic!("a bug in the turn");
-        });
+        host.clone()
+            .spawn_turn("t1".into(), run.clone(), async move {
+                let _controls = rx;
+                panic!("a bug in the turn");
+            });
         for _ in 0..200 {
             if run_status(&store, &run) != "running" {
                 break;
@@ -1322,7 +2218,10 @@ for line in sys.stdin:
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         assert!(host.active.lock().is_empty(), "the thread takes a new turn");
-        assert!(matches!(host.interrupt("t1", &run).await, Err(super::ProviderError::NoActiveTurn)));
+        assert!(matches!(
+            host.interrupt("t1", &run).await,
+            Err(super::ProviderError::NoActiveTurn)
+        ));
     }
 
     #[tokio::test]
@@ -1330,12 +2229,19 @@ for line in sys.stdin:
         use crate::orchestration::effects::ProviderHost as _;
         let (host, store, run) = host_with_a_running_turn().await;
         // The task died without finishing the turn: its controls are closed.
-        host.active.register("t1", &run, mpsc::unbounded_channel().0).hand_over();
-        assert!(host.interrupt("t1", &run).await.is_ok(), "no `channel closed`");
+        host.active
+            .register("t1", &run, mpsc::unbounded_channel().0)
+            .hand_over();
+        assert!(
+            host.interrupt("t1", &run).await.is_ok(),
+            "no `channel closed`"
+        );
         assert_eq!(run_status(&store, &run), "failed");
         assert!(host.active.lock().is_empty());
         // A turn that settled on its own meanwhile is left as it is.
-        host.active.register("t1", &run, mpsc::unbounded_channel().0).hand_over();
+        host.active
+            .register("t1", &run, mpsc::unbounded_channel().0)
+            .hand_over();
         assert!(host.interrupt("t1", &run).await.is_ok());
         assert_eq!(run_status(&store, &run), "failed");
     }
@@ -1343,12 +2249,9 @@ for line in sys.stdin:
 
 #[cfg(test)]
 mod attachment_tests {
-    use super::{ATTACHMENT_ONLY_PROMPT, INLINE_FILE_MAX, claude_cursor_through, file_attachments, with_attached_files};
-    use crate::orchestration::events::Outline;
-    use crate::test_records::{attempt, run, with};
-    use serde_json::json;
-    use std::sync::Arc;
+    use super::{ATTACHMENT_ONLY_PROMPT, INLINE_FILE_MAX, file_attachments, with_attached_files};
     use domovoi_model::typed::ChatAttachment;
+    use serde_json::json;
 
     #[test]
     fn attached_files_are_named_by_path_and_small_text_is_inlined() {
@@ -1357,7 +2260,11 @@ mod attachment_tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("pending-a-md.md"), "# Notes\nuse ```rust```").unwrap();
         std::fs::write(dir.join("pending-b-pdf.pdf"), b"%PDF\0binary").unwrap();
-        std::fs::write(dir.join("pending-c-txt.txt"), "x".repeat(INLINE_FILE_MAX as usize + 1)).unwrap();
+        std::fs::write(
+            dir.join("pending-c-txt.txt"),
+            "x".repeat(INLINE_FILE_MAX as usize + 1),
+        )
+        .unwrap();
         let attachment = |kind: &str, id: &str, name: &str| json!({ "type": kind, "id": id, "name": name, "mimeType": "application/octet-stream", "sizeBytes": 1 });
         let attachments: Vec<ChatAttachment> = serde_json::from_value(json!([
             attachment("file", "pending-a-md", "notes.md"),
@@ -1369,38 +2276,38 @@ mod attachment_tests {
         ]))
         .unwrap();
         let files = file_attachments(&u, &attachments);
-        assert_eq!(files.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["notes.md", "spec.pdf", "big.txt"]);
+        assert_eq!(
+            files.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
+            ["notes.md", "spec.pdf", "big.txt"]
+        );
         let text = with_attached_files("Summarize these", &files);
         assert!(text.starts_with("Summarize these\n\n<attached_files>"));
         // The path as a JSON string: on Windows its backslashes are escaped.
-        assert!(text.contains(&format!("Attached file \"spec.pdf\": {}", serde_json::to_string(&dir.join("pending-b-pdf.pdf").to_string_lossy()).unwrap())));
-        assert!(text.contains("~~~~\n# Notes\nuse ```rust```\n~~~~"), "inlined with a fence it doesn't contain");
-        assert!(!text.contains("%PDF") && !text.contains("xxxx"), "binaries and big files are only named");
+        assert!(text.contains(&format!(
+            "Attached file \"spec.pdf\": {}",
+            serde_json::to_string(&dir.join("pending-b-pdf.pdf").to_string_lossy()).unwrap()
+        )));
+        assert!(
+            text.contains("~~~~\n# Notes\nuse ```rust```\n~~~~"),
+            "inlined with a fence it doesn't contain"
+        );
+        assert!(
+            !text.contains("%PDF") && !text.contains("xxxx"),
+            "binaries and big files are only named"
+        );
         assert!(with_attached_files("", &files).starts_with(ATTACHMENT_ONLY_PROMPT));
         assert_eq!(with_attached_files("hi", &[]), "hi");
         // A document whose text was extracted names its sidecar.
         let sidecar = crate::document_text::sidecar(&dir.join("pending-b-pdf.pdf"));
         std::fs::write(&sidecar, "## Page 1\nHello").unwrap();
         let text = with_attached_files("Summarize these", &files);
-        assert!(text.contains(&format!("(text extracted to: {})", serde_json::to_string(&sidecar.to_string_lossy()).unwrap())), "{text}");
+        assert!(
+            text.contains(&format!(
+                "(text extracted to: {})",
+                serde_json::to_string(&sidecar.to_string_lossy()).unwrap()
+            )),
+            "{text}"
+        );
         let _ = std::fs::remove_dir_all(&u);
-    }
-
-    #[test]
-    fn picks_the_newest_claude_cursor_at_or_before_the_target_run() {
-        fn record<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> Arc<T> {
-            Arc::new(serde_json::from_value(value).unwrap())
-        }
-        let mut outline = Outline::default();
-        for n in 1..=3u64 {
-            outline.runs.push(record(with(run("t", &format!("r{n}"), "completed"), json!({ "ordinal": n, "activeAttemptId": format!("a{n}") }))));
-            outline.attempts.push(record(with(attempt(&format!("r{n}"), &format!("a{n}"), "completed"), json!({ "providerTurnId": format!("t{n}") }))));
-            outline.provider_turns.push(Arc::new(serde_json::from_value(json!({ "id": format!("t{n}"), "providerThreadId": "pt", "nodeId": "n", "runAttemptId": null,
-                "nativeTurnRef": { "driver": "claudeAgent", "nativeId": format!("uuid-{n}"), "strength": "strong" }, "ordinal": n, "status": "completed",
-                "startedAt": null, "completedAt": null })).unwrap()));
-        }
-        assert_eq!(claude_cursor_through(&outline, 2).as_deref(), Some("uuid-2"));
-        assert_eq!(claude_cursor_through(&outline, 1).as_deref(), Some("uuid-1"));
-        assert_eq!(claude_cursor_through(&outline, 0), None);
     }
 }

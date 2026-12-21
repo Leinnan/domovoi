@@ -9,7 +9,9 @@
 #[boltffi::export]
 #[must_use]
 pub fn local_server_descriptor() -> String {
-    domovoi_local::locate().and_then(|path| domovoi_local::read_descriptor(&path)).unwrap_or_default()
+    domovoi_local::locate()
+        .and_then(|path| domovoi_local::read_descriptor(&path))
+        .unwrap_or_default()
 }
 
 /// Writes a sign-in request beside the descriptor and returns `<id> <secret>`
@@ -18,6 +20,9 @@ pub fn local_server_descriptor() -> String {
 #[boltffi::export]
 #[must_use]
 pub fn local_server_request() -> String {
-    let made = domovoi_local::locate().and_then(|path| domovoi_local::requests_beside(&path)).and_then(|dir| domovoi_local::create_request(&dir).ok());
-    made.map(|request| format!("{} {}", request.id, request.secret)).unwrap_or_default()
+    let made = domovoi_local::locate()
+        .and_then(|path| domovoi_local::requests_beside(&path))
+        .and_then(|dir| domovoi_local::create_request(&dir).ok());
+    made.map(|request| format!("{} {}", request.id, request.secret))
+        .unwrap_or_default()
 }

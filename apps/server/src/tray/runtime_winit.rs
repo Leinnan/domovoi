@@ -31,7 +31,9 @@ impl Platform {
         // Menu clicks arrive on the menu's own channel; forwarding them
         // through the proxy wakes the loop at once.
         let clicks = notify.clone();
-        tray_icon::menu::MenuEvent::set_event_handler(Some(move |event: tray_icon::menu::MenuEvent| clicks(TrayMessage::Menu(event.id.0))));
+        tray_icon::menu::MenuEvent::set_event_handler(Some(
+            move |event: tray_icon::menu::MenuEvent| clicks(TrayMessage::Menu(event.id.0)),
+        ));
         Ok((Platform { event_loop }, notify))
     }
 
@@ -69,6 +71,8 @@ impl ApplicationHandler<TrayMessage> for Handler {
             event_loop.exit();
             return;
         }
-        event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + Duration::from_secs(1)));
+        event_loop.set_control_flow(ControlFlow::WaitUntil(
+            Instant::now() + Duration::from_secs(1),
+        ));
     }
 }

@@ -141,6 +141,22 @@ struct UsagePage: View {
                 if !usage.providers.isEmpty {
                     UsageProviderFilter(usage: usage) { core.update(.filterUsageProvider(provider: $0)) }
                 }
+                if !usage.balances.isEmpty {
+                    GroupBox("Account balances") {
+                        AccountBalancesSection(balances: usage.balances) { core.update($0.refreshEvent) }
+                            .padding(Space.s)
+                            .frame(maxWidth: 520, alignment: .leading)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                if !usage.accountUsage.isEmpty {
+                    GroupBox("Account usage") {
+                        AccountUsageSection(usages: usage.accountUsage) { core.update($0.refreshEvent) }
+                            .padding(Space.s)
+                            .frame(maxWidth: 520, alignment: .leading)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
                 if usage.loading, usage.rows.isEmpty {
                     ProgressView().frame(maxWidth: .infinity, minHeight: 200)
                 } else if usage.rows.isEmpty {

@@ -97,7 +97,7 @@ private fun PairingField(value: String, edit: (String) -> Unit) {
 }
 
 @Composable
-private fun HandoffChoices(label: String, values: List<ChoiceView>, selected: String, busy: Boolean, choose: (String) -> Unit) {
+internal fun HandoffChoices(label: String, values: List<ChoiceView>, selected: String, busy: Boolean, choose: (String) -> Unit) {
     if (values.isEmpty()) return
     var expanded by remember { mutableStateOf(false) }
     Column {

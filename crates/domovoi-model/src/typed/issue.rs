@@ -9,8 +9,8 @@
 use super::common::Timestamp;
 use super::ids::{ProjectId, ThreadId};
 use super::macros::string_enum;
-use super::pull_request::PullRequestState;
 use super::pull_request::PullRequestActor;
+use super::pull_request::PullRequestState;
 use super::source_control::PullRequestLabel;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -285,7 +285,12 @@ pub struct IssueScopeRef {
 
 impl From<&IssueRef> for IssueScopeRef {
     fn from(r: &IssueRef) -> Self {
-        IssueScopeRef { project_id: r.project_id.clone(), tracker: r.tracker.clone(), host: r.host.clone(), scope: r.scope.clone() }
+        IssueScopeRef {
+            project_id: r.project_id.clone(),
+            tracker: r.tracker.clone(),
+            host: r.host.clone(),
+            scope: r.scope.clone(),
+        }
     }
 }
 
@@ -753,9 +758,17 @@ mod tests {
             "url": "https://github.com/o/r/issues/7", "source": "agent", "linkedAt": "2026-11-24T00:00:00.000Z", "displayKey": "#7", "title": "Bug" });
         let link: ThreadIssueLink = serde_json::from_value(sent.clone()).unwrap();
         assert_eq!(serde_json::to_value(&link).unwrap(), sent);
-        let other = ThreadIssueKey { tracker: "github".into(), host: " GitHub.com".into(), scope: "O/R".into(), key: "7 ".into() };
+        let other = ThreadIssueKey {
+            tracker: "github".into(),
+            host: " GitHub.com".into(),
+            scope: "O/R".into(),
+            key: "7 ".into(),
+        };
         assert!(link.key.same_issue(&other));
-        assert!(!link.key.same_issue(&ThreadIssueKey { key: "8".into(), ..other }));
+        assert!(!link.key.same_issue(&ThreadIssueKey {
+            key: "8".into(),
+            ..other
+        }));
     }
 
     #[test]

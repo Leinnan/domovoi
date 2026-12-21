@@ -74,7 +74,11 @@ struct TreeEntry {
 
 /// Returns the current index status for `project_id`.
 pub fn status(db: &Db, project_id: &str) -> ProjectIndexStatus {
-    let live = live_states().lock().unwrap_or_else(|e| e.into_inner()).get(project_id).cloned();
+    let live = live_states()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(project_id)
+        .cloned();
     let stored = read_stored_status(db, project_id).ok().flatten();
     match (live, stored) {
         (Some(LiveState::Indexing), Some(mut s)) => {
@@ -107,7 +111,10 @@ pub fn status(db: &Db, project_id: &str) -> ProjectIndexStatus {
     }
 }
 
-fn read_stored_status(db: &Db, project_id: &str) -> Result<Option<ProjectIndexStatus>, rusqlite::Error> {
+fn read_stored_status(
+    db: &Db,
+    project_id: &str,
+) -> Result<Option<ProjectIndexStatus>, rusqlite::Error> {
     db.read(|c| {
         c.query_row(
             "SELECT base_ref, commit_sha, indexed_at, file_count, package_count, edge_count, symbol_count, convention_paths_json
@@ -177,7 +184,10 @@ fn index_project_inner(
 ) -> Result<ProjectIndexStatus, String> {
     check_cancel(cancel)?;
     let target_ref = base_ref.filter(|r| !r.trim().is_empty()).unwrap_or("HEAD");
-    let commit_sha = git_output(repo_root, &["rev-parse", "--verify", &format!("{target_ref}^{{commit}}")])?;
+    let commit_sha = git_output(
+        repo_root,
+        &["rev-parse", "--verify", &format!("{target_ref}^{{commit}}")],
+    )?;
     if !force
         && let Ok(Some(existing)) = read_stored_status(db, project_id)
         && existing.commit_sha.as_deref() == Some(commit_sha.as_str())
@@ -193,8 +203,18 @@ fn index_project_inner(
     let existing_symbols = load_existing_symbols(db, project_id).unwrap_or_default();
 
     let all_paths: BTreeSet<String> = entries.iter().map(|e| e.path.clone()).collect();
-    let manifest_entries: Vec<&TreeEntry> = entries.iter().filter(|e| manifests::is_manifest(&e.path)).collect();
-    let manifest_blobs = read_blobs(repo_root, &manifest_entries.iter().map(|e| e.blob_sha.as_str()).collect::<Vec<_>>(), cancel)?;
+    let manifest_entries: Vec<&TreeEntry> = entries
+        .iter()
+        .filter(|e| manifests::is_manifest(&e.path))
+        .collect();
+    let manifest_blobs = read_blobs(
+        repo_root,
+        &manifest_entries
+            .iter()
+            .map(|e| e.blob_sha.as_str())
+            .collect::<Vec<_>>(),
+        cancel,
+    )?;
     let mut manifest_contents: BTreeMap<String, String> = BTreeMap::new();
     for entry in manifest_entries {
         if let Some(bytes) = manifest_blobs.get(&entry.blob_sha)
@@ -213,14 +233,25 @@ fn index_project_inner(
         if lang.is_none() || entry.size_bytes <= 0 || entry.size_bytes > MAX_BLOB_READ_BYTES {
             continue;
         }
-        if !force && existing_shas.get(&entry.path).is_some_and(|sha| sha == &entry.blob_sha) {
+        if !force
+            && existing_shas
+                .get(&entry.path)
+                .is_some_and(|sha| sha == &entry.blob_sha)
+        {
             unchanged_paths.insert(entry.path.clone());
         } else {
             to_parse.push(entry);
         }
     }
 
-    let parsed_blobs = read_blobs(repo_root, &to_parse.iter().map(|e| e.blob_sha.as_str()).collect::<Vec<_>>(), cancel)?;
+    let parsed_blobs = read_blobs(
+        repo_root,
+        &to_parse
+            .iter()
+            .map(|e| e.blob_sha.as_str())
+            .collect::<Vec<_>>(),
+        cancel,
+    )?;
     check_cancel(cancel)?;
 
     let mut files = Vec::with_capacity(entries.len());
@@ -281,10 +312,18 @@ fn index_project_inner(
 
     // Add package dependency edges and test-to-source heuristic edges.
     for (src, dst) in pkg_map.package_dep_edges() {
-        edge_set.insert(IndexedEdge { source_path: src, target_path: dst, kind: "package_dep".into() });
+        edge_set.insert(IndexedEdge {
+            source_path: src,
+            target_path: dst,
+            kind: "package_dep".into(),
+        });
     }
     for (test_path, source_path) in imports::infer_test_edges(&all_paths) {
-        edge_set.insert(IndexedEdge { source_path: test_path, target_path: source_path, kind: "test_for".into() });
+        edge_set.insert(IndexedEdge {
+            source_path: test_path,
+            target_path: source_path,
+            kind: "test_for".into(),
+        });
     }
 
     convention_paths.sort();
@@ -355,13 +394,18 @@ fn index_project_inner(
 }
 
 fn check_cancel(cancel: &AtomicBool) -> Result<(), String> {
-    if cancel.load(Ordering::Relaxed) { Err("Indexing cancelled.".into()) } else { Ok(()) }
+    if cancel.load(Ordering::Relaxed) {
+        Err("Indexing cancelled.".into())
+    } else {
+        Ok(())
+    }
 }
 
 fn git_output(repo_root: &Path, args: &[&str]) -> Result<String, String> {
     let mut cmd = crate::process::blocking_command("git");
     cmd.current_dir(repo_root).args(args);
-    let out = crate::process::output_blocking(&mut cmd, crate::process::QUICK).map_err(|e| format!("git {}: {e}", args.join(" ")))?;
+    let out = crate::process::output_blocking(&mut cmd, crate::process::QUICK)
+        .map_err(|e| format!("git {}: {e}", args.join(" ")))?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
     } else {
@@ -371,8 +415,10 @@ fn git_output(repo_root: &Path, args: &[&str]) -> Result<String, String> {
 
 fn list_tree(repo_root: &Path, commit_sha: &str) -> Result<Vec<TreeEntry>, String> {
     let mut cmd = crate::process::blocking_command("git");
-    cmd.current_dir(repo_root).args(["ls-tree", "-r", "-l", "-z", commit_sha]);
-    let out = crate::process::output_blocking(&mut cmd, crate::process::QUICK).map_err(|e| format!("git ls-tree failed: {e}"))?;
+    cmd.current_dir(repo_root)
+        .args(["ls-tree", "-r", "-l", "-z", commit_sha]);
+    let out = crate::process::output_blocking(&mut cmd, crate::process::QUICK)
+        .map_err(|e| format!("git ls-tree failed: {e}"))?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
     }
@@ -381,8 +427,12 @@ fn list_tree(repo_root: &Path, commit_sha: &str) -> Result<Vec<TreeEntry>, Strin
         if raw.is_empty() {
             continue;
         }
-        let Ok(line) = std::str::from_utf8(raw) else { continue };
-        let Some((meta, path)) = line.split_once('\t') else { continue };
+        let Ok(line) = std::str::from_utf8(raw) else {
+            continue;
+        };
+        let Some((meta, path)) = line.split_once('\t') else {
+            continue;
+        };
         if is_ignored_path(path) {
             continue;
         }
@@ -394,14 +444,24 @@ fn list_tree(repo_root: &Path, commit_sha: &str) -> Result<Vec<TreeEntry>, Strin
         if kind != Some("blob") {
             continue;
         }
-        let (Some(blob_sha), Some(size_s)) = (sha, size) else { continue };
+        let (Some(blob_sha), Some(size_s)) = (sha, size) else {
+            continue;
+        };
         let size_bytes = size_s.parse::<i64>().unwrap_or(0);
-        entries.push(TreeEntry { path: path.to_owned(), blob_sha: blob_sha.to_owned(), size_bytes });
+        entries.push(TreeEntry {
+            path: path.to_owned(),
+            blob_sha: blob_sha.to_owned(),
+            size_bytes,
+        });
     }
     Ok(entries)
 }
 
-fn read_blobs(repo_root: &Path, shas: &[&str], cancel: &AtomicBool) -> Result<HashMap<String, Vec<u8>>, String> {
+fn read_blobs(
+    repo_root: &Path,
+    shas: &[&str],
+    cancel: &AtomicBool,
+) -> Result<HashMap<String, Vec<u8>>, String> {
     if shas.is_empty() {
         return Ok(HashMap::new());
     }
@@ -412,7 +472,9 @@ fn read_blobs(repo_root: &Path, shas: &[&str], cancel: &AtomicBool) -> Result<Ha
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let mut child = cmd.spawn().map_err(|e| format!("git cat-file --batch failed: {e}"))?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("git cat-file --batch failed: {e}"))?;
     let _tree = crate::process::Tree::of(Some(child.id()));
 
     let mut stdin = child.stdin.take().ok_or("git cat-file stdin unavailable")?;
@@ -425,7 +487,10 @@ fn read_blobs(repo_root: &Path, shas: &[&str], cancel: &AtomicBool) -> Result<Ha
         }
     });
 
-    let stdout = child.stdout.take().ok_or("git cat-file stdout unavailable")?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or("git cat-file stdout unavailable")?;
     let mut reader = BufReader::new(stdout);
     let mut out = HashMap::with_capacity(unique.len());
     let mut header = String::new();
@@ -453,15 +518,24 @@ fn read_blobs(repo_root: &Path, shas: &[&str], cancel: &AtomicBool) -> Result<Ha
     Ok(out)
 }
 
-fn load_existing_blob_shas(db: &Db, project_id: &str) -> Result<HashMap<String, String>, rusqlite::Error> {
+fn load_existing_blob_shas(
+    db: &Db,
+    project_id: &str,
+) -> Result<HashMap<String, String>, rusqlite::Error> {
     db.read(|c| {
-        let mut stmt = c.prepare("SELECT path, blob_sha FROM repo_index_files WHERE project_id = ?1")?;
-        let rows = stmt.query_map(params![project_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut stmt =
+            c.prepare("SELECT path, blob_sha FROM repo_index_files WHERE project_id = ?1")?;
+        let rows = stmt.query_map(params![project_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
         rows.collect()
     })
 }
 
-fn load_existing_edges(db: &Db, project_id: &str) -> Result<HashMap<String, Vec<IndexedEdge>>, rusqlite::Error> {
+fn load_existing_edges(
+    db: &Db,
+    project_id: &str,
+) -> Result<HashMap<String, Vec<IndexedEdge>>, rusqlite::Error> {
     db.read(|c| {
         let mut stmt = c.prepare("SELECT source_path, target_path, kind FROM repo_index_edges WHERE project_id = ?1 AND kind = 'import'")?;
         let rows = stmt.query_map(params![project_id], |r| {
@@ -476,7 +550,10 @@ fn load_existing_edges(db: &Db, project_id: &str) -> Result<HashMap<String, Vec<
     })
 }
 
-fn load_existing_symbols(db: &Db, project_id: &str) -> Result<HashMap<String, Vec<IndexedSymbol>>, rusqlite::Error> {
+fn load_existing_symbols(
+    db: &Db,
+    project_id: &str,
+) -> Result<HashMap<String, Vec<IndexedSymbol>>, rusqlite::Error> {
     db.read(|c| {
         let mut stmt = c.prepare(
             "SELECT path, name, kind, start_line, end_line, signature, is_exported
@@ -506,7 +583,18 @@ pub fn is_ignored_path(path: &str) -> bool {
     path.split('/').any(|seg| {
         matches!(
             seg,
-            ".git" | "node_modules" | "target" | "dist" | "build" | ".next" | ".turbo" | ".gradle" | "vendor" | "Pods" | "__pycache__" | ".venv"
+            ".git"
+                | "node_modules"
+                | "target"
+                | "dist"
+                | "build"
+                | ".next"
+                | ".turbo"
+                | ".gradle"
+                | "vendor"
+                | "Pods"
+                | "__pycache__"
+                | ".venv"
         )
     })
 }
@@ -530,7 +618,10 @@ pub fn detect_language(path: &str) -> Option<&'static str> {
 
 pub fn is_test_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
-    let name = Path::new(&lower).file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let name = Path::new(&lower)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
     lower.contains("/tests/")
         || lower.starts_with("tests/")
         || lower.contains("/__tests__/")
@@ -557,7 +648,9 @@ pub fn is_convention_doc(path: &str) -> bool {
             | "conventions.md"
             | ".github/pull_request_template.md"
             | "docs/review.md"
-    ) || (lower.ends_with("/review.md") || lower.ends_with("/agents.md") || lower.ends_with("/claude.md"))
+    ) || (lower.ends_with("/review.md")
+        || lower.ends_with("/agents.md")
+        || lower.ends_with("/claude.md"))
 }
 
 #[cfg(test)]
@@ -573,7 +666,12 @@ mod tests {
             .env("GIT_COMMITTER_EMAIL", "test@example.com")
             .args(args);
         let out = crate::process::output_blocking(&mut cmd, crate::process::QUICK).unwrap();
-        assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     #[test]
@@ -581,16 +679,44 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("domovoi-indexer-{}", crate::util::new_uuid()));
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::create_dir_all(dir.join("web/src")).unwrap();
-        std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n").unwrap();
-        std::fs::write(dir.join("REVIEW.md"), "# Review Guidelines\nCheck error handling.\n").unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("REVIEW.md"),
+            "# Review Guidelines\nCheck error handling.\n",
+        )
+        .unwrap();
         std::fs::write(dir.join("AGENTS.md"), "# Agents\nRun cargo test.\n").unwrap();
-        std::fs::write(dir.join("src/auth.rs"), "pub fn verify_token(tok: &str) -> bool {\n    !tok.is_empty()\n}\n").unwrap();
-        std::fs::write(dir.join("src/main.rs"), "mod auth;\nuse crate::auth::verify_token;\npub fn main() { verify_token(\"x\"); }\n").unwrap();
+        std::fs::write(
+            dir.join("src/auth.rs"),
+            "pub fn verify_token(tok: &str) -> bool {\n    !tok.is_empty()\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("src/main.rs"),
+            "mod auth;\nuse crate::auth::verify_token;\npub fn main() { verify_token(\"x\"); }\n",
+        )
+        .unwrap();
         std::fs::write(dir.join("src/auth_tests.rs"), "use crate::auth::verify_token;\n#[test]\nfn works() { assert!(verify_token(\"a\")); }\n").unwrap();
         std::fs::write(dir.join("web/package.json"), r#"{"name":"web"}"#).unwrap();
-        std::fs::write(dir.join("web/src/api.ts"), "export function fetchPr() { return 1; }\n").unwrap();
-        std::fs::write(dir.join("web/src/app.ts"), "import { fetchPr } from './api';\nexport const run = () => fetchPr();\n").unwrap();
-        std::fs::write(dir.join("web/src/App.swift"), "public struct ReviewCard {\n    let title: String\n}\n").unwrap();
+        std::fs::write(
+            dir.join("web/src/api.ts"),
+            "export function fetchPr() { return 1; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("web/src/app.ts"),
+            "import { fetchPr } from './api';\nexport const run = () => fetchPr();\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("web/src/App.swift"),
+            "public struct ReviewCard {\n    let title: String\n}\n",
+        )
+        .unwrap();
         std::fs::write(dir.join("web/src/Screen.kt"), "fun renderReview() {\n}\n").unwrap();
 
         git_in(&dir, &["init", "-b", "main"]);
@@ -608,13 +734,27 @@ mod tests {
         assert_eq!(st.convention_paths, vec!["AGENTS.md", "REVIEW.md"]);
 
         let ctx = query::context_for_changed_files(&db, "p1", &["src/auth.rs".into()], 20);
-        assert!(ctx.related_files.iter().any(|r| r.path == "src/main.rs"), "main.rs imports auth.rs: {:?}", ctx.related_files);
-        assert!(ctx.related_files.iter().any(|r| r.path == "src/auth_tests.rs"), "auth_tests.rs tests auth.rs: {:?}", ctx.related_files);
+        assert!(
+            ctx.related_files.iter().any(|r| r.path == "src/main.rs"),
+            "main.rs imports auth.rs: {:?}",
+            ctx.related_files
+        );
+        assert!(
+            ctx.related_files
+                .iter()
+                .any(|r| r.path == "src/auth_tests.rs"),
+            "auth_tests.rs tests auth.rs: {:?}",
+            ctx.related_files
+        );
         assert!(ctx.symbols.iter().any(|s| s.name == "verify_token"));
         assert_eq!(ctx.convention_paths, vec!["AGENTS.md", "REVIEW.md"]);
 
         // Second commit updates only one file; incremental re-index refreshes commit_sha and keeps symbols.
-        std::fs::write(dir.join("src/auth.rs"), "pub fn verify_token(tok: &str) -> bool {\n    tok.len() > 2\n}\npub fn revoke() {}\n").unwrap();
+        std::fs::write(
+            dir.join("src/auth.rs"),
+            "pub fn verify_token(tok: &str) -> bool {\n    tok.len() > 2\n}\npub fn revoke() {}\n",
+        )
+        .unwrap();
         git_in(&dir, &["add", "src/auth.rs"]);
         git_in(&dir, &["commit", "-m", "update auth"]);
         let st2 = index_project(&db, "p1", &dir, None, false, &cancel).unwrap();

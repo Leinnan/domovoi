@@ -1,14 +1,17 @@
 //! t3code default values (see `defaults/NOTICE.md`), each read into the record
 //! it is a value of.
-#![expect(clippy::disallowed_types, reason = "t3code's bundled default values: JSON files, each read into the record it is a value of")]
+#![expect(
+    clippy::disallowed_types,
+    reason = "t3code's bundled default values: JSON files, each read into the record it is a value of"
+)]
 
+use domovoi_model::typed::{
+    ExecutionEnvironmentCapabilities, ProviderDriverKind, ServerProviderContinuation,
+    ServerProviderModel, ServerProviderSetup, ServerSettings,
+};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
-use domovoi_model::typed::{
-    ExecutionEnvironmentCapabilities, ProviderDriverKind, ServerProviderContinuation, ServerProviderModel,
-    ServerProviderSetup, ServerSettings,
-};
 
 const BUNDLED: &str = "bundled defaults are valid";
 
@@ -24,7 +27,9 @@ pub fn keybindings() -> Vec<domovoi_model::typed::ResolvedKeybindingRule> {
     struct Resolved {
         keybindings: Vec<domovoi_model::typed::ResolvedKeybindingRule>,
     }
-    serde_json::from_str::<Resolved>(include_str!("../defaults/keybindings.json")).expect(BUNDLED).keybindings
+    serde_json::from_str::<Resolved>(include_str!("../defaults/keybindings.json"))
+        .expect(BUNDLED)
+        .keybindings
 }
 
 /// `ServerSettings` decoded from `{}`: every setting at its default.
@@ -56,7 +61,8 @@ pub fn providers() -> BTreeMap<String, ProviderDefaults> {
 /// `ProviderCapabilities` reported on provider sessions, keyed by driver
 /// (`codex`, `claudeAgent`, `opencode`, `pi`).
 pub fn provider_capabilities() -> Value {
-    serde_json::from_str(include_str!("../defaults/provider-capabilities.json")).expect("bundled defaults are valid JSON")
+    serde_json::from_str(include_str!("../defaults/provider-capabilities.json"))
+        .expect("bundled defaults are valid JSON")
 }
 
 /// t3code's `DEFAULT_KEYBINDINGS` rules in their string form (`key`, `command`,
@@ -75,17 +81,32 @@ mod tests {
     /// Each record writes back the file it was read from: no default is lost or reworded on the way to a client.
     #[test]
     fn the_records_encode_back_to_the_bundled_files() {
-        assert_eq!(json!(capabilities()), file(include_str!("../defaults/capabilities.json")));
-        assert_eq!(json!(settings()), file(include_str!("../defaults/settings.json")));
-        assert_eq!(json!(keybindings()), file(include_str!("../defaults/keybindings.json"))["keybindings"]);
+        assert_eq!(
+            json!(capabilities()),
+            file(include_str!("../defaults/capabilities.json"))
+        );
+        assert_eq!(
+            json!(settings()),
+            file(include_str!("../defaults/settings.json"))
+        );
+        assert_eq!(
+            json!(keybindings()),
+            file(include_str!("../defaults/keybindings.json"))["keybindings"]
+        );
         let sent = file(include_str!("../defaults/providers.json"));
         for (instance, defaults) in providers() {
             let sent = &sent[instance.as_str()];
             assert_eq!(json!(defaults.driver), sent["driver"]);
             assert_eq!(json!(defaults.display_name), sent["displayName"]);
             assert_eq!(json!(defaults.continuation), sent["continuation"]);
-            assert_eq!(json!(defaults.show_interaction_mode_toggle), sent["showInteractionModeToggle"]);
-            assert_eq!(json!(defaults.reports_context_window), sent["reportsContextWindow"]);
+            assert_eq!(
+                json!(defaults.show_interaction_mode_toggle),
+                sent["showInteractionModeToggle"]
+            );
+            assert_eq!(
+                json!(defaults.reports_context_window),
+                sent["reportsContextWindow"]
+            );
             assert_eq!(json!(defaults.setup), sent["setup"]);
             assert_eq!(json!(defaults.models), sent["models"]);
         }

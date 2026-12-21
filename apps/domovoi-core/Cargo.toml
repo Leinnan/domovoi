@@ -52,3 +52,7 @@ divan.workspace = true
 [[bench]]
 name = "view"
 harness = false
+
+[[bench]]
+name = "core_memory"
+harness = false

@@ -33,7 +33,10 @@ pub enum TrayMessage {
     /// Turning remote access on or off finished.
     RemoteSet(Result<(), String>),
     /// A pairing link was minted, to copy or to show as a QR code.
-    Link { result: Result<PairingLink, String>, qr: bool },
+    Link {
+        result: Result<PairingLink, String>,
+        qr: bool,
+    },
     /// A device was signed out.
     Revoked(Result<bool, String>),
     /// The server thread finished, with its error if it failed.
@@ -49,7 +52,11 @@ pub type OnReady = Box<dyn FnOnce(Control) + Send>;
 /// Runs the server on its own thread and the status bar icon on this one,
 /// until the server stops (Quit, a signal, `domovoi-server stop`). Without a
 /// desktop to show an icon on, the server simply runs here.
-pub fn run<F, Fut>(runtime: tokio::runtime::Runtime, shutdown: CancellationToken, serve: F) -> Fallible
+pub fn run<F, Fut>(
+    runtime: tokio::runtime::Runtime,
+    shutdown: CancellationToken,
+    serve: F,
+) -> Fallible
 where
     F: FnOnce(Option<OnReady>) -> Fut + Send + 'static,
     Fut: Future<Output = Fallible>,
@@ -73,29 +80,33 @@ where
     let server = {
         let notify = notify.clone();
         let finished = finished;
-        std::thread::Builder::new().name("domovoi-server".into()).spawn(move || {
-            let on_ready: OnReady = {
-                let notify = notify.clone();
-                Box::new(move |control: Control| {
-                    let mut status = control.status();
-                    let forward = notify.clone();
-                    tokio::spawn(async move {
-                        loop {
-                            forward(TrayMessage::Status(status.borrow_and_update().clone()));
-                            if status.changed().await.is_err() {
-                                return;
+        std::thread::Builder::new()
+            .name("domovoi-server".into())
+            .spawn(move || {
+                let on_ready: OnReady = {
+                    let notify = notify.clone();
+                    Box::new(move |control: Control| {
+                        let mut status = control.status();
+                        let forward = notify.clone();
+                        tokio::spawn(async move {
+                            loop {
+                                forward(TrayMessage::Status(status.borrow_and_update().clone()));
+                                if status.changed().await.is_err() {
+                                    return;
+                                }
                             }
-                        }
-                    });
-                    notify(TrayMessage::Ready(control));
-                })
-            };
-            let result = runtime.block_on(serve(Some(on_ready)));
-            runtime.shutdown_timeout(crate::RUNTIME_GRACE);
-            finished.store(true, Ordering::Release);
-            notify(TrayMessage::ServerExited(result.as_ref().err().map(ToString::to_string)));
-            result
-        })?
+                        });
+                        notify(TrayMessage::Ready(control));
+                    })
+                };
+                let result = runtime.block_on(serve(Some(on_ready)));
+                runtime.shutdown_timeout(crate::RUNTIME_GRACE);
+                finished.store(true, Ordering::Release);
+                notify(TrayMessage::ServerExited(
+                    result.as_ref().err().map(ToString::to_string),
+                ));
+                result
+            })?
     };
     let app = app::TrayApp::new(handle, notify);
     platform.run(app);

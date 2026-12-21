@@ -18,6 +18,7 @@ import com.crayen.domovoi.app.ThreadPageView
 import com.crayen.domovoi.app.ToastView
 import com.crayen.domovoi.app.UsageView
 import com.crayen.domovoi.app.ViewDelta
+import com.crayen.domovoi.app.WorkspaceTerminalsView
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -50,6 +51,7 @@ class LiveView(first: ViewDelta) {
     private val _usage = MutableStateFlow(requireNotNull(first.usage) { FIRST })
     private val _agentSessions = MutableStateFlow(requireNotNull(first.agentSessions) { FIRST })
     private val _folderBrowser = MutableStateFlow(requireNotNull(first.folderBrowser) { FIRST })
+    private val _workspaceTerminals = MutableStateFlow(requireNotNull(first.workspaceTerminals) { FIRST })
     private val _palette = MutableStateFlow(first.palette?.palette)
     private val _diagrams = MutableStateFlow(first.diagrams ?: emptyList())
 
@@ -90,6 +92,9 @@ class LiveView(first: ViewDelta) {
     val agentSessions: StateFlow<AgentSessionsView> = _agentSessions.asStateFlow()
     val folderBrowser: StateFlow<FolderBrowserView> = _folderBrowser.asStateFlow()
 
+    /** The server's Terminals workspace. */
+    val workspaceTerminals: StateFlow<WorkspaceTerminalsView> = _workspaceTerminals.asStateFlow()
+
     /** The command palette, while it is open. */
     val palette: StateFlow<PaletteView?> = _palette.asStateFlow()
 
@@ -122,6 +127,7 @@ class LiveView(first: ViewDelta) {
         delta.usage?.let { _usage.value = it }
         delta.agentSessions?.let { _agentSessions.value = it }
         delta.folderBrowser?.let { _folderBrowser.value = it }
+        delta.workspaceTerminals?.let { _workspaceTerminals.value = it }
         delta.palette?.let { _palette.value = it.palette }
         delta.diagrams?.let { _diagrams.value = it }
     }

@@ -162,6 +162,21 @@ struct SubagentRow: View {
                     HStack(spacing: Space.s) { buttons }
                 }
             }
+            if !item.subagentMeta.isEmpty {
+                Text(item.subagentMeta)
+                    .font(TypeRole.meta)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            } else if item.durationMs > 0 {
+                Text("\(max(1, item.durationMs / 1000))s")
+                    .font(TypeRole.meta)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            } else if item.startedMs > 0 {
+                Text("Started")
+                    .font(TypeRole.meta)
+                    .foregroundStyle(.secondary)
+            }
             if !item.progress.isEmpty {
                 Label(item.progress, systemImage: "ellipsis")
                     .font(TypeRole.meta)
@@ -203,6 +218,16 @@ struct SubagentRow: View {
         HStack(alignment: .firstTextBaseline, spacing: Space.s) {
             Image(systemName: "person.2").font(IconRole.row).foregroundStyle(.secondary).iconColumn()
             Text(item.title).font(TypeRole.cardTitle).lineLimit(2).fixedSize(horizontal: false, vertical: true)
+            if !item.subagentOrigin.isEmpty {
+                Text(item.subagentOrigin == "native" ? "Native" : (item.subagentOrigin == "remote" ? "Remote" : "Delegated"))
+                    .font(TypeRole.badge)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(.quaternary, in: Capsule())
+            }
+            if !item.badge.isEmpty {
+                Text(item.badge).font(TypeRole.meta).foregroundStyle(.secondary).lineLimit(1)
+            }
             StatusDot(status: item.status)
         }
     }
@@ -217,6 +242,13 @@ struct SubagentRow: View {
             Button { open(item.childThreadId) } label: { Label("Open", systemImage: "arrow.up.right.square") }
                 .buttonStyle(.bordered)
                 .cardControlSize()
+        }
+        if let result = item.output, !result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            Button { actions.send(.quoteSubagentResult(title: item.title, text: result)) } label: {
+                Label("Quote", systemImage: "quote.opening")
+            }
+            .buttonStyle(.bordered)
+            .cardControlSize()
         }
     }
 
@@ -260,12 +292,20 @@ struct UsageMeter: View {
 
     private var label: String {
         if let context = usage.context { return context.maxTokens > 0 ? "\(context.percent)%" : context.label }
-        return usage.fullest.map { "\($0.percent)%" } ?? ""
+        if let fullest = usage.fullest { return "\(fullest.percent)%" }
+        if let balance = usage.balance {
+            if balance.observed && !balance.usable { return "Exhausted" }
+            if let first = balance.amounts.first { return "\(first.currency) \(first.total)" }
+            return "Balance"
+        }
+        return ""
     }
 
     private var labelTint: Color {
         if let context = usage.context { return context.high ? context.tint : .secondary }
-        return usage.fullest.map { $0.high ? $0.tint : .secondary } ?? .secondary
+        if let fullest = usage.fullest { return fullest.high ? fullest.tint : .secondary }
+        if let balance = usage.balance, balance.observed && !balance.usable { return Tint.danger }
+        return .secondary
     }
 
     private var alertTint: Color? {
@@ -286,6 +326,18 @@ struct UsageMeter: View {
             lines.append("\(provider) \(fullest.label): \(fullest.percent)% used\(fullest.resets.isEmpty ? "" : ", resets \(fullest.resets)")")
         } else if !usage.limitsNotice.isEmpty, let provider = usage.limits?.provider {
             lines.append("\(provider) limits: \(usage.limitsNotice)")
+        }
+        if let balance = usage.balance {
+            if balance.observed && !balance.amounts.isEmpty {
+                let totals = balance.amounts.map { "\($0.currency) \($0.total)" }.joined(separator: " · ")
+                lines.append("\(balance.provider) balance: \(totals)")
+            } else if balance.observed && !balance.usable {
+                lines.append("\(balance.provider) balance exhausted")
+            } else if !balance.issue.isEmpty {
+                lines.append(balance.issue)
+            } else {
+                lines.append("\(balance.provider) balance: not checked yet")
+            }
         }
         return lines
     }
@@ -363,10 +415,19 @@ struct WaitingChildBanner: View {
     let child: ThreadLinkView
     let open: (String) -> Void
 
+    private var relationTitle: String {
+        switch child.relation {
+        case "subagent": "Subagent waiting:"
+        case "fork": "Fork waiting:"
+        case "side_chat": "Side thread waiting:"
+        default: "Thread waiting:"
+        }
+    }
+
     var body: some View {
         HStack(spacing: Space.s) {
             Image(systemName: "hand.raised.fill").foregroundStyle(Tint.caution)
-            Text(child.relation == "subagent" ? "Subagent waiting:" : "Thread waiting:").foregroundStyle(.secondary)
+            Text(relationTitle).foregroundStyle(.secondary)
             Text(child.title.isEmpty ? "Untitled" : child.title).fontWeight(.medium).lineLimit(1)
             Spacer(minLength: Space.s)
             // The banner's vertical padding is the button's, so all of it taps.
@@ -493,11 +554,11 @@ struct WorkProgressPanel: View {
 
     private func stacked(plan: PlanProgressView?, tasks: TaskProgressView?) -> some View {
         panelScroll {
-            if let plan { planSection(plan) }
             if let tasks {
-                if plan != nil { Divider() }
                 checklistSection(tasks)
+                if plan != nil { Divider() }
             }
+            if let plan { planSection(plan) }
             if plan == nil && tasks == nil {
                 Text("No plan or checklist is available.").foregroundStyle(.secondary)
             }

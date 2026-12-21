@@ -9,24 +9,31 @@
 
 use super::pull_request_failure::PROVIDER;
 use super::pull_request_records::{
-    BaseComparison, Capabilities, ChangeBreakdown, Comment, CommentKind, Commit, DiffFileContents, DiffSide, EditCapabilities, FileViewed, FileViewedState,
-    FilesViewed, LineCount, MergeCapabilities, PullRequestActivity, PullRequestDetail, PullRequestPreview, Reaction, ReactionContent, ReferenceCandidate,
-    ReferenceKind, ReferenceSigil, ReviewCapabilities, ReviewThread, ReviewVerdict, ReviewerCapabilities, ThreadComment, ThreadCommentsPage, UpdateMethod,
-    ViewedFilesStore, ViewerPermissions,
+    BaseComparison, Capabilities, ChangeBreakdown, Comment, CommentKind, Commit, DiffFileContents,
+    DiffSide, EditCapabilities, FileViewed, FileViewedState, FilesViewed, LineCount,
+    MergeCapabilities, PullRequestActivity, PullRequestDetail, PullRequestPreview, Reaction,
+    ReactionContent, ReferenceCandidate, ReferenceKind, ReferenceSigil, ReviewCapabilities,
+    ReviewThread, ReviewVerdict, ReviewerCapabilities, ThreadComment, ThreadCommentsPage,
+    UpdateMethod, ViewedFilesStore, ViewerPermissions,
 };
 use super::pull_requests::{ReviewCommentDraft, ReviewPosition, Supported};
 use crate::gh::lenient::{Fields, Loose, Rows, Scalar, present, rows, trimmed};
 use crate::gh::{self, GhError, GhReason, Var};
+use domovoi_model::typed::{
+    PullRequestAction, PullRequestActor, PullRequestCheck, PullRequestCheckStatus,
+    PullRequestChecks, PullRequestChecksState, PullRequestLabel, PullRequestListEntry,
+    PullRequestMergeMethod, PullRequestMergeability, PullRequestReviewDecision, PullRequestState,
+    PullRequestSummary,
+};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use domovoi_model::typed::{
-    PullRequestAction, PullRequestActor, PullRequestCheck, PullRequestCheckStatus, PullRequestChecks, PullRequestChecksState, PullRequestLabel,
-    PullRequestListEntry, PullRequestMergeMethod, PullRequestMergeability, PullRequestReviewDecision, PullRequestState, PullRequestSummary,
-};
 
 fn now_ms() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 fn text(value: &Loose<String>) -> String {
@@ -162,7 +169,10 @@ struct GhPullRequest {
 
 impl GhPullRequest {
     fn state(&self) -> PullRequestState {
-        gh::state(self.state.as_deref(), self.merged_at.as_ref().and_then(|at| at.as_deref()))
+        gh::state(
+            self.state.as_deref(),
+            self.merged_at.as_ref().and_then(|at| at.as_deref()),
+        )
     }
 
     fn checks(&self) -> &Rows<GhCheck> {
@@ -171,7 +181,10 @@ impl GhPullRequest {
     }
 
     fn review_decision(&self) -> Option<PullRequestReviewDecision> {
-        review_decision(self.review_decision.as_ref().and_then(|d| d.as_deref()), &self.latest_reviews)
+        review_decision(
+            self.review_decision.as_ref().and_then(|d| d.as_deref()),
+            &self.latest_reviews,
+        )
     }
 
     fn mergeability(&self) -> PullRequestMergeability {
@@ -183,12 +196,28 @@ impl GhPullRequest {
     }
 
     fn auto_merge(&self) -> Option<&GhAutoMerge> {
-        self.auto_merge_request.as_ref().and_then(Option::as_ref).map(|auto| &auto.0)
+        self.auto_merge_request
+            .as_ref()
+            .and_then(Option::as_ref)
+            .map(|auto| &auto.0)
     }
 }
 
 async fn pr_view(p: &Supported, number: u64, fields: &str) -> Result<GhPullRequest, GhError> {
-    let row: Fields<GhPullRequest> = gh::run_json(p.cwd(), &p.host, &["pr", "view", &number.to_string(), "--repo", &p.repository, "--json", fields]).await?;
+    let row: Fields<GhPullRequest> = gh::run_json(
+        p.cwd(),
+        &p.host,
+        &[
+            "pr",
+            "view",
+            &number.to_string(),
+            "--repo",
+            &p.repository,
+            "--json",
+            fields,
+        ],
+    )
+    .await?;
     Ok(row.0)
 }
 
@@ -201,12 +230,18 @@ struct RepositoryData<T> {
 
 impl<T: Default> Default for RepositoryData<T> {
     fn default() -> Self {
-        RepositoryData { repository: Fields(T::default()) }
+        RepositoryData {
+            repository: Fields(T::default()),
+        }
     }
 }
 
 /// The `repository` of a GraphQL request with `$owner`, `$name` and, for a pull request, `$number`.
-async fn repository_query<T: DeserializeOwned + Default>(p: &Supported, query: &str, more: &[(&str, Var<'_>)]) -> Result<T, GhError> {
+async fn repository_query<T: DeserializeOwned + Default>(
+    p: &Supported,
+    query: &str,
+    more: &[(&str, Var<'_>)],
+) -> Result<T, GhError> {
     let (owner, name) = owner_name(&p.repository);
     let mut vars = vec![("owner", Var::Text(owner)), ("name", Var::Text(name))];
     vars.extend_from_slice(more);
@@ -222,7 +257,10 @@ async fn repository_query<T: DeserializeOwned + Default>(p: &Supported, query: &
 fn login_avatar_url(login: &str, host: &str) -> Option<String> {
     let ok = !login.is_empty()
         && login.len() <= 39
-        && login.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && login
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
         && login.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
     ok.then(|| format!("https://{host}/{login}.png?size=80"))
 }
@@ -231,8 +269,14 @@ fn login_avatar_url(login: &str, host: &str) -> Option<String> {
 fn actor(raw: &GhActor, host: &str) -> Option<PullRequestActor> {
     let login = trimmed(&raw.login)?;
     let avatar_url = trimmed(&raw.avatar_url).or_else(|| login_avatar_url(&login, host));
-    let is_bot = (raw.typename.as_deref() == Some("Bot") || raw.is_bot.0 == Some(true)).then_some(true);
-    Some(PullRequestActor { is_bot, login, name: trimmed(&raw.name), avatar_url })
+    let is_bot =
+        (raw.typename.as_deref() == Some("Bot") || raw.is_bot.0 == Some(true)).then_some(true);
+    Some(PullRequestActor {
+        is_bot,
+        login,
+        name: trimmed(&raw.name),
+        avatar_url,
+    })
 }
 
 fn mergeability(raw: Option<&str>) -> PullRequestMergeability {
@@ -262,13 +306,21 @@ fn review_decision_raw(raw: Option<&str>) -> Option<PullRequestReviewDecision> {
 }
 
 /// GitHub's `reviewDecision`, falling back to the latest reviews (bot approvals).
-fn review_decision(raw: Option<&str>, latest_reviews: &Rows<GhReview>) -> Option<PullRequestReviewDecision> {
+fn review_decision(
+    raw: Option<&str>,
+    latest_reviews: &Rows<GhReview>,
+) -> Option<PullRequestReviewDecision> {
     let summarized = review_decision_raw(raw);
-    if matches!(summarized, Some(PullRequestReviewDecision::Approved | PullRequestReviewDecision::ChangesRequested)) {
+    if matches!(
+        summarized,
+        Some(PullRequestReviewDecision::Approved | PullRequestReviewDecision::ChangesRequested)
+    ) {
         return summarized;
     }
-    let states: Vec<String> =
-        rows(latest_reviews).filter(|r| r.is_minimized.0 != Some(true)).map(|r| r.state.as_deref().unwrap_or("").trim().to_uppercase()).collect();
+    let states: Vec<String> = rows(latest_reviews)
+        .filter(|r| r.is_minimized.0 != Some(true))
+        .map(|r| r.state.as_deref().unwrap_or("").trim().to_uppercase())
+        .collect();
     if states.iter().any(|s| s == "CHANGES_REQUESTED") {
         return Some(PullRequestReviewDecision::ChangesRequested);
     }
@@ -281,13 +333,22 @@ fn review_decision(raw: Option<&str>, latest_reviews: &Rows<GhReview>) -> Option
 /// The labels that have a name.
 fn labels(raw: &Rows<GhLabel>) -> Vec<PullRequestLabel> {
     rows(raw)
-        .filter_map(|l| Some(PullRequestLabel { name: trimmed(&l.name)?, color: trimmed(&l.color), description: Some(trimmed(&l.description)) }))
+        .filter_map(|l| {
+            Some(PullRequestLabel {
+                name: trimmed(&l.name)?,
+                color: trimmed(&l.color),
+                description: Some(trimmed(&l.description)),
+            })
+        })
         .collect()
 }
 
 /// The logins asked for a review (teams have none).
 fn review_request_logins(raw: &Rows<GhActor>) -> Vec<String> {
-    rows(raw).filter(|r| r.typename.as_deref() != Some("Team")).filter_map(|r| trimmed(&r.login)).collect()
+    rows(raw)
+        .filter(|r| r.typename.as_deref() != Some("Team"))
+        .filter_map(|r| trimmed(&r.login))
+        .collect()
 }
 
 fn check_status(raw: &GhCheck) -> PullRequestCheckStatus {
@@ -295,7 +356,12 @@ fn check_status(raw: &GhCheck) -> PullRequestCheckStatus {
     if !status.is_empty() && status != "COMPLETED" {
         return PullRequestCheckStatus::Pending;
     }
-    let outcome = raw.conclusion.as_deref().filter(|s| !s.is_empty()).or(raw.state.as_deref()).unwrap_or("");
+    let outcome = raw
+        .conclusion
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or(raw.state.as_deref())
+        .unwrap_or("");
     match outcome.trim().to_uppercase().as_str() {
         "SUCCESS" => PullRequestCheckStatus::Success,
         "ACTION_REQUIRED" => PullRequestCheckStatus::ActionRequired,
@@ -318,14 +384,20 @@ fn real_timestamp(v: &Loose<String>) -> Option<String> {
 fn checks(raw: &Rows<GhCheck>) -> Vec<PullRequestCheck> {
     let mut kept: Vec<(String, PullRequestCheck, Option<String>)> = vec![];
     for c in rows(raw) {
-        let Some(name) = trimmed(&c.name).or_else(|| trimmed(&c.context)) else { continue };
+        let Some(name) = trimmed(&c.name).or_else(|| trimmed(&c.context)) else {
+            continue;
+        };
         let status = check_status(c);
         let at = if status == PullRequestCheckStatus::Pending {
             Some(STILL_RUNNING.to_owned())
         } else {
             real_timestamp(&c.completed_at).or_else(|| real_timestamp(&c.started_at))
         };
-        let key = format!("{}\n{}", trimmed(&c.workflow_name).unwrap_or_default(), name);
+        let key = format!(
+            "{}\n{}",
+            trimmed(&c.workflow_name).unwrap_or_default(),
+            name
+        );
         let check = PullRequestCheck {
             name,
             status,
@@ -354,7 +426,8 @@ fn checks(raw: &Rows<GhCheck>) -> Vec<PullRequestCheck> {
 
 /// `PullRequestChecksState` of a rollup.
 fn checks_state(raw: &Rows<GhCheck>) -> Option<PullRequestChecksState> {
-    let mut statuses: Vec<PullRequestCheckStatus> = checks(raw).into_iter().map(|c| c.status).collect();
+    let mut statuses: Vec<PullRequestCheckStatus> =
+        checks(raw).into_iter().map(|c| c.status).collect();
     for c in rows(raw) {
         if trimmed(&c.name).is_none() && trimmed(&c.context).is_none() {
             statuses.push(check_status(c));
@@ -434,9 +507,24 @@ pub struct Listing<'a> {
 }
 
 /// One page of a repository's pull requests, read at `observed`.
-pub async fn list(p: &Supported, listing: &Listing<'_>, observed: u64) -> Result<Vec<ListRow>, GhError> {
+pub async fn list(
+    p: &Supported,
+    listing: &Listing<'_>,
+    observed: u64,
+) -> Result<Vec<ListRow>, GhError> {
     let fetch = listing.fetch.to_string();
-    let mut args: Vec<&str> = vec!["pr", "list", "--repo", &p.repository, "--state", listing.state, "--limit", &fetch, "--json", LIST_FIELDS];
+    let mut args: Vec<&str> = vec![
+        "pr",
+        "list",
+        "--repo",
+        &p.repository,
+        "--state",
+        listing.state,
+        "--limit",
+        &fetch,
+        "--json",
+        LIST_FIELDS,
+    ];
     let mut search: Vec<&str> = vec![];
     if let Some(q) = listing.query.map(str::trim).filter(|q| !q.is_empty()) {
         search.push(q);
@@ -461,8 +549,21 @@ pub async fn line_counts(p: &Supported, number: u64) -> Result<(u64, u64), GhErr
 }
 
 /// Up to `limit` of a repository's labels, those matching `search` when there is one.
-pub async fn repository_labels(p: &Supported, limit: &str, search: &str) -> Result<Vec<PullRequestLabel>, GhError> {
-    let mut args = vec!["label", "list", "--repo", &p.repository, "--limit", limit, "--json", "name,color,description"];
+pub async fn repository_labels(
+    p: &Supported,
+    limit: &str,
+    search: &str,
+) -> Result<Vec<PullRequestLabel>, GhError> {
+    let mut args = vec![
+        "label",
+        "list",
+        "--repo",
+        &p.repository,
+        "--limit",
+        limit,
+        "--json",
+        "name,color,description",
+    ];
     if !search.is_empty() {
         args.extend(["--search", search]);
     }
@@ -480,8 +581,24 @@ struct GhReference {
 }
 
 /// The issues (`issue`) or pull requests (`pr`) of a repository a composer can reference.
-pub async fn references(p: &Supported, command: &str, kind: ReferenceKind, search: &str) -> Result<Vec<ReferenceCandidate>, GhError> {
-    let mut args = vec![command, "list", "--repo", &p.repository, "--state", "all", "--limit", "20", "--json", "number,title,state"];
+pub async fn references(
+    p: &Supported,
+    command: &str,
+    kind: ReferenceKind,
+    search: &str,
+) -> Result<Vec<ReferenceCandidate>, GhError> {
+    let mut args = vec![
+        command,
+        "list",
+        "--repo",
+        &p.repository,
+        "--state",
+        "all",
+        "--limit",
+        "20",
+        "--json",
+        "number,title,state",
+    ];
     if !search.is_empty() {
         args.extend(["--search", search]);
     }
@@ -489,7 +606,13 @@ pub async fn references(p: &Supported, command: &str, kind: ReferenceKind, searc
     Ok(rows(&raw)
         .filter_map(|row| {
             let number = row.number.0?;
-            Some(ReferenceCandidate { reference: format!("#{number}"), kind, number, title: text(&row.title), state: gh::state(row.state.as_deref(), None) })
+            Some(ReferenceCandidate {
+                reference: format!("#{number}"),
+                kind,
+                number,
+                title: text(&row.title),
+                state: gh::state(row.state.as_deref(), None),
+            })
         })
         .collect())
 }
@@ -505,7 +628,11 @@ struct GhPageInfo {
 
 /// A GraphQL connection: a page of nodes, with how many there are in all where that was asked.
 #[derive(Deserialize)]
-#[serde(default, rename_all = "camelCase", bound(deserialize = "T: Deserialize<'de> + Default"))]
+#[serde(
+    default,
+    rename_all = "camelCase",
+    bound(deserialize = "T: Deserialize<'de> + Default")
+)]
 struct GhConnection<T> {
     total_count: Loose<u64>,
     page_info: Fields<GhPageInfo>,
@@ -514,7 +641,11 @@ struct GhConnection<T> {
 
 impl<T> Default for GhConnection<T> {
     fn default() -> Self {
-        GhConnection { total_count: Loose(None), page_info: Fields(GhPageInfo::default()), nodes: Loose(None) }
+        GhConnection {
+            total_count: Loose(None),
+            page_info: Fields(GhPageInfo::default()),
+            nodes: Loose(None),
+        }
     }
 }
 
@@ -525,7 +656,11 @@ impl<T> GhConnection<T> {
 
     /// Where the next page starts, when there is one.
     fn next_cursor(&self) -> Option<String> {
-        if self.has_more() { trimmed(&self.page_info.end_cursor) } else { None }
+        if self.has_more() {
+            trimmed(&self.page_info.end_cursor)
+        } else {
+            None
+        }
     }
 }
 
@@ -536,10 +671,19 @@ struct GhAssignable {
 }
 
 /// The users of a repository matching `query` (GitHub's first hundred), and whether there are more.
-pub async fn assignable_users(p: &Supported, query: &str) -> Result<(Vec<PullRequestActor>, bool), GhError> {
-    let repository: GhAssignable = repository_query(p, ASSIGNABLE_QUERY, &[("q", Var::Text(query))]).await?;
+pub async fn assignable_users(
+    p: &Supported,
+    query: &str,
+) -> Result<(Vec<PullRequestActor>, bool), GhError> {
+    let repository: GhAssignable =
+        repository_query(p, ASSIGNABLE_QUERY, &[("q", Var::Text(query))]).await?;
     let users = &repository.assignable_users;
-    Ok((rows(&users.nodes).filter_map(|u| actor(u, &p.host)).collect(), users.has_more()))
+    Ok((
+        rows(&users.nodes)
+            .filter_map(|u| actor(u, &p.host))
+            .collect(),
+        users.has_more(),
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -551,7 +695,13 @@ const SUMMARY_FIELDS: &str = "number,title,url,state,isDraft,author,headRefName,
 /// `PullRequestSummary` of what `gh` printed. In the reply to an action
 /// (`reply`), the times of closing and merging are sent only if `gh` printed them.
 fn to_summary(p: &Supported, raw: &GhPullRequest, reply: bool) -> PullRequestSummary {
-    let time = |at: &Option<Loose<String>>| if reply && at.is_none() { None } else { Some(at.as_ref().and_then(trimmed)) };
+    let time = |at: &Option<Loose<String>>| {
+        if reply && at.is_none() {
+            None
+        } else {
+            Some(at.as_ref().and_then(trimmed))
+        }
+    };
     PullRequestSummary {
         provider: PROVIDER.to_owned(),
         project_id: p.project_id.as_str().into(),
@@ -577,13 +727,23 @@ fn to_summary(p: &Supported, raw: &GhPullRequest, reply: bool) -> PullRequestSum
         stack: None,
         head_sha: trimmed(&raw.head_ref_oid),
         auto_merge_enabled: raw.auto_merge_request.as_ref().map(Option::is_some),
-        auto_merge_method: raw.auto_merge().and_then(|auto| merge_method(&auto.merge_method)),
+        auto_merge_method: raw
+            .auto_merge()
+            .and_then(|auto| merge_method(&auto.merge_method)),
     }
 }
 
 /// A pull request's state, without its text.
-pub async fn summary(p: &Supported, number: u64, reply: bool) -> Result<PullRequestSummary, GhError> {
-    Ok(to_summary(p, &pr_view(p, number, SUMMARY_FIELDS).await?, reply))
+pub async fn summary(
+    p: &Supported,
+    number: u64,
+    reply: bool,
+) -> Result<PullRequestSummary, GhError> {
+    Ok(to_summary(
+        p,
+        &pr_view(p, number, SUMMARY_FIELDS).await?,
+        reply,
+    ))
 }
 
 /// Repository access, from GraphQL `repository { REPO_ACCESS_FIELDS }`.
@@ -597,7 +757,8 @@ struct RepoAccess {
     rebase: bool,
 }
 
-const REPO_ACCESS_FIELDS: &str = "viewerPermission autoMergeAllowed mergeCommitAllowed squashMergeAllowed rebaseMergeAllowed";
+const REPO_ACCESS_FIELDS: &str =
+    "viewerPermission autoMergeAllowed mergeCommitAllowed squashMergeAllowed rebaseMergeAllowed";
 
 #[derive(Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
@@ -610,7 +771,11 @@ struct GhRepositoryAccess {
 }
 
 fn to_access(raw: &GhRepositoryAccess) -> RepoAccess {
-    let perm = raw.viewer_permission.as_deref().unwrap_or("").to_uppercase();
+    let perm = raw
+        .viewer_permission
+        .as_deref()
+        .unwrap_or("")
+        .to_uppercase();
     let can_write = matches!(perm.as_str(), "ADMIN" | "MAINTAIN" | "WRITE");
     RepoAccess {
         can_write,
@@ -623,8 +788,12 @@ fn to_access(raw: &GhRepositoryAccess) -> RepoAccess {
 }
 
 async fn repo_access(p: &Supported) -> Result<RepoAccess, GhError> {
-    let query = format!("query($owner: String!, $name: String!) {{ repository(owner: $owner, name: $name) {{ {REPO_ACCESS_FIELDS} }} }}");
-    Ok(to_access(&repository_query::<GhRepositoryAccess>(p, &query, &[]).await?))
+    let query = format!(
+        "query($owner: String!, $name: String!) {{ repository(owner: $owner, name: $name) {{ {REPO_ACCESS_FIELDS} }} }}"
+    );
+    Ok(to_access(
+        &repository_query::<GhRepositoryAccess>(p, &query, &[]).await?,
+    ))
 }
 
 /// Everything GitHub lets anyone do to a pull request.
@@ -647,7 +816,11 @@ pub fn all_actions() -> Vec<PullRequestAction> {
     ALL_ACTIONS.to_vec()
 }
 
-const ALL_VERDICTS: [ReviewVerdict; 3] = [ReviewVerdict::Comment, ReviewVerdict::Approve, ReviewVerdict::RequestChanges];
+const ALL_VERDICTS: [ReviewVerdict; 3] = [
+    ReviewVerdict::Comment,
+    ReviewVerdict::Approve,
+    ReviewVerdict::RequestChanges,
+];
 const UPDATE_METHODS: [UpdateMethod; 2] = [UpdateMethod::Merge, UpdateMethod::Rebase];
 
 /// t3code's GitHub `CAPABILITIES`.
@@ -656,7 +829,11 @@ fn capabilities() -> Capabilities {
         diff: true,
         comment: true,
         actions: all_actions(),
-        merge_methods: [PullRequestMergeMethod::Merge, PullRequestMergeMethod::Squash, PullRequestMergeMethod::Rebase],
+        merge_methods: [
+            PullRequestMergeMethod::Merge,
+            PullRequestMergeMethod::Squash,
+            PullRequestMergeMethod::Rebase,
+        ],
         delete_branch: true,
         update_methods: UPDATE_METHODS.to_vec(),
         search: true,
@@ -664,9 +841,23 @@ fn capabilities() -> Capabilities {
         mentions: true,
         reference_sigils: vec![ReferenceSigil::Hash],
         viewed_files: Some(ViewedFilesStore::Host),
-        review: ReviewCapabilities { inline_comment: true, range_comment: true, reply: true, resolve: true, verdicts: ALL_VERDICTS },
-        reviewers: ReviewerCapabilities { request: true, list_candidates: true, search_candidates: true },
-        edit: EditCapabilities { change_request: true, comment: true, maintainer_edits: true },
+        review: ReviewCapabilities {
+            inline_comment: true,
+            range_comment: true,
+            reply: true,
+            resolve: true,
+            verdicts: ALL_VERDICTS,
+        },
+        reviewers: ReviewerCapabilities {
+            request: true,
+            list_candidates: true,
+            search_candidates: true,
+        },
+        edit: EditCapabilities {
+            change_request: true,
+            comment: true,
+            maintainer_edits: true,
+        },
         stacks: true,
         stack_actions: true,
         labels: true,
@@ -688,7 +879,10 @@ fn to_viewer_permissions(access: &RepoAccess, facts: &ViewerFacts) -> ViewerPerm
     let open = facts.state == PullRequestState::Open;
     let can_delete_branch = access.can_write && !facts.is_cross_repository && !open;
     let can_update_branch = open && can_update && facts.merge_state_status == "BEHIND";
-    let can_merge_now = matches!(facts.merge_state_status.as_str(), "CLEAN" | "HAS_HOOKS" | "UNSTABLE");
+    let can_merge_now = matches!(
+        facts.merge_state_status.as_str(),
+        "CLEAN" | "HAS_HOOKS" | "UNSTABLE"
+    );
     let mut actions: Vec<PullRequestAction> = vec![];
     if can_delete_branch {
         actions.push(PullRequestAction::DeleteBranch);
@@ -698,10 +892,19 @@ fn to_viewer_permissions(access: &RepoAccess, facts: &ViewerFacts) -> ViewerPerm
         if access.auto_merge_allowed && !can_merge_now {
             actions.push(PullRequestAction::EnableAutoMerge);
         }
-        actions.extend([PullRequestAction::DisableAutoMerge, PullRequestAction::Revert, PullRequestAction::ApproveWorkflows]);
+        actions.extend([
+            PullRequestAction::DisableAutoMerge,
+            PullRequestAction::Revert,
+            PullRequestAction::ApproveWorkflows,
+        ]);
     }
     if can_update {
-        actions.extend([PullRequestAction::Ready, PullRequestAction::Draft, PullRequestAction::Close, PullRequestAction::Reopen]);
+        actions.extend([
+            PullRequestAction::Ready,
+            PullRequestAction::Draft,
+            PullRequestAction::Close,
+            PullRequestAction::Reopen,
+        ]);
     }
     if can_update_branch {
         actions.push(PullRequestAction::UpdateBranch);
@@ -710,7 +913,11 @@ fn to_viewer_permissions(access: &RepoAccess, facts: &ViewerFacts) -> ViewerPerm
         actions,
         comment: true,
         resolve: access.can_write || facts.did_author,
-        verdicts: if facts.did_author { vec![ReviewVerdict::Comment] } else { ALL_VERDICTS.to_vec() },
+        verdicts: if facts.did_author {
+            vec![ReviewVerdict::Comment]
+        } else {
+            ALL_VERDICTS.to_vec()
+        },
         request_reviewers: access.can_write,
         labels: access.can_triage,
         stack_rebase: access.can_write.then_some(true),
@@ -721,16 +928,33 @@ fn to_viewer_permissions(access: &RepoAccess, facts: &ViewerFacts) -> ViewerPerm
 
 /// t3code's `getViewerPermissions` for one pull request.
 pub async fn viewer_permissions(p: &Supported, number: u64) -> Result<ViewerPermissions, GhError> {
-    let (raw, access, identity) =
-        tokio::join!(pr_view(p, number, "author,state,mergedAt,isCrossRepository,mergeStateStatus"), repo_access(p), gh::identity(p.cwd(), &p.host));
+    let (raw, access, identity) = tokio::join!(
+        pr_view(
+            p,
+            number,
+            "author,state,mergedAt,isCrossRepository,mergeStateStatus"
+        ),
+        repo_access(p),
+        gh::identity(p.cwd(), &p.host)
+    );
     let (raw, access) = (raw?, access?);
     let viewer = identity.ok().map(|(_, login)| login);
-    let author = raw.author.as_ref().and_then(|a| a.login.as_deref()).unwrap_or("");
+    let author = raw
+        .author
+        .as_ref()
+        .and_then(|a| a.login.as_deref())
+        .unwrap_or("");
     let facts = ViewerFacts {
-        did_author: viewer.as_deref().is_some_and(|v| v.eq_ignore_ascii_case(author)),
+        did_author: viewer
+            .as_deref()
+            .is_some_and(|v| v.eq_ignore_ascii_case(author)),
         state: raw.state(),
         is_cross_repository: raw.is_cross_repository.unwrap_or(false),
-        merge_state_status: raw.merge_state_status.as_deref().unwrap_or("").to_uppercase(),
+        merge_state_status: raw
+            .merge_state_status
+            .as_deref()
+            .unwrap_or("")
+            .to_uppercase(),
     };
     Ok(to_viewer_permissions(&access, &facts))
 }
@@ -738,13 +962,26 @@ pub async fn viewer_permissions(p: &Supported, number: u64) -> Result<ViewerPerm
 const DETAIL_FIELDS: &str = "number,title,body,url,state,isDraft,author,headRefName,headRefOid,headRepository,headRepositoryOwner,isCrossRepository,baseRefName,createdAt,updatedAt,closedAt,mergedAt,additions,deletions,changedFiles,mergeable,mergeStateStatus,reviewDecision,labels,reviewRequests,latestReviews,statusCheckRollup,maintainerCanModify,autoMergeRequest";
 
 /// `PullRequestDetail` from `gh pr view --json DETAIL_FIELDS`, the repository's access and who is signed in.
-fn to_detail(p: &Supported, raw: &GhPullRequest, access: &RepoAccess, viewer: Option<&str>) -> PullRequestDetail {
+fn to_detail(
+    p: &Supported,
+    raw: &GhPullRequest,
+    access: &RepoAccess,
+    viewer: Option<&str>,
+) -> PullRequestDetail {
     let host = p.host.as_str();
     let author = raw.author(host);
     let state = raw.state();
-    let merge_state = raw.merge_state_status.as_deref().unwrap_or("").to_uppercase();
+    let merge_state = raw
+        .merge_state_status
+        .as_deref()
+        .unwrap_or("")
+        .to_uppercase();
     let facts = ViewerFacts {
-        did_author: viewer.is_some_and(|v| author.as_ref().is_some_and(|a| a.login.eq_ignore_ascii_case(v))),
+        did_author: viewer.is_some_and(|v| {
+            author
+                .as_ref()
+                .is_some_and(|a| a.login.eq_ignore_ascii_case(v))
+        }),
         state: state.clone(),
         is_cross_repository: raw.is_cross_repository.unwrap_or(false),
         merge_state_status: merge_state.clone(),
@@ -755,7 +992,12 @@ fn to_detail(p: &Supported, raw: &GhPullRequest, access: &RepoAccess, viewer: Op
     let reviewed = rows(&raw.latest_reviews).map(|r| actor(&r.author, host));
     let requested = rows(&raw.review_requests).map(|r| {
         if r.typename.as_deref() == Some("Team") {
-            trimmed(&r.slug).map(|slug| PullRequestActor { is_bot: None, login: slug, name: trimmed(&r.name), avatar_url: None })
+            trimmed(&r.slug).map(|slug| PullRequestActor {
+                is_bot: None,
+                login: slug,
+                name: trimmed(&r.name),
+                avatar_url: None,
+            })
         } else {
             actor(r, host)
         }
@@ -765,7 +1007,10 @@ fn to_detail(p: &Supported, raw: &GhPullRequest, access: &RepoAccess, viewer: Op
             reviewers.push(reviewer);
         }
     }
-    let head_repository = match (trimmed(&raw.head_repository_owner.login), trimmed(&raw.head_repository.name)) {
+    let head_repository = match (
+        trimmed(&raw.head_repository_owner.login),
+        trimmed(&raw.head_repository.name),
+    ) {
         (Some(owner), Some(name)) => Some(format!("{owner}/{name}")),
         _ => None,
     };
@@ -810,13 +1055,19 @@ fn to_detail(p: &Supported, raw: &GhPullRequest, access: &RepoAccess, viewer: Op
         reviewers,
         labels: labels(&raw.labels),
         checks: checks(raw.checks()),
-        merge_capabilities: MergeCapabilities { merge: access.merge_commit, squash: access.squash, rebase: access.rebase },
+        merge_capabilities: MergeCapabilities {
+            merge: access.merge_commit,
+            squash: access.squash,
+            rebase: access.rebase,
+        },
         rebase_required: None,
         behind_by: None,
         viewer: viewer.filter(|v| !v.trim().is_empty()).map(str::to_owned),
         base_comparison,
         auto_merge_enabled: raw.auto_merge().is_some(),
-        auto_merge_method: raw.auto_merge().and_then(|auto| merge_method(&auto.merge_method)),
+        auto_merge_method: raw
+            .auto_merge()
+            .and_then(|auto| merge_method(&auto.merge_method)),
         maintainer_can_modify: raw.maintainer_can_modify.0,
     }
 }
@@ -824,7 +1075,11 @@ fn to_detail(p: &Supported, raw: &GhPullRequest, access: &RepoAccess, viewer: Op
 /// A pull request with its text, checks and what the viewer may do. Who the
 /// viewer is may stay unknown: the detail is then that of a stranger.
 pub async fn detail(p: &Supported, number: u64) -> Result<PullRequestDetail, GhError> {
-    let (raw, access, identity) = tokio::join!(pr_view(p, number, DETAIL_FIELDS), repo_access(p), gh::identity(p.cwd(), &p.host));
+    let (raw, access, identity) = tokio::join!(
+        pr_view(p, number, DETAIL_FIELDS),
+        repo_access(p),
+        gh::identity(p.cwd(), &p.host)
+    );
     let (raw, access) = (raw?, access?);
     let viewer = identity.ok().map(|(_, login)| login);
     Ok(to_detail(p, &raw, &access, viewer.as_deref()))
@@ -832,7 +1087,12 @@ pub async fn detail(p: &Supported, number: u64) -> Result<PullRequestDetail, GhE
 
 /// What a link to a pull request shows.
 pub async fn preview(p: &Supported, number: u64) -> Result<PullRequestPreview, GhError> {
-    let raw = pr_view(p, number, "number,title,url,author,state,isDraft,createdAt,mergedAt").await?;
+    let raw = pr_view(
+        p,
+        number,
+        "number,title,url,author,state,isDraft,createdAt,mergedAt",
+    )
+    .await?;
     Ok(PullRequestPreview {
         project_id: p.project_id.as_str().into(),
         repository: p.repository.clone(),
@@ -849,17 +1109,29 @@ pub async fn preview(p: &Supported, number: u64) -> Result<PullRequestPreview, G
 /// A pull request's checks, with whether it is still open.
 pub async fn pull_request_checks(p: &Supported, number: u64) -> Result<PullRequestChecks, GhError> {
     let raw = pr_view(p, number, "state,mergedAt,statusCheckRollup").await?;
-    Ok(PullRequestChecks { observed_at: Some(now_ms().into()), state: raw.state(), checks: checks(raw.checks()) })
+    Ok(PullRequestChecks {
+        observed_at: Some(now_ms().into()),
+        state: raw.state(),
+        checks: checks(raw.checks()),
+    })
 }
 
 /// The id GraphQL knows a pull request by.
 pub async fn node_id(p: &Supported, number: u64) -> Result<String, GhError> {
-    pr_view(p, number, "id").await?.id.0.ok_or_else(|| GhError::failed("GitHub did not report the pull request's id."))
+    pr_view(p, number, "id")
+        .await?
+        .id
+        .0
+        .ok_or_else(|| GhError::failed("GitHub did not report the pull request's id."))
 }
 
 /// The head commit of a pull request, when GitHub reports one.
 pub async fn head_sha(p: &Supported, number: u64) -> Result<Option<String>, GhError> {
-    Ok(pr_view(p, number, "headRefOid").await?.head_ref_oid.0.filter(|sha| !sha.is_empty()))
+    Ok(pr_view(p, number, "headRefOid")
+        .await?
+        .head_ref_oid
+        .0
+        .filter(|sha| !sha.is_empty()))
 }
 
 /// What a review guide is written from.
@@ -885,7 +1157,10 @@ pub async fn guide_source(p: &Supported, number: u64) -> Result<GuideSource, GhE
 /// is the pull request's own when GitHub does not say.
 pub async fn head_branch(p: &Supported, number: u64) -> Result<(String, String), GhError> {
     let raw = pr_view(p, number, "headRefName,headRepository,headRepositoryOwner").await?;
-    let repository = match (raw.head_repository_owner.login.as_deref(), raw.head_repository.name.as_deref()) {
+    let repository = match (
+        raw.head_repository_owner.login.as_deref(),
+        raw.head_repository.name.as_deref(),
+    ) {
         (Some(owner), Some(name)) => format!("{owner}/{name}"),
         _ => p.repository.clone(),
     };
@@ -906,9 +1181,14 @@ struct GhWorkflowRun {
 
 /// The workflow runs of a head commit that wait for approval.
 pub async fn runs_awaiting_approval(p: &Supported, sha: &str) -> Result<Vec<u64>, GhError> {
-    let endpoint = format!("repos/{}/actions/runs?status=action_required&head_sha={sha}", p.repository);
+    let endpoint = format!(
+        "repos/{}/actions/runs?status=action_required&head_sha={sha}",
+        p.repository
+    );
     let runs: Fields<GhWorkflowRuns> = gh::run_json(p.cwd(), &p.host, &["api", &endpoint]).await?;
-    Ok(rows(&runs.workflow_runs).filter_map(|run| run.id.0).collect())
+    Ok(rows(&runs.workflow_runs)
+        .filter_map(|run| run.id.0)
+        .collect())
 }
 
 // ---------------------------------------------------------------------------
@@ -928,12 +1208,18 @@ const REACTIONS: [(&str, &str, ReactionContent); 8] = [
 ];
 
 fn reaction_content(github: &str) -> Option<ReactionContent> {
-    REACTIONS.iter().find(|(g, _, _)| *g == github).map(|(_, _, c)| *c)
+    REACTIONS
+        .iter()
+        .find(|(g, _, _)| *g == github)
+        .map(|(_, _, c)| *c)
 }
 
 /// GitHub's name (`THUMBS_UP`) of a reaction a client names in t3code's words (`thumbs-up`).
 pub fn github_reaction(content: &str) -> Option<&'static str> {
-    REACTIONS.iter().find(|(_, named, _)| *named == content).map(|(g, _, _)| *g)
+    REACTIONS
+        .iter()
+        .find(|(_, named, _)| *named == content)
+        .map(|(g, _, _)| *g)
 }
 
 /// `reactionGroups { content viewerHasReacted reactors(first: 10) { totalCount nodes { ... on Actor { login } } } }`.
@@ -953,7 +1239,9 @@ fn reactions(raw: &Rows<GhReactionGroup>) -> Vec<Reaction> {
             (count > 0).then(|| Reaction {
                 content,
                 count,
-                actors: rows(&g.reactors.nodes).filter_map(|n| trimmed(&n.login)).collect(),
+                actors: rows(&g.reactors.nodes)
+                    .filter_map(|n| trimmed(&n.login))
+                    .collect(),
                 viewer_has_reacted: g.viewer_has_reacted.0 == Some(true),
             })
         })
@@ -961,7 +1249,10 @@ fn reactions(raw: &Rows<GhReactionGroup>) -> Vec<Reaction> {
 }
 
 fn is_review_verdict(state: Option<&str>) -> bool {
-    matches!(state.map(str::to_uppercase).as_deref(), Some("APPROVED" | "CHANGES_REQUESTED" | "DISMISSED"))
+    matches!(
+        state.map(str::to_uppercase).as_deref(),
+        Some("APPROVED" | "CHANGES_REQUESTED" | "DISMISSED")
+    )
 }
 
 #[derive(Deserialize, Default)]
@@ -1019,12 +1310,18 @@ struct GhReviewThread {
 
 /// One review thread node → `PullRequestReviewThread`.
 fn review_thread(t: &GhReviewThread, host: &str) -> ReviewThread {
-    let comments: Vec<ThreadComment> = rows(&t.comments.nodes).map(|c| thread_comment(c, host)).collect();
+    let comments: Vec<ThreadComment> = rows(&t.comments.nodes)
+        .map(|c| thread_comment(c, host))
+        .collect();
     ReviewThread {
         id: text(&t.id),
         path: text(&t.path),
         line: t.line.0.or(t.original_line.0),
-        side: if t.diff_side.as_deref() == Some("LEFT") { DiffSide::Left } else { DiffSide::Right },
+        side: if t.diff_side.as_deref() == Some("LEFT") {
+            DiffSide::Left
+        } else {
+            DiffSide::Right
+        },
         is_resolved: t.is_resolved.0 == Some(true),
         is_outdated: t.is_outdated.0 == Some(true),
         comment_count: t.comments.total_count.unwrap_or(comments.len() as u64),
@@ -1091,7 +1388,11 @@ struct GhActivity {
 
 /// A repository's answer about one pull request: `None` when it has none of that number.
 #[derive(Deserialize)]
-#[serde(default, rename_all = "camelCase", bound(deserialize = "T: Deserialize<'de> + Default"))]
+#[serde(
+    default,
+    rename_all = "camelCase",
+    bound(deserialize = "T: Deserialize<'de> + Default")
+)]
 struct GhPullRequestOf<T> {
     pull_request: Option<Fields<T>>,
 }
@@ -1124,8 +1425,12 @@ fn to_activity(pr: &GhActivity, host: &str) -> PullRequestActivity {
         let review_state = trimmed(&r.state);
         let body = r.body.as_deref().unwrap_or("");
         // A review that says nothing and decides nothing is only the carrier of its line comments.
-        let Some(submitted) = trimmed(&r.submitted_at) else { continue };
-        if r.is_minimized.0 == Some(true) || (body.trim().is_empty() && !is_review_verdict(review_state.as_deref())) {
+        let Some(submitted) = trimmed(&r.submitted_at) else {
+            continue;
+        };
+        if r.is_minimized.0 == Some(true)
+            || (body.trim().is_empty() && !is_review_verdict(review_state.as_deref()))
+        {
             continue;
         }
         comments.push(Comment {
@@ -1149,7 +1454,12 @@ fn to_activity(pr: &GhActivity, host: &str) -> PullRequestActivity {
             let authors = rows(&c.authors.nodes)
                 .filter_map(|a| {
                     let login = trimmed(&a.user.login).or_else(|| trimmed(&a.name))?;
-                    Some(PullRequestActor { is_bot: None, login, name: trimmed(&a.name), avatar_url: trimmed(&a.avatar_url) })
+                    Some(PullRequestActor {
+                        is_bot: None,
+                        login,
+                        name: trimmed(&a.name),
+                        avatar_url: trimmed(&a.avatar_url),
+                    })
                 })
                 .collect();
             Commit {
@@ -1175,7 +1485,9 @@ fn to_activity(pr: &GhActivity, host: &str) -> PullRequestActivity {
         comment_count: pr.comments.total_count.unwrap_or(0) + pr.reviews.total_count.unwrap_or(0),
         comments_truncated: pr.comments.has_more() || pr.reviews.has_more(),
         review_threads_truncated: pr.review_threads.has_more(),
-        review_threads: rows(&pr.review_threads.nodes).map(|t| review_thread(t, host)).collect(),
+        review_threads: rows(&pr.review_threads.nodes)
+            .map(|t| review_thread(t, host))
+            .collect(),
         overview_threads: None,
         commits,
         reactions: reactions(&pr.reaction_groups),
@@ -1184,7 +1496,8 @@ fn to_activity(pr: &GhActivity, host: &str) -> PullRequestActivity {
 
 /// What was said and committed on a pull request; `None` when the repository has none of that number.
 pub async fn activity(p: &Supported, number: u64) -> Result<Option<PullRequestActivity>, GhError> {
-    let repository: GhPullRequestOf<GhActivity> = repository_query(p, &activity_query(), &[("number", Var::number(number))]).await?;
+    let repository: GhPullRequestOf<GhActivity> =
+        repository_query(p, &activity_query(), &[("number", Var::number(number))]).await?;
     Ok(repository.pull_request.map(|pr| to_activity(&pr, &p.host)))
 }
 
@@ -1210,10 +1523,22 @@ struct GhNode {
 
 /// A later page of one review thread's comments (`node(id:)` on a
 /// `PullRequestReviewThread`); `None` when GitHub knows no such node.
-pub async fn thread_comments(p: &Supported, thread_id: Var<'_>, cursor: Var<'_>) -> Result<Option<ThreadCommentsPage>, GhError> {
-    let data: GhNode = gh::graphql(p.cwd(), &p.host, &thread_comments_query(), &[("id", thread_id), ("cursor", cursor)]).await?;
+pub async fn thread_comments(
+    p: &Supported,
+    thread_id: Var<'_>,
+    cursor: Var<'_>,
+) -> Result<Option<ThreadCommentsPage>, GhError> {
+    let data: GhNode = gh::graphql(
+        p.cwd(),
+        &p.host,
+        &thread_comments_query(),
+        &[("id", thread_id), ("cursor", cursor)],
+    )
+    .await?;
     Ok(data.node.map(|thread| ThreadCommentsPage {
-        comments: rows(&thread.comments.nodes).map(|c| thread_comment(c, &p.host)).collect(),
+        comments: rows(&thread.comments.nodes)
+            .map(|c| thread_comment(c, &p.host))
+            .collect(),
         next_cursor: thread.comments.next_cursor(),
     }))
 }
@@ -1225,7 +1550,9 @@ pub async fn thread_comments(p: &Supported, thread_id: Var<'_>, cursor: Var<'_>)
 fn percent_encode(s: &str) -> String {
     s.bytes()
         .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
             _ => format!("%{b:02X}"),
         })
         .collect()
@@ -1233,9 +1560,29 @@ fn percent_encode(s: &str) -> String {
 
 /// A file's text at a commit; empty for a file the repository has not there.
 async fn file_at(p: &Supported, path: &str, git_ref: &str) -> Result<String, GhError> {
-    let encoded: String = path.split('/').map(percent_encode).collect::<Vec<_>>().join("/");
-    let endpoint = format!("repos/{}/contents/{encoded}?ref={}", p.repository, percent_encode(git_ref));
-    match gh::run(p.cwd(), &p.host, &["api", "-H", "Accept: application/vnd.github.raw+json", &endpoint], None).await {
+    let encoded: String = path
+        .split('/')
+        .map(percent_encode)
+        .collect::<Vec<_>>()
+        .join("/");
+    let endpoint = format!(
+        "repos/{}/contents/{encoded}?ref={}",
+        p.repository,
+        percent_encode(git_ref)
+    );
+    match gh::run(
+        p.cwd(),
+        &p.host,
+        &[
+            "api",
+            "-H",
+            "Accept: application/vnd.github.raw+json",
+            &endpoint,
+        ],
+        None,
+    )
+    .await
+    {
         Ok(s) => Ok(s),
         Err(e) if e.reason == GhReason::NotFound => Ok(String::new()),
         Err(e) => Err(e),
@@ -1262,19 +1609,30 @@ struct GhChangedFile {
     patch: Option<String>,
 }
 
-pub(super) async fn changed_files(p: &Supported, number: u64) -> Result<super::pull_requests::ChangedFiles, GhError> {
+pub(super) async fn changed_files(
+    p: &Supported,
+    number: u64,
+) -> Result<super::pull_requests::ChangedFiles, GhError> {
     let endpoint = format!("repos/{}/pulls/{number}/files?per_page=100", p.repository);
     let files: Vec<GhChangedFile> = gh::run_json(p.cwd(), &p.host, &["api", &endpoint]).await?;
     let truncated = files.len() >= 100;
-    let files = files.into_iter().map(|file| {
-        let change = match file.status.as_str() {
-            "added" | "copied" => "added",
-            "removed" => "deleted",
-            "renamed" => "renamed",
-            _ => "modified",
-        };
-        super::pull_requests::ChangedFile { path: file.filename, old_path: file.previous_filename, change, patch: file.patch }
-    }).collect();
+    let files = files
+        .into_iter()
+        .map(|file| {
+            let change = match file.status.as_str() {
+                "added" | "copied" => "added",
+                "removed" => "deleted",
+                "renamed" => "renamed",
+                _ => "modified",
+            };
+            super::pull_requests::ChangedFile {
+                path: file.filename,
+                old_path: file.previous_filename,
+                change,
+                patch: file.patch,
+            }
+        })
+        .collect();
     Ok(super::pull_requests::ChangedFiles { files, truncated })
 }
 
@@ -1289,20 +1647,46 @@ pub struct FileOfDiff<'a> {
 }
 
 /// A changed file before and after.
-pub async fn diff_file_contents(p: &Supported, number: u64, file: &FileOfDiff<'_>) -> Result<DiffFileContents, GhError> {
+pub async fn diff_file_contents(
+    p: &Supported,
+    number: u64,
+    file: &FileOfDiff<'_>,
+) -> Result<DiffFileContents, GhError> {
     let (old_ref, new_ref) = match file.commit {
         Some(commit) => {
-            let c: Fields<GhCommitParents> = gh::run_json(p.cwd(), &p.host, &["api", &format!("repos/{}/commits/{commit}", p.repository)]).await?;
-            (rows(&c.parents).next().map(|parent| text(&parent.sha)).unwrap_or_default(), commit.to_owned())
+            let c: Fields<GhCommitParents> = gh::run_json(
+                p.cwd(),
+                &p.host,
+                &["api", &format!("repos/{}/commits/{commit}", p.repository)],
+            )
+            .await?;
+            (
+                rows(&c.parents)
+                    .next()
+                    .map(|parent| text(&parent.sha))
+                    .unwrap_or_default(),
+                commit.to_owned(),
+            )
         }
         None => {
             let raw = pr_view(p, number, "baseRefOid,headRefOid").await?;
             (text(&raw.base_ref_oid), text(&raw.head_ref_oid))
         }
     };
-    let old_contents = if file.change == "new" || old_ref.is_empty() { String::new() } else { file_at(p, file.old_path, &old_ref).await? };
-    let new_contents = if file.change == "deleted" { String::new() } else { file_at(p, file.new_path, &new_ref).await? };
-    Ok(DiffFileContents { old_contents, new_contents })
+    let old_contents = if file.change == "new" || old_ref.is_empty() {
+        String::new()
+    } else {
+        file_at(p, file.old_path, &old_ref).await?
+    };
+    let new_contents = if file.change == "deleted" {
+        String::new()
+    } else {
+        file_at(p, file.new_path, &new_ref).await?
+    };
+    Ok(DiffFileContents {
+        old_contents,
+        new_contents,
+    })
 }
 
 const FILES_VIEWED_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { files(first: 100) { pageInfo { hasNextPage } nodes { path viewerViewedState } } } } }";
@@ -1322,7 +1706,8 @@ struct GhViewedFiles {
 
 /// Which files of a pull request the viewer has seen (GitHub's first hundred).
 pub async fn files_viewed(p: &Supported, number: u64) -> Result<FilesViewed, GhError> {
-    let repository: GhPullRequestOf<GhViewedFiles> = repository_query(p, FILES_VIEWED_QUERY, &[("number", Var::number(number))]).await?;
+    let repository: GhPullRequestOf<GhViewedFiles> =
+        repository_query(p, FILES_VIEWED_QUERY, &[("number", Var::number(number))]).await?;
     let pull_request = repository.pull_request.map(|pr| pr.0).unwrap_or_default();
     let files = rows(&pull_request.files.nodes)
         .map(|f| {
@@ -1331,10 +1716,16 @@ pub async fn files_viewed(p: &Supported, number: u64) -> Result<FilesViewed, GhE
                 Some("DISMISSED") => FileViewedState::Dismissed,
                 _ => FileViewedState::Unviewed,
             };
-            FileViewed { path: text(&f.path), state }
+            FileViewed {
+                path: text(&f.path),
+                state,
+            }
         })
         .collect();
-    Ok(FilesViewed { files, truncated: pull_request.files.has_more() })
+    Ok(FilesViewed {
+        files,
+        truncated: pull_request.files.has_more(),
+    })
 }
 
 /// What a changed file is, judged from its path.
@@ -1356,9 +1747,26 @@ fn classify_changed_file(path: &str) -> FileKind {
     let in_dir = |set: &[&str]| dirs.iter().any(|d| set.contains(&d.as_str()));
     let lower = name.to_lowercase();
     const GENERATED_FILES: [&str; 20] = [
-        "bun.lock", "bun.lockb", "cargo.lock", "composer.lock", "deno.lock", "flake.lock", "gemfile.lock", "go.sum",
-        "gradle.lockfile", "mix.lock", "npm-shrinkwrap.json", "package-lock.json", "packages.lock.json", "pipfile.lock",
-        "pnpm-lock.yaml", "podfile.lock", "poetry.lock", "pubspec.lock", "uv.lock", "yarn.lock",
+        "bun.lock",
+        "bun.lockb",
+        "cargo.lock",
+        "composer.lock",
+        "deno.lock",
+        "flake.lock",
+        "gemfile.lock",
+        "go.sum",
+        "gradle.lockfile",
+        "mix.lock",
+        "npm-shrinkwrap.json",
+        "package-lock.json",
+        "packages.lock.json",
+        "pipfile.lock",
+        "pnpm-lock.yaml",
+        "podfile.lock",
+        "poetry.lock",
+        "pubspec.lock",
+        "uv.lock",
+        "yarn.lock",
     ];
     let generated_name = name.contains(".generated.")
         || name.contains(".gen.")
@@ -1372,10 +1780,15 @@ fn classify_changed_file(path: &str) -> FileKind {
         || name.contains(".min.css")
         || name.ends_with(".js.map")
         || name.ends_with(".css.map");
-    if GENERATED_FILES.contains(&lower.as_str()) || generated_name || in_dir(&["__generated__", "_generated", "generated"]) {
+    if GENERATED_FILES.contains(&lower.as_str())
+        || generated_name
+        || in_dir(&["__generated__", "_generated", "generated"])
+    {
         return FileKind::Generated;
     }
-    let stem_words = ["mock", "mocks", "fixture", "fixtures", "stub", "stubs", "fake", "fakes"];
+    let stem_words = [
+        "mock", "mocks", "fixture", "fixtures", "stub", "stubs", "fake", "fakes",
+    ];
     let mock_name = name.ends_with(".snap")
         || {
             // `.(mocks?|fixtures?|stubs?|fakes?).<ext>`
@@ -1384,31 +1797,66 @@ fn classify_changed_file(path: &str) -> FileKind {
         }
         || stem_words.iter().any(|w| {
             name.strip_prefix(w).is_some_and(|rest| {
-                rest.is_empty() || rest.starts_with(['-', '_', '.']) || rest.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                rest.is_empty()
+                    || rest.starts_with(['-', '_', '.'])
+                    || rest.chars().next().is_some_and(|c| c.is_ascii_uppercase())
             })
         });
     if mock_name
-        || in_dir(&["__fixtures__", "__mocks__", "__snapshots__", "fakes", "fixture", "fixtures", "mock", "mocks", "stubs", "testdata"])
+        || in_dir(&[
+            "__fixtures__",
+            "__mocks__",
+            "__snapshots__",
+            "fakes",
+            "fixture",
+            "fixtures",
+            "mock",
+            "mocks",
+            "stubs",
+            "testdata",
+        ])
     {
         return FileKind::Mocks;
     }
     let test_name = {
         let parts: Vec<&str> = lower.split('.').collect();
-        let dotted = parts.len() >= 3 && ["test", "spec", "e2e", "eval"].contains(&parts[parts.len() - 2]);
+        let dotted =
+            parts.len() >= 3 && ["test", "spec", "e2e", "eval"].contains(&parts[parts.len() - 2]);
         let stem = lower.rsplit_once('.').map(|(s, _)| s).unwrap_or("");
-        let underscored = lower.contains('.') && (stem.ends_with("_test") || stem.ends_with("_spec"));
-        let py = (lower.starts_with("test_") && lower.ends_with(".py") && lower.len() > 8) || lower == "conftest.py";
-        let setup = (lower.starts_with("vitest.setup.") || lower.starts_with("jest.setup.")) && parts.len() >= 3;
+        let underscored =
+            lower.contains('.') && (stem.ends_with("_test") || stem.ends_with("_spec"));
+        let py = (lower.starts_with("test_") && lower.ends_with(".py") && lower.len() > 8)
+            || lower == "conftest.py";
+        let setup = (lower.starts_with("vitest.setup.") || lower.starts_with("jest.setup."))
+            && parts.len() >= 3;
         dotted || underscored || py || setup
     };
     let class_test = name.rsplit_once('.').is_some_and(|(stem, ext)| {
-        ["java", "kt", "kts", "scala", "groovy", "cs", "php", "swift", "m"].contains(&ext)
+        [
+            "java", "kt", "kts", "scala", "groovy", "cs", "php", "swift", "m",
+        ]
+        .contains(&ext)
             && (stem.ends_with("Test") || stem.ends_with("Tests") || stem.ends_with("Spec"))
     });
-    if test_name || class_test || in_dir(&["__tests__", "__test__", "cypress", "e2e", "evals", "spec", "specs", "test", "tests"]) {
+    if test_name
+        || class_test
+        || in_dir(&[
+            "__tests__",
+            "__test__",
+            "cypress",
+            "e2e",
+            "evals",
+            "spec",
+            "specs",
+            "test",
+            "tests",
+        ])
+    {
         return FileKind::Tests;
     }
-    let docs = ["md", "mdx", "markdown", "rst", "adoc", "txt"].iter().any(|e| lower.ends_with(&format!(".{e}")));
+    let docs = ["md", "mdx", "markdown", "rst", "adoc", "txt"]
+        .iter()
+        .any(|e| lower.ends_with(&format!(".{e}")));
     let not_docs = lower.ends_with(".txt")
         && (lower.starts_with("requirements")
             || lower.starts_with("constraints")
@@ -1421,7 +1869,13 @@ fn classify_changed_file(path: &str) -> FileKind {
 
 /// The lines of a change by what its files are.
 fn to_breakdown(files: &Rows<GhFile>) -> ChangeBreakdown {
-    breakdown(rows(files).map(|f| (f.path.as_deref().unwrap_or(""), f.additions.unwrap_or(0), f.deletions.unwrap_or(0))))
+    breakdown(rows(files).map(|f| {
+        (
+            f.path.as_deref().unwrap_or(""),
+            f.additions.unwrap_or(0),
+            f.deletions.unwrap_or(0),
+        )
+    }))
 }
 
 /// The lines of a change by what its files are, from each file's `(path, additions, deletions)`.
@@ -1443,7 +1897,10 @@ pub fn breakdown<'a>(files: impl Iterator<Item = (&'a str, u64, u64)>) -> Change
 
 /// A change's line counts by what its files are; `None` when `gh` listed
 /// fewer files than the change has.
-pub async fn change_breakdown(p: &Supported, number: u64) -> Result<Option<ChangeBreakdown>, GhError> {
+pub async fn change_breakdown(
+    p: &Supported,
+    number: u64,
+) -> Result<Option<ChangeBreakdown>, GhError> {
     let raw = pr_view(p, number, "files,changedFiles").await?;
     let listed = raw.files.as_ref().map_or(0, Vec::len);
     let truncated = raw.changed_files.is_some_and(|n| n as usize > listed);
@@ -1483,12 +1940,18 @@ pub struct ReviewRequests {
 }
 
 pub async fn review_requests(p: &Supported, number: u64) -> Result<ReviewRequests, GhError> {
-    let repository: GhPullRequestOf<GhReviewRequests> = repository_query(p, REVIEW_REQUESTS_QUERY, &[("number", Var::number(number))]).await?;
+    let repository: GhPullRequestOf<GhReviewRequests> =
+        repository_query(p, REVIEW_REQUESTS_QUERY, &[("number", Var::number(number))]).await?;
     let pr = repository.pull_request.map(|pr| pr.0).unwrap_or_default();
     Ok(ReviewRequests {
         author: pr.author.login.as_deref().unwrap_or("").to_lowercase(),
         requested: rows(&pr.review_requests.nodes)
-            .filter_map(|n| n.requested_reviewer.login.as_deref().or(n.requested_reviewer.combined_slug.as_deref()))
+            .filter_map(|n| {
+                n.requested_reviewer
+                    .login
+                    .as_deref()
+                    .or(n.requested_reviewer.combined_slug.as_deref())
+            })
             .map(str::to_lowercase)
             .collect(),
     })
@@ -1538,7 +2001,11 @@ struct GhReviewSubmission<'a> {
 }
 
 /// What GitHub is sent for a review: comments without a place in the diff are left out.
-fn review_submission<'a>(verdict: &str, body: &'a str, comments: &'a [ReviewCommentDraft]) -> GhReviewSubmission<'a> {
+fn review_submission<'a>(
+    verdict: &str,
+    body: &'a str,
+    comments: &'a [ReviewCommentDraft],
+) -> GhReviewSubmission<'a> {
     let event = match verdict {
         "approve" => "APPROVE",
         "request-changes" => "REQUEST_CHANGES",
@@ -1560,14 +2027,32 @@ fn review_submission<'a>(verdict: &str, body: &'a str, comments: &'a [ReviewComm
             })
         })
         .collect();
-    GhReviewSubmission { event, comments, body: (!body.trim().is_empty()).then_some(body) }
+    GhReviewSubmission {
+        event,
+        comments,
+        body: (!body.trim().is_empty()).then_some(body),
+    }
 }
 
 /// Submits a review with its verdict, summary and line comments.
-pub async fn submit_review(p: &Supported, number: u64, verdict: &str, body: &str, comments: &[ReviewCommentDraft]) -> Result<(), GhError> {
-    let payload = serde_json::to_string(&review_submission(verdict, body, comments)).map_err(|e| GhError::failed(e.to_string()))?;
+pub async fn submit_review(
+    p: &Supported,
+    number: u64,
+    verdict: &str,
+    body: &str,
+    comments: &[ReviewCommentDraft],
+) -> Result<(), GhError> {
+    let payload = serde_json::to_string(&review_submission(verdict, body, comments))
+        .map_err(|e| GhError::failed(e.to_string()))?;
     let endpoint = format!("repos/{}/pulls/{number}/reviews", p.repository);
-    gh::run(p.cwd(), &p.host, &["api", "-X", "POST", &endpoint, "--input", "-"], Some(&payload)).await.map(|_| ())
+    gh::run(
+        p.cwd(),
+        &p.host,
+        &["api", "-X", "POST", &endpoint, "--input", "-"],
+        Some(&payload),
+    )
+    .await
+    .map(|_| ())
 }
 
 #[cfg(test)]
@@ -1576,11 +2061,20 @@ mod tests {
     use serde_json::{Value, json};
 
     fn project() -> Supported {
-        Supported { project_id: "p1".into(), title: "P".into(), workspace_root: "/w".into(), repository: "o/r".into(), host: "github.com".into(), provider: super::super::pull_request_failure::Provider::GitHub }
+        Supported {
+            project_id: "p1".into(),
+            title: "P".into(),
+            workspace_root: "/w".into(),
+            repository: "o/r".into(),
+            host: "github.com".into(),
+            provider: super::super::pull_request_failure::Provider::GitHub,
+        }
     }
 
     fn pull_request(raw: Value) -> GhPullRequest {
-        serde_json::from_value::<Fields<GhPullRequest>>(raw).unwrap().0
+        serde_json::from_value::<Fields<GhPullRequest>>(raw)
+            .unwrap()
+            .0
     }
 
     #[test]
@@ -1605,14 +2099,36 @@ mod tests {
         assert_eq!(entry["mergeability"], "mergeable");
         assert_eq!(entry["checksState"], "passing");
         assert_eq!(entry["reviewDecision"], "approved");
-        assert_eq!(entry["author"]["avatarUrl"], "https://github.com/dev.png?size=80");
-        assert_eq!(entry["labels"][0], json!({ "name": "bug", "color": "d73a4a", "description": null }));
-        assert_eq!((&entry["provider"], &entry["host"], &entry["projectId"], &entry["observedAt"]), (&json!("github"), &json!("github.com"), &json!("p1"), &json!(5)));
+        assert_eq!(
+            entry["author"]["avatarUrl"],
+            "https://github.com/dev.png?size=80"
+        );
+        assert_eq!(
+            entry["labels"][0],
+            json!({ "name": "bug", "color": "d73a4a", "description": null })
+        );
+        assert_eq!(
+            (
+                &entry["provider"],
+                &entry["host"],
+                &entry["projectId"],
+                &entry["observedAt"]
+            ),
+            (
+                &json!("github"),
+                &json!("github.com"),
+                &json!("p1"),
+                &json!(5)
+            )
+        );
         assert_eq!(row.review_request_logins, vec!["rev"]);
         assert_eq!(row.author_login.as_deref(), Some("dev"));
         let checks = json!(checks(raw.checks()));
         assert_eq!(checks.as_array().unwrap().len(), 2);
-        assert_eq!(checks[0], json!({ "name": "ci", "status": "success", "description": null, "url": null }));
+        assert_eq!(
+            checks[0],
+            json!({ "name": "ci", "status": "success", "description": null, "url": null })
+        );
         assert_eq!(checks[1]["url"], "https://x");
     }
 
@@ -1624,7 +2140,10 @@ mod tests {
             { "name": "build", "status": "COMPLETED", "conclusion": "SUCCESS", "completedAt": "2026-03-01T00:00:00Z" },
         ]));
         assert_eq!(checks(&running)[0].status, PullRequestCheckStatus::Pending);
-        assert_eq!(checks_state(&running), Some(PullRequestChecksState::Pending));
+        assert_eq!(
+            checks_state(&running),
+            Some(PullRequestChecksState::Pending)
+        );
         assert_eq!(checks_state(&rollup(json!([]))), None);
         assert_eq!(checks_state(&rollup(json!(null))), None);
     }
@@ -1639,23 +2158,54 @@ mod tests {
             "additions": 1, "deletions": 2, "changedFiles": 3, "latestReviews": [{ "author": { "login": "rev" }, "state": "APPROVED" }],
             "reviewRequests": [], "labels": [], "statusCheckRollup": []
         }));
-        let access = to_access(&serde_json::from_value(json!({ "viewerPermission": "WRITE", "autoMergeAllowed": true })).unwrap());
+        let access = to_access(
+            &serde_json::from_value(
+                json!({ "viewerPermission": "WRITE", "autoMergeAllowed": true }),
+            )
+            .unwrap(),
+        );
         let d = json!(to_detail(&project(), &raw, &access, Some("me")));
         assert_eq!(d["state"], "merged");
         assert_eq!(d["headRepositoryNameWithOwner"], "o/r");
         assert_eq!(d["headSha"], "abc123");
         assert_eq!(d["viewerPermissions"]["verdicts"], json!(["comment"]));
-        assert!(d["viewerPermissions"]["actions"].as_array().unwrap().contains(&json!("delete-branch")));
+        assert!(
+            d["viewerPermissions"]["actions"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("delete-branch"))
+        );
         assert_eq!(d["viewerPermissions"]["stackRebase"], true);
-        assert!(d["viewerPermissions"].get("updateMethods").is_none(), "a merged branch is not updated");
+        assert!(
+            d["viewerPermissions"].get("updateMethods").is_none(),
+            "a merged branch is not updated"
+        );
         assert_eq!(d["reviewers"][0]["login"], "rev");
-        assert_eq!((&d["autoMergeEnabled"], &d["maintainerCanModify"], &d["viewer"]), (&json!(false), &json!(false), &json!("me")));
-        assert_eq!(d["mergeCapabilities"], json!({ "merge": true, "squash": true, "rebase": true }));
+        assert_eq!(
+            (
+                &d["autoMergeEnabled"],
+                &d["maintainerCanModify"],
+                &d["viewer"]
+            ),
+            (&json!(false), &json!(false), &json!("me"))
+        );
+        assert_eq!(
+            d["mergeCapabilities"],
+            json!({ "merge": true, "squash": true, "rebase": true })
+        );
         let summary = json!(to_summary(&project(), &raw, false));
         assert_eq!(summary["autoMergeEnabled"], false);
         assert_eq!(summary["mergedAt"], "2026-01-03T00:00:00Z");
-        assert_eq!(summary["closedAt"], Value::Null, "not asked for, yet sent: only the reply to an action leaves it out");
-        assert!(json!(to_summary(&project(), &raw, true)).get("closedAt").is_none());
+        assert_eq!(
+            summary["closedAt"],
+            Value::Null,
+            "not asked for, yet sent: only the reply to an action leaves it out"
+        );
+        assert!(
+            json!(to_summary(&project(), &raw, true))
+                .get("closedAt")
+                .is_none()
+        );
         assert!(summary.get("isDraft").is_none() && summary.get("checksState").is_some());
     }
 
@@ -1698,9 +2248,19 @@ mod tests {
         let comments = a["comments"].as_array().unwrap();
         assert_eq!(comments.len(), 2);
         assert_eq!(comments[0]["id"], "r1");
-        assert_eq!((&comments[0]["kind"], &comments[0]["reviewState"], &comments[0]["path"]), (&json!("review"), &json!("APPROVED"), &Value::Null));
+        assert_eq!(
+            (
+                &comments[0]["kind"],
+                &comments[0]["reviewState"],
+                &comments[0]["path"]
+            ),
+            (&json!("review"), &json!("APPROVED"), &Value::Null)
+        );
         assert_eq!(comments[1]["author"]["isBot"], true);
-        assert_eq!(comments[1]["reactions"], json!([{ "content": "heart", "count": 1, "actors": ["me"], "viewerHasReacted": true }]));
+        assert_eq!(
+            comments[1]["reactions"],
+            json!([{ "content": "heart", "count": 1, "actors": ["me"], "viewerHasReacted": true }])
+        );
         assert_eq!(a["reviewThreads"][0]["side"], "left");
         assert_eq!(a["reviewThreads"][0]["nextCommentsCursor"], Value::Null);
         assert_eq!(a["commits"][0]["authors"][0]["login"], "N");
@@ -1747,11 +2307,18 @@ mod tests {
         let s = json!(review_submission("request-changes", "", &comments));
         assert_eq!(s["event"], "REQUEST_CHANGES");
         assert!(s.get("body").is_none());
-        assert_eq!(s["comments"][0], json!({ "path": "a.rs", "line": 4, "side": "RIGHT", "body": "x", "start_line": 2, "start_side": "RIGHT" }));
+        assert_eq!(
+            s["comments"][0],
+            json!({ "path": "a.rs", "line": 4, "side": "RIGHT", "body": "x", "start_line": 2, "start_side": "RIGHT" })
+        );
         assert_eq!(github_reaction("thumbs-up"), Some("THUMBS_UP"));
         assert_eq!(github_reaction("shrug"), None);
         for (_, named, content) in REACTIONS {
-            assert_eq!(json!(content), json!(named), "a reaction is sent as a client names it");
+            assert_eq!(
+                json!(content),
+                json!(named),
+                "a reaction is sent as a client names it"
+            );
         }
     }
 }

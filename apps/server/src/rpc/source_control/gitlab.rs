@@ -27,18 +27,22 @@
 use super::github::{self, FileOfDiff, ListRow, Listing};
 use super::pull_request_failure::Provider;
 use super::pull_request_records::{
-    BaseComparison, Capabilities, ChangeBreakdown, Comment, CommentKind, Commit, DiffFileContents, DiffSide, EditCapabilities, LabelCandidate, LabelCandidates,
-    MergeCapabilities, OverviewThread, PullRequestActivity, PullRequestDetail, PullRequestPreview, Reaction, ReactionContent, ReferenceCandidate, ReferenceKind,
-    ReferenceSigil, ReviewCapabilities, ReviewThread, ReviewVerdict, ReviewerCandidate, ReviewerCandidates, ReviewerCapabilities, ThreadComment, UpdateMethod,
-    ViewerPermissions,
+    BaseComparison, Capabilities, ChangeBreakdown, Comment, CommentKind, Commit, DiffFileContents,
+    DiffSide, EditCapabilities, LabelCandidate, LabelCandidates, MergeCapabilities, OverviewThread,
+    PullRequestActivity, PullRequestDetail, PullRequestPreview, Reaction, ReactionContent,
+    ReferenceCandidate, ReferenceKind, ReferenceSigil, ReviewCapabilities, ReviewThread,
+    ReviewVerdict, ReviewerCandidate, ReviewerCandidates, ReviewerCapabilities, ThreadComment,
+    UpdateMethod, ViewerPermissions,
 };
 use super::pull_requests::{ReviewCommentDraft, ReviewPosition, Supported};
 use crate::gh::lenient::{Fields, Loose, Rows, Scalar, rows, trimmed};
 use crate::gh::{GhError, GhReason};
 use crate::glab::{self, Api, OfIid};
 use domovoi_model::typed::{
-    PullRequestAction, PullRequestActor, PullRequestCheck, PullRequestCheckStatus, PullRequestChecks, PullRequestChecksState, PullRequestLabel,
-    PullRequestListEntry, PullRequestMergeMethod, PullRequestMergeability, PullRequestReviewDecision, PullRequestState, PullRequestSummary,
+    PullRequestAction, PullRequestActor, PullRequestCheck, PullRequestCheckStatus,
+    PullRequestChecks, PullRequestChecksState, PullRequestLabel, PullRequestListEntry,
+    PullRequestMergeMethod, PullRequestMergeability, PullRequestReviewDecision, PullRequestState,
+    PullRequestSummary,
 };
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
@@ -53,11 +57,22 @@ const REFERENCE_PAGE_SIZE: usize = 20;
 const DIFF_FILE_MAX_BYTES: usize = 1024 * 1024;
 
 fn now_ms() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 fn text(value: &Loose<String>) -> String {
     value.as_deref().unwrap_or("").to_owned()
+}
+
+/// A branch's or a file's name with the spaces it has, or nothing for an empty one.
+fn as_named(value: &Loose<String>) -> Option<String> {
+    value
+        .as_deref()
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
 }
 
 fn project(p: &Supported) -> String {
@@ -76,8 +91,21 @@ async fn write(p: &Supported, request: Api<'_>) -> Result<(), GhError> {
     glab::api(p.cwd(), &p.host, &request).await.map(|_| ())
 }
 
-async fn graphql<T: serde::de::DeserializeOwned + Default>(p: &Supported, query: &str, number: u64) -> Result<T, GhError> {
-    glab::graphql(p.cwd(), &p.host, query, OfIid { full_path: p.repository.trim(), iid: number.to_string() }).await
+async fn graphql<T: serde::de::DeserializeOwned + Default>(
+    p: &Supported,
+    query: &str,
+    number: u64,
+) -> Result<T, GhError> {
+    glab::graphql(
+        p.cwd(),
+        &p.host,
+        query,
+        OfIid {
+            full_path: p.repository.trim(),
+            iid: number.to_string(),
+        },
+    )
+    .await
 }
 
 /// A read GitLab could not answer is not worth failing the call it serves;
@@ -85,7 +113,14 @@ async fn graphql<T: serde::de::DeserializeOwned + Default>(p: &Supported, query:
 /// (upstream's `orWhenUnanswered` and `recoverRead`).
 fn optional<T>(read: Result<T, GhError>, fallback: T) -> Result<T, GhError> {
     match read {
-        Err(e) if !matches!(e.reason, GhReason::MissingTool | GhReason::Unauthenticated | GhReason::RateLimited) => Ok(fallback),
+        Err(e)
+            if !matches!(
+                e.reason,
+                GhReason::MissingTool | GhReason::Unauthenticated | GhReason::RateLimited
+            ) =>
+        {
+            Ok(fallback)
+        }
         other => other,
     }
 }
@@ -105,7 +140,12 @@ struct GlUser {
 }
 
 fn actor(raw: &GlUser) -> Option<PullRequestActor> {
-    Some(PullRequestActor { is_bot: None, login: trimmed(&raw.username)?, name: trimmed(&raw.name), avatar_url: trimmed(&raw.avatar_url) })
+    Some(PullRequestActor {
+        is_bot: None,
+        login: trimmed(&raw.username)?,
+        name: trimmed(&raw.name),
+        avatar_url: trimmed(&raw.avatar_url),
+    })
 }
 
 #[derive(Deserialize, Default)]
@@ -131,9 +171,17 @@ fn labels(raw: &Loose<Vec<GlLabelRef>>) -> Vec<PullRequestLabel> {
         .filter_map(|label| match label {
             GlLabelRef::Name(name) => {
                 let name = name.trim();
-                (!name.is_empty()).then(|| PullRequestLabel { name: name.to_owned(), color: None, description: None })
+                (!name.is_empty()).then(|| PullRequestLabel {
+                    name: name.to_owned(),
+                    color: None,
+                    description: None,
+                })
             }
-            GlLabelRef::Detail(l) => Some(PullRequestLabel { name: trimmed(&l.name)?, color: trimmed(&l.color), description: Some(trimmed(&l.description)) }),
+            GlLabelRef::Detail(l) => Some(PullRequestLabel {
+                name: trimmed(&l.name)?,
+                color: trimmed(&l.color),
+                description: Some(trimmed(&l.description)),
+            }),
         })
         .collect()
 }
@@ -164,7 +212,11 @@ pub struct DiffRefs {
 
 impl GlDiffRefs {
     fn refs(&self) -> Option<DiffRefs> {
-        Some(DiffRefs { base: self.base_sha.0.clone()?, head: self.head_sha.0.clone()?, start: self.start_sha.0.clone()? })
+        Some(DiffRefs {
+            base: self.base_sha.0.clone()?,
+            head: self.head_sha.0.clone()?,
+            start: self.start_sha.0.clone()?,
+        })
     }
 }
 
@@ -229,7 +281,14 @@ impl GlMergeRequest {
         if trimmed(&self.merged_at).is_some() {
             return PullRequestState::Merged;
         }
-        match self.state.as_deref().unwrap_or("").trim().to_lowercase().as_str() {
+        match self
+            .state
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_lowercase()
+            .as_str()
+        {
             "merged" => PullRequestState::Merged,
             "closed" => PullRequestState::Closed,
             _ => PullRequestState::Open,
@@ -241,7 +300,14 @@ impl GlMergeRequest {
         if self.has_conflicts.0 == Some(true) {
             return PullRequestMergeability::Conflicting;
         }
-        match self.merge_status.as_deref().unwrap_or("").trim().to_lowercase().as_str() {
+        match self
+            .merge_status
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_lowercase()
+            .as_str()
+        {
             "can_be_merged" => PullRequestMergeability::Mergeable,
             "cannot_be_merged" => PullRequestMergeability::Conflicting,
             _ => PullRequestMergeability::Unknown,
@@ -253,7 +319,12 @@ impl GlMergeRequest {
     }
 
     fn rebase_required(&self) -> Option<bool> {
-        match self.detailed_merge_status.as_deref().map(|s| s.trim().to_lowercase()).as_deref() {
+        match self
+            .detailed_merge_status
+            .as_deref()
+            .map(|s| s.trim().to_lowercase())
+            .as_deref()
+        {
             Some("need_rebase") => Some(true),
             Some("mergeable") => Some(false),
             _ => None,
@@ -262,17 +333,28 @@ impl GlMergeRequest {
 
     /// `toChangedFiles`.
     fn changed_files(&self) -> u64 {
-        let digits: String = self.changes_count.as_deref().unwrap_or("").trim().chars().take_while(char::is_ascii_digit).collect();
+        let digits: String = self
+            .changes_count
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
         digits.parse().unwrap_or(0)
     }
 
     fn review_request_logins(&self) -> Vec<String> {
-        rows(&self.reviewers).filter_map(|r| trimmed(&r.username)).collect()
+        rows(&self.reviewers)
+            .filter_map(|r| trimmed(&r.username))
+            .collect()
     }
 
     /// `toChecks`: the head pipeline as one check.
     fn checks(&self) -> Vec<PullRequestCheck> {
-        let Some(pipeline) = &self.head_pipeline else { return vec![] };
+        let Some(pipeline) = &self.head_pipeline else {
+            return vec![];
+        };
         vec![PullRequestCheck {
             name: "Pipeline".into(),
             status: pipeline_status(pipeline.status.as_deref()),
@@ -288,17 +370,23 @@ impl GlMergeRequest {
         if self.merge_when_pipeline_succeeds.is_none() && self.auto_merge_enabled.is_none() {
             return None;
         }
-        Some(self.merge_when_pipeline_succeeds.0 == Some(true) || self.auto_merge_enabled.0 == Some(true))
+        Some(
+            self.merge_when_pipeline_succeeds.0 == Some(true)
+                || self.auto_merge_enabled.0 == Some(true),
+        )
     }
 
     fn auto_merge_method(&self) -> Option<PullRequestMergeMethod> {
-        (self.auto_merge() == Some(true) && self.squash_on_merge.0 == Some(true)).then_some(PullRequestMergeMethod::Squash)
+        (self.auto_merge() == Some(true) && self.squash_on_merge.0 == Some(true))
+            .then_some(PullRequestMergeMethod::Squash)
     }
 
     /// Whether target maintainers may push to the source branch; set only on a fork's merge request.
     fn maintainer_can_modify(&self) -> Option<bool> {
         match (self.source_project_id.0, self.target_project_id.0) {
-            (Some(source), Some(target)) if source != target => Some(self.allow_collaboration.0 == Some(true)),
+            (Some(source), Some(target)) if source != target => {
+                Some(self.allow_collaboration.0 == Some(true))
+            }
             _ => None,
         }
     }
@@ -324,17 +412,24 @@ fn pipeline_status(value: Option<&str>) -> PullRequestCheckStatus {
 fn checks_state(pipeline_status_text: Option<&str>) -> Option<PullRequestChecksState> {
     match pipeline_status(Some(pipeline_status_text?)) {
         PullRequestCheckStatus::Success => Some(PullRequestChecksState::Passing),
-        PullRequestCheckStatus::Failure | PullRequestCheckStatus::Cancelled => Some(PullRequestChecksState::Failing),
+        PullRequestCheckStatus::Failure | PullRequestCheckStatus::Cancelled => {
+            Some(PullRequestChecksState::Failing)
+        }
         PullRequestCheckStatus::Pending => Some(PullRequestChecksState::Pending),
         _ => None,
     }
 }
 
 async fn read_merge_request(p: &Supported, number: u64) -> Result<GlMergeRequest, GhError> {
-    let path = format!("{}?include_diverged_commits_count=true", merge_request(p, number));
+    let path = format!(
+        "{}?include_diverged_commits_count=true",
+        merge_request(p, number)
+    );
     let raw: Fields<GlMergeRequest> = get(p, &path).await?;
     if !raw.0.is_whole() {
-        return Err(GhError::failed("GitLab CLI returned an unreadable getMergeRequestDetail response."));
+        return Err(GhError::failed(
+            "GitLab CLI returned an unreadable getMergeRequestDetail response.",
+        ));
     }
     Ok(raw.0)
 }
@@ -346,11 +441,12 @@ async fn read_merge_request(p: &Supported, number: u64) -> Result<GlMergeRequest
 const LIST_STATE_FIELDS: &str = "iid approved approvedBy(first: 1) { nodes { username } } reviewers(first: 20) { nodes { username mergeRequestInteraction { reviewState } } } headPipeline { status }";
 
 fn list_states_query() -> String {
-    format!("query($fullPath: ID!, $iids: [String!]) {{ metadata {{ enterprise }} project(fullPath: $fullPath) {{ mergeRequests(iids: $iids, first: 100) {{ nodes {{ {LIST_STATE_FIELDS} }} }} }} }}")
+    format!(
+        "query($fullPath: ID!, $iids: [String!]) {{ metadata {{ enterprise }} project(fullPath: $fullPath) {{ mergeRequests(iids: $iids, first: 100) {{ nodes {{ {LIST_STATE_FIELDS} }} }} }} }}"
+    )
 }
 
-const STATS_QUERY: &str =
-    "query($fullPath: ID!, $iids: [String!]) { project(fullPath: $fullPath) { mergeRequests(iids: $iids, first: 100) { nodes { iid diffStatsSummary { additions deletions } } } } }";
+const STATS_QUERY: &str = "query($fullPath: ID!, $iids: [String!]) { project(fullPath: $fullPath) { mergeRequests(iids: $iids, first: 100) { nodes { iid diffStatsSummary { additions deletions } } } } }";
 
 const LABEL_PERMISSION_QUERY: &str = "query($fullPath: ID!, $iid: String!) { project(fullPath: $fullPath) { mergeRequest(iid: $iid) { userPermissions { adminMergeRequest } labels(first: 100) { nodes { title color description } } } } }";
 
@@ -358,8 +454,7 @@ const PIPELINE_STAGES_QUERY: &str = "query($fullPath: ID!, $iid: String!) { proj
 
 const AWARD_EMOJI_QUERY: &str = "query($fullPath: ID!, $iid: String!, $cursor: String) { currentUser { username } project(fullPath: $fullPath) { mergeRequest(iid: $iid) { awardEmoji { nodes { name user { username } } } notes(first: 100, after: $cursor) { pageInfo { hasNextPage endCursor } nodes { id author { username bot } lastEditedAt lastEditedBy { username } resolved awardEmoji { nodes { name user { username } } } } } } } }";
 
-const FILE_STATS_QUERY: &str =
-    "query($fullPath: ID!, $iid: String!) { project(fullPath: $fullPath) { mergeRequest(iid: $iid) { diffStatsSummary { fileCount } diffStats { path additions deletions } } } }";
+const FILE_STATS_QUERY: &str = "query($fullPath: ID!, $iid: String!) { project(fullPath: $fullPath) { mergeRequest(iid: $iid) { diffStatsSummary { fileCount } diffStats { path additions deletions } } } }";
 
 const SET_SELF_AS_REVIEWER_MUTATION: &str = "mutation($projectPath: ID!, $iid: String!, $reviewers: [String!]!) { mergeRequestSetReviewers(input: { projectPath: $projectPath, iid: $iid, reviewerUsernames: $reviewers, operationMode: APPEND }) { errors } }";
 
@@ -386,7 +481,11 @@ struct PageInfo {
 }
 
 #[derive(Deserialize, Default)]
-#[serde(default, rename_all = "camelCase", bound(deserialize = "T: Deserialize<'de> + Default"))]
+#[serde(
+    default,
+    rename_all = "camelCase",
+    bound(deserialize = "T: Deserialize<'de> + Default")
+)]
 struct Paged<T> {
     nodes: Rows<T>,
     page_info: Fields<PageInfo>,
@@ -440,7 +539,11 @@ struct StateNode {
 }
 
 #[derive(Deserialize, Default)]
-#[serde(default, rename_all = "camelCase", bound(deserialize = "T: Deserialize<'de> + Default"))]
+#[serde(
+    default,
+    rename_all = "camelCase",
+    bound(deserialize = "T: Deserialize<'de> + Default")
+)]
 struct MergeRequestsOf<T> {
     merge_requests: Fields<Nodes<T>>,
 }
@@ -469,16 +572,33 @@ pub struct ListState {
 /// `toListState`: only Enterprise Edition holds `approved` to approval rules;
 /// a reviewer asking for changes outranks both.
 fn to_list_state(node: &StateNode, enterprise: Option<bool>) -> ListState {
-    let checks_state = node.head_pipeline.as_ref().and_then(|p| checks_state(p.status.as_deref()));
-    let changes_requested =
-        rows(&node.reviewers.nodes).any(|r| r.merge_request_interaction.review_state.as_deref() == Some("REQUESTED_CHANGES"));
+    let checks_state = node
+        .head_pipeline
+        .as_ref()
+        .and_then(|p| checks_state(p.status.as_deref()));
+    let changes_requested = rows(&node.reviewers.nodes)
+        .any(|r| r.merge_request_interaction.review_state.as_deref() == Some("REQUESTED_CHANGES"));
     if changes_requested {
-        return ListState { review_decision: Some(Some(PullRequestReviewDecision::ChangesRequested)), checks_state };
+        return ListState {
+            review_decision: Some(Some(PullRequestReviewDecision::ChangesRequested)),
+            checks_state,
+        };
     }
-    let approvals = node.approved_by.as_ref().and_then(|a| a.nodes.as_ref().map(Vec::len));
-    let (Some(approved), Some(approvals)) = (node.approved.0, approvals) else { return ListState { review_decision: None, checks_state } };
+    let approvals = node
+        .approved_by
+        .as_ref()
+        .and_then(|a| a.nodes.as_ref().map(Vec::len));
+    let (Some(approved), Some(approvals)) = (node.approved.0, approvals) else {
+        return ListState {
+            review_decision: None,
+            checks_state,
+        };
+    };
     if !approved && approvals == 0 && enterprise.is_none() {
-        return ListState { review_decision: None, checks_state };
+        return ListState {
+            review_decision: None,
+            checks_state,
+        };
     }
     let decision = if !approved && (enterprise == Some(true) || approvals > 0) {
         Some(PullRequestReviewDecision::ReviewRequired)
@@ -487,13 +607,21 @@ fn to_list_state(node: &StateNode, enterprise: Option<bool>) -> ListState {
     } else {
         None
     };
-    ListState { review_decision: Some(decision), checks_state }
+    ListState {
+        review_decision: Some(decision),
+        checks_state,
+    }
 }
 
 fn list_states_of(data: &ListStatesData) -> HashMap<u64, ListState> {
     let enterprise = data.metadata.enterprise.0;
     rows(&data.project.merge_requests.nodes)
-        .filter_map(|node| Some((node.iid.as_deref()?.parse::<u64>().ok()?, to_list_state(node, enterprise))))
+        .filter_map(|node| {
+            Some((
+                node.iid.as_deref()?.parse::<u64>().ok()?,
+                to_list_state(node, enterprise),
+            ))
+        })
         .collect()
 }
 
@@ -504,8 +632,13 @@ async fn list_states(p: &Supported, numbers: &[u64]) -> HashMap<u64, ListState> 
     }
     let mut states = HashMap::new();
     for chunk in numbers.chunks(MAX_PAGE_SIZE) {
-        let vars = OfIids { full_path: p.repository.trim(), iids: chunk.iter().map(u64::to_string).collect() };
-        if let Ok(data) = glab::graphql::<ListStatesData, _>(p.cwd(), &p.host, &list_states_query(), vars).await {
+        let vars = OfIids {
+            full_path: p.repository.trim(),
+            iids: chunk.iter().map(u64::to_string).collect(),
+        };
+        if let Ok(data) =
+            glab::graphql::<ListStatesData, _>(p.cwd(), &p.host, &list_states_query(), vars).await
+        {
             states.extend(list_states_of(&data));
         }
     }
@@ -530,7 +663,12 @@ struct StatsNode {
 fn stats_of(data: &ProjectOf<MergeRequestsOf<StatsNode>>) -> HashMap<u64, (u64, u64)> {
     rows(&data.project.merge_requests.nodes)
         .filter_map(|node| {
-            let iid = node.iid.as_deref()?.parse::<u64>().ok().filter(|n| *n > 0)?;
+            let iid = node
+                .iid
+                .as_deref()?
+                .parse::<u64>()
+                .ok()
+                .filter(|n| *n > 0)?;
             let counts = node.diff_stats_summary.as_ref()?;
             Some((iid, (counts.additions.0?, counts.deletions.0?)))
         })
@@ -538,8 +676,12 @@ fn stats_of(data: &ProjectOf<MergeRequestsOf<StatsNode>>) -> HashMap<u64, (u64, 
 }
 
 async fn stats(p: &Supported, numbers: &[u64]) -> Result<HashMap<u64, (u64, u64)>, GhError> {
-    let vars = OfIids { full_path: p.repository.trim(), iids: numbers.iter().map(u64::to_string).collect() };
-    let data: ProjectOf<MergeRequestsOf<StatsNode>> = glab::graphql(p.cwd(), &p.host, STATS_QUERY, vars).await?;
+    let vars = OfIids {
+        full_path: p.repository.trim(),
+        iids: numbers.iter().map(u64::to_string).collect(),
+    };
+    let data: ProjectOf<MergeRequestsOf<StatsNode>> =
+        glab::graphql(p.cwd(), &p.host, STATS_QUERY, vars).await?;
     Ok(stats_of(&data))
 }
 
@@ -565,29 +707,59 @@ struct LabelPermissionNode {
 }
 
 #[derive(Deserialize, Default)]
-#[serde(default, rename_all = "camelCase", bound(deserialize = "T: Deserialize<'de> + Default"))]
+#[serde(
+    default,
+    rename_all = "camelCase",
+    bound(deserialize = "T: Deserialize<'de> + Default")
+)]
 struct MergeRequestOf<T> {
     merge_request: Option<Fields<T>>,
 }
 
 /// Whoever may change a merge request's metadata may set its labels; the
 /// labels ride along with their colours (REST's detail carries none).
-async fn label_permission(p: &Supported, number: u64) -> Result<(bool, Option<Vec<PullRequestLabel>>), GhError> {
-    let read: Result<ProjectOf<MergeRequestOf<LabelPermissionNode>>, GhError> = graphql(p, LABEL_PERMISSION_QUERY, number).await;
+async fn label_permission(
+    p: &Supported,
+    number: u64,
+) -> Result<(bool, Option<Vec<PullRequestLabel>>), GhError> {
+    let read: Result<ProjectOf<MergeRequestOf<LabelPermissionNode>>, GhError> =
+        graphql(p, LABEL_PERMISSION_QUERY, number).await;
     let data = optional(read.map(Some), None)?;
-    let Some(node) = data.as_ref().and_then(|d| d.project.merge_request.as_ref()) else { return Ok((false, None)) };
+    let Some(node) = data.as_ref().and_then(|d| d.project.merge_request.as_ref()) else {
+        return Ok((false, None));
+    };
     let labels = node.labels.as_ref().map(|l| {
         rows(&l.nodes)
-            .filter_map(|label| Some(PullRequestLabel { name: trimmed(&label.title)?, color: trimmed(&label.color), description: Some(trimmed(&label.description)) }))
+            .filter_map(|label| {
+                Some(PullRequestLabel {
+                    name: trimmed(&label.title)?,
+                    color: trimmed(&label.color),
+                    description: Some(trimmed(&label.description)),
+                })
+            })
             .collect()
     });
-    Ok((node.user_permissions.admin_merge_request.0 == Some(true), labels))
+    Ok((
+        node.user_permissions.admin_merge_request.0 == Some(true),
+        labels,
+    ))
 }
 
 /// `colourLabels`: REST names every label, GraphQL colours the ones on its page.
-fn colour_labels(rest: Vec<PullRequestLabel>, graphql: Option<Vec<PullRequestLabel>>) -> Vec<PullRequestLabel> {
+fn colour_labels(
+    rest: Vec<PullRequestLabel>,
+    graphql: Option<Vec<PullRequestLabel>>,
+) -> Vec<PullRequestLabel> {
     let Some(coloured) = graphql else { return rest };
-    rest.into_iter().map(|label| coloured.iter().find(|c| c.name == label.name).cloned().unwrap_or(label)).collect()
+    rest.into_iter()
+        .map(|label| {
+            coloured
+                .iter()
+                .find(|c| c.name == label.name)
+                .cloned()
+                .unwrap_or(label)
+        })
+        .collect()
 }
 
 #[derive(Deserialize, Default)]
@@ -641,26 +813,49 @@ struct PipelineNode {
 /// `decodePipelineStageChecksJson`: the head pipeline as one check per job,
 /// named after its stage; a stage whose jobs were not listed whole is one
 /// check. `None` when there are no stages, or only some were answered.
-fn stage_checks(data: &ProjectOf<MergeRequestOf<PipelineNode>>, origin: &str) -> Option<Vec<PullRequestCheck>> {
-    let pipeline = data.project.merge_request.as_ref()?.head_pipeline.as_ref()?;
+fn stage_checks(
+    data: &ProjectOf<MergeRequestOf<PipelineNode>>,
+    origin: &str,
+) -> Option<Vec<PullRequestCheck>> {
+    let pipeline = data
+        .project
+        .merge_request
+        .as_ref()?
+        .head_pipeline
+        .as_ref()?;
     let stages = pipeline.stages.as_ref()?;
-    if stages.page_info.has_next_page.0 == Some(true) || rows(&stages.nodes).any(|s| trimmed(&s.name).is_none()) {
+    if stages.page_info.has_next_page.0 == Some(true)
+        || rows(&stages.nodes).any(|s| trimmed(&s.name).is_none())
+    {
         return None;
     }
-    let link = |path: Option<String>| path.filter(|p| p.starts_with('/')).map(|p| format!("{origin}{p}"));
+    let link = |path: Option<String>| {
+        path.filter(|p| p.starts_with('/'))
+            .map(|p| format!("{origin}{p}"))
+    };
     let mut checks = vec![];
     for stage in rows(&stages.nodes) {
         let name = trimmed(&stage.name)?;
-        let jobs: Vec<&StageJob> = stage.jobs.as_ref().map(|j| rows(&j.nodes).collect()).unwrap_or_default();
+        let jobs: Vec<&StageJob> = stage
+            .jobs
+            .as_ref()
+            .map(|j| rows(&j.nodes).collect())
+            .unwrap_or_default();
         let listed_whole = !jobs.is_empty()
-            && stage.jobs.as_ref().is_some_and(|j| j.page_info.has_next_page.0 != Some(true))
+            && stage
+                .jobs
+                .as_ref()
+                .is_some_and(|j| j.page_info.has_next_page.0 != Some(true))
             && jobs.iter().all(|job| trimmed(&job.name).is_some());
         if !listed_whole {
             checks.push(PullRequestCheck {
                 name,
                 status: pipeline_status(stage.status.as_deref()),
                 description: trimmed(&stage.detailed_status.label),
-                url: link(trimmed(&stage.detailed_status.details_path).or_else(|| trimmed(&pipeline.path))),
+                url: link(
+                    trimmed(&stage.detailed_status.details_path)
+                        .or_else(|| trimmed(&pipeline.path)),
+                ),
                 required: None,
                 placeholder: None,
             });
@@ -668,11 +863,22 @@ fn stage_checks(data: &ProjectOf<MergeRequestOf<PipelineNode>>, origin: &str) ->
         }
         for job in jobs.into_iter().filter(|job| job.retried.0 != Some(true)) {
             let downstream = job.downstream_pipeline.as_ref();
-            let status = pipeline_status(downstream.map_or(job.status.as_deref(), |d| d.status.as_deref()));
+            let status =
+                pipeline_status(downstream.map_or(job.status.as_deref(), |d| d.status.as_deref()));
             checks.push(PullRequestCheck {
                 name: format!("{name} / {}", text(&job.name).trim()),
-                status: if status == PullRequestCheckStatus::Failure && job.allow_failure.0 == Some(true) { PullRequestCheckStatus::Neutral } else { status },
-                description: if downstream.is_some() { Some("Downstream pipeline".into()) } else { trimmed(&job.detailed_status.label) },
+                status: if status == PullRequestCheckStatus::Failure
+                    && job.allow_failure.0 == Some(true)
+                {
+                    PullRequestCheckStatus::Neutral
+                } else {
+                    status
+                },
+                description: if downstream.is_some() {
+                    Some("Downstream pipeline".into())
+                } else {
+                    trimmed(&job.detailed_status.label)
+                },
                 url: link(downstream.map_or_else(|| trimmed(&job.web_path), |d| trimmed(&d.path))),
                 required: None,
                 placeholder: None,
@@ -684,13 +890,25 @@ fn stage_checks(data: &ProjectOf<MergeRequestOf<PipelineNode>>, origin: &str) ->
 
 /// The detail's checks: one per pipeline job where GitLab lists the stages,
 /// else the pipeline as one check.
-async fn checks_of(p: &Supported, number: u64, raw: &GlMergeRequest) -> Result<Vec<PullRequestCheck>, GhError> {
+async fn checks_of(
+    p: &Supported,
+    number: u64,
+    raw: &GlMergeRequest,
+) -> Result<Vec<PullRequestCheck>, GhError> {
     let single = raw.checks();
     if single.is_empty() {
         return Ok(single);
     }
-    let Some(origin) = raw.web_url.as_deref().and_then(|u| url::Url::parse(u).ok()).map(|u| u.origin().ascii_serialization()) else { return Ok(single) };
-    let read: Result<ProjectOf<MergeRequestOf<PipelineNode>>, GhError> = graphql(p, PIPELINE_STAGES_QUERY, number).await;
+    let Some(origin) = raw
+        .web_url
+        .as_deref()
+        .and_then(|u| url::Url::parse(u).ok())
+        .map(|u| u.origin().ascii_serialization())
+    else {
+        return Ok(single);
+    };
+    let read: Result<ProjectOf<MergeRequestOf<PipelineNode>>, GhError> =
+        graphql(p, PIPELINE_STAGES_QUERY, number).await;
     let stages = optional(read.map(|data| stage_checks(&data, &origin)), None)?;
     Ok(stages.unwrap_or(single))
 }
@@ -712,10 +930,18 @@ const ACTIONS: [PullRequestAction; 8] = [
 ];
 
 /// The actions `user.can_merge` answers for.
-const MERGE_ACTIONS: [PullRequestAction; 4] =
-    [PullRequestAction::Merge, PullRequestAction::UpdateBranch, PullRequestAction::EnableAutoMerge, PullRequestAction::DisableAutoMerge];
+const MERGE_ACTIONS: [PullRequestAction; 4] = [
+    PullRequestAction::Merge,
+    PullRequestAction::UpdateBranch,
+    PullRequestAction::EnableAutoMerge,
+    PullRequestAction::DisableAutoMerge,
+];
 
-const ALL_VERDICTS: [ReviewVerdict; 3] = [ReviewVerdict::Comment, ReviewVerdict::Approve, ReviewVerdict::RequestChanges];
+const ALL_VERDICTS: [ReviewVerdict; 3] = [
+    ReviewVerdict::Comment,
+    ReviewVerdict::Approve,
+    ReviewVerdict::RequestChanges,
+];
 
 /// The actions GitLab has here (`PullRequestProviderSummary.actions`).
 pub fn all_actions() -> Vec<PullRequestAction> {
@@ -731,7 +957,11 @@ pub fn capabilities() -> Capabilities {
         diff: true,
         comment: true,
         actions: all_actions(),
-        merge_methods: [PullRequestMergeMethod::Merge, PullRequestMergeMethod::Squash, PullRequestMergeMethod::Rebase],
+        merge_methods: [
+            PullRequestMergeMethod::Merge,
+            PullRequestMergeMethod::Squash,
+            PullRequestMergeMethod::Rebase,
+        ],
         delete_branch: false,
         update_methods: UPDATE_METHODS.to_vec(),
         search: true,
@@ -739,9 +969,23 @@ pub fn capabilities() -> Capabilities {
         mentions: true,
         reference_sigils: vec![ReferenceSigil::Hash, ReferenceSigil::Bang],
         viewed_files: None,
-        review: ReviewCapabilities { inline_comment: true, range_comment: true, reply: true, resolve: true, verdicts: ALL_VERDICTS },
-        reviewers: ReviewerCapabilities { request: true, list_candidates: true, search_candidates: true },
-        edit: EditCapabilities { change_request: true, comment: true, maintainer_edits: true },
+        review: ReviewCapabilities {
+            inline_comment: true,
+            range_comment: true,
+            reply: true,
+            resolve: true,
+            verdicts: ALL_VERDICTS,
+        },
+        reviewers: ReviewerCapabilities {
+            request: true,
+            list_candidates: true,
+            search_candidates: true,
+        },
+        edit: EditCapabilities {
+            change_request: true,
+            comment: true,
+            maintainer_edits: true,
+        },
         stacks: false,
         stack_actions: false,
         labels: true,
@@ -752,9 +996,17 @@ pub fn capabilities() -> Capabilities {
 /// `gitLabViewerPermissions`: authors may close, reopen and change the draft
 /// state whatever their role, and REST does not say who the author is, so
 /// those are offered; GitLab explains any refusal itself.
-fn viewer_permissions_of(can_merge: bool, can_edit_labels: bool, can_edit_maintainer_edits: bool) -> ViewerPermissions {
+fn viewer_permissions_of(
+    can_merge: bool,
+    can_edit_labels: bool,
+    can_edit_maintainer_edits: bool,
+) -> ViewerPermissions {
     ViewerPermissions {
-        actions: ACTIONS.iter().filter(|a| can_merge || !MERGE_ACTIONS.contains(a)).cloned().collect(),
+        actions: ACTIONS
+            .iter()
+            .filter(|a| can_merge || !MERGE_ACTIONS.contains(a))
+            .cloned()
+            .collect(),
         comment: true,
         resolve: true,
         verdicts: ALL_VERDICTS.to_vec(),
@@ -770,7 +1022,11 @@ fn viewer_permissions_of(can_merge: bool, can_edit_labels: bool, can_edit_mainta
 pub async fn viewer_permissions(p: &Supported, number: u64) -> Result<ViewerPermissions, GhError> {
     let (raw, labels) = tokio::join!(read_merge_request(p, number), label_permission(p, number));
     let (raw, (can_edit_labels, _)) = (raw?, labels?);
-    Ok(viewer_permissions_of(raw.viewer_can_merge(), can_edit_labels, false))
+    Ok(viewer_permissions_of(
+        raw.viewer_can_merge(),
+        can_edit_labels,
+        false,
+    ))
 }
 
 #[derive(Deserialize, Default)]
@@ -782,8 +1038,18 @@ struct GlProjectSettings {
 
 /// `decodeProjectMergeCapabilitiesJson`.
 fn merge_capabilities(raw: &GlProjectSettings) -> MergeCapabilities {
-    let method = raw.merge_method.as_deref().unwrap_or("").trim().to_lowercase();
-    let squash = raw.squash_option.as_deref().unwrap_or("").trim().to_lowercase();
+    let method = raw
+        .merge_method
+        .as_deref()
+        .unwrap_or("")
+        .trim()
+        .to_lowercase();
+    let squash = raw
+        .squash_option
+        .as_deref()
+        .unwrap_or("")
+        .trim()
+        .to_lowercase();
     MergeCapabilities {
         merge: method == "merge",
         rebase: method == "rebase_merge" || method == "ff",
@@ -809,12 +1075,32 @@ pub struct Narrowing<'a> {
 
 /// `listableLabels`: a comma would split a name in two, and `None` and `Any` mean something else to GitLab.
 fn listable<'a>(names: &[&'a str]) -> Vec<&'a str> {
-    names.iter().copied().filter(|n| !n.contains(',') && !n.trim().eq_ignore_ascii_case("none") && !n.trim().eq_ignore_ascii_case("any")).collect()
+    names
+        .iter()
+        .copied()
+        .filter(|n| {
+            !n.contains(',')
+                && !n.trim().eq_ignore_ascii_case("none")
+                && !n.trim().eq_ignore_ascii_case("any")
+        })
+        .collect()
 }
 
 /// The REST list's query parameters (`stateParam`, `involvementParams`, `searchParams`, `filterParams`).
-fn list_params(listing: &Listing<'_>, viewer: &str, narrowing: &Narrowing<'_>, per_page: usize) -> String {
-    let mut params: Vec<(&str, String)> = vec![("state", if listing.state == "open" { "opened".into() } else { listing.state.to_owned() })];
+fn list_params(
+    listing: &Listing<'_>,
+    viewer: &str,
+    narrowing: &Narrowing<'_>,
+    per_page: usize,
+) -> String {
+    let mut params: Vec<(&str, String)> = vec![(
+        "state",
+        if listing.state == "open" {
+            "opened".into()
+        } else {
+            listing.state.to_owned()
+        },
+    )];
     let involvement = listing.involvement.unwrap_or("all");
     match involvement {
         "authored" => params.push(("author_username", viewer.to_owned())),
@@ -833,10 +1119,24 @@ fn list_params(listing: &Listing<'_>, viewer: &str, narrowing: &Narrowing<'_>, p
         params.push(("not[labels]", excluded.join(",")));
     }
     if let Some(author) = narrowing.author.filter(|_| involvement != "authored") {
-        params.push(("author_username", if author == "@me" { viewer.to_owned() } else { author.to_owned() }));
+        params.push((
+            "author_username",
+            if author == "@me" {
+                viewer.to_owned()
+            } else {
+                author.to_owned()
+            },
+        ));
     }
     if let Some(draft) = narrowing.draft {
-        params.push(("wip", if draft == "only" { "yes".into() } else { "no".into() }));
+        params.push((
+            "wip",
+            if draft == "only" {
+                "yes".into()
+            } else {
+                "no".into()
+            },
+        ));
     }
     match narrowing.review {
         Some("approved") => params.push(("approved_by_usernames[]", "Any".into())),
@@ -854,7 +1154,12 @@ fn list_params(listing: &Listing<'_>, viewer: &str, narrowing: &Narrowing<'_>, p
     glab::query(&pairs)
 }
 
-fn list_row(p: &Supported, raw: &GlMergeRequest, state: Option<&ListState>, observed: u64) -> ListRow {
+fn list_row(
+    p: &Supported,
+    raw: &GlMergeRequest,
+    state: Option<&ListState>,
+    observed: u64,
+) -> ListRow {
     let author = actor(&raw.author);
     ListRow {
         author_login: author.as_ref().map(|a| a.login.clone()),
@@ -890,39 +1195,83 @@ fn list_row(p: &Supported, raw: &GlMergeRequest, state: Option<&ListState>, obse
 }
 
 /// One page of a project's merge requests, most recently updated first, read at `observed`.
-pub async fn list(p: &Supported, listing: &Listing<'_>, viewer: &str, narrowing: &Narrowing<'_>, observed: u64) -> Result<Vec<ListRow>, GhError> {
+pub async fn list(
+    p: &Supported,
+    listing: &Listing<'_>,
+    viewer: &str,
+    narrowing: &Narrowing<'_>,
+    observed: u64,
+) -> Result<Vec<ListRow>, GhError> {
     let per_page = listing.fetch.clamp(1, MAX_PAGE_SIZE);
-    let path = format!("{}/merge_requests?{}", project(p), list_params(listing, viewer, narrowing, per_page));
+    let path = format!(
+        "{}/merge_requests?{}",
+        project(p),
+        list_params(listing, viewer, narrowing, per_page)
+    );
     let raw: Rows<GlMergeRequest> = get(p, &path).await?;
     let items: Vec<&GlMergeRequest> = rows(&raw).filter(|mr| mr.is_whole()).collect();
     let numbers: Vec<u64> = items.iter().filter_map(|mr| mr.iid.0).collect();
     let states = list_states(p, &numbers).await;
-    Ok(items.into_iter().map(|mr| list_row(p, mr, mr.iid.0.and_then(|n| states.get(&n)), observed)).collect())
+    Ok(items
+        .into_iter()
+        .map(|mr| list_row(p, mr, mr.iid.0.and_then(|n| states.get(&n)), observed))
+        .collect())
 }
 
 /// Lines added and removed by one merge request.
 pub async fn line_counts(p: &Supported, number: u64) -> Result<(u64, u64), GhError> {
-    stats(p, &[number]).await?.remove(&number).ok_or_else(|| GhError::failed("GitLab reported no line counts for the merge request."))
+    stats(p, &[number])
+        .await?
+        .remove(&number)
+        .ok_or_else(|| GhError::failed("GitLab reported no line counts for the merge request."))
 }
 
 /// A project's labels, those matching `search` when there is one.
-async fn project_labels(p: &Supported, search: &str) -> Result<(Vec<(PullRequestLabel, bool)>, bool), GhError> {
+async fn project_labels(
+    p: &Supported,
+    search: &str,
+) -> Result<(Vec<(PullRequestLabel, bool)>, bool), GhError> {
     let mut params = vec![("per_page", "100"), ("include_ancestor_groups", "true")];
     if !search.trim().is_empty() {
         params.push(("search", search.trim()));
     }
-    let raw: Rows<GlLabel> = get(p, &format!("{}/labels?{}", project(p), glab::query(&params))).await?;
+    let raw: Rows<GlLabel> = get(
+        p,
+        &format!("{}/labels?{}", project(p), glab::query(&params)),
+    )
+    .await?;
     let count = raw.as_ref().map_or(0, Vec::len);
     let labels = rows(&raw)
-        .filter_map(|l| Some((PullRequestLabel { name: trimmed(&l.name)?, color: trimmed(&l.color), description: Some(trimmed(&l.description)) }, l.archived.0 == Some(true))))
+        .filter_map(|l| {
+            Some((
+                PullRequestLabel {
+                    name: trimmed(&l.name)?,
+                    color: trimmed(&l.color),
+                    description: Some(trimmed(&l.description)),
+                },
+                l.archived.0 == Some(true),
+            ))
+        })
         .collect();
     Ok((labels, count >= MAX_PAGE_SIZE))
 }
 
 /// `listRepositoryLabels`, for the label filter: name and colour.
-pub async fn repository_labels(p: &Supported, search: &str) -> Result<(Vec<PullRequestLabel>, bool), GhError> {
+pub async fn repository_labels(
+    p: &Supported,
+    search: &str,
+) -> Result<(Vec<PullRequestLabel>, bool), GhError> {
     let (labels, truncated) = project_labels(p, search).await?;
-    Ok((labels.into_iter().map(|(l, _)| PullRequestLabel { description: None, ..l }).collect(), truncated))
+    Ok((
+        labels
+            .into_iter()
+            .map(|(l, _)| PullRequestLabel {
+                description: None,
+                ..l
+            })
+            .collect(),
+        truncated,
+    ))
 }
 
 /// GitLab's user and issue searches answer nothing under three characters (`hostSearchParams`).
@@ -932,18 +1281,30 @@ fn host_search(search: &str) -> Option<&str> {
 }
 
 /// `projects/:id/users`, as reviewer candidates with their numeric ids.
-async fn project_users(p: &Supported, search: &str) -> Result<(Vec<(u64, PullRequestActor)>, bool), GhError> {
+async fn project_users(
+    p: &Supported,
+    search: &str,
+) -> Result<(Vec<(u64, PullRequestActor)>, bool), GhError> {
     let mut params = vec![("per_page", "100")];
     if let Some(search) = host_search(search) {
         params.push(("search", search));
     }
-    let raw: Rows<GlUser> = get(p, &format!("{}/users?{}", project(p), glab::query(&params))).await?;
+    let raw: Rows<GlUser> =
+        get(p, &format!("{}/users?{}", project(p), glab::query(&params))).await?;
     let count = raw.as_ref().map_or(0, Vec::len);
-    Ok((rows(&raw).filter_map(|u| Some((u.id.0?, actor(u)?))).collect(), count >= MAX_PAGE_SIZE))
+    Ok((
+        rows(&raw)
+            .filter_map(|u| Some((u.id.0?, actor(u)?)))
+            .collect(),
+        count >= MAX_PAGE_SIZE,
+    ))
 }
 
 /// `searchRepositoryAuthors`.
-pub async fn assignable_users(p: &Supported, search: &str) -> Result<(Vec<PullRequestActor>, bool), GhError> {
+pub async fn assignable_users(
+    p: &Supported,
+    search: &str,
+) -> Result<(Vec<PullRequestActor>, bool), GhError> {
     let (users, truncated) = project_users(p, search).await?;
     Ok((users.into_iter().map(|(_, a)| a).collect(), truncated))
 }
@@ -961,7 +1322,10 @@ struct GlReference {
 fn reference_searches(search: &str) -> Vec<Vec<(&'static str, String)>> {
     let text = search.trim();
     let numeric = !text.is_empty() && text.chars().all(|c| c.is_ascii_digit());
-    let mut recent = vec![("order_by", "updated_at".to_owned()), ("sort", "desc".to_owned())];
+    let mut recent = vec![
+        ("order_by", "updated_at".to_owned()),
+        ("sort", "desc".to_owned()),
+    ];
     if !numeric {
         if let Some(search) = host_search(text) {
             recent.extend([("search", search.to_owned()), ("in", "title".to_owned())]);
@@ -976,22 +1340,46 @@ fn reference_searches(search: &str) -> Vec<Vec<(&'static str, String)>> {
 }
 
 /// Issues (`#`) or merge requests (`!`) a composer can reference.
-pub async fn references(p: &Supported, kind: ReferenceKind, search: &str) -> Result<Vec<ReferenceCandidate>, GhError> {
-    let endpoint = if kind == ReferenceKind::Issue { "issues" } else { "merge_requests" };
-    let sigil = if kind == ReferenceKind::Issue { "#" } else { "!" };
+pub async fn references(
+    p: &Supported,
+    kind: ReferenceKind,
+    search: &str,
+) -> Result<Vec<ReferenceCandidate>, GhError> {
+    let endpoint = if kind == ReferenceKind::Issue {
+        "issues"
+    } else {
+        "merge_requests"
+    };
+    let sigil = if kind == ReferenceKind::Issue {
+        "#"
+    } else {
+        "!"
+    };
     let mut found = vec![];
     for mut params in reference_searches(search) {
         params.push(("per_page", REFERENCE_PAGE_SIZE.to_string()));
         let pairs: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        let raw: Rows<GlReference> = get(p, &format!("{}/{endpoint}?{}", project(p), glab::query(&pairs))).await?;
+        let raw: Rows<GlReference> = get(
+            p,
+            &format!("{}/{endpoint}?{}", project(p), glab::query(&pairs)),
+        )
+        .await?;
         for r in rows(&raw) {
-            let (Some(iid), Some(title)) = (r.iid.0.filter(|n| *n > 0), r.title.0.clone()) else { continue };
+            let (Some(iid), Some(title)) = (r.iid.0.filter(|n| *n > 0), r.title.0.clone()) else {
+                continue;
+            };
             let state = match r.state.as_deref() {
                 Some("merged") => PullRequestState::Merged,
                 Some("opened") => PullRequestState::Open,
                 _ => PullRequestState::Closed,
             };
-            found.push(ReferenceCandidate { reference: format!("{sigil}{iid}"), kind, number: iid, title, state });
+            found.push(ReferenceCandidate {
+                reference: format!("{sigil}{iid}"),
+                kind,
+                number: iid,
+                title,
+                state,
+            });
         }
     }
     Ok(found)
@@ -1001,7 +1389,12 @@ pub async fn references(p: &Supported, kind: ReferenceKind, search: &str) -> Res
 // One merge request
 // ---------------------------------------------------------------------------
 
-fn summary_of(p: &Supported, raw: &GlMergeRequest, counts: Option<(u64, u64)>, state: Option<&ListState>) -> PullRequestSummary {
+fn summary_of(
+    p: &Supported,
+    raw: &GlMergeRequest,
+    counts: Option<(u64, u64)>,
+    state: Option<&ListState>,
+) -> PullRequestSummary {
     PullRequestSummary {
         provider: Provider::GitLab.kind().to_owned(),
         project_id: p.project_id.as_str().into(),
@@ -1034,7 +1427,11 @@ fn summary_of(p: &Supported, raw: &GlMergeRequest, counts: Option<(u64, u64)>, s
 /// `getChangeRequestSummary`: the merge request with its line counts and list state.
 pub async fn summary(p: &Supported, number: u64) -> Result<PullRequestSummary, GhError> {
     let one = [number];
-    let (raw, counts, states) = tokio::join!(read_merge_request(p, number), stats(p, &one), list_states(p, &one));
+    let (raw, counts, states) = tokio::join!(
+        read_merge_request(p, number),
+        stats(p, &one),
+        list_states(p, &one)
+    );
     let raw = raw?;
     let counts = optional(counts.map(|mut c| c.remove(&number)), None)?;
     Ok(summary_of(p, &raw, counts, states.get(&number)))
@@ -1073,7 +1470,9 @@ pub async fn detail(p: &Supported, number: u64) -> Result<PullRequestDetail, GhE
         is_draft: raw.is_draft(),
         mergeability: raw.mergeability(),
         merge_blocker: match raw.detailed_merge_status.as_deref() {
-            Some("not_approved" | "ci_must_pass" | "ci_still_running" | "discussions_not_resolved") => Some("blocked"),
+            Some(
+                "not_approved" | "ci_must_pass" | "ci_still_running" | "discussions_not_resolved",
+            ) => Some("blocked"),
             Some("conflict") => Some("conflicting"),
             _ => None,
         },
@@ -1128,12 +1527,18 @@ pub async fn preview(p: &Supported, number: u64) -> Result<PullRequestPreview, G
 pub async fn pull_request_checks(p: &Supported, number: u64) -> Result<PullRequestChecks, GhError> {
     let raw = read_merge_request(p, number).await?;
     let checks = checks_of(p, number, &raw).await?;
-    Ok(PullRequestChecks { observed_at: Some(now_ms().into()), state: raw.state(), checks })
+    Ok(PullRequestChecks {
+        observed_at: Some(now_ms().into()),
+        state: raw.state(),
+        checks,
+    })
 }
 
 async fn diff_refs(p: &Supported, number: u64) -> Result<DiffRefs, GhError> {
     let raw = read_merge_request(p, number).await?;
-    raw.diff_refs.refs().ok_or_else(|| GhError::failed("The merge request reported no diff revisions."))
+    raw.diff_refs
+        .refs()
+        .ok_or_else(|| GhError::failed("The merge request reported no diff revisions."))
 }
 
 /// The head commit of a merge request, when GitLab reports one.
@@ -1146,7 +1551,7 @@ pub async fn guide_source(p: &Supported, number: u64) -> Result<github::GuideSou
     let raw = read_merge_request(p, number).await?;
     Ok(github::GuideSource {
         head: trimmed(&raw.sha),
-        base_branch: trimmed(&raw.target_branch).unwrap_or_else(|| "main".into()),
+        base_branch: as_named(&raw.target_branch).unwrap_or_else(|| "main".into()),
         title: text(&raw.title),
         body: text(&raw.description),
     })
@@ -1175,15 +1580,30 @@ struct FileStatsNode {
 }
 
 /// `getFileStats` → `toChangeBreakdown`: `None` when GitLab listed fewer files than it counted.
-pub async fn change_breakdown(p: &Supported, number: u64) -> Result<Option<ChangeBreakdown>, GhError> {
-    let data: ProjectOf<MergeRequestOf<FileStatsNode>> = graphql(p, FILE_STATS_QUERY, number).await?;
-    let Some(node) = data.project.merge_request.as_ref() else { return Ok(None) };
+pub async fn change_breakdown(
+    p: &Supported,
+    number: u64,
+) -> Result<Option<ChangeBreakdown>, GhError> {
+    let data: ProjectOf<MergeRequestOf<FileStatsNode>> =
+        graphql(p, FILE_STATS_QUERY, number).await?;
+    let Some(node) = data.project.merge_request.as_ref() else {
+        return Ok(None);
+    };
     let files: Vec<&FileStat> = rows(&node.diff_stats).collect();
-    let counted = node.diff_stats_summary.as_ref().and_then(|s| s.file_count.0);
+    let counted = node
+        .diff_stats_summary
+        .as_ref()
+        .and_then(|s| s.file_count.0);
     if counted.is_none_or(|n| (files.len() as u64) < n) {
         return Ok(None);
     }
-    Ok(Some(github::breakdown(files.iter().map(|f| (f.path.as_deref().unwrap_or(""), f.additions.unwrap_or(0), f.deletions.unwrap_or(0))))))
+    Ok(Some(github::breakdown(files.iter().map(|f| {
+        (
+            f.path.as_deref().unwrap_or(""),
+            f.additions.unwrap_or(0),
+            f.deletions.unwrap_or(0),
+        )
+    }))))
 }
 
 #[derive(Deserialize, Default)]
@@ -1195,13 +1615,22 @@ struct GlCommitRefs {
 
 /// A file's text at a revision; a binary or oversized one is refused.
 async fn file_at(p: &Supported, path: &str, revision: &str) -> Result<String, GhError> {
-    let endpoint = format!("{}/repository/files/{}/raw?ref={}", project(p), glab::encode(path), glab::encode(revision));
+    let endpoint = format!(
+        "{}/repository/files/{}/raw?ref={}",
+        project(p),
+        glab::encode(path),
+        glab::encode(revision)
+    );
     let contents = glab::api(p.cwd(), &p.host, &Api::get(&endpoint).slow()).await?;
     if contents.len() > DIFF_FILE_MAX_BYTES {
-        return Err(GhError::failed(format!("The diff file '{path}' exceeds the 1 MB expansion limit.")));
+        return Err(GhError::failed(format!(
+            "The diff file '{path}' exceeds the 1 MB expansion limit."
+        )));
     }
     if contents.contains('\0') || contents.contains('\u{FFFD}') {
-        return Err(GhError::failed(format!("The diff file '{path}' is binary.")));
+        return Err(GhError::failed(format!(
+            "The diff file '{path}' is binary."
+        )));
     }
     Ok(contents)
 }
@@ -1216,38 +1645,93 @@ struct GlChangedFile {
     diff: Option<String>,
 }
 
-pub(super) async fn changed_files(p: &Supported, number: u64) -> Result<super::pull_requests::ChangedFiles, GhError> {
-    let files: Vec<GlChangedFile> = get(p, &format!("{}/diffs?per_page=100", merge_request(p, number))).await?;
+pub(super) async fn changed_files(
+    p: &Supported,
+    number: u64,
+) -> Result<super::pull_requests::ChangedFiles, GhError> {
+    let files: Vec<GlChangedFile> = get(
+        p,
+        &format!("{}/diffs?per_page=100", merge_request(p, number)),
+    )
+    .await?;
     let truncated = files.len() >= 100;
-    let files = files.into_iter().map(|file| {
-        let change = if file.new_file { "added" } else if file.deleted_file { "deleted" } else if file.renamed_file { "renamed" } else { "modified" };
-        super::pull_requests::ChangedFile {
-            old_path: (file.old_path != file.new_path).then_some(file.old_path), path: file.new_path, change, patch: file.diff,
-        }
-    }).collect();
+    let files = files
+        .into_iter()
+        .map(|file| {
+            let change = if file.new_file {
+                "added"
+            } else if file.deleted_file {
+                "deleted"
+            } else if file.renamed_file {
+                "renamed"
+            } else {
+                "modified"
+            };
+            super::pull_requests::ChangedFile {
+                old_path: (file.old_path != file.new_path).then_some(file.old_path),
+                path: file.new_path,
+                change,
+                patch: file.diff,
+            }
+        })
+        .collect();
     Ok(super::pull_requests::ChangedFiles { files, truncated })
 }
 
 /// A changed file before and after.
-pub async fn diff_file_contents(p: &Supported, number: u64, file: &FileOfDiff<'_>) -> Result<DiffFileContents, GhError> {
+pub async fn diff_file_contents(
+    p: &Supported,
+    number: u64,
+    file: &FileOfDiff<'_>,
+) -> Result<DiffFileContents, GhError> {
     let refs = match file.commit {
         Some(commit) => {
             if commit.len() < 7 || !commit.chars().all(|c| c.is_ascii_hexdigit()) {
                 return Err(GhError::failed("The named commit was not a commit sha."));
             }
-            let raw: Fields<GlCommitRefs> = get(p, &format!("{}/repository/commits/{commit}", project(p))).await?;
-            let parent = raw.parent_ids.iter().flatten().next().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+            let raw: Fields<GlCommitRefs> =
+                get(p, &format!("{}/repository/commits/{commit}", project(p))).await?;
+            let parent = raw
+                .parent_ids
+                .iter()
+                .flatten()
+                .next()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
             match (parent, trimmed(&raw.id)) {
-                (Some(base), Some(head)) => DiffRefs { base: base.clone(), head, start: base },
-                (None, Some(head)) if file.change == "new" => DiffRefs { base: String::new(), head, start: String::new() },
-                _ => return Err(GhError::failed(format!("Commit {commit} reported no parent revision."))),
+                (Some(base), Some(head)) => DiffRefs {
+                    base: base.clone(),
+                    head,
+                    start: base,
+                },
+                (None, Some(head)) if file.change == "new" => DiffRefs {
+                    base: String::new(),
+                    head,
+                    start: String::new(),
+                },
+                _ => {
+                    return Err(GhError::failed(format!(
+                        "Commit {commit} reported no parent revision."
+                    )));
+                }
             }
         }
         None => diff_refs(p, number).await?,
     };
-    let old_contents = if file.change == "new" { String::new() } else { file_at(p, file.old_path, &refs.base).await? };
-    let new_contents = if file.change == "deleted" { String::new() } else { file_at(p, file.new_path, &refs.head).await? };
-    Ok(DiffFileContents { old_contents, new_contents })
+    let old_contents = if file.change == "new" {
+        String::new()
+    } else {
+        file_at(p, file.old_path, &refs.base).await?
+    };
+    let new_contents = if file.change == "deleted" {
+        String::new()
+    } else {
+        file_at(p, file.new_path, &refs.head).await?
+    };
+    Ok(DiffFileContents {
+        old_contents,
+        new_contents,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1268,7 +1752,10 @@ const AWARDS: [(&str, &str, ReactionContent); 8] = [
 
 /// GitLab's award name (`thumbsup`) of a reaction a client names in t3code's words (`thumbs-up`).
 pub fn award_name(content: &str) -> Option<&'static str> {
-    AWARDS.iter().find(|(named, _, _)| *named == content).map(|(_, award, _)| *award)
+    AWARDS
+        .iter()
+        .find(|(named, _, _)| *named == content)
+        .map(|(_, award, _)| *award)
 }
 
 #[derive(Deserialize, Default)]
@@ -1281,17 +1768,33 @@ struct Award {
 
 /// `toReactions`: awards grouped by reaction, in the order first given; the
 /// viewer counts but is not named among the actors.
-fn to_reactions<'a>(awards: impl Iterator<Item = &'a Award>, viewer: Option<&str>) -> Vec<Reaction> {
+fn to_reactions<'a>(
+    awards: impl Iterator<Item = &'a Award>,
+    viewer: Option<&str>,
+) -> Vec<Reaction> {
     let viewer = viewer.map(str::to_lowercase);
     let mut groups: Vec<Reaction> = vec![];
     for award in awards {
         let name = award.name.as_deref().unwrap_or("").trim().to_lowercase();
-        let Some(content) = AWARDS.iter().find(|(_, n, _)| *n == name).map(|(_, _, c)| *c) else { continue };
-        let Some(user) = trimmed(&award.user.username) else { continue };
+        let Some(content) = AWARDS
+            .iter()
+            .find(|(_, n, _)| *n == name)
+            .map(|(_, _, c)| *c)
+        else {
+            continue;
+        };
+        let Some(user) = trimmed(&award.user.username) else {
+            continue;
+        };
         let index = match groups.iter().position(|g| g.content == content) {
             Some(i) => i,
             None => {
-                groups.push(Reaction { content, count: 0, actors: vec![], viewer_has_reacted: false });
+                groups.push(Reaction {
+                    content,
+                    count: 0,
+                    actors: vec![],
+                    viewer_has_reacted: false,
+                });
                 groups.len() - 1
             }
         };
@@ -1365,7 +1868,10 @@ fn note_id_of(gid: &Loose<String>) -> Option<String> {
 /// `textEditedAt`: resolving moves `lastEditedAt` on every note, so only an edit by someone counts.
 fn text_edited_at(note: &AwardNote) -> Option<String> {
     let edited = trimmed(&note.last_edited_at)?;
-    let by = note.last_edited_by.as_ref().and_then(|u| trimmed(&u.username));
+    let by = note
+        .last_edited_by
+        .as_ref()
+        .and_then(|u| trimmed(&u.username));
     (by.is_some() && note.resolved.0 != Some(true)).then_some(edited)
 }
 
@@ -1374,7 +1880,9 @@ fn read_award_page(data: &AwardData, awards: &mut Awards, first: bool) -> Option
     let viewer = trimmed(&data.current_user.username);
     let merge_request = data.project.merge_request.as_ref();
     if first {
-        awards.reactions = merge_request.map(|mr| to_reactions(rows(&mr.award_emoji.nodes), viewer.as_deref())).unwrap_or_default();
+        awards.reactions = merge_request
+            .map(|mr| to_reactions(rows(&mr.award_emoji.nodes), viewer.as_deref()))
+            .unwrap_or_default();
         awards.viewer = viewer.clone();
     }
     let notes = merge_request.map(|mr| &mr.notes);
@@ -1382,7 +1890,9 @@ fn read_award_page(data: &AwardData, awards: &mut Awards, first: bool) -> Option
         if let (Some(author), Some(true)) = (trimmed(&note.author.username), note.author.bot.0) {
             awards.bots.insert(author.to_lowercase());
         }
-        let Some(id) = note_id_of(&note.id) else { continue };
+        let Some(id) = note_id_of(&note.id) else {
+            continue;
+        };
         let reactions = to_reactions(rows(&note.award_emoji.nodes), viewer.as_deref());
         if !reactions.is_empty() {
             awards.by_note.insert(id.clone(), reactions);
@@ -1392,14 +1902,20 @@ fn read_award_page(data: &AwardData, awards: &mut Awards, first: bool) -> Option
         }
     }
     let page = notes.map(|n| &n.page_info)?;
-    (page.has_next_page.0 == Some(true)).then(|| trimmed(&page.end_cursor)).flatten()
+    (page.has_next_page.0 == Some(true))
+        .then(|| trimmed(&page.end_cursor))
+        .flatten()
 }
 
 async fn list_awards(p: &Supported, number: u64) -> Result<Awards, GhError> {
     let mut awards = Awards::default();
     let mut cursor: Option<String> = None;
     for page in 0..CONVERSATION_PAGES {
-        let vars = AwardVariables { full_path: p.repository.trim(), iid: number.to_string(), cursor: cursor.clone() };
+        let vars = AwardVariables {
+            full_path: p.repository.trim(),
+            iid: number.to_string(),
+            cursor: cursor.clone(),
+        };
         let data: AwardData = glab::graphql(p.cwd(), &p.host, AWARD_EMOJI_QUERY, vars).await?;
         match read_award_page(&data, &mut awards, page == 0) {
             Some(next) => cursor = Some(next),
@@ -1468,11 +1984,18 @@ fn note_comments(raw: &Rows<GlNote>) -> Vec<NoteComment> {
         .filter(|n| !n.body.as_deref().unwrap_or("").trim().is_empty())
         .map(|n| NoteComment {
             id: n.id.unwrap_or(0).to_string(),
-            kind: if n.kind.as_deref().map(str::trim) == Some("DiffNote") { CommentKind::ReviewComment } else { CommentKind::IssueComment },
+            kind: if n.kind.as_deref().map(str::trim) == Some("DiffNote") {
+                CommentKind::ReviewComment
+            } else {
+                CommentKind::IssueComment
+            },
             author: actor(&n.author),
             body: text(&n.body),
             created_at: text(&n.created_at),
-            path: n.position.as_ref().and_then(|pos| trimmed(&pos.new_path).or_else(|| trimmed(&pos.old_path))),
+            path: n
+                .position
+                .as_ref()
+                .and_then(|pos| as_named(&pos.new_path).or_else(|| as_named(&pos.old_path))),
         })
         .collect()
 }
@@ -1495,8 +2018,12 @@ fn discussions_of(raw: &Rows<GlDiscussion>) -> (Vec<Discussion>, Vec<String>) {
     let mut threads = vec![];
     let mut findings = vec![];
     for discussion in rows(raw) {
-        let Some(id) = trimmed(&discussion.id) else { continue };
-        let notes: Vec<&GlNote> = rows(&discussion.notes).filter(|n| n.is_whole() && n.system.0 != Some(true)).collect();
+        let Some(id) = trimmed(&discussion.id) else {
+            continue;
+        };
+        let notes: Vec<&GlNote> = rows(&discussion.notes)
+            .filter(|n| n.is_whole() && n.system.0 != Some(true))
+            .collect();
         let Some(root) = notes.first() else { continue };
         let comments = notes
             .iter()
@@ -1518,38 +2045,75 @@ fn discussions_of(raw: &Rows<GlDiscussion>) -> (Vec<Discussion>, Vec<String>) {
             if !resolved {
                 findings.push(root.id.unwrap_or(0).to_string());
             }
-            threads.push(Discussion { id, path: None, line: None, side: DiffSide::Right, resolved, refs: None, comments });
+            threads.push(Discussion {
+                id,
+                path: None,
+                line: None,
+                side: DiffSide::Right,
+                resolved,
+                refs: None,
+                comments,
+            });
             continue;
         };
         let (side, path, line) = match position.position_type.as_deref() {
             Some("text") => {
                 if position.new_line.is_none() {
-                    (DiffSide::Left, trimmed(&position.old_path), position.old_line.0)
+                    (
+                        DiffSide::Left,
+                        as_named(&position.old_path),
+                        position.old_line.0,
+                    )
                 } else {
-                    (DiffSide::Right, trimmed(&position.new_path), position.new_line.0)
+                    (
+                        DiffSide::Right,
+                        as_named(&position.new_path),
+                        position.new_line.0,
+                    )
                 }
             }
-            Some("file" | "image") => (DiffSide::Right, trimmed(&position.new_path).or_else(|| trimmed(&position.old_path)), None),
+            Some("file" | "image") => (
+                DiffSide::Right,
+                as_named(&position.new_path).or_else(|| as_named(&position.old_path)),
+                None,
+            ),
             _ => continue,
         };
         let Some(path) = path else { continue };
-        let refs = match (trimmed(&position.base_sha), trimmed(&position.start_sha), trimmed(&position.head_sha)) {
+        let refs = match (
+            trimmed(&position.base_sha),
+            trimmed(&position.start_sha),
+            trimmed(&position.head_sha),
+        ) {
             (Some(base), Some(start), Some(head)) => Some(DiffRefs { base, head, start }),
             _ => None,
         };
-        threads.push(Discussion { id, path: Some(path), line: line.filter(|l| *l > 0), side, resolved, refs, comments });
+        threads.push(Discussion {
+            id,
+            path: Some(path),
+            line: line.filter(|l| *l > 0),
+            side,
+            resolved,
+            refs,
+            comments,
+        });
     }
     (threads, findings)
 }
 
 /// Pages of a list endpoint, up to `CONVERSATION_PAGES`; whether more were left unread.
-async fn pages<T: serde::de::DeserializeOwned + Default>(p: &Supported, path: &str, extra: &[(&str, &str)]) -> Result<(Vec<Fields<T>>, bool), GhError> {
+async fn pages<T: serde::de::DeserializeOwned + Default>(
+    p: &Supported,
+    path: &str,
+    extra: &[(&str, &str)],
+) -> Result<(Vec<Fields<T>>, bool), GhError> {
     let mut all = vec![];
     for page in 1..=CONVERSATION_PAGES {
         let page_text = page.to_string();
         let mut params = vec![("per_page", "100"), ("page", page_text.as_str())];
         params.extend_from_slice(extra);
-        let raw: Loose<Vec<Fields<T>>> = get(p, &format!("{path}?{}", glab::query(&params))).await?;
+        let raw: Loose<Vec<Fields<T>>> =
+            get(p, &format!("{path}?{}", glab::query(&params))).await?;
         let got = raw.0.unwrap_or_default();
         let full = got.len() >= MAX_PAGE_SIZE;
         all.extend(got);
@@ -1592,7 +2156,15 @@ fn commits_of(raw: &Rows<GlCommit>) -> Vec<Commit> {
                 committed_date: committed.into(),
                 additions: c.stats.as_ref().map(|s| s.additions.unwrap_or(0)),
                 deletions: c.stats.as_ref().map(|s| s.deletions.unwrap_or(0)),
-                authors: login.map(|login| PullRequestActor { is_bot: None, login, name: trimmed(&c.author_name), avatar_url: None }).into_iter().collect(),
+                authors: login
+                    .map(|login| PullRequestActor {
+                        is_bot: None,
+                        login,
+                        name: trimmed(&c.author_name),
+                        avatar_url: None,
+                    })
+                    .into_iter()
+                    .collect(),
             })
         })
         .collect();
@@ -1607,7 +2179,11 @@ pub async fn activity(p: &Supported, number: u64) -> Result<Option<PullRequestAc
     let discussions_path = format!("{base}/discussions");
     let commits_path = format!("{base}/commits?per_page=100&with_stats=true");
     let (notes, discussions, commits, awards, detail, identity) = tokio::join!(
-        pages::<GlNote>(p, &notes_path, &[("order_by", "created_at"), ("sort", "asc")]),
+        pages::<GlNote>(
+            p,
+            &notes_path,
+            &[("order_by", "created_at"), ("sort", "asc")]
+        ),
         pages::<GlDiscussion>(p, &discussions_path, &[]),
         get::<Rows<GlCommit>>(p, &commits_path),
         list_awards(p, number),
@@ -1622,7 +2198,11 @@ pub async fn activity(p: &Supported, number: u64) -> Result<Option<PullRequestAc
     let (discussions, discussions_truncated) = optional(discussions, (vec![], true))?;
     let commits = optional(commits, Loose(None))?;
     let awards = optional(awards, Awards::default())?;
-    let viewer = awards.viewer.clone().or_else(|| identity.ok().map(|(_, login)| login)).map(|v| v.to_lowercase());
+    let viewer = awards
+        .viewer
+        .clone()
+        .or_else(|| identity.ok().map(|(_, login)| login))
+        .map(|v| v.to_lowercase());
     let url = detail.as_ref().and_then(|d| trimmed(&d.web_url));
     let current_refs = detail.as_ref().and_then(|d| d.diff_refs.refs());
 
@@ -1630,10 +2210,23 @@ pub async fn activity(p: &Supported, number: u64) -> Result<Option<PullRequestAc
     let (threads, findings) = discussions_of(&Loose(Some(discussions)));
     let findings: HashSet<String> = findings.into_iter().collect();
     let with_bot = |author: Option<PullRequestActor>| {
-        author.map(|a| if awards.bots.contains(&a.login.to_lowercase()) { PullRequestActor { is_bot: Some(true), ..a } } else { a })
+        author.map(|a| {
+            if awards.bots.contains(&a.login.to_lowercase()) {
+                PullRequestActor {
+                    is_bot: Some(true),
+                    ..a
+                }
+            } else {
+                a
+            }
+        })
     };
     let note_url = |id: &str| url.as_ref().map(|u| format!("{u}#note_{id}"));
-    let mine = |author: &Option<PullRequestActor>| viewer.as_deref().is_some_and(|v| author.as_ref().is_some_and(|a| a.login.to_lowercase() == v));
+    let mine = |author: &Option<PullRequestActor>| {
+        viewer
+            .as_deref()
+            .is_some_and(|v| author.as_ref().is_some_and(|a| a.login.to_lowercase() == v))
+    };
     let thread_comment = |c: NoteComment| ThreadComment {
         edited_at: awards.edited_at.get(&c.id).cloned().map(Into::into),
         url: note_url(&c.id),
@@ -1649,7 +2242,11 @@ pub async fn activity(p: &Supported, number: u64) -> Result<Option<PullRequestAc
     let comments: Vec<Comment> = note_comments(&notes)
         .into_iter()
         .map(|c| Comment {
-            kind: if findings.contains(&c.id) { CommentKind::ReviewComment } else { c.kind },
+            kind: if findings.contains(&c.id) {
+                CommentKind::ReviewComment
+            } else {
+                c.kind
+            },
             edited_at: awards.edited_at.get(&c.id).cloned().map(Into::into),
             url: note_url(&c.id),
             review_state: None,
@@ -1666,7 +2263,8 @@ pub async fn activity(p: &Supported, number: u64) -> Result<Option<PullRequestAc
     let mut overview_threads = vec![];
     for thread in threads {
         let count = thread.comments.len() as u64;
-        let thread_comments: Vec<ThreadComment> = thread.comments.into_iter().map(thread_comment).collect();
+        let thread_comments: Vec<ThreadComment> =
+            thread.comments.into_iter().map(thread_comment).collect();
         match thread.path {
             Some(path) => review_threads.push(ReviewThread {
                 id: thread.id,
@@ -1697,7 +2295,10 @@ pub async fn activity(p: &Supported, number: u64) -> Result<Option<PullRequestAc
     }
     Ok(Some(PullRequestActivity {
         author: detail.as_ref().and_then(|d| actor(&d.author)),
-        reviewers: detail.as_ref().map(|d| rows(&d.reviewers).filter_map(actor).collect()).unwrap_or_default(),
+        reviewers: detail
+            .as_ref()
+            .map(|d| rows(&d.reviewers).filter_map(actor).collect())
+            .unwrap_or_default(),
         comment_count: comments.len() as u64,
         comments,
         comments_truncated: notes_truncated || discussions_truncated,
@@ -1747,18 +2348,45 @@ pub struct MergeRequestDraft<'a> {
 }
 
 /// The open merge request of `branch` in `repository`, if it has one.
-pub async fn find_open_merge_request(cwd: Option<&str>, host: &str, repository: &str, branch: &str) -> Result<Option<MadeMergeRequest>, GhError> {
-    let path = format!("projects/{}/merge_requests?{}", glab::project_path(repository), glab::query(&[("state", "opened"), ("source_branch", branch), ("per_page", "1")]));
+pub async fn find_open_merge_request(
+    cwd: Option<&str>,
+    host: &str,
+    repository: &str,
+    branch: &str,
+) -> Result<Option<MadeMergeRequest>, GhError> {
+    let path = format!(
+        "projects/{}/merge_requests?{}",
+        glab::project_path(repository),
+        glab::query(&[
+            ("state", "opened"),
+            ("source_branch", branch),
+            ("per_page", "1")
+        ])
+    );
     let found: Vec<MadeMergeRequest> = glab::api_json(cwd, host, &Api::get(&path)).await?;
     Ok(found.into_iter().next())
 }
 
 /// Opens a merge request from a pushed branch.
-pub async fn create_merge_request(cwd: Option<&str>, host: &str, repository: &str, new: &MergeRequestDraft<'_>) -> Result<MadeMergeRequest, GhError> {
+pub async fn create_merge_request(
+    cwd: Option<&str>,
+    host: &str,
+    repository: &str,
+    new: &MergeRequestDraft<'_>,
+) -> Result<MadeMergeRequest, GhError> {
     let path = format!("projects/{}/merge_requests", glab::project_path(repository));
     let already = new.title.trim_start().to_lowercase().starts_with("draft:");
-    let title = if new.draft && !already { format!("Draft: {}", new.title) } else { new.title.to_owned() };
-    let body = NewMergeRequest { source_branch: new.source_branch, target_branch: new.target_branch, title, description: new.description };
+    let title = if new.draft && !already {
+        format!("Draft: {}", new.title)
+    } else {
+        new.title.to_owned()
+    };
+    let body = NewMergeRequest {
+        source_branch: new.source_branch,
+        target_branch: new.target_branch,
+        title,
+        description: new.description,
+    };
     glab::api_json(cwd, host, &Api::send("POST", &path, &body)?.slow()).await
 }
 
@@ -1766,16 +2394,38 @@ pub async fn create_merge_request(cwd: Option<&str>, host: &str, repository: &st
 // Writes
 // ---------------------------------------------------------------------------
 
-async fn mr_command(p: &Supported, subcommand: &str, number: u64, flags: &[&str]) -> Result<(), GhError> {
+async fn mr_command(
+    p: &Supported,
+    subcommand: &str,
+    number: u64,
+    flags: &[&str],
+) -> Result<(), GhError> {
     let n = number.to_string();
-    let mut args = vec!["mr", subcommand, n.as_str(), "--repo", p.repository.as_str()];
+    let mut args = vec![
+        "mr",
+        subcommand,
+        n.as_str(),
+        "--repo",
+        p.repository.as_str(),
+    ];
     args.extend_from_slice(flags);
-    glab::run(p.cwd(), &p.host, &args, None, glab::SLOW_TIMEOUT).await.map(|_| ())
+    glab::run(p.cwd(), &p.host, &args, None, glab::SLOW_TIMEOUT)
+        .await
+        .map(|_| ())
 }
 
 /// `runMergeRequestAction`, for the actions of [`ACTIONS`].
-pub async fn run_action(p: &Supported, number: u64, action: &PullRequestAction, merge_method: Option<&str>) -> Result<(), GhError> {
-    let squash: &[&str] = if merge_method == Some("squash") { &["--squash"] } else { &[] };
+pub async fn run_action(
+    p: &Supported,
+    number: u64,
+    action: &PullRequestAction,
+    merge_method: Option<&str>,
+) -> Result<(), GhError> {
+    let squash: &[&str] = if merge_method == Some("squash") {
+        &["--squash"]
+    } else {
+        &[]
+    };
     match action {
         PullRequestAction::Merge | PullRequestAction::EnableAutoMerge => {
             if merge_method == Some("rebase") {
@@ -1784,7 +2434,11 @@ pub async fn run_action(p: &Supported, number: u64, action: &PullRequestAction, 
             }
             let head = diff_refs(p, number).await?.head;
             // glab defaults to auto-merge during a running pipeline.
-            let auto = if *action == PullRequestAction::Merge { "--auto-merge=false" } else { "--auto-merge=true" };
+            let auto = if *action == PullRequestAction::Merge {
+                "--auto-merge=false"
+            } else {
+                "--auto-merge=true"
+            };
             let mut flags = vec![auto, "--yes"];
             flags.extend_from_slice(squash);
             flags.extend(["--sha", head.as_str()]);
@@ -1792,7 +2446,10 @@ pub async fn run_action(p: &Supported, number: u64, action: &PullRequestAction, 
         }
         // `glab mr merge` arms auto-merge and never disarms it.
         PullRequestAction::DisableAutoMerge => {
-            let path = format!("{}/cancel_merge_when_pipeline_succeeds", merge_request(p, number));
+            let path = format!(
+                "{}/cancel_merge_when_pipeline_succeeds",
+                merge_request(p, number)
+            );
             write(p, Api::call("POST", &path)).await
         }
         PullRequestAction::Ready => mr_command(p, "update", number, &["--ready"]).await,
@@ -1800,7 +2457,10 @@ pub async fn run_action(p: &Supported, number: u64, action: &PullRequestAction, 
         PullRequestAction::Close => mr_command(p, "close", number, &[]).await,
         PullRequestAction::Reopen => mr_command(p, "reopen", number, &[]).await,
         PullRequestAction::UpdateBranch => mr_command(p, "rebase", number, &[]).await,
-        other => Err(GhError::failed(format!("GitLab merge request action {} is unsupported here.", other.as_str()))),
+        other => Err(GhError::failed(format!(
+            "GitLab merge request action {} is unsupported here.",
+            other.as_str()
+        ))),
     }
 }
 
@@ -1821,9 +2481,20 @@ struct MergeRequestUpdate<'a> {
 }
 
 /// `updateMergeRequest`: omitted fields remain unchanged, empty ones clear them.
-pub async fn update(p: &Supported, number: u64, title: Option<&str>, body: Option<&str>, maintainer_can_modify: Option<bool>) -> Result<(), GhError> {
+pub async fn update(
+    p: &Supported,
+    number: u64,
+    title: Option<&str>,
+    body: Option<&str>,
+    maintainer_can_modify: Option<bool>,
+) -> Result<(), GhError> {
     let path = merge_request(p, number);
-    let change = MergeRequestUpdate { title, description: body, allow_collaboration: maintainer_can_modify, ..Default::default() };
+    let change = MergeRequestUpdate {
+        title,
+        description: body,
+        allow_collaboration: maintainer_can_modify,
+        ..Default::default()
+    };
     write(p, Api::send("PUT", &path, &change)?).await
 }
 
@@ -1839,14 +2510,32 @@ pub async fn comment(p: &Supported, number: u64, body: &str) -> Result<(), GhErr
 }
 
 /// `updateNote`.
-pub async fn update_comment(p: &Supported, number: u64, note_id: &str, body: &str) -> Result<(), GhError> {
-    let path = format!("{}/notes/{}", merge_request(p, number), glab::encode(note_id));
+pub async fn update_comment(
+    p: &Supported,
+    number: u64,
+    note_id: &str,
+    body: &str,
+) -> Result<(), GhError> {
+    let path = format!(
+        "{}/notes/{}",
+        merge_request(p, number),
+        glab::encode(note_id)
+    );
     write(p, Api::send("PUT", &path, &NoteBody { body })?).await
 }
 
 /// `replyToDiscussion`.
-pub async fn reply_to_thread(p: &Supported, number: u64, discussion_id: &str, body: &str) -> Result<(), GhError> {
-    let path = format!("{}/discussions/{}/notes", merge_request(p, number), glab::encode(discussion_id));
+pub async fn reply_to_thread(
+    p: &Supported,
+    number: u64,
+    discussion_id: &str,
+    body: &str,
+) -> Result<(), GhError> {
+    let path = format!(
+        "{}/discussions/{}/notes",
+        merge_request(p, number),
+        glab::encode(discussion_id)
+    );
     write(p, Api::send("POST", &path, &NoteBody { body })?).await
 }
 
@@ -1856,16 +2545,35 @@ struct Resolution {
 }
 
 /// `setDiscussionResolution`.
-pub async fn set_thread_resolution(p: &Supported, number: u64, discussion_id: &str, resolved: bool) -> Result<(), GhError> {
-    let path = format!("{}/discussions/{}", merge_request(p, number), glab::encode(discussion_id));
+pub async fn set_thread_resolution(
+    p: &Supported,
+    number: u64,
+    discussion_id: &str,
+    resolved: bool,
+) -> Result<(), GhError> {
+    let path = format!(
+        "{}/discussions/{}",
+        merge_request(p, number),
+        glab::encode(discussion_id)
+    );
     write(p, Api::send("PUT", &path, &Resolution { resolved })?).await
 }
 
 /// `setReaction`: an award on the merge request or one of its notes. GitLab
 /// deletes an award by its id, so the reader's own award of that name is found first.
-pub async fn set_reaction(p: &Supported, number: u64, note_id: Option<&str>, award: &str, reacted: bool) -> Result<(), GhError> {
+pub async fn set_reaction(
+    p: &Supported,
+    number: u64,
+    note_id: Option<&str>,
+    award: &str,
+    reacted: bool,
+) -> Result<(), GhError> {
     let subject = match note_id {
-        Some(note) => format!("{}/notes/{}/award_emoji", merge_request(p, number), glab::encode(note)),
+        Some(note) => format!(
+            "{}/notes/{}/award_emoji",
+            merge_request(p, number),
+            glab::encode(note)
+        ),
         None => format!("{}/award_emoji", merge_request(p, number)),
     };
     if reacted {
@@ -1875,9 +2583,21 @@ pub async fn set_reaction(p: &Supported, number: u64, note_id: Option<&str>, awa
     let (_, viewer) = glab::identity(p.cwd(), &p.host).await?;
     for page in 1.. {
         let page_text = page.to_string();
-        let listed: Rows<Award> = get(p, &format!("{subject}?{}", glab::query(&[("per_page", "100"), ("page", &page_text)]))).await?;
+        let listed: Rows<Award> = get(
+            p,
+            &format!(
+                "{subject}?{}",
+                glab::query(&[("per_page", "100"), ("page", &page_text)])
+            ),
+        )
+        .await?;
         let own = rows(&listed).find(|a| {
-            a.name.as_deref().map(|n| n.trim().to_lowercase()).as_deref() == Some(award) && trimmed(&a.user.username).as_deref() == Some(viewer.as_str())
+            a.name
+                .as_deref()
+                .map(|n| n.trim().to_lowercase())
+                .as_deref()
+                == Some(award)
+                && trimmed(&a.user.username).as_deref() == Some(viewer.as_str())
         });
         if let Some(id) = own.and_then(|a| a.id.0) {
             return write(p, Api::call("DELETE", &format!("{subject}/{id}"))).await;
@@ -1893,7 +2613,11 @@ pub async fn set_reaction(p: &Supported, number: u64, note_id: Option<&str>, awa
 /// `listReviewerCandidates`: the requested reviewers lead (from the merge
 /// request, which a page of users need not reach), then the project's users;
 /// the author is dropped, as GitLab refuses to make them a reviewer.
-pub async fn reviewer_candidates(p: &Supported, number: u64, query: &str) -> Result<ReviewerCandidates, GhError> {
+pub async fn reviewer_candidates(
+    p: &Supported,
+    number: u64,
+    query: &str,
+) -> Result<ReviewerCandidates, GhError> {
     let (mr, users) = tokio::join!(read_merge_request(p, number), project_users(p, query));
     let (mr, (users, truncated)) = (mr?, users?);
     let author = trimmed(&mr.author.username);
@@ -1902,24 +2626,48 @@ pub async fn reviewer_candidates(p: &Supported, number: u64, query: &str) -> Res
     if query.trim().is_empty() {
         for reviewer in rows(&mr.reviewers) {
             if let (Some(id), Some(actor)) = (reviewer.id.0, actor(reviewer)) {
-                candidates.push(ReviewerCandidate { actor, id: id.to_string(), kind: super::pull_request_records::ReviewerKind::User, is_requested: true });
+                candidates.push(ReviewerCandidate {
+                    actor,
+                    id: id.to_string(),
+                    kind: super::pull_request_records::ReviewerKind::User,
+                    is_requested: true,
+                });
             }
         }
     }
     for (id, actor) in users {
-        if author.as_deref() == Some(actor.login.as_str()) || candidates.iter().any(|c| c.id == id.to_string()) {
+        if author.as_deref() == Some(actor.login.as_str())
+            || candidates.iter().any(|c| c.id == id.to_string())
+        {
             continue;
         }
-        candidates.push(ReviewerCandidate { actor, id: id.to_string(), kind: super::pull_request_records::ReviewerKind::User, is_requested: requested_ids.contains(&id) });
+        candidates.push(ReviewerCandidate {
+            actor,
+            id: id.to_string(),
+            kind: super::pull_request_records::ReviewerKind::User,
+            is_requested: requested_ids.contains(&id),
+        });
     }
-    Ok(ReviewerCandidates { candidates, truncated })
+    Ok(ReviewerCandidates {
+        candidates,
+        truncated,
+    })
 }
 
 /// `setReviewerRequest`: GitLab replaces `reviewer_ids` wholesale.
-pub async fn request_reviewers(p: &Supported, number: u64, ids: &[&str], requested: bool) -> Result<(), GhError> {
+pub async fn request_reviewers(
+    p: &Supported,
+    number: u64,
+    ids: &[&str],
+    requested: bool,
+) -> Result<(), GhError> {
     let mr = read_merge_request(p, number).await?;
     let mut set: Vec<u64> = rows(&mr.reviewers).filter_map(|r| r.id.0).collect();
-    for id in ids.iter().filter_map(|id| id.trim().parse::<u64>().ok()).filter(|id| *id > 0) {
+    for id in ids
+        .iter()
+        .filter_map(|id| id.trim().parse::<u64>().ok())
+        .filter(|id| *id > 0)
+    {
         if requested {
             if !set.contains(&id) {
                 set.push(id);
@@ -1928,7 +2676,10 @@ pub async fn request_reviewers(p: &Supported, number: u64, ids: &[&str], request
             set.retain(|known| *known != id);
         }
     }
-    let change = MergeRequestUpdate { reviewer_ids: Some(set), ..Default::default() };
+    let change = MergeRequestUpdate {
+        reviewer_ids: Some(set),
+        ..Default::default()
+    };
     write(p, Api::send("PUT", &merge_request(p, number), &change)?).await
 }
 
@@ -1943,7 +2694,12 @@ pub async fn label_candidates(p: &Supported, number: u64) -> Result<LabelCandida
     let mut candidates: Vec<LabelCandidate> = applied
         .iter()
         .filter(|l| !listed.contains(l.name.as_str()))
-        .map(|l| LabelCandidate { name: l.name.clone(), color: l.color.clone(), description: None, is_applied: true })
+        .map(|l| LabelCandidate {
+            name: l.name.clone(),
+            color: l.color.clone(),
+            description: None,
+            is_applied: true,
+        })
         .collect();
     for (label, archived) in &project {
         if *archived && !applied_names.contains(label.name.as_str()) {
@@ -1956,16 +2712,28 @@ pub async fn label_candidates(p: &Supported, number: u64) -> Result<LabelCandida
             is_applied: applied_names.contains(label.name.as_str()),
         });
     }
-    Ok(LabelCandidates { candidates, truncated })
+    Ok(LabelCandidates {
+        candidates,
+        truncated,
+    })
 }
 
 /// `setLabels`: GitLab would create a label it is asked to add that the
 /// project lacks, so each is looked up first; unknown ones refuse the change.
-pub async fn set_labels(p: &Supported, number: u64, names: &[&str], applied: bool) -> Result<(), GhError> {
+pub async fn set_labels(
+    p: &Supported,
+    number: u64,
+    names: &[&str],
+    applied: bool,
+) -> Result<(), GhError> {
     if applied {
         let mut unknown = vec![];
         for name in names {
-            let path = format!("{}/labels/{}?include_ancestor_groups=true", project(p), glab::encode(name));
+            let path = format!(
+                "{}/labels/{}?include_ancestor_groups=true",
+                project(p),
+                glab::encode(name)
+            );
             // The lookup also matches a numeric id, so the name answered must be the one asked for.
             let found = match get::<Fields<GlLabel>>(p, &path).await {
                 Ok(label) => trimmed(&label.name).as_deref() == Some(*name),
@@ -1977,14 +2745,23 @@ pub async fn set_labels(p: &Supported, number: u64, names: &[&str], applied: boo
             }
         }
         if !unknown.is_empty() {
-            return Err(GhError::failed(format!("The project has no label named {}.", unknown.join(", "))));
+            return Err(GhError::failed(format!(
+                "The project has no label named {}.",
+                unknown.join(", ")
+            )));
         }
     }
     let joined = names.join(",");
     let change = if applied {
-        MergeRequestUpdate { add_labels: Some(joined), ..Default::default() }
+        MergeRequestUpdate {
+            add_labels: Some(joined),
+            ..Default::default()
+        }
     } else {
-        MergeRequestUpdate { remove_labels: Some(joined), ..Default::default() }
+        MergeRequestUpdate {
+            remove_labels: Some(joined),
+            ..Default::default()
+        }
     };
     write(p, Api::send("PUT", &merge_request(p, number), &change)?).await
 }
@@ -2014,12 +2791,22 @@ struct MutationData {
 /// A GraphQL mutation whose payload's `errors` refuse it (`graphqlMutation`).
 async fn mutation(p: &Supported, query: &str, target: ReviewTarget<'_>) -> Result<(), GhError> {
     let data: MutationData = glab::graphql(p.cwd(), &p.host, query, target).await?;
-    let reasons: Vec<String> = [&data.merge_request_set_reviewers, &data.merge_request_request_changes]
-        .into_iter()
-        .flatten()
-        .flat_map(|payload| payload.errors.0.clone().unwrap_or_default())
-        .collect();
-    if reasons.is_empty() { Ok(()) } else { Err(GhError::failed(format!("GitLab refused it: {}", reasons.join("; ")))) }
+    let reasons: Vec<String> = [
+        &data.merge_request_set_reviewers,
+        &data.merge_request_request_changes,
+    ]
+    .into_iter()
+    .flatten()
+    .flat_map(|payload| payload.errors.0.clone().unwrap_or_default())
+    .collect();
+    if reasons.is_empty() {
+        Ok(())
+    } else {
+        Err(GhError::failed(format!(
+            "GitLab refused it: {}",
+            reasons.join("; ")
+        )))
+    }
 }
 
 /// `gitLabReviewPositionLines`: an added line by its new number, a deleted
@@ -2054,8 +2841,13 @@ struct DiscussionBody<'a> {
 }
 
 /// The discussion a review comment is posted as; `None` for one without a place in the diff.
-fn discussion_body<'a>(refs: &'a DiffRefs, comment: &'a ReviewCommentDraft) -> Option<DiscussionBody<'a>> {
-    let Some(Scalar::Text(path)) = comment.path.as_ref() else { return None };
+fn discussion_body<'a>(
+    refs: &'a DiffRefs,
+    comment: &'a ReviewCommentDraft,
+) -> Option<DiscussionBody<'a>> {
+    let Some(Scalar::Text(path)) = comment.path.as_ref() else {
+        return None;
+    };
     let (old_line, new_line) = position_lines(&comment.position)?;
     Some(DiscussionBody {
         body: comment.body.as_ref()?,
@@ -2076,12 +2868,22 @@ fn discussion_body<'a>(refs: &'a DiffRefs, comment: &'a ReviewCommentDraft) -> O
 /// `submitReview`: GitLab has no pending review, so a review is replayed as
 /// separate requests. Requesting changes goes first, approval last, so a
 /// half-sent review never approves.
-pub async fn submit_review(p: &Supported, number: u64, verdict: &str, body: &str, comments: &[ReviewCommentDraft]) -> Result<(), GhError> {
+pub async fn submit_review(
+    p: &Supported,
+    number: u64,
+    verdict: &str,
+    body: &str,
+    comments: &[ReviewCommentDraft],
+) -> Result<(), GhError> {
     let base = merge_request(p, number);
     if verdict == "request-changes" {
         // GitLab keeps the verdict on the reviewer, so the viewer joins the reviewers first.
         let (_, viewer) = glab::identity(p.cwd(), &p.host).await?;
-        let target = |reviewers| ReviewTarget { project_path: p.repository.trim(), iid: number.to_string(), reviewers };
+        let target = |reviewers| ReviewTarget {
+            project_path: p.repository.trim(),
+            iid: number.to_string(),
+            reviewers,
+        };
         mutation(p, SET_SELF_AS_REVIEWER_MUTATION, target(Some(vec![viewer]))).await?;
         mutation(p, REQUEST_CHANGES_MUTATION, target(None)).await?;
     }
@@ -2095,7 +2897,11 @@ pub async fn submit_review(p: &Supported, number: u64, verdict: &str, body: &str
         }
     }
     if !body.trim().is_empty() {
-        write(p, Api::send("POST", &format!("{base}/notes"), &NoteBody { body })?).await?;
+        write(
+            p,
+            Api::send("POST", &format!("{base}/notes"), &NoteBody { body })?,
+        )
+        .await?;
     }
     if verdict == "approve" {
         write(p, Api::call("POST", &format!("{base}/approve"))).await?;
@@ -2150,24 +2956,58 @@ mod tests {
         assert_eq!(mr.review_request_logins(), ["rev"]);
         assert_eq!(mr.auto_merge(), Some(true));
         assert_eq!(mr.auto_merge_method(), Some(PullRequestMergeMethod::Squash));
-        assert_eq!(mr.maintainer_can_modify(), Some(false), "a fork's merge request without collaboration");
+        assert_eq!(
+            mr.maintainer_can_modify(),
+            Some(false),
+            "a fork's merge request without collaboration"
+        );
         assert!(!mr.viewer_can_merge());
-        assert_eq!(mr.diff_refs.refs(), Some(DiffRefs { base: "b".into(), head: "h".into(), start: "s".into() }));
-        assert_eq!(json!(labels(&mr.labels)), json!([{ "name": "bug", "color": null }, { "name": "ui", "color": "#ff0000", "description": "UI" }]));
-        assert_eq!(json!(mr.checks()), json!([{ "name": "Pipeline", "status": "failure", "description": "push", "url": "https://p/9" }]));
+        assert_eq!(
+            mr.diff_refs.refs(),
+            Some(DiffRefs {
+                base: "b".into(),
+                head: "h".into(),
+                start: "s".into()
+            })
+        );
+        assert_eq!(
+            json!(labels(&mr.labels)),
+            json!([{ "name": "bug", "color": null }, { "name": "ui", "color": "#ff0000", "description": "UI" }])
+        );
+        assert_eq!(
+            json!(mr.checks()),
+            json!([{ "name": "Pipeline", "status": "failure", "description": "push", "url": "https://p/9" }])
+        );
 
-        let merged: GlMergeRequest = read(json!({ "state": "opened", "merged_at": "2026-01-03T00:00:00Z", "has_conflicts": true }));
-        assert_eq!((merged.state(), merged.mergeability()), (PullRequestState::Merged, PullRequestMergeability::Conflicting));
-        assert!(!merged.is_whole(), "a row without the required fields is skipped");
+        let merged: GlMergeRequest = read(
+            json!({ "state": "opened", "merged_at": "2026-01-03T00:00:00Z", "has_conflicts": true }),
+        );
+        assert_eq!(
+            (merged.state(), merged.mergeability()),
+            (
+                PullRequestState::Merged,
+                PullRequestMergeability::Conflicting
+            )
+        );
+        assert!(
+            !merged.is_whole(),
+            "a row without the required fields is skipped"
+        );
         let wip: GlMergeRequest = read(json!({ "work_in_progress": true, "state": "closed" }));
         assert!(wip.is_draft());
-        assert_eq!((wip.state(), wip.auto_merge(), wip.checks().len()), (PullRequestState::Closed, None, 0));
+        assert_eq!(
+            (wip.state(), wip.auto_merge(), wip.checks().len()),
+            (PullRequestState::Closed, None, 0)
+        );
     }
 
     #[test]
     fn a_listed_row_carries_its_state() {
         let mr: GlMergeRequest = read(merge_request_json());
-        let state = ListState { review_decision: Some(Some(PullRequestReviewDecision::Approved)), checks_state: Some(PullRequestChecksState::Failing) };
+        let state = ListState {
+            review_decision: Some(Some(PullRequestReviewDecision::Approved)),
+            checks_state: Some(PullRequestChecksState::Failing),
+        };
         let row = list_row(&supported(), &mr, Some(&state), 5);
         assert_eq!(row.author_login.as_deref(), Some("octo"));
         let entry = json!(row.entry);
@@ -2176,47 +3016,114 @@ mod tests {
         assert_eq!(entry["checksState"], "failing");
         assert_eq!(entry["headBranch"], "feature");
         let summary = json!(summary_of(&supported(), &mr, Some((3, 1)), None));
-        assert_eq!((summary["additions"].clone(), summary["changedFiles"].clone(), summary["autoMergeMethod"].clone()), (json!(3), json!(1000), json!("squash")));
-        assert!(summary.get("reviewDecision").is_none(), "an unread state is left out");
+        assert_eq!(
+            (
+                summary["additions"].clone(),
+                summary["changedFiles"].clone(),
+                summary["autoMergeMethod"].clone()
+            ),
+            (json!(3), json!(1000), json!("squash"))
+        );
+        assert!(
+            summary.get("reviewDecision").is_none(),
+            "an unread state is left out"
+        );
     }
 
     #[test]
     fn list_states_follow_the_edition() {
         let node = |value: serde_json::Value| -> StateNode { read(value) };
-        let changes = node(json!({ "iid": "1", "approved": true, "approvedBy": { "nodes": [{}] },
-            "reviewers": { "nodes": [{ "mergeRequestInteraction": { "reviewState": "REQUESTED_CHANGES" } }] }, "headPipeline": { "status": "running" } }));
-        assert_eq!(to_list_state(&changes, None), ListState { review_decision: Some(Some(PullRequestReviewDecision::ChangesRequested)), checks_state: Some(PullRequestChecksState::Pending) });
+        let changes = node(
+            json!({ "iid": "1", "approved": true, "approvedBy": { "nodes": [{}] },
+            "reviewers": { "nodes": [{ "mergeRequestInteraction": { "reviewState": "REQUESTED_CHANGES" } }] }, "headPipeline": { "status": "running" } }),
+        );
+        assert_eq!(
+            to_list_state(&changes, None),
+            ListState {
+                review_decision: Some(Some(PullRequestReviewDecision::ChangesRequested)),
+                checks_state: Some(PullRequestChecksState::Pending)
+            }
+        );
         let approved = node(json!({ "approved": true, "approvedBy": { "nodes": [{}] } }));
-        assert_eq!(to_list_state(&approved, Some(false)).review_decision, Some(Some(PullRequestReviewDecision::Approved)));
+        assert_eq!(
+            to_list_state(&approved, Some(false)).review_decision,
+            Some(Some(PullRequestReviewDecision::Approved))
+        );
         let unapproved_ee = node(json!({ "approved": false, "approvedBy": { "nodes": [] } }));
-        assert_eq!(to_list_state(&unapproved_ee, Some(true)).review_decision, Some(Some(PullRequestReviewDecision::ReviewRequired)));
-        assert_eq!(to_list_state(&unapproved_ee, None).review_decision, None, "the edition unknown: not judged");
-        assert_eq!(to_list_state(&unapproved_ee, Some(false)).review_decision, Some(None), "Community Edition requires no review");
-        assert_eq!(to_list_state(&node(json!({ "approved": true })), None).review_decision, None, "no approvals read");
-        let data: ListStatesData = read(json!({ "metadata": { "enterprise": true }, "project": { "mergeRequests": { "nodes": [{ "iid": "4", "approved": false, "approvedBy": { "nodes": [] }, "headPipeline": { "status": "success" } }, null, { "iid": "x" }] } } }));
+        assert_eq!(
+            to_list_state(&unapproved_ee, Some(true)).review_decision,
+            Some(Some(PullRequestReviewDecision::ReviewRequired))
+        );
+        assert_eq!(
+            to_list_state(&unapproved_ee, None).review_decision,
+            None,
+            "the edition unknown: not judged"
+        );
+        assert_eq!(
+            to_list_state(&unapproved_ee, Some(false)).review_decision,
+            Some(None),
+            "Community Edition requires no review"
+        );
+        assert_eq!(
+            to_list_state(&node(json!({ "approved": true })), None).review_decision,
+            None,
+            "no approvals read"
+        );
+        let data: ListStatesData = read(
+            json!({ "metadata": { "enterprise": true }, "project": { "mergeRequests": { "nodes": [{ "iid": "4", "approved": false, "approvedBy": { "nodes": [] }, "headPipeline": { "status": "success" } }, null, { "iid": "x" }] } } }),
+        );
         let states = list_states_of(&data);
         assert_eq!(states.len(), 1);
-        assert_eq!(states[&4].checks_state, Some(PullRequestChecksState::Passing));
+        assert_eq!(
+            states[&4].checks_state,
+            Some(PullRequestChecksState::Passing)
+        );
     }
 
     #[test]
     fn list_parameters_narrow_what_gitlab_can() {
-        let listing = Listing { state: "open", involvement: Some("reviewing"), query: Some(" add "), fetch: 300 };
-        let narrowing = Narrowing { labels: vec!["bug", "a,b", "None"], excluded_labels: vec!["wontfix"], author: Some("@me"), draft: Some("hide"), review: Some("none") };
+        let listing = Listing {
+            state: "open",
+            involvement: Some("reviewing"),
+            query: Some(" add "),
+            fetch: 300,
+        };
+        let narrowing = Narrowing {
+            labels: vec!["bug", "a,b", "None"],
+            excluded_labels: vec!["wontfix"],
+            author: Some("@me"),
+            draft: Some("hide"),
+            review: Some("none"),
+        };
         assert_eq!(
             list_params(&listing, "me", &narrowing, 100),
             "state=opened&reviewer_username=me&search=add&labels=bug&not[labels]=wontfix&author_username=me&wip=no&approved_by_ids[]=None&order_by=updated_at&sort=desc&with_labels_details=true&per_page=100&page=1"
         );
-        let authored = Listing { state: "merged", involvement: Some("authored"), query: None, fetch: 3 };
+        let authored = Listing {
+            state: "merged",
+            involvement: Some("authored"),
+            query: None,
+            fetch: 3,
+        };
         assert_eq!(
-            list_params(&authored, "me", &Narrowing { author: Some("other"), review: Some("approved"), ..Default::default() }, 3),
+            list_params(
+                &authored,
+                "me",
+                &Narrowing {
+                    author: Some("other"),
+                    review: Some("approved"),
+                    ..Default::default()
+                },
+                3
+            ),
             "state=merged&author_username=me&approved_by_usernames[]=Any&order_by=updated_at&sort=desc&with_labels_details=true&per_page=3&page=1"
         );
     }
 
     #[test]
     fn pipeline_stages_become_checks() {
-        let data: ProjectOf<MergeRequestOf<PipelineNode>> = read(json!({ "project": { "mergeRequest": { "headPipeline": { "path": "/g/a/-/pipelines/9", "stages": {
+        let data: ProjectOf<MergeRequestOf<PipelineNode>> = read(
+            json!({ "project": { "mergeRequest": { "headPipeline": { "path": "/g/a/-/pipelines/9", "stages": {
             "pageInfo": { "hasNextPage": false },
             "nodes": [
                 { "name": "build", "status": "success", "jobs": { "pageInfo": { "hasNextPage": false }, "nodes": [
@@ -2225,7 +3132,8 @@ mod tests {
                     { "name": "old", "status": "failed", "retried": true },
                     { "name": "deploy", "status": "success", "downstreamPipeline": { "status": "failed", "path": "/g/b/-/pipelines/3" } } ] } },
                 { "name": "test", "status": "running", "detailedStatus": { "label": "running", "detailsPath": "/g/a/-/pipelines/9/test" }, "jobs": { "pageInfo": { "hasNextPage": true }, "nodes": [{ "name": "unit" }] } }
-            ] } } } } }));
+            ] } } } } }),
+        );
         let checks = stage_checks(&data, "https://gitlab.com").unwrap();
         assert_eq!(
             json!(checks),
@@ -2236,8 +3144,13 @@ mod tests {
                 { "name": "test", "status": "pending", "description": "running", "url": "https://gitlab.com/g/a/-/pipelines/9/test" }
             ])
         );
-        let partial: ProjectOf<MergeRequestOf<PipelineNode>> = read(json!({ "project": { "mergeRequest": { "headPipeline": { "stages": { "pageInfo": { "hasNextPage": true }, "nodes": [{ "name": "x" }] } } } } }));
-        assert!(stage_checks(&partial, "https://gitlab.com").is_none(), "a partial list is no list");
+        let partial: ProjectOf<MergeRequestOf<PipelineNode>> = read(
+            json!({ "project": { "mergeRequest": { "headPipeline": { "stages": { "pageInfo": { "hasNextPage": true }, "nodes": [{ "name": "x" }] } } } } }),
+        );
+        assert!(
+            stage_checks(&partial, "https://gitlab.com").is_none(),
+            "a partial list is no list"
+        );
     }
 
     #[test]
@@ -2254,12 +3167,39 @@ mod tests {
         ]))
         .unwrap();
         let (threads, findings) = discussions_of(&raw);
-        assert_eq!(threads.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["d1", "d2", "d3", "d5"]);
-        assert_eq!((threads[0].path.as_deref(), threads[0].line, threads[0].side, threads[0].comments.len()), (Some("a.rs"), Some(4), DiffSide::Right, 2));
-        assert_eq!(threads[0].refs, Some(DiffRefs { base: "b".into(), head: "h".into(), start: "s".into() }));
-        assert_eq!((threads[1].path.as_deref(), threads[1].line, threads[1].side), (Some("b.rs"), Some(2), DiffSide::Left));
-        assert_eq!((threads[2].path.as_deref(), threads[2].resolved), (None, false));
-        assert_eq!((threads[3].path.as_deref(), threads[3].line), (Some("c.png"), None));
+        assert_eq!(
+            threads.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            ["d1", "d2", "d3", "d5"]
+        );
+        assert_eq!(
+            (
+                threads[0].path.as_deref(),
+                threads[0].line,
+                threads[0].side,
+                threads[0].comments.len()
+            ),
+            (Some("a.rs"), Some(4), DiffSide::Right, 2)
+        );
+        assert_eq!(
+            threads[0].refs,
+            Some(DiffRefs {
+                base: "b".into(),
+                head: "h".into(),
+                start: "s".into()
+            })
+        );
+        assert_eq!(
+            (threads[1].path.as_deref(), threads[1].line, threads[1].side),
+            (Some("b.rs"), Some(2), DiffSide::Left)
+        );
+        assert_eq!(
+            (threads[2].path.as_deref(), threads[2].resolved),
+            (None, false)
+        );
+        assert_eq!(
+            (threads[3].path.as_deref(), threads[3].line),
+            (Some("c.png"), None)
+        );
         assert_eq!(findings, ["31"]);
     }
 
@@ -2274,7 +3214,16 @@ mod tests {
         ]))
         .unwrap();
         let comments = note_comments(&notes);
-        assert_eq!(comments.iter().map(|c| (c.id.as_str(), c.kind, c.path.as_deref())).collect::<Vec<_>>(), [("1", CommentKind::IssueComment, None), ("2", CommentKind::ReviewComment, Some("a.rs"))]);
+        assert_eq!(
+            comments
+                .iter()
+                .map(|c| (c.id.as_str(), c.kind, c.path.as_deref()))
+                .collect::<Vec<_>>(),
+            [
+                ("1", CommentKind::IssueComment, None),
+                ("2", CommentKind::ReviewComment, Some("a.rs"))
+            ]
+        );
 
         let commits: Rows<GlCommit> = serde_json::from_value(json!([
             { "id": "c2", "title": "Second", "committed_date": "2", "author_name": "A", "stats": { "additions": 3, "deletions": 1 } },
@@ -2290,19 +3239,27 @@ mod tests {
             ])
         );
 
-        let data: AwardData = read(json!({ "currentUser": { "username": "Me" }, "project": { "mergeRequest": {
+        let data: AwardData = read(
+            json!({ "currentUser": { "username": "Me" }, "project": { "mergeRequest": {
             "awardEmoji": { "nodes": [{ "name": "thumbsup", "user": { "username": "me" } }, { "name": "thumbsup", "user": { "username": "rev" } }, { "name": "tada", "user": { "username": "rev" } }, { "name": "party_parrot", "user": { "username": "rev" } }] },
             "notes": { "pageInfo": { "hasNextPage": true, "endCursor": "next" }, "nodes": [
                 { "id": "gid://gitlab/Note/11", "author": { "username": "Bot", "bot": true }, "lastEditedAt": "9", "lastEditedBy": { "username": "Bot" }, "awardEmoji": { "nodes": [{ "name": "heart", "user": { "username": "me" } }] } },
                 { "id": "gid://gitlab/DiscussionNote/12", "lastEditedAt": "9", "lastEditedBy": { "username": "x" }, "resolved": true }
-            ] } } } }));
+            ] } } } }),
+        );
         let mut awards = Awards::default();
-        assert_eq!(read_award_page(&data, &mut awards, true).as_deref(), Some("next"));
+        assert_eq!(
+            read_award_page(&data, &mut awards, true).as_deref(),
+            Some("next")
+        );
         assert_eq!(
             json!(awards.reactions),
             json!([{ "content": "thumbs-up", "count": 2, "actors": ["rev"], "viewerHasReacted": true }, { "content": "hooray", "count": 1, "actors": ["rev"], "viewerHasReacted": false }])
         );
-        assert_eq!(json!(awards.by_note["11"]), json!([{ "content": "heart", "count": 1, "actors": [], "viewerHasReacted": true }]));
+        assert_eq!(
+            json!(awards.by_note["11"]),
+            json!([{ "content": "heart", "count": 1, "actors": [], "viewerHasReacted": true }])
+        );
         assert_eq!(awards.edited_at.get("11").map(String::as_str), Some("9"));
         assert!(!awards.edited_at.contains_key("12"), "a resolve is no edit");
         assert!(awards.bots.contains("bot"));
@@ -2313,36 +3270,93 @@ mod tests {
     #[test]
     fn permissions_and_capabilities_follow_upstream() {
         let can = json!(viewer_permissions_of(true, true, false));
-        assert_eq!(can["actions"], json!(["merge", "ready", "draft", "close", "reopen", "update-branch", "enable-auto-merge", "disable-auto-merge"]));
-        assert_eq!((can["updateMethods"].clone(), can["labels"].clone(), can["maintainerEdits"].clone()), (json!(["rebase"]), json!(true), json!(false)));
+        assert_eq!(
+            can["actions"],
+            json!([
+                "merge",
+                "ready",
+                "draft",
+                "close",
+                "reopen",
+                "update-branch",
+                "enable-auto-merge",
+                "disable-auto-merge"
+            ])
+        );
+        assert_eq!(
+            (
+                can["updateMethods"].clone(),
+                can["labels"].clone(),
+                can["maintainerEdits"].clone()
+            ),
+            (json!(["rebase"]), json!(true), json!(false))
+        );
         let cannot = json!(viewer_permissions_of(false, false, false));
-        assert_eq!(cannot["actions"], json!(["ready", "draft", "close", "reopen"]));
+        assert_eq!(
+            cannot["actions"],
+            json!(["ready", "draft", "close", "reopen"])
+        );
         assert!(cannot.get("updateMethods").is_none());
         let caps = json!(capabilities());
-        assert_eq!((caps["referenceSigils"].clone(), caps["updateMethods"].clone()), (json!(["#", "!"]), json!(["rebase"])));
+        assert_eq!(
+            (
+                caps["referenceSigils"].clone(),
+                caps["updateMethods"].clone()
+            ),
+            (json!(["#", "!"]), json!(["rebase"]))
+        );
         assert!(caps.get("viewedFiles").is_none());
-        let settings: GlProjectSettings = read(json!({ "merge_method": "ff", "squash_option": "default_off" }));
-        assert_eq!(json!(merge_capabilities(&settings)), json!({ "merge": false, "squash": true, "rebase": true }));
+        let settings: GlProjectSettings =
+            read(json!({ "merge_method": "ff", "squash_option": "default_off" }));
+        assert_eq!(
+            json!(merge_capabilities(&settings)),
+            json!({ "merge": false, "squash": true, "rebase": true })
+        );
     }
 
     #[test]
     fn review_comments_are_placed_on_both_sides() {
-        let refs = DiffRefs { base: "b".into(), head: "h".into(), start: "s".into() };
-        let draft: ReviewCommentDraft = read(json!({ "path": "new.rs", "oldPath": "old.rs", "body": "Nit", "position": { "kind": "context", "oldLine": 3, "newLine": 4 } }));
+        let refs = DiffRefs {
+            base: "b".into(),
+            head: "h".into(),
+            start: "s".into(),
+        };
+        let draft: ReviewCommentDraft = read(
+            json!({ "path": "new.rs", "oldPath": "old.rs", "body": "Nit", "position": { "kind": "context", "oldLine": 3, "newLine": 4 } }),
+        );
         assert_eq!(
             json!(discussion_body(&refs, &draft).unwrap()),
             json!({ "body": "Nit", "position": { "base_sha": "b", "head_sha": "h", "start_sha": "s", "position_type": "text", "old_path": "old.rs", "new_path": "new.rs", "old_line": 3, "new_line": 4 } })
         );
-        let added: ReviewCommentDraft = read(json!({ "path": "a.rs", "body": "x", "position": { "kind": "added", "newLine": 9 } }));
-        assert_eq!(json!(discussion_body(&refs, &added).unwrap())["position"]["old_path"], "a.rs");
-        let nowhere: ReviewCommentDraft = read(json!({ "path": "a.rs", "body": "x", "position": { "kind": "deleted" } }));
+        let added: ReviewCommentDraft = read(
+            json!({ "path": "a.rs", "body": "x", "position": { "kind": "added", "newLine": 9 } }),
+        );
+        assert_eq!(
+            json!(discussion_body(&refs, &added).unwrap())["position"]["old_path"],
+            "a.rs"
+        );
+        let nowhere: ReviewCommentDraft =
+            read(json!({ "path": "a.rs", "body": "x", "position": { "kind": "deleted" } }));
         assert!(discussion_body(&refs, &nowhere).is_none());
     }
 
     #[test]
     fn references_search_by_number_and_title() {
-        assert_eq!(reference_searches("12"), vec![vec![("iids[]", "12".to_owned())], vec![("order_by", "updated_at".to_owned()), ("sort", "desc".to_owned())]]);
-        assert_eq!(reference_searches("ab").len(), 1, "under three characters: the recent page");
+        assert_eq!(
+            reference_searches("12"),
+            vec![
+                vec![("iids[]", "12".to_owned())],
+                vec![
+                    ("order_by", "updated_at".to_owned()),
+                    ("sort", "desc".to_owned())
+                ]
+            ]
+        );
+        assert_eq!(
+            reference_searches("ab").len(),
+            1,
+            "under three characters: the recent page"
+        );
         assert_eq!(reference_searches("abc")[0].len(), 4);
     }
 }

@@ -3,7 +3,11 @@
 //! of spans (`crate::trace_writer`, `server.trace.ndjson`). Pairing codes
 //! are printed to stdout, never logged, so they stay out of the file.
 
-#![expect(clippy::disallowed_types, clippy::disallowed_macros, reason = "the protocol log: provider messages as sent and received")]
+#![expect(
+    clippy::disallowed_types,
+    clippy::disallowed_macros,
+    reason = "the protocol log: provider messages as sent and received"
+)]
 
 use std::path::Path;
 use tracing_subscriber::layer::SubscriberExt;
@@ -23,7 +27,9 @@ impl Drop for Guard {
 /// above of Domovoi's own crates, whatever `RUST_LOG` says (t3code's
 /// `T3CODE_TRACE_MIN_LEVEL` defaults to `Info`).
 fn trace_filter() -> tracing_subscriber::filter::Targets {
-    tracing_subscriber::filter::Targets::new().with_target("domovoi_server", tracing::Level::INFO).with_target("domovoi_rpc", tracing::Level::INFO)
+    tracing_subscriber::filter::Targets::new()
+        .with_target("domovoi_server", tracing::Level::INFO)
+        .with_target("domovoi_rpc", tracing::Level::INFO)
 }
 
 fn filter() -> EnvFilter {
@@ -34,14 +40,20 @@ fn filter() -> EnvFilter {
 /// which keeps stderr in its own log, asks for warnings only), else the
 /// log file's.
 fn stderr_filter() -> EnvFilter {
-    std::env::var("DOMOVOI_STDERR_LOG").ok().and_then(|f| EnvFilter::try_new(f).ok()).unwrap_or_else(filter)
+    std::env::var("DOMOVOI_STDERR_LOG")
+        .ok()
+        .and_then(|f| EnvFilter::try_new(f).ok())
+        .unwrap_or_else(filter)
 }
 
 /// `dir` is `None` for one-shot commands (`pair`, `remote …`), which only
 /// write to stderr.
 pub fn init(dir: Option<&Path>) -> Guard {
     // Colour only for a person at a terminal, not for a captured log.
-    let stderr = tracing_subscriber::fmt::layer().with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr())).with_writer(std::io::stderr).with_filter(stderr_filter());
+    let stderr = tracing_subscriber::fmt::layer()
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
+        .with_writer(std::io::stderr)
+        .with_filter(stderr_filter());
     let file = dir.and_then(|dir| {
         let appender = tracing_appender::rolling::Builder::new()
             .rotation(tracing_appender::rolling::Rotation::DAILY)
@@ -54,9 +66,18 @@ pub fn init(dir: Option<&Path>) -> Guard {
     });
     match file {
         Some((writer, guard)) => {
-            let file = tracing_subscriber::fmt::layer().with_ansi(false).with_writer(writer).with_filter(filter());
-            let traces = dir.and_then(crate::trace_writer::layer).map(|l| l.with_filter(trace_filter()));
-            let _ = tracing_subscriber::registry().with(stderr).with(file).with(traces).try_init();
+            let file = tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer(writer)
+                .with_filter(filter());
+            let traces = dir
+                .and_then(crate::trace_writer::layer)
+                .map(|l| l.with_filter(trace_filter()));
+            let _ = tracing_subscriber::registry()
+                .with(stderr)
+                .with(file)
+                .with(traces)
+                .try_init();
             log_panics();
             Guard(Some(guard))
         }
@@ -73,8 +94,16 @@ pub fn init(dir: Option<&Path>) -> Guard {
 fn log_panics() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let message = info.payload().downcast_ref::<&str>().copied().or_else(|| info.payload().downcast_ref::<String>().map(String::as_str)).unwrap_or("(no message)");
-        let location = info.location().map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column())).unwrap_or_default();
+        let message = info
+            .payload()
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("(no message)");
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_default();
         let thread = std::thread::current();
         tracing::error!(target: "panic", thread = thread.name().unwrap_or("unnamed"), %location, "panicked: {message}");
         previous(info);
@@ -86,7 +115,9 @@ fn log_panics() {
 /// buffered file, so a streamed token costs the caller a channel send rather
 /// than opening, writing and closing the file. Past `PROTOCOL_LOG_MAX_BYTES`
 /// the file moves to `<name>.1` (replacing the previous one) and starts over.
-pub fn protocol_log(path: std::path::PathBuf) -> impl Fn(&str, &serde_json::Value) + Send + Sync + 'static {
+pub fn protocol_log(
+    path: std::path::PathBuf,
+) -> impl Fn(&str, &serde_json::Value) + Send + Sync + 'static {
     let (lines, queued) = std::sync::mpsc::channel::<String>();
     std::thread::spawn(move || write_protocol_log(&path, &queued, PROTOCOL_LOG_MAX_BYTES));
     let lines = std::sync::Mutex::new(lines);
@@ -100,7 +131,14 @@ const PROTOCOL_LOG_MAX_BYTES: u64 = 32 * 1024 * 1024;
 
 fn write_protocol_log(path: &Path, queued: &std::sync::mpsc::Receiver<String>, max_bytes: u64) {
     use std::io::Write;
-    let open = || std::fs::OpenOptions::new().create(true).append(true).open(path).ok().map(std::io::BufWriter::new);
+    let open = || {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .ok()
+            .map(std::io::BufWriter::new)
+    };
     let mut file = open();
     let mut size = std::fs::metadata(path).map_or(0, |m| m.len());
     // Blocks for the next line; stops when every sender is gone. The file is
@@ -108,6 +146,7 @@ fn write_protocol_log(path: &Path, queued: &std::sync::mpsc::Receiver<String>, m
     // the burst it came in is written (crash recovery reads these logs).
     while let Ok(first) = queued.recv() {
         for line in std::iter::once(first).chain(std::iter::from_fn(|| queued.try_recv().ok())) {
+            let line = crate::agent_tools::masked(line);
             if size + line.len() as u64 + 1 > max_bytes && size > 0 {
                 if let Some(mut f) = file.take() {
                     let _ = f.flush();
@@ -134,7 +173,8 @@ mod tests {
 
     #[test]
     fn protocol_lines_are_kept_in_order_and_the_file_rolls_over() {
-        let dir = std::env::temp_dir().join(format!("domovoi-protolog-{}", crate::util::new_uuid()));
+        let dir =
+            std::env::temp_dir().join(format!("domovoi-protolog-{}", crate::util::new_uuid()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("p.ndjson");
         let (tx, rx) = std::sync::mpsc::channel();
@@ -148,8 +188,17 @@ mod tests {
         assert!(current.len() <= 500 && previous.len() <= 500);
         let last: Vec<&str> = current.lines().collect();
         assert_eq!(last.last(), Some(&"{\"n\":99}"), "the newest line is last");
-        let first_kept: u32 = previous.lines().next().unwrap()[5..].trim_end_matches('}').parse().unwrap();
-        assert!(previous.lines().chain(current.lines()).map(|l| l[5..].trim_end_matches('}').parse::<u32>().unwrap()).eq(first_kept..100));
+        let first_kept: u32 = previous.lines().next().unwrap()[5..]
+            .trim_end_matches('}')
+            .parse()
+            .unwrap();
+        assert!(
+            previous
+                .lines()
+                .chain(current.lines())
+                .map(|l| l[5..].trim_end_matches('}').parse::<u32>().unwrap())
+                .eq(first_kept..100)
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

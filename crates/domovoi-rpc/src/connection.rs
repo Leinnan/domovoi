@@ -13,10 +13,9 @@
 //! interrupted one `otel.interrupted`.
 
 use crate::message::{CauseEncoded, FromClient, Request, RequestId, decode_client_frame};
-use tracing::Instrument;
 use crate::router::{Encoded, Failure, Reply, Router};
-use serde::Serialize;
 use futures::{FutureExt, Sink, SinkExt, Stream, StreamExt};
+use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
@@ -24,6 +23,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
+use tracing::Instrument;
 
 /// Messages queued for one client's socket before requests wait for it.
 const OUTBOUND_QUEUE: usize = 256;
@@ -91,7 +91,10 @@ struct Queued {
 
 impl From<Outgoing> for Queued {
     fn from(message: Outgoing) -> Self {
-        Self { message, cancel: None }
+        Self {
+            message,
+            cancel: None,
+        }
     }
 }
 
@@ -106,11 +109,16 @@ pub enum Exit {
 impl Exit {
     /// The end of a request that answers nothing, and of a stream.
     pub fn void() -> Self {
-        static NULL: std::sync::LazyLock<Encoded> = std::sync::LazyLock::new(|| crate::router::encoded(&()).expect("null is JSON"));
-        Exit::Success { value: NULL.clone() }
+        static NULL: std::sync::LazyLock<Encoded> =
+            std::sync::LazyLock::new(|| crate::router::encoded(&()).expect("null is JSON"));
+        Exit::Success {
+            value: NULL.clone(),
+        }
     }
     fn interrupt() -> Self {
-        Exit::Failure { cause: vec![CauseEncoded::Interrupt] }
+        Exit::Failure {
+            cause: vec![CauseEncoded::Interrupt],
+        }
     }
 }
 
@@ -124,8 +132,12 @@ impl Outgoing {
 fn exit_for(result: Result<Encoded, Failure>) -> Exit {
     match result {
         Ok(value) => Exit::Success { value },
-        Err(Failure::Fail(error)) => Exit::Failure { cause: vec![CauseEncoded::Fail { error }] },
-        Err(Failure::Die(defect)) => Exit::Failure { cause: vec![CauseEncoded::Die { defect }] },
+        Err(Failure::Fail(error)) => Exit::Failure {
+            cause: vec![CauseEncoded::Fail { error }],
+        },
+        Err(Failure::Die(defect)) => Exit::Failure {
+            cause: vec![CauseEncoded::Die { defect }],
+        },
     }
 }
 
@@ -167,7 +179,8 @@ pub async fn serve_connection<C, R, W, RE>(
             let frame = match pack {
                 false => frame,
                 true if frame.len() < crate::packed::PACK_APART_FROM => crate::packed::pack(frame),
-                true => match tokio::task::spawn_blocking(move || crate::packed::pack(frame)).await {
+                true => match tokio::task::spawn_blocking(move || crate::packed::pack(frame)).await
+                {
                     Ok(packed) => packed,
                     Err(_) => return,
                 },
@@ -197,7 +210,12 @@ pub async fn serve_connection<C, R, W, RE>(
             Ok(m) => m,
             Err(e) => {
                 let _ = tx
-                    .send(Outgoing::Defect { defect: Value::String(format!("Failed to decode client message: {e}")) }.into())
+                    .send(
+                        Outgoing::Defect {
+                            defect: Value::String(format!("Failed to decode client message: {e}")),
+                        }
+                        .into(),
+                    )
                     .await;
                 continue;
             }
@@ -210,12 +228,20 @@ pub async fn serve_connection<C, R, W, RE>(
                     let _ = tx.try_send(Outgoing::Pong.into());
                 }
                 FromClient::Ack { request_id } => {
-                    if let Some(entry) = inflight.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&request_id) {
+                    if let Some(entry) = inflight
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .get(&request_id)
+                    {
                         entry.ack.notify_one();
                     }
                 }
                 FromClient::Interrupt { request_id } => {
-                    if let Some(entry) = inflight.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&request_id) {
+                    if let Some(entry) = inflight
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .get(&request_id)
+                    {
                         entry.cancel.cancel();
                     }
                 }
@@ -227,7 +253,11 @@ pub async fn serve_connection<C, R, W, RE>(
     }
 
     // Transport closed: interrupt whatever is still running.
-    for entry in inflight.lock().unwrap_or_else(std::sync::PoisonError::into_inner).values() {
+    for entry in inflight
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .values()
+    {
         entry.cancel.cancel();
     }
     tasks.close();
@@ -249,12 +279,20 @@ fn start_request<C: Send + Sync + 'static>(
     let cancel = CancellationToken::new();
     let ack = Arc::new(Notify::new());
     {
-        let mut map = inflight.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut map = inflight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if map.contains_key(&id) {
             tracing::warn!(request_id = %id, "duplicate request id ignored");
             return;
         }
-        map.insert(id.clone(), Inflight { cancel: cancel.clone(), ack: ack.clone() });
+        map.insert(
+            id.clone(),
+            Inflight {
+                cancel: cancel.clone(),
+                ack: ack.clone(),
+            },
+        );
     }
 
     let span = if router.traced(&request.tag) {
@@ -347,13 +385,18 @@ fn record_failure(span: &tracing::Span, cause: &[CauseEncoded]) {
         .filter_map(|c| match c {
             CauseEncoded::Fail { error } => {
                 let tag = error.get("_tag").and_then(Value::as_str).unwrap_or("Error");
-                let message = error.get("message").or_else(|| error.get("detail")).and_then(text);
+                let message = error
+                    .get("message")
+                    .or_else(|| error.get("detail"))
+                    .and_then(text);
                 Some(match message {
                     Some(m) => format!("{tag}: {m}"),
                     None => tag.to_owned(),
                 })
             }
-            CauseEncoded::Die { defect } => Some(text(defect).unwrap_or_else(|| defect.to_string())),
+            CauseEncoded::Die { defect } => {
+                Some(text(defect).unwrap_or_else(|| defect.to_string()))
+            }
             CauseEncoded::Interrupt => None,
         })
         .collect();

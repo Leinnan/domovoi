@@ -33,7 +33,10 @@ pub struct Local {
 
 impl Local {
     pub fn new(home: &Path) -> Self {
-        Local { home: home.to_owned(), published: Mutex::new(None) }
+        Local {
+            home: home.to_owned(),
+            published: Mutex::new(None),
+        }
     }
 
     fn requests(&self) -> PathBuf {
@@ -50,7 +53,12 @@ impl Local {
     ///
     /// `Ok(false)` when `address` is not loopback: a server reachable from
     /// other machines is not one to find by a file.
-    pub fn publish(&self, address: std::net::SocketAddr, environment_id: &str, label: &str) -> std::io::Result<bool> {
+    pub fn publish(
+        &self,
+        address: std::net::SocketAddr,
+        environment_id: &str,
+        label: &str,
+    ) -> std::io::Result<bool> {
         if !address.ip().is_loopback() {
             return Ok(false);
         }
@@ -60,13 +68,20 @@ impl Local {
             std::fs::create_dir_all(folder)?;
             // Not through a link: the folder is where clients write secrets.
             if crate::util::is_link(folder) {
-                return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{} is a link", folder.display())));
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("{} is a link", folder.display()),
+                ));
             }
             crate::util::make_private(folder)?;
         }
         clear(&requests);
         let descriptor = domovoi_local::Descriptor::new(address, environment_id, label).to_json();
-        crate::util::write_secret(&dir, &domovoi_local::descriptor_path(&self.home), descriptor.as_bytes())?;
+        crate::util::write_secret(
+            &dir,
+            &domovoi_local::descriptor_path(&self.home),
+            descriptor.as_bytes(),
+        )?;
         *locked(&self.published) = Some(descriptor);
         Ok(true)
     }
@@ -74,7 +89,9 @@ impl Local {
     /// Removes the descriptor and any unread requests, at shutdown. A
     /// descriptor another server has written over this one's since is left.
     pub fn retract(&self) {
-        let Some(mine) = locked(&self.published).take() else { return };
+        let Some(mine) = locked(&self.published).take() else {
+            return;
+        };
         let path = domovoi_local::descriptor_path(&self.home);
         if std::fs::read_to_string(&path).is_ok_and(|found| found == mine) {
             let _ = std::fs::remove_file(&path);
@@ -100,7 +117,9 @@ impl Local {
 
 /// Removes every plain file in `dir`.
 fn clear(dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
     for entry in entries.flatten() {
         if entry.file_type().is_ok_and(|kind| !kind.is_dir()) {
             let _ = std::fs::remove_file(entry.path());
@@ -119,7 +138,10 @@ fn read_request(path: &Path) -> Option<String> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    std::os::unix::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        libc::O_NOFOLLOW | libc::O_NONBLOCK,
+    );
     let file = options.open(path).ok()?;
     let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_SECRET_BYTES {
@@ -143,9 +165,12 @@ fn read_request(path: &Path) -> Option<String> {
         return None;
     }
     let mut secret = String::new();
-    file.take(MAX_SECRET_BYTES).read_to_string(&mut secret).ok()?;
+    file.take(MAX_SECRET_BYTES)
+        .read_to_string(&mut secret)
+        .ok()?;
     let secret = secret.trim();
-    (!secret.is_empty() && secret.bytes().all(|b| b.is_ascii_alphanumeric())).then(|| secret.to_owned())
+    (!secret.is_empty() && secret.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .then(|| secret.to_owned())
 }
 
 #[cfg(test)]
@@ -153,7 +178,10 @@ mod tests {
     use super::*;
 
     fn home(tag: &str) -> PathBuf {
-        let home = std::env::temp_dir().join(format!("domovoi-local-server-{tag}-{}", crate::util::new_uuid()));
+        let home = std::env::temp_dir().join(format!(
+            "domovoi-local-server-{tag}-{}",
+            crate::util::new_uuid()
+        ));
         std::fs::create_dir_all(&home).unwrap();
         home
     }
@@ -174,8 +202,16 @@ mod tests {
         let home = home("publish");
         let local = Local::new(&home);
         let path = domovoi_local::descriptor_path(&home);
-        assert!(!local.publish("192.168.1.5:13773".parse().unwrap(), "env-1", "Studio").unwrap());
-        assert!(!local.publish("0.0.0.0:13773".parse().unwrap(), "env-1", "Studio").unwrap());
+        assert!(
+            !local
+                .publish("192.168.1.5:13773".parse().unwrap(), "env-1", "Studio")
+                .unwrap()
+        );
+        assert!(
+            !local
+                .publish("0.0.0.0:13773".parse().unwrap(), "env-1", "Studio")
+                .unwrap()
+        );
         assert!(!path.exists() && !local.is_published());
 
         // A request left by a client of an earlier run is cleared.
@@ -186,9 +222,25 @@ mod tests {
         assert!(!stale.exists());
         let text = domovoi_local::read_descriptor(&path).expect("a descriptor a client accepts");
         let descriptor = domovoi_local::Descriptor::parse(&text).unwrap();
-        assert_eq!((descriptor.url.as_str(), descriptor.environment_id.as_str(), descriptor.label.as_str()), ("http://127.0.0.1:13773", "env-1", "Studio"));
-        for private in [domovoi_local::local_dir(&home), domovoi_local::requests_dir(&home), path.clone()] {
-            assert_eq!(crate::util::is_private(&private), Some(true), "{}", private.display());
+        assert_eq!(
+            (
+                descriptor.url.as_str(),
+                descriptor.environment_id.as_str(),
+                descriptor.label.as_str()
+            ),
+            ("http://127.0.0.1:13773", "env-1", "Studio")
+        );
+        for private in [
+            domovoi_local::local_dir(&home),
+            domovoi_local::requests_dir(&home),
+            path.clone(),
+        ] {
+            assert_eq!(
+                crate::util::is_private(&private),
+                Some(true),
+                "{}",
+                private.display()
+            );
         }
 
         // Another server's descriptor, written since, is not this one's to remove.
@@ -205,9 +257,16 @@ mod tests {
     fn a_request_is_redeemed_once() {
         let (local, home) = published("redeem");
         let request = domovoi_local::create_request(&domovoi_local::requests_dir(&home)).unwrap();
-        assert_eq!(local.redeem(&request.id).as_deref(), Some(request.secret.as_str()));
+        assert_eq!(
+            local.redeem(&request.id).as_deref(),
+            Some(request.secret.as_str())
+        );
         assert_eq!(local.redeem(&request.id), None, "used");
-        assert!(!domovoi_local::requests_dir(&home).join(&request.id).exists());
+        assert!(
+            !domovoi_local::requests_dir(&home)
+                .join(&request.id)
+                .exists()
+        );
         assert_eq!(local.redeem("../server.json"), None);
         assert_eq!(local.redeem(&"f".repeat(32)), None, "no such request");
 
@@ -231,13 +290,21 @@ mod tests {
         std::os::unix::fs::symlink(&target, requests.join(id("a"))).unwrap();
         assert_eq!(local.redeem(&id("a")), None);
         assert!(target.exists(), "what a link points at is left alone");
-        assert!(!requests.join(id("a")).exists(), "the link itself is removed");
+        assert!(
+            !requests.join(id("a")).exists(),
+            "the link itself is removed"
+        );
 
         // Written more than a minute ago.
         let old = requests.join(id("b"));
         std::fs::write(&old, "b".repeat(64)).unwrap();
         let earlier = std::time::SystemTime::now() - Duration::from_secs(120);
-        std::fs::File::options().write(true).open(&old).unwrap().set_modified(earlier).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(earlier)
+            .unwrap();
         assert_eq!(local.redeem(&id("b")), None);
         assert!(!old.exists());
 

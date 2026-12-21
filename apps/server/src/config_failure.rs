@@ -12,7 +12,11 @@ pub enum Failure {
     /// The settings file could not be written (`ServerSettingsError`).
     #[error("{operation} of {settings_path}: {cause}")]
     #[serde(rename = "ServerSettingsError", rename_all = "camelCase")]
-    Settings { settings_path: String, operation: SettingsOperation, cause: String },
+    Settings {
+        settings_path: String,
+        operation: SettingsOperation,
+        cause: String,
+    },
 
     /// The managed policy refuses a settings write (`ServerSettingsError` with
     /// `write-managed-setting` or `use-disallowed-provider`).
@@ -39,12 +43,19 @@ pub enum Failure {
     /// `server.updateProvider` (`ServerProviderUpdateError`). `provider` is the driver the caller named.
     #[error("{reason}")]
     #[serde(rename = "ServerProviderUpdateError")]
-    ProviderUpdate { provider: Option<String>, reason: String },
+    ProviderUpdate {
+        provider: Option<String>,
+        reason: String,
+    },
 
     /// A `provider.*` setup call (`ProviderSetupError`).
     #[error("{detail}")]
     #[serde(rename = "ProviderSetupError", rename_all = "camelCase")]
-    ProviderSetup { instance_id: String, operation: &'static str, detail: String },
+    ProviderSetup {
+        instance_id: String,
+        operation: &'static str,
+        detail: String,
+    },
 
     /// `subscribeAuthAccess` (`AuthAccessStreamError`).
     #[error("{message}")]
@@ -85,10 +96,21 @@ impl std::fmt::Display for SettingsOperation {
 }
 
 /// `ServerSettingsError.message` for the managed policy's refusals.
-fn managed_message(operation: &SettingsOperation, setting: Option<&str>, by: Option<&str>, provider: Option<&str>) -> String {
+fn managed_message(
+    operation: &SettingsOperation,
+    setting: Option<&str>,
+    by: Option<&str>,
+    provider: Option<&str>,
+) -> String {
     match operation {
-        SettingsOperation::UseDisallowedProvider => crate::policy::disallowed_provider_message(by, provider.unwrap_or("this")),
-        _ => format!("{} is managed by {} and cannot be changed.", setting.unwrap_or("This setting"), by.unwrap_or("your organization")),
+        SettingsOperation::UseDisallowedProvider => {
+            crate::policy::disallowed_provider_message(by, provider.unwrap_or("this"))
+        }
+        _ => format!(
+            "{} is managed by {} and cannot be changed.",
+            setting.unwrap_or("This setting"),
+            by.unwrap_or("your organization")
+        ),
     }
 }
 
@@ -121,7 +143,11 @@ impl Failure {
 impl Failure {
     /// A setup call on `instance_id` that was not carried out.
     pub fn setup(instance_id: &str, operation: &'static str, detail: &str) -> Self {
-        Failure::ProviderSetup { instance_id: instance_id.to_owned(), operation, detail: detail.to_owned() }
+        Failure::ProviderSetup {
+            instance_id: instance_id.to_owned(),
+            operation,
+            detail: detail.to_owned(),
+        }
     }
 }
 
@@ -133,7 +159,11 @@ mod tests {
     #[test]
     fn failures_are_written_as_tagged_errors() {
         assert_eq!(
-            json!(Failure::Settings { settings_path: "/u/settings.json".into(), operation: SettingsOperation::WriteFile, cause: "Is a directory (os error 21)".into() }),
+            json!(Failure::Settings {
+                settings_path: "/u/settings.json".into(),
+                operation: SettingsOperation::WriteFile,
+                cause: "Is a directory (os error 21)".into()
+            }),
             json!({ "_tag": "ServerSettingsError", "settingsPath": "/u/settings.json", "operation": "write-file", "cause": "Is a directory (os error 21)" })
         );
         assert_eq!(
@@ -148,25 +178,54 @@ mod tests {
             json!({ "_tag": "ServerSettingsError", "settingsPath": "/u/settings.json", "operation": "write-managed-setting", "managedSetting": "enableAgentBrowserAccess", "managedBy": "Acme" })
         );
         assert_eq!(
-            json!(Failure::Keybindings { config_path: "/u/keybindings.json".into(), detail: "keybindings.json must contain an array of rules.".into() }),
+            json!(Failure::Keybindings {
+                config_path: "/u/keybindings.json".into(),
+                detail: "keybindings.json must contain an array of rules.".into()
+            }),
             json!({ "_tag": "KeybindingsConfigParseError", "configPath": "/u/keybindings.json", "detail": "keybindings.json must contain an array of rules." })
         );
         assert_eq!(
-            json!(Failure::ProviderUpdate { provider: Some("codex".into()), reason: "no".into() }),
+            json!(Failure::ProviderUpdate {
+                provider: Some("codex".into()),
+                reason: "no".into()
+            }),
             json!({ "_tag": "ServerProviderUpdateError", "provider": "codex", "reason": "no" })
         );
-        assert_eq!(json!(Failure::ProviderUpdate { provider: None, reason: "no".into() }), json!({ "_tag": "ServerProviderUpdateError", "provider": null, "reason": "no" }));
         assert_eq!(
-            json!(Failure::setup("codex", "remove-install", "There is no managed Codex installation to remove.")),
+            json!(Failure::ProviderUpdate {
+                provider: None,
+                reason: "no".into()
+            }),
+            json!({ "_tag": "ServerProviderUpdateError", "provider": null, "reason": "no" })
+        );
+        assert_eq!(
+            json!(Failure::setup(
+                "codex",
+                "remove-install",
+                "There is no managed Codex installation to remove."
+            )),
             json!({ "_tag": "ProviderSetupError", "instanceId": "codex", "operation": "remove-install", "detail": "There is no managed Codex installation to remove." })
         );
-        assert_eq!(json!(Failure::AccessStream { message: "no disk".into() }), json!({ "_tag": "AuthAccessStreamError", "message": "no disk" }));
         assert_eq!(
-            json!(Failure::Authorization { message: "m".into(), required_scope: "orchestration:read".into(), required_permission: Some("filesystem:read".into()) }),
+            json!(Failure::AccessStream {
+                message: "no disk".into()
+            }),
+            json!({ "_tag": "AuthAccessStreamError", "message": "no disk" })
+        );
+        assert_eq!(
+            json!(Failure::Authorization {
+                message: "m".into(),
+                required_scope: "orchestration:read".into(),
+                required_permission: Some("filesystem:read".into())
+            }),
             json!({ "_tag": "EnvironmentAuthorizationError", "message": "m", "requiredScope": "orchestration:read", "requiredPermission": "filesystem:read" })
         );
         assert_eq!(
-            json!(Failure::Authorization { message: "m".into(), required_scope: "orchestration:operate".into(), required_permission: None }),
+            json!(Failure::Authorization {
+                message: "m".into(),
+                required_scope: "orchestration:operate".into(),
+                required_permission: None
+            }),
             json!({ "_tag": "EnvironmentAuthorizationError", "message": "m", "requiredScope": "orchestration:operate" })
         );
     }

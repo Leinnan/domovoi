@@ -16,10 +16,10 @@
 //!
 //! `cargo bench -p domovoi-model`
 
+use domovoi_model::typed::{DomainEvent, Thread, ThreadProjection, ThreadSnapshot};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::{Arc, LazyLock};
-use domovoi_model::typed::{DomainEvent, Thread, ThreadProjection, ThreadSnapshot};
 
 const THREAD: &str = "t1";
 
@@ -28,12 +28,16 @@ const SIZES: [usize; 3] = [100, 1000, 5000];
 
 /// What `grown` makes at each of `SIZES`: turn items, messages, and records of
 /// every kind. The numbers the benches' history was measured on.
-const GROWN: [(usize, usize, usize); 3] = [(100, 100, 213), (1000, 1000, 2013), (5000, 5000, 10013)];
+const GROWN: [(usize, usize, usize); 3] =
+    [(100, 100, 213), (1000, 1000, 2013), (5000, 5000, 10013)];
 
 /// The recorded session. `DOMOVOI_FIXTURES` names another `fixtures` folder: a
 /// build kept by `tools/perf.py` reads the recording it was saved with.
 fn recording() -> std::path::PathBuf {
-    let fixtures = std::env::var_os("DOMOVOI_FIXTURES").map_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures"), Into::into);
+    let fixtures = std::env::var_os("DOMOVOI_FIXTURES").map_or_else(
+        || std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures"),
+        Into::into,
+    );
     fixtures.join("native/session1/wire.ndjson")
 }
 
@@ -59,8 +63,13 @@ static RECORDED: LazyLock<Recorded> = LazyLock::new(|| {
             requests.insert((conn, f["id"].to_string()), f.clone());
             continue;
         }
-        let Some(req) = requests.get(&(conn, f["requestId"].to_string())) else { continue };
-        if f["_tag"] != "Chunk" || req["tag"] != "orchestration.subscribeThread" || req["payload"]["threadId"] != THREAD {
+        let Some(req) = requests.get(&(conn, f["requestId"].to_string())) else {
+            continue;
+        };
+        if f["_tag"] != "Chunk"
+            || req["tag"] != "orchestration.subscribeThread"
+            || req["payload"]["threadId"] != THREAD
+        {
             continue;
         }
         for item in f["values"].as_array().into_iter().flatten() {
@@ -69,7 +78,10 @@ static RECORDED: LazyLock<Recorded> = LazyLock::new(|| {
                     snapshot.get_or_insert_with(|| item.clone());
                 }
                 Some("event") => {
-                    events.insert(item["sequence"].as_u64().unwrap_or(0), item["event"].clone());
+                    events.insert(
+                        item["sequence"].as_u64().unwrap_or(0),
+                        item["event"].clone(),
+                    );
                 }
                 _ => {}
             }
@@ -77,7 +89,10 @@ static RECORDED: LazyLock<Recorded> = LazyLock::new(|| {
     }
     let snapshot = snapshot.expect("thread snapshot recorded");
     let start = snapshot["snapshotSequence"].as_u64().unwrap_or(0);
-    Recorded { snapshot, events: events.range(start + 1..).map(|(_, e)| e.clone()).collect() }
+    Recorded {
+        snapshot,
+        events: events.range(start + 1..).map(|(_, e)| e.clone()).collect(),
+    }
 });
 
 fn recorded_snapshot() -> ThreadSnapshot {
@@ -85,7 +100,11 @@ fn recorded_snapshot() -> ThreadSnapshot {
 }
 
 fn recorded_events() -> Vec<DomainEvent> {
-    RECORDED.events.iter().map(|event| DomainEvent::from_value(event.clone()).expect("event")).collect()
+    RECORDED
+        .events
+        .iter()
+        .map(|event| DomainEvent::from_value(event.clone()).expect("event"))
+        .collect()
 }
 
 /// The recorded thread grown to about `n` turn items, by repeating its items
@@ -98,7 +117,9 @@ fn grown(n: usize) -> Thread {
     // Grown as JSON, where a copy of a record of any kind is its fields with another id.
     let mut projection = serde_json::to_value(recorded.projection()).expect("projection");
     for kind in ["turnItems", "messages"] {
-        let Some(list) = projection[kind].as_array_mut() else { continue };
+        let Some(list) = projection[kind].as_array_mut() else {
+            continue;
+        };
         let base: Vec<Value> = list.clone();
         if base.is_empty() {
             continue;
@@ -123,7 +144,8 @@ fn grown(n: usize) -> Thread {
             }
         }
     }
-    let projection: ThreadProjection = serde_json::from_value(projection).expect("the grown thread fits its types");
+    let projection: ThreadProjection =
+        serde_json::from_value(projection).expect("the grown thread fits its types");
     Thread::from_projection(projection)
 }
 
@@ -142,13 +164,19 @@ fn sizes(thread: &Thread) -> (usize, usize, usize) {
         + thread.checkpoints.len()
         + thread.context_handoffs.len()
         + thread.context_transfers.len();
-    (thread.turn_items.len(), thread.messages.len(), thread.turn_items.len() + thread.messages.len() + others)
+    (
+        thread.turn_items.len(),
+        thread.messages.len(),
+        thread.turn_items.len() + thread.messages.len() + others,
+    )
 }
 
 /// A streaming update of the newest message of `thread`, as the server sends
 /// it: same id, longer text.
 fn streaming_update_json(thread: &Thread) -> Value {
-    let mut payload = serde_json::to_value(thread.messages.last().expect("the thread has messages")).expect("message");
+    let mut payload =
+        serde_json::to_value(thread.messages.last().expect("the thread has messages"))
+            .expect("message");
     payload["text"] = json!("token ".repeat(201));
     payload["streaming"] = json!(true);
     json!({ "id": "event-streaming", "threadId": THREAD, "type": "message.updated", "payload": payload, "occurredAt": "2026-11-16T00:00:00.000Z" })
@@ -163,7 +191,10 @@ fn streaming_update(thread: &Thread) -> DomainEvent {
 /// and all. What a clone of the thread would cost if its records were not shared.
 fn unshared(thread: &Thread) -> Thread {
     fn own<T: Clone>(records: &[Arc<T>]) -> Vec<Arc<T>> {
-        records.iter().map(|record| Arc::new(T::clone(record))).collect()
+        records
+            .iter()
+            .map(|record| Arc::new(T::clone(record)))
+            .collect()
     }
     Thread::from_projection(ThreadProjection {
         thread: thread.record.clone(),
@@ -187,10 +218,17 @@ fn unshared(thread: &Thread) -> Thread {
 }
 
 fn main() {
-    eprintln!("recorded thread: {} events after the snapshot", RECORDED.events.len());
+    eprintln!(
+        "recorded thread: {} events after the snapshot",
+        RECORDED.events.len()
+    );
     // The grown threads are the ones every earlier measurement was taken on.
     for (n, expected) in SIZES.into_iter().zip(GROWN) {
-        assert_eq!(sizes(&grown(n)), expected, "the thread grown to {n} (turn items, messages, records)");
+        assert_eq!(
+            sizes(&grown(n)),
+            expected,
+            "the thread grown to {n} (turn items, messages, records)"
+        );
     }
     divan::main();
 }
@@ -201,15 +239,16 @@ fn main() {
 #[divan::bench]
 fn typed_replay_recorded_with_shells(b: divan::Bencher) {
     let (snapshot, events) = (recorded_snapshot(), recorded_events());
-    b.with_inputs(|| (snapshot.clone(), events.clone())).bench_local_values(|(snapshot, events)| {
-        let mut thread = Thread::from_snapshot(snapshot);
-        let mut n = 0;
-        for event in events {
-            thread.apply(event);
-            n += thread.shell().item_count;
-        }
-        (n, thread)
-    });
+    b.with_inputs(|| (snapshot.clone(), events.clone()))
+        .bench_local_values(|(snapshot, events)| {
+            let mut thread = Thread::from_snapshot(snapshot);
+            let mut n = 0;
+            for event in events {
+                thread.apply(event);
+                n += thread.shell().item_count;
+            }
+            (n, thread)
+        });
 }
 
 /// One streamed token on a thread of `n` items that nothing else holds (a
@@ -220,11 +259,12 @@ fn typed_replay_recorded_with_shells(b: divan::Bencher) {
 fn typed_streaming_token(b: divan::Bencher, n: usize) {
     let base = grown(n);
     let update = streaming_update(&base);
-    b.with_inputs(|| (unshared(&base), update.clone())).bench_local_values(|(mut thread, update)| {
-        let applied = thread.apply(update);
-        let shell = thread.shell();
-        (applied, shell, thread)
-    });
+    b.with_inputs(|| (unshared(&base), update.clone()))
+        .bench_local_values(|(mut thread, update)| {
+            let applied = thread.apply(update);
+            let shell = thread.shell();
+            (applied, shell, thread)
+        });
 }
 
 /// `shell()` alone on a thread of `n` items.
@@ -240,10 +280,11 @@ fn typed_shell_only(b: divan::Bencher, n: usize) {
 fn typed_apply_only(b: divan::Bencher, n: usize) {
     let base = grown(n);
     let update = streaming_update(&base);
-    b.with_inputs(|| (unshared(&base), update.clone())).bench_local_values(|(mut thread, update)| {
-        let applied = thread.apply(update);
-        (applied, thread)
-    });
+    b.with_inputs(|| (unshared(&base), update.clone()))
+        .bench_local_values(|(mut thread, update)| {
+            let applied = thread.apply(update);
+            (applied, thread)
+        });
 }
 
 /// `typed_apply_only` on one long-lived thread: the same token applied again
@@ -254,7 +295,8 @@ fn typed_apply_only(b: divan::Bencher, n: usize) {
 fn typed_apply_only_in_place(b: divan::Bencher, n: usize) {
     let mut thread = unshared(&grown(n));
     let update = streaming_update(&thread);
-    b.with_inputs(|| update.clone()).bench_local_values(|update| thread.apply(update));
+    b.with_inputs(|| update.clone())
+        .bench_local_values(|update| thread.apply(update));
 }
 
 /// A copy of the whole thread of `n` items: the records are shared, so their
@@ -281,10 +323,11 @@ fn typed_clone_state_copying_records(b: divan::Bencher, n: usize) {
 fn typed_apply_while_read(b: divan::Bencher, n: usize) {
     let base = Arc::new(grown(n));
     let update = streaming_update(&base);
-    b.with_inputs(|| (Arc::clone(&base), update.clone())).bench_local_values(|(mut held, update)| {
-        let applied = Arc::make_mut(&mut held).apply(update);
-        (applied, held)
-    });
+    b.with_inputs(|| (Arc::clone(&base), update.clone()))
+        .bench_local_values(|(mut held, update)| {
+            let applied = Arc::make_mut(&mut held).apply(update);
+            (applied, held)
+        });
 }
 
 /// Parsing one streamed token's event from its JSON text into what `apply` takes.
@@ -300,5 +343,6 @@ fn typed_decode_event(b: divan::Bencher) {
 #[divan::bench]
 fn typed_event_from_parsed_json(b: divan::Bencher) {
     let event = streaming_update_json(&grown(100));
-    b.with_inputs(|| event.clone()).bench_local_values(|event| DomainEvent::from_value(event).expect("event"));
+    b.with_inputs(|| event.clone())
+        .bench_local_values(|event| DomainEvent::from_value(event).expect("event"));
 }

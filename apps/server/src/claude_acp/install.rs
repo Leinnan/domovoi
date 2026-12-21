@@ -17,7 +17,11 @@
 //! its own `claude` beside it). `DOMOVOI_CLAUDE_ACP_MANIFEST` names another
 //! manifest file, for tests.
 
-#![expect(clippy::disallowed_types, clippy::disallowed_macros, reason = "the release manifest and the install's own JSON records")]
+#![expect(
+    clippy::disallowed_types,
+    clippy::disallowed_macros,
+    reason = "the release manifest and the install's own JSON records"
+)]
 
 use crate::config_failure::Failure;
 use serde::{Deserialize, Serialize};
@@ -51,16 +55,28 @@ pub struct PlatformRelease {
 
 /// The bundled manifest (or the one `DOMOVOI_CLAUDE_ACP_MANIFEST` names).
 pub fn manifest() -> Manifest {
-    let bundled = || serde_json::from_str(include_str!("../../defaults/claude-acp.json")).expect("the bundled manifest is valid");
-    match std::env::var(MANIFEST_ENV).ok().filter(|p| !p.trim().is_empty()) {
-        Some(path) => std::fs::read_to_string(path).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_else(bundled),
+    let bundled = || {
+        serde_json::from_str(include_str!("../../defaults/claude-acp.json"))
+            .expect("the bundled manifest is valid")
+    };
+    match std::env::var(MANIFEST_ENV)
+        .ok()
+        .filter(|p| !p.trim().is_empty())
+    {
+        Some(path) => std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_else(bundled),
         None => bundled(),
     }
 }
 
 /// A musl Linux (its loader is there).
 fn musl() -> bool {
-    cfg!(target_os = "linux") && ["/lib/libc.musl-aarch64.so.1", "/lib/libc.musl-x86_64.so.1"].iter().any(|p| Path::new(p).exists())
+    cfg!(target_os = "linux")
+        && ["/lib/libc.musl-aarch64.so.1", "/lib/libc.musl-x86_64.so.1"]
+            .iter()
+            .any(|p| Path::new(p).exists())
 }
 
 /// This machine as the manifest names platforms (`darwin-aarch64`, `linux-x86_64-musl`, `windows-x86_64`).
@@ -70,12 +86,19 @@ pub fn platform() -> String {
 
 fn platform_name(os: &str, arch: &str, musl: bool) -> String {
     let os = if os == "macos" { "darwin" } else { os };
-    format!("{os}-{arch}{}", if os == "linux" && musl { "-musl" } else { "" })
+    format!(
+        "{os}-{arch}{}",
+        if os == "linux" && musl { "-musl" } else { "" }
+    )
 }
 
 /// The adapter's file name here, and that of the `claude` beside it.
 fn executables() -> (&'static str, &'static str) {
-    if cfg!(windows) { ("claude-agent-acp.exe", "claude.exe") } else { ("claude-agent-acp", "claude") }
+    if cfg!(windows) {
+        ("claude-agent-acp.exe", "claude.exe")
+    } else {
+        ("claude-agent-acp", "claude")
+    }
 }
 
 /// The release for this platform.
@@ -88,12 +111,24 @@ struct Release {
 
 fn release_of(manifest: &Manifest, platform: &str) -> Option<Release> {
     let p = manifest.platforms.get(platform)?;
-    let version_ok = !manifest.version.is_empty() && manifest.version.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'));
-    let archive_ok = !p.archive.is_empty() && p.archive.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
+    let version_ok = !manifest.version.is_empty()
+        && manifest
+            .version
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'));
+    let archive_ok = !p.archive.is_empty()
+        && p.archive
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
     let sha_ok = p.sha256.len() == 64 && p.sha256.chars().all(|c| c.is_ascii_hexdigit());
     (version_ok && archive_ok && sha_ok).then(|| Release {
         version: manifest.version.clone(),
-        url: format!("{}/v{}/{}", manifest.releases.trim_end_matches('/'), manifest.version, p.archive),
+        url: format!(
+            "{}/v{}/{}",
+            manifest.releases.trim_end_matches('/'),
+            manifest.version,
+            p.archive
+        ),
         sha256: p.sha256.to_lowercase(),
     })
 }
@@ -118,8 +153,15 @@ fn root() -> PathBuf {
 
 /// An installed release's record (`.install-complete.json`): its version, executable and size.
 fn record(version_dir: &Path) -> Option<(String, String, u64)> {
-    let v: Value = serde_json::from_str(&std::fs::read_to_string(version_dir.join(".install-complete.json")).ok()?).ok()?;
-    Some((v["version"].as_str()?.to_owned(), v["executable"]["name"].as_str()?.to_owned(), v["executable"]["bytes"].as_u64()?))
+    let v: Value = serde_json::from_str(
+        &std::fs::read_to_string(version_dir.join(".install-complete.json")).ok()?,
+    )
+    .ok()?;
+    Some((
+        v["version"].as_str()?.to_owned(),
+        v["executable"]["name"].as_str()?.to_owned(),
+        v["executable"]["bytes"].as_u64()?,
+    ))
 }
 
 /// The active release: its folder, version and adapter, checked whole.
@@ -128,33 +170,49 @@ fn active() -> Option<(PathBuf, String, PathBuf)> {
 }
 
 fn active_in(root: &Path) -> Option<(PathBuf, String, PathBuf)> {
-    let pointer: Value = serde_json::from_str(&std::fs::read_to_string(root.join("active.json")).ok()?).ok()?;
-    let id = pointer["releaseId"].as_str().filter(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-')))?;
+    let pointer: Value =
+        serde_json::from_str(&std::fs::read_to_string(root.join("active.json")).ok()?).ok()?;
+    let id = pointer["releaseId"].as_str().filter(|id| {
+        !id.is_empty()
+            && id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+    })?;
     let dir = root.join("versions").join(id);
     let (version, name, bytes) = record(&dir)?;
     let exe = dir.join(&name);
     let meta = std::fs::metadata(&exe).ok()?;
-    (meta.len() == bytes && crate::providers::is_executable(&exe) && dir.join(executables().1).is_file()).then_some((dir, version, exe))
+    (meta.len() == bytes
+        && crate::providers::is_executable(&exe)
+        && dir.join(executables().1).is_file())
+    .then_some((dir, version, exe))
 }
 
 /// The adapter named by `DOMOVOI_CLAUDE_ACP_BINARY`, when one is.
 fn overridden() -> Option<Result<PathBuf, String>> {
-    let given = std::env::var(BINARY_ENV).ok().filter(|v| !v.trim().is_empty())?;
+    let given = std::env::var(BINARY_ENV)
+        .ok()
+        .filter(|v| !v.trim().is_empty())?;
     let given = crate::util::expand_home(given.trim());
     Some(match crate::providers::runnable(Path::new(&given)) {
         Some(p) => Ok(crate::providers::resolve(p)),
-        None => Err(format!("The Claude runtime was not found at {given} ({BINARY_ENV} names it).")),
+        None => Err(format!(
+            "The Claude runtime was not found at {given} ({BINARY_ENV} names it)."
+        )),
     })
 }
 
 /// What tells the user the runtime is missing.
-pub const NOT_INSTALLED: &str = "Claude's runtime is not installed. Install it in Settings → Providers.";
+pub const NOT_INSTALLED: &str =
+    "Claude's runtime is not installed. Install it in Settings → Providers.";
 
 /// The adapter to run: the one `DOMOVOI_CLAUDE_ACP_BINARY` names, else the installed one.
 pub fn executable() -> Result<PathBuf, String> {
     match overridden() {
         Some(named) => named,
-        None => active().map(|(_, _, exe)| exe).ok_or_else(|| NOT_INSTALLED.to_owned()),
+        None => active()
+            .map(|(_, _, exe)| exe)
+            .ok_or_else(|| NOT_INSTALLED.to_owned()),
     }
 }
 
@@ -163,7 +221,9 @@ pub fn executable() -> Result<PathBuf, String> {
 pub fn executable_under(userdata: &Path) -> Result<PathBuf, String> {
     match overridden() {
         Some(named) => named,
-        None => active_in(&root_under(userdata)).map(|(_, _, exe)| exe).ok_or_else(|| NOT_INSTALLED.to_owned()),
+        None => active_in(&root_under(userdata))
+            .map(|(_, _, exe)| exe)
+            .ok_or_else(|| NOT_INSTALLED.to_owned()),
     }
 }
 
@@ -206,8 +266,15 @@ fn idle_state() -> InstallState {
         total_bytes: None,
         version: release().ok().map(|r| r.version),
         installed_version: installed.as_ref().map(|(_, v, _)| v.clone()),
-        executable_path: custom.as_ref().or(installed.as_ref().map(|(_, _, e)| e)).map(|e| e.to_string_lossy().into_owned()),
-        source: if custom.is_some() { Some("custom") } else { installed.as_ref().map(|_| "managed") },
+        executable_path: custom
+            .as_ref()
+            .or(installed.as_ref().map(|(_, _, e)| e))
+            .map(|e| e.to_string_lossy().into_owned()),
+        source: if custom.is_some() {
+            Some("custom")
+        } else {
+            installed.as_ref().map(|_| "managed")
+        },
         can_remove: root().exists(),
         message: None,
     }
@@ -275,12 +342,17 @@ pub fn acquire(exe: &Path) -> Option<Lease> {
     if !exe.starts_with(&root) {
         return None;
     }
-    *crate::util::locked(&LEASES).get_or_insert_with(HashMap::new).entry(exe.clone()).or_default() += 1;
+    *crate::util::locked(&LEASES)
+        .get_or_insert_with(HashMap::new)
+        .entry(exe.clone())
+        .or_default() += 1;
     Some(Lease(exe))
 }
 
 fn leased() -> bool {
-    crate::util::locked(&LEASES).as_ref().is_some_and(|l| l.values().any(|n| *n > 0))
+    crate::util::locked(&LEASES)
+        .as_ref()
+        .is_some_and(|l| l.values().any(|n| *n > 0))
 }
 
 // ---------------------------------------------------------------------------
@@ -292,18 +364,25 @@ fn leased() -> bool {
 /// can take the system a while to let through; it is waited for here, not by
 /// the first question about who is signed in.)
 async fn validate(exe: &Path, version: &str) -> Result<(), String> {
-    let wrong = || "The downloaded Claude runtime is not the release it claims to be. Nothing was installed.".to_owned();
+    let wrong = || {
+        "The downloaded Claude runtime is not the release it claims to be. Nothing was installed."
+            .to_owned()
+    };
     let run = |args: &'static [&'static str]| {
         let mut cmd = crate::process::command(exe);
         super::scrub(&mut cmd);
         cmd.args(args).stdin(std::process::Stdio::null());
         crate::process::output(cmd, VALIDATION_TIMEOUT)
     };
-    let out = run(&["--version"]).await.map_err(|e| format!("The installed Claude runtime did not start: {e}"))?;
+    let out = run(&["--version"])
+        .await
+        .map_err(|e| format!("The installed Claude runtime did not start: {e}"))?;
     if !out.status.success() || String::from_utf8_lossy(&out.stdout).trim() != version {
         return Err(wrong());
     }
-    let out = run(&["--cli", "--version"]).await.map_err(|e| format!("The installed Claude Code did not start: {e}"))?;
+    let out = run(&["--cli", "--version"])
+        .await
+        .map_err(|e| format!("The installed Claude Code did not start: {e}"))?;
     if !out.status.success() || !String::from_utf8_lossy(&out.stdout).contains("(Claude Code)") {
         return Err(wrong());
     }
@@ -314,14 +393,16 @@ async fn validate(exe: &Path, version: &str) -> Result<(), String> {
 async fn install(release: Release) -> Result<(), String> {
     let root = root();
     let versions = root.join("versions");
-    std::fs::create_dir_all(&versions).map_err(|e| format!("Could not create the Claude runtime's folder: {e}"))?;
+    std::fs::create_dir_all(&versions)
+        .map_err(|e| format!("Could not create the Claude runtime's folder: {e}"))?;
     update(|s| s.can_remove = true);
     let release_id = format!("{}-{}", release.version, &release.sha256[..16]);
     let destination = versions.join(&release_id);
     let (adapter, claude) = executables();
     if destination.exists() {
         // Installed before: proved again, then made active.
-        let (version, name, _) = record(&destination).ok_or("The installed Claude runtime is incomplete. Remove it before reinstalling.")?;
+        let (version, name, _) = record(&destination)
+            .ok_or("The installed Claude runtime is incomplete. Remove it before reinstalling.")?;
         if version != release.version {
             return Err("The installed Claude runtime has the wrong version. Remove it before reinstalling.".into());
         }
@@ -370,7 +451,8 @@ async fn install(release: Release) -> Result<(), String> {
 /// Points `active.json` at the release, replacing it at once.
 fn activate(root: &Path, release_id: &str, version: &str) -> Result<(), String> {
     let pointer = root.join(format!("active.json.{}", crate::util::new_uuid()));
-    std::fs::write(&pointer, json!({ "releaseId": release_id }).to_string()).map_err(|e| e.to_string())?;
+    std::fs::write(&pointer, json!({ "releaseId": release_id }).to_string())
+        .map_err(|e| e.to_string())?;
     std::fs::rename(&pointer, root.join("active.json")).map_err(|_| "Could not activate the Claude runtime. The previous one is unchanged. Check for locked files and try again.".to_owned())?;
     let exe = active().map(|(_, _, exe)| exe);
     update(|s| {
@@ -381,18 +463,21 @@ fn activate(root: &Path, release_id: &str, version: &str) -> Result<(), String> 
         s.message = None;
     });
     // The provider list says it is installed now, and who is signed in.
-    super::account::forget();
+    super::account::forget_all();
     Ok(())
 }
 
 async fn download(release: &Release, to: &Path) -> Result<(), String> {
     use sha2::Digest;
     use std::io::Write;
-    let wrong = || "The Claude runtime's download failed its checksum check. Nothing was installed.".to_owned();
+    let wrong = || {
+        "The Claude runtime's download failed its checksum check. Nothing was installed.".to_owned()
+    };
     let mut hash = sha2::Sha256::new();
     if let Some(path) = release.url.strip_prefix("file://") {
         // A release kept on this machine (tests).
-        let bytes = std::fs::read(path).map_err(|e| format!("Could not read the Claude runtime at {path}: {e}"))?;
+        let bytes = std::fs::read(path)
+            .map_err(|e| format!("Could not read the Claude runtime at {path}: {e}"))?;
         update(|s| {
             s.total_bytes = Some(bytes.len() as u64);
             s.downloaded_bytes = bytes.len() as u64;
@@ -405,8 +490,15 @@ async fn download(release: &Release, to: &Path) -> Result<(), String> {
     }
     let failed = "Could not download the Claude runtime from GitHub. Check the network connection and any proxy settings, then try again.".to_owned();
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let client = reqwest::Client::builder().timeout(DOWNLOAD_TIMEOUT).build().map_err(|_| failed.clone())?;
-    let mut answer = client.get(&release.url).send().await.map_err(|_| failed.clone())?;
+    let client = reqwest::Client::builder()
+        .timeout(DOWNLOAD_TIMEOUT)
+        .build()
+        .map_err(|_| failed.clone())?;
+    let mut answer = client
+        .get(&release.url)
+        .send()
+        .await
+        .map_err(|_| failed.clone())?;
     if !answer.status().is_success() {
         return Err(failed);
     }
@@ -437,12 +529,21 @@ async fn download(release: &Release, to: &Path) -> Result<(), String> {
 /// `tar` reads both kinds here: bsdtar (macOS, Windows) unpacks a zip, and
 /// the Linux releases are `tar.gz`.
 async fn extract(archive: &Path, to: &Path, names: &[&str]) -> Result<(), String> {
-    let wrong = || "The Claude runtime's archive is not what a release holds. Nothing was installed.".to_owned();
+    let wrong = || {
+        "The Claude runtime's archive is not what a release holds. Nothing was installed."
+            .to_owned()
+    };
     let mut list = crate::process::command("tar");
     list.arg("-tf").arg(archive);
-    let listed = crate::process::output(list, Duration::from_secs(300)).await.map_err(|_| wrong())?;
+    let listed = crate::process::output(list, Duration::from_secs(300))
+        .await
+        .map_err(|_| wrong())?;
     let listed = String::from_utf8_lossy(&listed.stdout).into_owned();
-    let mut entries: Vec<&str> = listed.lines().map(|l| l.trim().trim_start_matches("./")).filter(|l| !l.is_empty()).collect();
+    let mut entries: Vec<&str> = listed
+        .lines()
+        .map(|l| l.trim().trim_start_matches("./"))
+        .filter(|l| !l.is_empty())
+        .collect();
     entries.sort_unstable();
     let mut wanted = names.to_vec();
     wanted.sort_unstable();
@@ -451,8 +552,12 @@ async fn extract(archive: &Path, to: &Path, names: &[&str]) -> Result<(), String
     }
     let mut unpack = crate::process::command("tar");
     unpack.arg("-xf").arg(archive).arg("-C").arg(to);
-    let out = crate::process::output(unpack, Duration::from_secs(600)).await.map_err(|_| "Could not extract the Claude runtime.".to_owned())?;
-    let whole = names.iter().all(|name| std::fs::symlink_metadata(to.join(name)).is_ok_and(|m| m.is_file() && m.len() > 0));
+    let out = crate::process::output(unpack, Duration::from_secs(600))
+        .await
+        .map_err(|_| "Could not extract the Claude runtime.".to_owned())?;
+    let whole = names.iter().all(|name| {
+        std::fs::symlink_metadata(to.join(name)).is_ok_and(|m| m.is_file() && m.len() > 0)
+    });
     if !out.status.success() || !whole {
         return Err("Could not extract the Claude runtime.".into());
     }
@@ -476,11 +581,22 @@ fn begin() -> Result<(), String> {
     }
     update(|s| {
         s.operation_id = Some(operation_id.clone());
-        s.phase = if reuse.is_some() { "verifying" } else { "downloading" };
+        s.phase = if reuse.is_some() {
+            "verifying"
+        } else {
+            "downloading"
+        };
         s.downloaded_bytes = 0;
         s.total_bytes = None;
         s.version = Some(release.version.clone());
-        s.message = Some(if reuse.is_some() { "Checking the installed runtime." } else { "Downloading the Claude runtime (claude-agent-acp and Claude Code)." }.into());
+        s.message = Some(
+            if reuse.is_some() {
+                "Checking the installed runtime."
+            } else {
+                "Downloading the Claude runtime (claude-agent-acp and Claude Code)."
+            }
+            .into(),
+        );
     });
     let op = operation_id.clone();
     let task = tokio::spawn(async move {
@@ -534,18 +650,26 @@ pub fn start_for_turn() -> String {
 /// `provider.install.cancel`.
 pub fn cancel(instance: &str, operation_id: &str) -> Result<InstallState, Failure> {
     if current().operation_id.as_deref() != Some(operation_id) {
-        return Err(error(instance, "cancel-install", "This installation is no longer current. Refresh its status before cancelling."));
+        return Err(error(
+            instance,
+            "cancel-install",
+            "This installation is no longer current. Refresh its status before cancelling.",
+        ));
     }
     if let Some((id, task)) = crate::util::locked(&RUNNING).take() {
         if id == operation_id && busy() {
             task.abort();
             update(|s| {
                 s.phase = "cancelled";
-                s.message = Some("Installation cancelled. The previous runtime is unchanged.".into());
+                s.message =
+                    Some("Installation cancelled. The previous runtime is unchanged.".into());
             });
             // What the cancelled download left.
             if let Ok(entries) = std::fs::read_dir(root().join("versions")) {
-                for e in entries.flatten().filter(|e| e.file_name().to_string_lossy().starts_with(".install-")) {
+                for e in entries
+                    .flatten()
+                    .filter(|e| e.file_name().to_string_lossy().starts_with(".install-"))
+                {
                     let _ = std::fs::remove_dir_all(e.path());
                 }
             }
@@ -557,13 +681,29 @@ pub fn cancel(instance: &str, operation_id: &str) -> Result<InstallState, Failur
 /// `provider.install.remove`: not while it installs or an agent runs from it.
 pub fn remove(instance: &str) -> Result<InstallState, Failure> {
     if busy() || leased() {
-        return Err(error(instance, "remove-install", "Stop Claude's running threads before removing its runtime."));
+        return Err(error(
+            instance,
+            "remove-install",
+            "Stop Claude's running threads before removing its runtime.",
+        ));
     }
     std::fs::remove_dir_all(root())
-        .or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) })
-        .map_err(|_| error(instance, "remove-install", "Could not remove the Claude runtime. Check for open processes and try again."))?;
+        .or_else(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                Ok(())
+            } else {
+                Err(e)
+            }
+        })
+        .map_err(|_| {
+            error(
+                instance,
+                "remove-install",
+                "Could not remove the Claude runtime. Check for open processes and try again.",
+            )
+        })?;
     update(|s| *s = idle_state());
-    super::account::forget();
+    super::account::forget_all();
     Ok(current())
 }
 
@@ -573,14 +713,38 @@ mod tests {
 
     #[test]
     fn the_bundled_manifest_names_a_checked_release_for_each_platform() {
-        let manifest: Manifest = serde_json::from_str(include_str!("../../defaults/claude-acp.json")).unwrap();
-        assert!(manifest.releases.starts_with("https://github.com/agentclientprotocol/claude-agent-acp/"));
-        for (os, arch, musl) in [("macos", "aarch64", false), ("macos", "x86_64", false), ("linux", "aarch64", false), ("linux", "x86_64", true), ("windows", "x86_64", false), ("windows", "aarch64", false)] {
+        let manifest: Manifest =
+            serde_json::from_str(include_str!("../../defaults/claude-acp.json")).unwrap();
+        assert!(
+            manifest
+                .releases
+                .starts_with("https://github.com/agentclientprotocol/claude-agent-acp/")
+        );
+        for (os, arch, musl) in [
+            ("macos", "aarch64", false),
+            ("macos", "x86_64", false),
+            ("linux", "aarch64", false),
+            ("linux", "x86_64", true),
+            ("windows", "x86_64", false),
+            ("windows", "aarch64", false),
+        ] {
             let platform = platform_name(os, arch, musl);
-            let release = release_of(&manifest, &platform).unwrap_or_else(|| panic!("a release for {platform}"));
+            let release = release_of(&manifest, &platform)
+                .unwrap_or_else(|| panic!("a release for {platform}"));
             assert_eq!(release.version, manifest.version);
-            assert!(release.url.contains(&format!("/v{}/claude-agent-acp-", manifest.version)), "{}", release.url);
-            assert_eq!(release.url.ends_with(".tar.gz"), os == "linux", "tar for Linux, zip elsewhere: {}", release.url);
+            assert!(
+                release
+                    .url
+                    .contains(&format!("/v{}/claude-agent-acp-", manifest.version)),
+                "{}",
+                release.url
+            );
+            assert_eq!(
+                release.url.ends_with(".tar.gz"),
+                os == "linux",
+                "tar for Linux, zip elsewhere: {}",
+                release.url
+            );
         }
         assert_eq!(platform_name("linux", "x86_64", true), "linux-x86_64-musl");
         assert!(release_of(&manifest, "freebsd-x86_64").is_none());
@@ -591,12 +755,29 @@ mod tests {
         let manifest = |version: &str, archive: &str, sha: &str| Manifest {
             version: version.into(),
             releases: "https://example.test/releases".into(),
-            platforms: BTreeMap::from([("p".to_owned(), PlatformRelease { archive: archive.into(), sha256: sha.into() })]),
+            platforms: BTreeMap::from([(
+                "p".to_owned(),
+                PlatformRelease {
+                    archive: archive.into(),
+                    sha256: sha.into(),
+                },
+            )]),
         };
         let sha = "ab".repeat(32);
-        assert_eq!(release_of(&manifest("1.2.3", "a.zip", &sha), "p").map(|r| r.url).as_deref(), Some("https://example.test/releases/v1.2.3/a.zip"));
-        assert!(release_of(&manifest("1.2.3", "../a.zip", &sha), "p").is_none(), "an archive name is a name, not a path");
+        assert_eq!(
+            release_of(&manifest("1.2.3", "a.zip", &sha), "p")
+                .map(|r| r.url)
+                .as_deref(),
+            Some("https://example.test/releases/v1.2.3/a.zip")
+        );
+        assert!(
+            release_of(&manifest("1.2.3", "../a.zip", &sha), "p").is_none(),
+            "an archive name is a name, not a path"
+        );
         assert!(release_of(&manifest("1/../2", "a.zip", &sha), "p").is_none());
-        assert!(release_of(&manifest("1.2.3", "a.zip", "abc"), "p").is_none(), "no release without its checksum");
+        assert!(
+            release_of(&manifest("1.2.3", "a.zip", "abc"), "p").is_none(),
+            "no release without its checksum"
+        );
     }
 }

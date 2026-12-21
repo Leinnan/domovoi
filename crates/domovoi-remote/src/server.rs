@@ -1,15 +1,17 @@
 //! Serving an axum router to iroh peers.
 
 use crate::frames::{FrameReader, FrameWriter};
-use crate::{ALPN, EndpointTicket, Error, Network, RPC_ALPN, SecretKey, bind, home_relay, loopback_ticket};
-use std::future::Future;
-use std::pin::Pin;
-use std::sync::Arc;
+use crate::{
+    ALPN, EndpointTicket, Error, Network, RPC_ALPN, SecretKey, bind, home_relay, loopback_ticket,
+};
 use hyper_util::rt::TokioIo;
 use hyper_util::service::TowerToHyperService;
 use iroh::endpoint::Connection;
 use iroh::{Endpoint, EndpointId};
 use serde::Serialize;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -41,29 +43,54 @@ pub struct RemoteServer {
 /// Serves one RPC socket of a peer ([`RPC_ALPN`]): its frames in, its frames
 /// out, until either side ends. It authenticates the peer itself, from what
 /// the first frame says.
-pub type RpcHandler = Arc<dyn Fn(RemotePeer, FrameReader, FrameWriter) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+pub type RpcHandler = Arc<
+    dyn Fn(RemotePeer, FrameReader, FrameWriter) -> Pin<Box<dyn Future<Output = ()> + Send>>
+        + Send
+        + Sync,
+>;
 
 /// A peer that opens a stream and sends no request is dropped after this.
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(20);
 
 impl RemoteServer {
     /// Starts accepting iroh connections and serving `router` on each stream.
-    pub async fn start(secret: SecretKey, network: Network, router: axum::Router) -> Result<Self, Error> {
+    pub async fn start(
+        secret: SecretKey,
+        network: Network,
+        router: axum::Router,
+    ) -> Result<Self, Error> {
         Self::start_with_rpc(secret, network, router, None).await
     }
 
     /// As [`RemoteServer::start`], also serving RPC sockets ([`RPC_ALPN`])
     /// with `rpc`.
-    pub async fn start_with_rpc(secret: SecretKey, network: Network, router: axum::Router, rpc: Option<RpcHandler>) -> Result<Self, Error> {
-        let alpns = [Some(ALPN), rpc.as_ref().map(|_| RPC_ALPN)].into_iter().flatten().map(<[u8]>::to_vec).collect();
+    pub async fn start_with_rpc(
+        secret: SecretKey,
+        network: Network,
+        router: axum::Router,
+        rpc: Option<RpcHandler>,
+    ) -> Result<Self, Error> {
+        let alpns = [Some(ALPN), rpc.as_ref().map(|_| RPC_ALPN)]
+            .into_iter()
+            .flatten()
+            .map(<[u8]>::to_vec)
+            .collect();
         let endpoint = bind(secret, &network, alpns).await?;
         let cancel = CancellationToken::new();
         let task = tokio::spawn(accept_loop(endpoint.clone(), router, rpc, cancel.clone()));
-        Ok(Self { id: endpoint.id(), endpoint: std::sync::Mutex::new(Some(endpoint)), cancel, task: std::sync::Mutex::new(Some(task)) })
+        Ok(Self {
+            id: endpoint.id(),
+            endpoint: std::sync::Mutex::new(Some(endpoint)),
+            cancel,
+            task: std::sync::Mutex::new(Some(task)),
+        })
     }
 
     fn endpoint(&self) -> Option<Endpoint> {
-        self.endpoint.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+        self.endpoint
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     pub fn id(&self) -> EndpointId {
@@ -73,7 +100,9 @@ impl RemoteServer {
     /// Waits until the endpoint is registered with a relay (or the timeout).
     pub async fn online(&self, timeout: Duration) -> bool {
         match self.endpoint() {
-            Some(endpoint) => tokio::time::timeout(timeout, endpoint.online()).await.is_ok(),
+            Some(endpoint) => tokio::time::timeout(timeout, endpoint.online())
+                .await
+                .is_ok(),
             None => false,
         }
     }
@@ -99,32 +128,51 @@ impl RemoteServer {
         ServerStatus {
             endpoint_id: self.id.to_string(),
             relay: endpoint.as_ref().and_then(home_relay),
-            direct_addresses: endpoint.map(|e| e.addr().ip_addrs().map(ToString::to_string).collect()).unwrap_or_default(),
+            direct_addresses: endpoint
+                .map(|e| e.addr().ip_addrs().map(ToString::to_string).collect())
+                .unwrap_or_default(),
         }
     }
 
     /// The UDP port the endpoint bound on IPv4 (to reuse after a restart, so
     /// tickets naming a LAN address keep working).
     pub fn local_port(&self) -> Option<u16> {
-        self.endpoint()?.bound_sockets().into_iter().find(std::net::SocketAddr::is_ipv4).map(|a| a.port())
+        self.endpoint()?
+            .bound_sockets()
+            .into_iter()
+            .find(std::net::SocketAddr::is_ipv4)
+            .map(|a| a.port())
     }
 
     /// Stops accepting, closes every connection and frees the port. Safe to
     /// call twice.
     pub async fn shutdown(&self) {
         self.cancel.cancel();
-        let endpoint = self.endpoint.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        let endpoint = self
+            .endpoint
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
         if let Some(endpoint) = endpoint {
             endpoint.close().await;
         }
-        let task = self.task.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        let task = self
+            .task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
         if let Some(task) = task {
             let _ = task.await;
         }
     }
 }
 
-async fn accept_loop(endpoint: Endpoint, router: axum::Router, rpc: Option<RpcHandler>, cancel: CancellationToken) {
+async fn accept_loop(
+    endpoint: Endpoint,
+    router: axum::Router,
+    rpc: Option<RpcHandler>,
+    cancel: CancellationToken,
+) {
     loop {
         let incoming = tokio::select! {
             () = cancel.cancelled() => return,

@@ -3,8 +3,8 @@
 use super::{events, failure::Failure, stored};
 use crate::store::Store;
 use domovoi_model::typed::{
-    RecordKind, RuntimeRequestStatus, SecretRequestStatus, StoredRecord, Subagent, SubagentStatus, Thread, ThreadHistory, ThreadSnapshot,
-    TurnItem, TurnItemStatus,
+    RecordKind, RuntimeRequestStatus, SecretRequestStatus, StoredRecord, Subagent, SubagentStatus,
+    Thread, ThreadHistory, ThreadSnapshot, TurnItem, TurnItemStatus,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
@@ -77,18 +77,26 @@ fn page(
                 command_preview(&mut item);
                 Arc::make_mut(&mut item).strip_inline_images();
                 let subagent = match &*item {
-                    TurnItem::Subagent(item) if !subagents.iter().any(|agent| agent.id == item.subagent_id) => {
+                    TurnItem::Subagent(item)
+                        if !subagents.iter().any(|agent| agent.id == item.subagent_id) =>
+                    {
                         let record: Option<String> = subagent_lookup
-                            .query_row(params![thread_id, item.subagent_id.as_str()], |row| row.get(0))
+                            .query_row(params![thread_id, item.subagent_id.as_str()], |row| {
+                                row.get(0)
+                            })
                             .optional()?;
-                        record.and_then(|record| match stored::record(RecordKind::Subagent, &record) {
-                            Ok(StoredRecord::Subagent(agent)) => Some(agent),
-                            _ => None,
+                        record.and_then(|record| {
+                            match stored::record(RecordKind::Subagent, &record) {
+                                Ok(StoredRecord::Subagent(agent)) => Some(agent),
+                                _ => None,
+                            }
                         })
                     }
                     _ => None,
                 };
-                let size = json_size(&item)? + subagent.as_ref().map(json_size).transpose()?.unwrap_or(0) + 2;
+                let size = json_size(&item)?
+                    + subagent.as_ref().map(json_size).transpose()?.unwrap_or(0)
+                    + 2;
                 if !items.is_empty() && bytes + size > byte_limit {
                     more = true;
                     break;
@@ -100,7 +108,11 @@ fn page(
             Ok(_) => unreachable!("reading turn items"),
             Err(error) => tracing::warn!(%error, "skipping invalid timeline record"),
         }
-        cursor = Some(format!("{}:{}", row.get::<_, i64>(0)?, row.get_ref(1)?.as_str()?));
+        cursor = Some(format!(
+            "{}:{}",
+            row.get::<_, i64>(0)?,
+            row.get_ref(1)?.as_str()?
+        ));
     }
     items.reverse();
     Ok(ThreadHistory {
@@ -118,11 +130,16 @@ fn json_size(value: &impl serde::Serialize) -> rusqlite::Result<usize> {
 }
 
 fn command_preview(item: &mut Arc<TurnItem>) {
-    let TurnItem::CommandExecution(command) = &**item else { return };
+    let TurnItem::CommandExecution(command) = &**item else {
+        return;
+    };
     if !matches!(
         command.status,
         TurnItemStatus::Completed | TurnItemStatus::Failed | TurnItemStatus::Cancelled
-    ) || command.output.as_ref().is_none_or(|output| output.len() <= COMMAND_PREVIEW_BYTES)
+    ) || command
+        .output
+        .as_ref()
+        .is_none_or(|output| output.len() <= COMMAND_PREVIEW_BYTES)
     {
         return;
     }
@@ -151,7 +168,9 @@ fn pending_items(connection: &Connection, thread: &Thread) -> rusqlite::Result<V
     let mut rows = stmt.query([thread.record.id.as_str()])?;
     let mut pending = Vec::new();
     while let Some(row) = rows.next()? {
-        let Ok(StoredRecord::TurnItem(item)) = stored::record(RecordKind::TurnItem, row.get_ref(0)?.as_str()?) else {
+        let Ok(StoredRecord::TurnItem(item)) =
+            stored::record(RecordKind::TurnItem, row.get_ref(0)?.as_str()?)
+        else {
             continue;
         };
         let request = match &*item {
@@ -183,22 +202,32 @@ pub(super) fn snapshot(store: &Store, thread_id: &str) -> Result<ThreadSnapshot,
             let mut projection = thread.projection();
             // Background work may refer to a finished agent while its provider
             // is still clearing the task. Keep those entries for the status check.
-            if !projection
-                .provider_threads
-                .iter()
-                .any(|provider| provider.pending_background_tasks.as_ref().is_some_and(|tasks| !tasks.is_empty()))
-            {
+            if !projection.provider_threads.iter().any(|provider| {
+                provider
+                    .pending_background_tasks
+                    .as_ref()
+                    .is_some_and(|tasks| !tasks.is_empty())
+            }) {
                 projection.subagents.retain(|agent| {
                     matches!(
                         agent.status,
-                        SubagentStatus::Idle | SubagentStatus::Pending | SubagentStatus::Running | SubagentStatus::Waiting
+                        SubagentStatus::Idle
+                            | SubagentStatus::Pending
+                            | SubagentStatus::Running
+                            | SubagentStatus::Waiting
                     )
                 });
             }
             projection.turn_items = pending_items(&tx, &thread)?;
             let header_bytes = json_size(&projection)?;
             // Reserve room for the snapshot metadata, cursor and chunk envelope.
-            let page = page(&tx, thread_id, None, at, PAGE_BYTES.saturating_sub(header_bytes + 512))?;
+            let page = page(
+                &tx,
+                thread_id,
+                None,
+                at,
+                PAGE_BYTES.saturating_sub(header_bytes + 512),
+            )?;
             projection
                 .turn_items
                 .retain(|awaiting| !page.items.iter().any(|item| item.id() == awaiting.id()));
@@ -218,7 +247,11 @@ pub(super) fn snapshot(store: &Store, thread_id: &str) -> Result<ThreadSnapshot,
         .ok_or_else(|| failure(thread_id, "Thread not found"))
 }
 
-fn entry_boundary(connection: &Connection, tid: &str, entry: &str) -> rusqlite::Result<Option<(i64, String)>> {
+fn entry_boundary(
+    connection: &Connection,
+    tid: &str,
+    entry: &str,
+) -> rusqlite::Result<Option<(i64, String)>> {
     let direct = connection
         .prepare_cached(
             "SELECT first_sequence, entity_id FROM thread_entities WHERE thread_id = ?1 AND kind = 'turnItems' AND entity_id = ?2",
@@ -259,7 +292,11 @@ fn older(store: &Store, input: &HistoryInput) -> Result<ThreadHistory, Failure> 
             let tx = connection.unchecked_transaction()?;
             let at = watermark(&tx)?;
             let exists = tx
-                .query_row("SELECT 1 FROM threads WHERE id = ?1 AND deleted = 0", [tid], |_| Ok(()))
+                .query_row(
+                    "SELECT 1 FROM threads WHERE id = ?1 AND deleted = 0",
+                    [tid],
+                    |_| Ok(()),
+                )
                 .optional()?;
             if exists.is_none() {
                 return Ok(None);
@@ -278,7 +315,10 @@ fn older(store: &Store, input: &HistoryInput) -> Result<ThreadHistory, Failure> 
 
 pub async fn read_older(store: Store, input: HistoryInput) -> Result<ThreadHistory, Failure> {
     let tid = input.thread_id.clone();
-    let permit = super::stream::SYNC_READS.acquire().await.map_err(|error| failure(&tid, error))?;
+    let permit = super::stream::SYNC_READS
+        .acquire()
+        .await
+        .map_err(|error| failure(&tid, error))?;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         older(&store, &input)
@@ -321,9 +361,13 @@ mod tests {
 
         let recent = snapshot(&store, "t1").unwrap();
         assert_eq!(recent.projection.turn_items.len(), PAGE_ITEMS);
-        assert_eq!(recent.projection.turn_items.first().unwrap().id().as_str(), "i21");
+        assert_eq!(
+            recent.projection.turn_items.first().unwrap().id().as_str(),
+            "i21"
+        );
         assert!(serde_json::to_vec(&recent).unwrap().len() < PAGE_BYTES);
-        let TurnItem::CommandExecution(preview) = &**recent.projection.turn_items.last().unwrap() else {
+        let TurnItem::CommandExecution(preview) = &**recent.projection.turn_items.last().unwrap()
+        else {
             panic!("command")
         };
         assert_eq!(preview.output_omitted, Some(true));
@@ -386,7 +430,10 @@ mod tests {
                 "PERF thread.open.{kind}.{label}.build_encode {} us",
                 results[variant][results[variant].len() / 2]
             );
-            println!("PERF thread.open.{kind}.{label}.bytes {} bytes", bytes[variant]);
+            println!(
+                "PERF thread.open.{kind}.{label}.bytes {} bytes",
+                bytes[variant]
+            );
         }
     }
 
@@ -406,7 +453,10 @@ mod tests {
     #[test]
     #[ignore = "measurement on a scratch SQLite backup"]
     fn perf_thread_window_on_database_copy() {
-        let (Ok(backup), Ok(thread_id)) = (std::env::var("DOMOVOI_PERF_DB_COPY"), std::env::var("DOMOVOI_PERF_THREAD_ID")) else {
+        let (Ok(backup), Ok(thread_id)) = (
+            std::env::var("DOMOVOI_PERF_DB_COPY"),
+            std::env::var("DOMOVOI_PERF_THREAD_ID"),
+        ) else {
             return;
         };
         let store = Store::new(crate::db::Db::open(std::path::Path::new(&backup)).unwrap());

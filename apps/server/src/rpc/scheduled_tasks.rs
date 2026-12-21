@@ -1,15 +1,14 @@
 //! `scheduledTasks.*` RPCs over [`crate::scheduled_tasks`].
 
-
 use crate::scheduled_tasks::{self as tasks, ScheduledTaskError, UpsertInput};
 use crate::state::ConnCtx;
+use domovoi_model::typed::{ScheduledTask, ScheduledTaskList};
 use domovoi_rpc::Router;
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use domovoi_model::typed::{ScheduledTask, ScheduledTaskList};
 use tokio::sync::broadcast::error::RecvError;
 
 #[derive(Deserialize)]
@@ -61,7 +60,16 @@ struct OneDelivery {
 
 /// Webhook URLs start agents, so only operate-scoped sessions see them.
 fn visible(ctx: &ConnCtx, list: ScheduledTaskList) -> ScheduledTaskList {
-    if ctx.session.scopes.iter().any(|s| s == "orchestration:operate") { list } else { without_webhooks(list) }
+    if ctx
+        .session
+        .scopes
+        .iter()
+        .any(|s| s == "orchestration:operate")
+    {
+        list
+    } else {
+        without_webhooks(list)
+    }
 }
 
 /// The list as a session that may not operate gets it: no task says where its webhook is.
@@ -73,7 +81,9 @@ fn without_webhooks(mut list: ScheduledTaskList) -> ScheduledTaskList {
 }
 
 /// The full list, then again after every change.
-fn subscribe(ctx: Arc<ConnCtx>) -> BoxStream<'static, Result<ScheduledTaskList, ScheduledTaskError>> {
+fn subscribe(
+    ctx: Arc<ConnCtx>,
+) -> BoxStream<'static, Result<ScheduledTaskList, ScheduledTaskError>> {
     let service = tasks::service(&ctx.state);
     async_stream::stream! {
         // Subscribe before reading so concurrent changes are not missed.
@@ -109,51 +119,97 @@ struct Runs {
 }
 
 pub fn register(r: Router<ConnCtx>) -> Router<ConnCtx> {
-    r.stream("scheduledTasks.subscribe", |ctx: Arc<ConnCtx>, _input: IgnoredAny| subscribe(ctx))
-        .unary("scheduledTasks.upsert", |ctx: Arc<ConnCtx>, input: UpsertInput| async move {
+    r.stream(
+        "scheduledTasks.subscribe",
+        |ctx: Arc<ConnCtx>, _input: IgnoredAny| subscribe(ctx),
+    )
+    .unary(
+        "scheduledTasks.upsert",
+        |ctx: Arc<ConnCtx>, input: UpsertInput| async move {
             let service = tasks::service(&ctx.state);
             let task = tasks::upsert(service.store(), input, &jiff::Zoned::now())?;
             service.notify_changed();
             Ok::<_, ScheduledTaskError>(TaskAnswer { task })
-        })
-        .unary("scheduledTasks.setEnabled", |ctx: Arc<ConnCtx>, input: SetEnabledInput| async move {
+        },
+    )
+    .unary(
+        "scheduledTasks.setEnabled",
+        |ctx: Arc<ConnCtx>, input: SetEnabledInput| async move {
             let service = tasks::service(&ctx.state);
-            let (task, changed) = tasks::set_enabled(service.store(), &input.id, input.enabled, &jiff::Zoned::now())?;
+            let (task, changed) = tasks::set_enabled(
+                service.store(),
+                &input.id,
+                input.enabled,
+                &jiff::Zoned::now(),
+            )?;
             if changed {
                 service.notify_changed();
             }
             Ok::<_, ScheduledTaskError>(TaskAnswer { task })
-        })
-        .unary("scheduledTasks.delete", |ctx: Arc<ConnCtx>, input: IdInput| async move {
+        },
+    )
+    .unary(
+        "scheduledTasks.delete",
+        |ctx: Arc<ConnCtx>, input: IdInput| async move {
             let service = tasks::service(&ctx.state);
             tasks::delete(service.store(), &input.id)?;
             service.notify_changed();
             Ok::<_, ScheduledTaskError>(Deleted { id: input.id })
-        })
-        .unary("scheduledTasks.runNow", |ctx: Arc<ConnCtx>, input: IdInput| async move {
+        },
+    )
+    .unary(
+        "scheduledTasks.runNow",
+        |ctx: Arc<ConnCtx>, input: IdInput| async move {
             let task = tasks::service(&ctx.state).run_now(&input.id).await?;
             Ok::<_, ScheduledTaskError>(TaskAnswer { task })
-        })
-        .unary("scheduledTasks.rotateWebhookToken", |ctx: Arc<ConnCtx>, input: IdInput| async move {
+        },
+    )
+    .unary(
+        "scheduledTasks.rotateWebhookToken",
+        |ctx: Arc<ConnCtx>, input: IdInput| async move {
             let service = tasks::service(&ctx.state);
-            let task = tasks::rotate_webhook_token(service.store(), &input.id, &jiff::Zoned::now())?;
+            let task =
+                tasks::rotate_webhook_token(service.store(), &input.id, &jiff::Zoned::now())?;
             service.notify_changed();
             Ok::<_, ScheduledTaskError>(TaskAnswer { task })
-        })
-        .unary("scheduledTasks.listWebhookDeliveries", |ctx: Arc<ConnCtx>, input: DeliveriesInput| async move {
-            let deliveries = crate::webhooks::list(&ctx.state.store, &input.id, input.accept_any_outcome == Some(true))?;
+        },
+    )
+    .unary(
+        "scheduledTasks.listWebhookDeliveries",
+        |ctx: Arc<ConnCtx>, input: DeliveriesInput| async move {
+            let deliveries = crate::webhooks::list(
+                &ctx.state.store,
+                &input.id,
+                input.accept_any_outcome == Some(true),
+            )?;
             Ok::<_, ScheduledTaskError>(Deliveries { deliveries })
-        })
-        // Domovoi's own: t3code keeps only a task's last run.
-        .unary("scheduledTasks.listRuns", |ctx: Arc<ConnCtx>, input: RunsInput| async move {
-            let runs = tasks::list_runs(&ctx.state.store, input.id.as_deref(), input.limit.unwrap_or(50).clamp(1, 50))?;
+        },
+    )
+    // Domovoi's own: t3code keeps only a task's last run.
+    .unary(
+        "scheduledTasks.listRuns",
+        |ctx: Arc<ConnCtx>, input: RunsInput| async move {
+            let runs = tasks::list_runs(
+                &ctx.state.store,
+                input.id.as_deref(),
+                input.limit.unwrap_or(50).clamp(1, 50),
+            )?;
             Ok::<_, ScheduledTaskError>(Runs { runs })
-        })
-        .unary("scheduledTasks.getWebhookDelivery", |ctx: Arc<ConnCtx>, input: DeliveriesInput| async move {
+        },
+    )
+    .unary(
+        "scheduledTasks.getWebhookDelivery",
+        |ctx: Arc<ConnCtx>, input: DeliveriesInput| async move {
             let id = input.delivery_id.as_deref().unwrap_or_default();
-            let delivery = crate::webhooks::get(&ctx.state.store, &input.id, id, input.accept_any_outcome == Some(true))?;
+            let delivery = crate::webhooks::get(
+                &ctx.state.store,
+                &input.id,
+                id,
+                input.accept_any_outcome == Some(true),
+            )?;
             Ok::<_, ScheduledTaskError>(OneDelivery { delivery })
-        })
+        },
+    )
 }
 
 #[cfg(test)]
@@ -179,10 +235,20 @@ mod tests {
         let endpoint = json!({ "path": "/api/hooks/hook/token", "url": null, "hasSecret": false });
         let sent = json!({ "tasks": [task("hook", hook.clone(), endpoint), task("timed", json!({ "type": "interval", "everyMs": 60000 }), json!(null))], "timeZone": null });
         let list: ScheduledTaskList = serde_json::from_value(sent.clone()).unwrap();
-        assert_eq!(json!(list), sent, "the list as an operating session gets it");
+        assert_eq!(
+            json!(list),
+            sent,
+            "the list as an operating session gets it"
+        );
         let hidden = json!({ "tasks": [task("hook", hook, json!(null)), task("timed", json!({ "type": "interval", "everyMs": 60000 }), json!(null))], "timeZone": null });
         assert_eq!(json!(without_webhooks(list)), hidden);
-        assert_eq!(json!(Deliveries { deliveries: vec![] }), json!({ "deliveries": [] }));
-        assert_eq!(json!(Deleted { id: "hook".into() }), json!({ "id": "hook" }));
+        assert_eq!(
+            json!(Deliveries { deliveries: vec![] }),
+            json!({ "deliveries": [] })
+        );
+        assert_eq!(
+            json!(Deleted { id: "hook".into() }),
+            json!({ "id": "hook" })
+        );
     }
 }

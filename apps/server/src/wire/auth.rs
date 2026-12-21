@@ -4,16 +4,33 @@ use domovoi_model::typed::ServerAuthDescriptor;
 
 /// Scopes granted to a session by default (the default pairing grant).
 pub const DEFAULT_SCOPES: &[&str] = &[
-    "orchestration:read", "orchestration:operate", "terminal:operate", "relay:read",
-    "access:read", "access:write", "relay:write",
+    "orchestration:read",
+    "orchestration:operate",
+    "terminal:operate",
+    "relay:read",
+    "access:read",
+    "access:write",
+    "relay:write",
 ];
 
 /// Exact permissions behind [`DEFAULT_SCOPES`].
 pub const DEFAULT_PERMISSIONS: &[&str] = &[
-    "orchestration:read", "orchestration:operate", "settings:write", "providers:manage",
-    "environment:maintain", "preview:operate", "diagnostics:read", "terminal:read",
-    "terminal:operate", "source-control:write", "filesystem:read", "filesystem:write",
-    "relay:read", "access:read", "access:write", "relay:write",
+    "orchestration:read",
+    "orchestration:operate",
+    "settings:write",
+    "providers:manage",
+    "environment:maintain",
+    "preview:operate",
+    "diagnostics:read",
+    "terminal:read",
+    "terminal:operate",
+    "source-control:write",
+    "filesystem:read",
+    "filesystem:write",
+    "relay:read",
+    "access:read",
+    "access:write",
+    "relay:write",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -48,8 +65,16 @@ impl From<&AuthDescriptor> for ServerAuthDescriptor {
     fn from(auth: &AuthDescriptor) -> Self {
         ServerAuthDescriptor {
             policy: auth.policy.as_str().into(),
-            bootstrap_methods: auth.bootstrap_methods.iter().map(|method| method.as_str().into()).collect(),
-            session_methods: auth.session_methods.iter().map(|method| method.as_str().into()).collect(),
+            bootstrap_methods: auth
+                .bootstrap_methods
+                .iter()
+                .map(|method| method.as_str().into())
+                .collect(),
+            session_methods: auth
+                .session_methods
+                .iter()
+                .map(|method| method.as_str().into())
+                .collect(),
             session_cookie_name: auth.session_cookie_name.clone(),
             server_update_scope: Some(auth.server_update_scope.as_str().into()),
         }
@@ -105,6 +130,9 @@ mod tests {
     #[test]
     fn the_descriptor_and_the_record_clients_read_are_the_same_json() {
         let auth = AuthDescriptor::pairing_code();
-        assert_eq!(serde_json::json!(ServerAuthDescriptor::from(&auth)), serde_json::json!(auth));
+        assert_eq!(
+            serde_json::json!(ServerAuthDescriptor::from(&auth)),
+            serde_json::json!(auth)
+        );
     }
 }

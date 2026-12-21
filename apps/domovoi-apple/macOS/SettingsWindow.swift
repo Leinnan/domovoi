@@ -13,10 +13,13 @@ final class SettingsTab: ObservableObject {
 enum SettingsSectionKind: String, CaseIterable, Identifiable {
     // This Mac (device-local)
     case appearance
+    case notifications
     case servers
     // Per-server (server-stored + per-server local companion)
     case general
     case providers
+    case models
+    case tools
     case projects
     case integrations
     case scheduled
@@ -28,17 +31,20 @@ enum SettingsSectionKind: String, CaseIterable, Identifiable {
 
     var id: String { rawValue }
 
-    static let clientSections: [Self] = [.appearance, .servers]
+    static let clientSections: [Self] = [.appearance, .notifications, .servers]
     static let serverSections: [Self] = [
-        .general, .providers, .projects, .integrations, .scheduled, .keybindings, .access, .archived, .maintenance, .companion,
+        .general, .providers, .models, .tools, .projects, .integrations, .scheduled, .keybindings, .access, .archived, .maintenance, .companion,
     ]
 
     var title: String {
         switch self {
         case .appearance: "Appearance"
+        case .notifications: "Notifications"
         case .servers: "Servers"
         case .general: "General"
         case .providers: "Providers"
+        case .models: "Models"
+        case .tools: "Tools"
         case .projects: "Projects"
         case .integrations: "Integrations"
         case .scheduled: "Scheduled Tasks"
@@ -53,9 +59,12 @@ enum SettingsSectionKind: String, CaseIterable, Identifiable {
     var symbol: String {
         switch self {
         case .appearance: "paintbrush"
+        case .notifications: "bell.badge"
         case .servers: "server.rack"
         case .general: "gearshape"
         case .providers: "cpu"
+        case .models: "square.stack.3d.up"
+        case .tools: "wrench.and.screwdriver"
         case .projects: "folder"
         case .integrations: "link"
         case .scheduled: "calendar.badge.clock"
@@ -213,6 +222,8 @@ struct SettingsWindow: View {
             switch currentSection {
             case .appearance:
                 AppearanceSettings()
+            case .notifications:
+                NotificationsSettings(core: core)
             case .servers:
                 ServersSettings(
                     core: core,
@@ -226,6 +237,12 @@ struct SettingsWindow: View {
                 GeneralSettings(core: core)
             case .providers:
                 ProvidersSettings(core: core)
+            case .models:
+                ModelsSettingsSection(core: core)
+            case .tools:
+                Form { AgentToolsSection(core: core) }
+                    .formStyle(.grouped)
+                    .modifier(AgentToolsSheets(core: core))
             case .projects:
                 ProjectsSettings(core: core)
             case .integrations:
@@ -252,6 +269,10 @@ struct SettingsWindow: View {
             core.update(.loadSettings(section: "general"))
         case .providers:
             core.update(.loadSettings(section: "providers"))
+        case .models:
+            core.update(.loadSettings(section: "models"))
+        case .tools:
+            core.update(.loadSettings(section: "tools"))
         case .projects:
             core.update(.loadSettings(section: "projects"))
         case .scheduled:
@@ -263,7 +284,7 @@ struct SettingsWindow: View {
             core.update(.loadSettings(section: "diagnostics"))
         case .access:
             core.update(.loadSettings(section: "access"))
-        case .appearance, .servers, .keybindings, .companion, .integrations:
+        case .appearance, .notifications, .servers, .keybindings, .companion, .integrations:
             break
         }
     }
@@ -678,6 +699,15 @@ struct GeneralSettings: View {
                     }
                 }
             }
+            Section("Subagents & Side Chats") {
+                Picker("Open in", selection: Binding(
+                    get: { core.view.settings.sideThreadOpenTarget == "main" ? "main" : "panel" },
+                    set: { core.update(.setSideThreadOpenTarget(target: $0)) }
+                )) {
+                    Text("Side panel").tag("panel")
+                    Text("Main view").tag("main")
+                }
+            }
         }
         .formStyle(.grouped)
         .onAppear { core.update(.loadSettings(section: "general")) }
@@ -686,10 +716,12 @@ struct GeneralSettings: View {
 
 struct ProvidersSettings: View {
     @ObservedObject var core: Core
+    @Environment(\.openWindow) private var openWindow
     @State private var editing: ProviderEditing?
 
     var body: some View {
         Form {
+            ModelServicesSection(core: core)
             ForEach(core.view.settings.providers, id: \.instanceId) { p in
                 Section {
                     LabeledContent("Status") {
@@ -702,7 +734,7 @@ struct ProvidersSettings: View {
                     if !p.auth.isEmpty { LabeledContent("Account", value: p.auth) }
                     LabeledContent("Models", value: "\(p.modelCount)")
                     limitsRow(p)
-                    ProviderSetupRows(provider: p, update: { core.update($0) }, edit: { editing = $0 })
+                    ProviderSetupRows(provider: p, update: { core.update($0) }, edit: { editing = $0 }, openTerminal: { openWindow(id: "main") })
                 } header: {
                     HStack(alignment: .firstTextBaseline) {
                         Text(p.name.isEmpty ? p.instanceId : p.name)
@@ -717,9 +749,14 @@ struct ProvidersSettings: View {
                     if !p.message.isEmpty { Text(p.message) }
                 }
             }
-            if core.view.settings.canAddAntigravity {
+            if core.view.settings.canAddClaude || core.view.settings.canAddAntigravity {
                 Section {
-                    Button("Add Antigravity Account…", systemImage: "plus") { editing = .newAntigravity() }
+                    if core.view.settings.canAddClaude {
+                        Button("Add Claude Account…", systemImage: "plus") { editing = .newClaude() }
+                    }
+                    if core.view.settings.canAddAntigravity {
+                        Button("Add Antigravity Account…", systemImage: "plus") { editing = .newAntigravity() }
+                    }
                 }
             }
             Section("Failover Pools & Availability") {
@@ -736,10 +773,11 @@ struct ProvidersSettings: View {
         .sheet(item: $editing) { draft in
             NavigationStack {
                 ProviderInstanceEditor(editing: draft, update: { core.update($0) }) { editing = nil }
-                    .navigationTitle(draft.edit.instanceId.isEmpty ? "New Antigravity Account" : "Edit \(draft.edit.displayName.isEmpty ? draft.edit.instanceId : draft.edit.displayName)")
+                    .navigationTitle(draft.title)
             }
             .frame(minWidth: 480, minHeight: 380)
         }
+        .modelServiceEditor(core: core)
         .onAppear { core.update(.loadSettings(section: "providers")) }
     }
 

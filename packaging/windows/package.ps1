@@ -1,17 +1,16 @@
 # Builds Domovoi's Windows installers (`just windows-installers`):
 #
-#   dist\windows\Domovoi-<version>-windows-x64.msi         the WinUI app, the Iced app, the server
+#   dist\windows\Domovoi-<version>-windows-x64.msi         the Raven desktop app and the server
 #   dist\windows\Domovoi-Server-<version>-windows-x64.msi  the server alone
 #   dist\windows\SHA256SUMS
 #
 # Release builds with the C runtime linked in, so the apps need nothing
-# installed beside them; the WinUI app carries its own Windows App Runtime
-# (windows-reactor-setup stages it beside the exe). Each MSI is validated,
-# unpacked the way an administrator would, and the unpacked programs are
-# started: the WinUI app must open its window, the server must say its version.
+# installed beside them. Each MSI is validated, unpacked the way an
+# administrator would, and the unpacked programs are started: the app must open
+# its window, the server must say its version.
 #
 # Needs the WiX pinned in .config\dotnet-tools.json (`dotnet tool restore`),
-# MSVC and the Windows SDK. With DOMOVOI_SIGN_CERT_THUMBPRINT set (a
+# MSVC, the Windows SDK and CMake (for Raven's library). With DOMOVOI_SIGN_CERT_THUMBPRINT set (a
 # certificate in the user's store), the programs and the MSIs are signed;
 # DOMOVOI_SIGN_TIMESTAMP_URL adds an RFC 3161 timestamp.
 [CmdletBinding()]
@@ -32,27 +31,22 @@ $version = Get-DomovoiVersion
 Write-Host "==> Domovoi $version"
 $flavors = if ($Flavor -eq "both") { @("full", "server") } else { @($Flavor) }
 $packages = @("domovoi-server", "domovoi-server-launcher")
-if ($flavors -contains "full") { $packages += @("domovoi-windows", "domovoi-iced") }
+if ($flavors -contains "full") { $packages += @("domovoi-raven") }
 
 if (-not $SkipBuild) {
     Invoke-DomovoiReleaseBuild -Packages $packages
 }
 
 $bin = Join-Path $DomovoiWork "stage\bin"
-$runtime = Join-Path $DomovoiWork "stage\runtime"
 Reset-DomovoiDirectory $bin
-Reset-DomovoiDirectory $runtime
 $exes = @("domovoi-server.exe", "domovoi-server-launcher.exe")
-if ($flavors -contains "full") { $exes += @("Domovoi.exe", "domovoi-desktop.exe") }
+if ($flavors -contains "full") { $exes += @("domovoi-raven.exe") }
 foreach ($exe in $exes) {
     $built = Join-Path $DomovoiRelease $exe
     if (-not (Test-Path -LiteralPath $built -PathType Leaf)) { throw "The build has no $exe" }
     # Linked with the C runtime: nothing to install beside it.
-    Assert-DomovoiNoReference -Path $built -Names @("VCRUNTIME140.dll", "MSVCP140.dll", "Microsoft.WindowsAppRuntime.Bootstrap.dll")
+    Assert-DomovoiNoReference -Path $built -Names @("VCRUNTIME140.dll", "MSVCP140.dll")
     Copy-Item -LiteralPath $built -Destination $bin
-}
-if ($flavors -contains "full") {
-    Copy-DomovoiRuntime -To $runtime
 }
 if (Test-DomovoiSigning) {
     Write-Host "==> Signing the programs"
@@ -64,11 +58,11 @@ $built = @()
 foreach ($f in $flavors) {
     $name = if ($f -eq "server") { "Domovoi-Server-$version-windows-x64.msi" } else { "Domovoi-$version-windows-x64.msi" }
     $msi = Join-Path $DomovoiDist $name
-    $icon = Join-Path $DomovoiRepo $(if ($f -eq "server") { "apps/server/icon/domovoi-server.ico" } else { "apps/domovoi-iced/assets/app-icon.ico" })
-    New-DomovoiMsi -Msi $msi -Flavor $f -Version $version -BinDir $bin -RuntimeDir $runtime -IconFile $icon
+    $icon = Join-Path $DomovoiRepo $(if ($f -eq "server") { "apps/server/icon/domovoi-server.ico" } else { "apps/domovoi-raven/assets/app-icon.ico" })
+    New-DomovoiMsi -Msi $msi -Flavor $f -Version $version -BinDir $bin -IconFile $icon
     if (Test-DomovoiSigning) { Invoke-DomovoiSign $msi }
     $installed = Expand-DomovoiMsi -Msi $msi -Into (Join-Path $DomovoiWork "extract-$f")
-    $required = if ($f -eq "server") { @("domovoi-server.exe", "domovoi-server-launcher.exe") } else { @("Domovoi.exe", "domovoi-desktop.exe", "domovoi-server.exe", "domovoi-server-launcher.exe", "Microsoft.WindowsAppRuntime.dll", "Microsoft.ui.xaml.dll") }
+    $required = if ($f -eq "server") { @("domovoi-server.exe", "domovoi-server-launcher.exe") } else { @("domovoi-raven.exe", "domovoi-server.exe", "domovoi-server-launcher.exe") }
     foreach ($file in $required) {
         if (-not (Test-Path -LiteralPath (Join-Path $installed $file) -PathType Leaf)) { throw "The unpacked $name has no $file" }
     }

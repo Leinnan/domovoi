@@ -25,14 +25,21 @@ pub fn build_lens_prompt(base_prompt: &str, primary_findings: &[PrReviewFinding]
 }
 
 /// Merges newly validated `lens` findings into `primary`, deduplicating by `(path, line, normalized_title)`.
-pub fn merge_unique(mut primary: Vec<PrReviewFinding>, lens: Vec<PrReviewFinding>) -> (Vec<PrReviewFinding>, usize) {
+pub fn merge_unique(
+    mut primary: Vec<PrReviewFinding>,
+    lens: Vec<PrReviewFinding>,
+) -> (Vec<PrReviewFinding>, usize) {
     let mut seen: HashSet<(Option<String>, Option<u64>, String)> = primary
         .iter()
         .map(|f| (f.path.clone(), f.line, f.title.trim().to_ascii_lowercase()))
         .collect();
     let mut added = 0usize;
     for item in lens {
-        let key = (item.path.clone(), item.line, item.title.trim().to_ascii_lowercase());
+        let key = (
+            item.path.clone(),
+            item.line,
+            item.title.trim().to_ascii_lowercase(),
+        );
         if seen.insert(key) {
             primary.push(item);
             added += 1;

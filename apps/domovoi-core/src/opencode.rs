@@ -5,7 +5,10 @@ use crate::rpc::Route;
 use crate::update::Cmd;
 use crate::view::{ContextInspectionView, ModelOption, StatLineView};
 use crux_core::Command;
-use domovoi_model::typed::{OpenCodeContext, OptionValue, ProviderOptionChoice, ProviderOptionDescriptor, SelectProviderOptionDescriptor};
+use domovoi_model::typed::{
+    OpenCodeContext, OptionValue, ProviderOptionChoice, ProviderOptionDescriptor,
+    SelectProviderOptionDescriptor,
+};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Workspace {
@@ -60,8 +63,15 @@ fn workspace(model: &Model) -> Option<Workspace> {
 }
 
 pub fn load_agents(model: &mut Model) -> Cmd {
-    let Some(workspace) = workspace(model) else { return Command::done() };
-    if model.open_code.agents.as_ref().is_some_and(|(requested, _)| requested == &workspace) {
+    let Some(workspace) = workspace(model) else {
+        return Command::done();
+    };
+    if model
+        .open_code
+        .agents
+        .as_ref()
+        .is_some_and(|(requested, _)| requested == &workspace)
+    {
         return Command::done();
     }
     model.open_code.agents = Some((workspace.clone(), None));
@@ -72,27 +82,40 @@ pub fn load_agents(model: &mut Model) -> Cmd {
     )
 }
 
-pub fn agents_answered(model: &mut Model, requested: &Workspace, choices: Vec<ProviderOptionChoice>) {
+pub fn agents_answered(
+    model: &mut Model,
+    requested: &Workspace,
+    choices: Vec<ProviderOptionChoice>,
+) {
     if let Some((workspace, descriptor)) = &mut model.open_code.agents
         && workspace == requested
         && !choices.is_empty()
     {
-        *descriptor = Some(ProviderOptionDescriptor::Select(SelectProviderOptionDescriptor {
-            id: "agent".into(),
-            label: "Agent".into(),
-            description: None,
-            options: choices,
-            current_value: Some("build".into()),
-            prompt_injected_values: None,
-            role: None,
-        }));
+        *descriptor = Some(ProviderOptionDescriptor::Select(
+            SelectProviderOptionDescriptor {
+                id: "agent".into(),
+                label: "Agent".into(),
+                description: None,
+                options: choices,
+                current_value: Some("build".into()),
+                prompt_injected_values: None,
+                role: None,
+            },
+        ));
     }
 }
 
-pub fn agent_descriptor<'a>(model: &'a Model, opt: &ModelOption) -> Option<&'a ProviderOptionDescriptor> {
+pub fn agent_descriptor<'a>(
+    model: &'a Model,
+    opt: &ModelOption,
+) -> Option<&'a ProviderOptionDescriptor> {
     let (asked, descriptor) = model.open_code.agents.as_ref()?;
     let current = model.active_cwd()?;
-    if opt.instance_id == "opencode" && asked.cwd == current && asked.thread_id == model.selected_thread && asked.attempt == model.attempt {
+    if opt.instance_id == "opencode"
+        && asked.cwd == current
+        && asked.thread_id == model.selected_thread
+        && asked.attempt == model.attempt
+    {
         return descriptor.as_ref();
     }
     None
@@ -103,10 +126,15 @@ pub fn saved_agent(model: &Model) -> Option<&str> {
     if thread.model_selection.instance_id.as_str() != "opencode" {
         return None;
     }
-    thread.model_selection.options.iter().flatten().find_map(|option| match &option.value {
-        OptionValue::Choice(id) if option.id == "agent" => Some(id.as_str()),
-        _ => None,
-    })
+    thread
+        .model_selection
+        .options
+        .iter()
+        .flatten()
+        .find_map(|option| match &option.value {
+            OptionValue::Choice(id) if option.id == "agent" => Some(id.as_str()),
+            _ => None,
+        })
 }
 
 pub fn can_inspect(model: &Model) -> bool {
@@ -120,7 +148,10 @@ pub fn can_inspect(model: &Model) -> bool {
                     .and_then(|id| thread.provider_threads.get(id))
                     .is_some_and(|provider| {
                         provider.driver.as_str() == "opencode"
-                            && provider.native_thread_ref.as_ref().is_some_and(|reference| reference.native_id.is_some())
+                            && provider
+                                .native_thread_ref
+                                .as_ref()
+                                .is_some_and(|reference| reference.native_id.is_some())
                     })
         })
 }
@@ -152,7 +183,10 @@ pub fn inspect(model: &mut Model) -> Cmd {
     crate::update::call(
         model,
         crate::requests::open_code_context(&thread),
-        Route::OpenCodeContext { thread_id: thread, request },
+        Route::OpenCodeContext {
+            thread_id: thread,
+            request,
+        },
     )
 }
 
@@ -162,15 +196,28 @@ pub fn close_inspector(model: &mut Model) {
 
 pub fn inspection(model: &Model) -> Option<ContextInspectionView> {
     let inspector = model.open_code.inspector.as_ref()?;
-    (model.selected_thread.as_deref() == Some(&inspector.thread) && model.attempt == inspector.attempt).then(|| inspector.view.clone())
+    (model.selected_thread.as_deref() == Some(&inspector.thread)
+        && model.attempt == inspector.attempt)
+        .then(|| inspector.view.clone())
 }
 
 pub fn refresh_inspector(model: &mut Model) -> Cmd {
-    if inspection(model).is_some() { inspect(model) } else { Command::done() }
+    if inspection(model).is_some() {
+        inspect(model)
+    } else {
+        Command::done()
+    }
 }
 
-pub fn context_answered(model: &mut Model, thread: &str, request: u64, context: Result<OpenCodeContext, String>) {
-    let Some(inspector) = &mut model.open_code.inspector else { return };
+pub fn context_answered(
+    model: &mut Model,
+    thread: &str,
+    request: u64,
+    context: Result<OpenCodeContext, String>,
+) {
+    let Some(inspector) = &mut model.open_code.inspector else {
+        return;
+    };
     if inspector.thread != thread || model.open_code.request != request {
         return;
     }

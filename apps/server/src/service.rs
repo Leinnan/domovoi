@@ -47,9 +47,21 @@ impl Exec {
     /// This executable serving `home` on `host:port`, headless. `carried`
     /// are further flags of this run that the service's must have too
     /// (`--allowed-host`: `main.rs` `carried_flags`).
-    pub fn current(home: &Path, host: &str, port: u16, relays: &[String], carried: &[String]) -> std::io::Result<Exec> {
+    pub fn current(
+        home: &Path,
+        host: &str,
+        port: u16,
+        relays: &[String],
+        carried: &[String],
+    ) -> std::io::Result<Exec> {
         let home = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
-        let mut args = vec!["--no-startup-code".to_owned(), "--home-dir".to_owned(), home.to_string_lossy().into_owned(), "--port".to_owned(), port.to_string()];
+        let mut args = vec![
+            "--no-startup-code".to_owned(),
+            "--home-dir".to_owned(),
+            home.to_string_lossy().into_owned(),
+            "--port".to_owned(),
+            port.to_string(),
+        ];
         if host != "127.0.0.1" {
             args.extend(["--host".to_owned(), host.to_owned()]);
         }
@@ -58,7 +70,10 @@ impl Exec {
         }
         args.extend(carried.iter().cloned());
         let exe = std::env::current_exe()?;
-        Ok(Exec { exe: std::fs::canonicalize(&exe).unwrap_or(exe), args })
+        Ok(Exec {
+            exe: std::fs::canonicalize(&exe).unwrap_or(exe),
+            args,
+        })
     }
 }
 
@@ -66,7 +81,11 @@ impl Exec {
 /// own specifiers (`%`) and variable expansion (`$`) doubled.
 fn quote(word: &str) -> String {
     let escaped = word.replace('%', "%%").replace('$', "$$");
-    if !escaped.is_empty() && escaped.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:=@%$+,".contains(c)) {
+    if !escaped.is_empty()
+        && escaped
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./:=@%$+,".contains(c))
+    {
         return escaped;
     }
     let mut out = String::from("\"");
@@ -84,7 +103,10 @@ fn quote(word: &str) -> String {
 /// not after a clean stop (`domovoi-server stop`); it has 15 s to stop, which
 /// is what Fedora allows before it aborts a service.
 pub fn unit(exec: &Exec) -> String {
-    let words: Vec<String> = std::iter::once(exec.exe.to_string_lossy().into_owned()).chain(exec.args.iter().cloned()).map(|w| quote(&w)).collect();
+    let words: Vec<String> = std::iter::once(exec.exe.to_string_lossy().into_owned())
+        .chain(exec.args.iter().cloned())
+        .map(|w| quote(&w))
+        .collect();
     format!(
         "[Unit]\n\
          Description=Domovoi Server\n\
@@ -128,22 +150,31 @@ fn write_unit(path: &Path, text: &str) -> std::io::Result<bool> {
         std::fs::create_dir_all(dir)?;
     }
     let staged = path.with_extension(format!("service.{}", std::process::id()));
-    std::fs::write(&staged, text).and_then(|()| std::fs::rename(&staged, path)).inspect_err(|_| {
-        let _ = std::fs::remove_file(&staged);
-    })?;
+    std::fs::write(&staged, text)
+        .and_then(|()| std::fs::rename(&staged, path))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&staged);
+        })?;
     Ok(true)
 }
 
 /// Runs `program args`; its trimmed stdout, or why it failed.
 fn run(program: &str, args: &[&str]) -> Result<String, String> {
     let shown = format!("{program} {}", args.join(" "));
-    let out = crate::process::output_blocking(crate::process::blocking_command(program).args(args), crate::process::QUICK).map_err(|e| format!("{shown}: {e}"))?;
+    let out = crate::process::output_blocking(
+        crate::process::blocking_command(program).args(args),
+        crate::process::QUICK,
+    )
+    .map_err(|e| format!("{shown}: {e}"))?;
     let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
     if out.status.success() {
         return Ok(stdout);
     }
     let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-    Err(format!("{shown} failed: {}", if stderr.is_empty() { stdout } else { stderr }))
+    Err(format!(
+        "{shown} failed: {}",
+        if stderr.is_empty() { stdout } else { stderr }
+    ))
 }
 
 fn systemctl(args: &[&str]) -> Result<String, String> {
@@ -152,14 +183,83 @@ fn systemctl(args: &[&str]) -> Result<String, String> {
     run("systemctl", &all)
 }
 
+/// The properties that give the user manager's root slice the system
+/// manager's out-of-memory policy for `unit`, or `None` when there is none to
+/// copy. `limit` is a fraction of 2^32, as `systemctl show` prints it;
+/// `set-property` takes a percentage.
+fn oom_watch(unit: &str, mode: &str, limit: &str, duration: &str) -> Option<Vec<String>> {
+    if !(unit.starts_with("user@") && unit.ends_with(".service")) || mode != "kill" {
+        return None;
+    }
+    let limit: u32 = limit.parse().ok()?;
+    let percent = (u64::from(limit) * 10_000 + (1 << 31)) >> 32;
+    let mut set = vec![
+        "ManagedOOMMemoryPressure=kill".to_owned(),
+        format!(
+            "ManagedOOMMemoryPressureLimit={}.{:02}%",
+            percent / 100,
+            percent % 100
+        ),
+    ];
+    if !matches!(duration, "" | "infinity" | "[not set]") {
+        set.push(format!("ManagedOOMMemoryPressureDurationSec={duration}"));
+    }
+    Some(set)
+}
+
+/// `systemctl --user daemon-reload`. The user manager's `-.slice` shares the
+/// cgroup of `user@<uid>.service` and reports it to systemd-oomd as `auto` on
+/// a reload, which drops the system manager's `kill` watch
+/// (systemd/systemd#43174). Copying that policy onto `-.slice` restores the
+/// watch and keeps it through later reloads (t3code #41495). Best effort: a
+/// system without systemd-oomd has nothing to restore.
+fn daemon_reload() -> Result<(), String> {
+    systemctl(&["daemon-reload"])?;
+    let group = systemctl(&[
+        "show",
+        "--property=ControlGroup",
+        "--value",
+        "--",
+        "-.slice",
+    ]);
+    let Ok(group) = group else { return Ok(()) };
+    let unit = group.rsplit('/').next().unwrap_or_default();
+    let show = |property: &str| {
+        let property = format!("--property={property}");
+        run("systemctl", &["show", &property, "--value", "--", unit]).unwrap_or_default()
+    };
+    let Some(set) = oom_watch(
+        unit,
+        &show("ManagedOOMMemoryPressure"),
+        &show("ManagedOOMMemoryPressureLimit"),
+        &show("ManagedOOMMemoryPressureDurationUSec"),
+    ) else {
+        return Ok(());
+    };
+    let mut args = vec!["set-property", "--runtime", "--", "-.slice"];
+    args.extend(set.iter().map(String::as_str));
+    if let Err(e) = systemctl(&args) {
+        tracing::debug!("the out-of-memory watch was not restored: {e}");
+    }
+    Ok(())
+}
+
 /// `systemctl --user is-enabled|is-active`: the state word, even when the
 /// answer is "no" (a nonzero exit).
 fn state(query: &str) -> String {
-    crate::process::output_blocking(crate::process::blocking_command("systemctl").args(["--user", query, UNIT]), crate::process::QUICK)
-        .ok()
-        .and_then(|out| String::from_utf8_lossy(&out.stdout).lines().next().map(|l| l.trim().to_owned()))
-        .filter(|word| !word.is_empty())
-        .unwrap_or_else(|| "unknown".into())
+    crate::process::output_blocking(
+        crate::process::blocking_command("systemctl").args(["--user", query, UNIT]),
+        crate::process::QUICK,
+    )
+    .ok()
+    .and_then(|out| {
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .next()
+            .map(|l| l.trim().to_owned())
+    })
+    .filter(|word| !word.is_empty())
+    .unwrap_or_else(|| "unknown".into())
 }
 
 /// `doctor`: whether the unit (the scheduled task on Windows) is installed,
@@ -175,12 +275,21 @@ pub fn summary() -> Option<String> {
     if !path.exists() {
         return Some("not installed".into());
     }
-    Some(format!("installed, {}, {}", state("is-enabled"), state("is-active")))
+    Some(format!(
+        "installed, {}, {}",
+        state("is-enabled"),
+        state("is-active")
+    ))
 }
 
 fn lingering() -> Option<bool> {
     let user = std::env::var("USER").ok()?;
-    run("loginctl", &["show-user", &user, "--property=Linger", "--value"]).ok().map(|v| v == "yes")
+    run(
+        "loginctl",
+        &["show-user", &user, "--property=Linger", "--value"],
+    )
+    .ok()
+    .map(|v| v == "yes")
 }
 
 pub fn service(base: &crate::Base, exec: &Exec, cmd: &ServiceCmd) -> crate::Fallible {
@@ -192,16 +301,22 @@ pub fn service(base: &crate::Base, exec: &Exec, cmd: &ServiceCmd) -> crate::Fall
     }
     let path = unit_path().ok_or("no config directory")?;
     match cmd {
-        ServiceCmd::Install { linger, no_start, no_remote } => {
+        ServiceCmd::Install {
+            linger,
+            no_start,
+            no_remote,
+        } => {
             let new = !path.exists();
             if write_unit(&path, &unit(exec))? {
                 println!("Wrote {}", path.display());
             }
             if new && !no_remote && !base.remote.settings().enabled {
                 base.remote.save_enabled(true)?;
-                println!("Remote access: on (`domovoi-server remote off` keeps it off across restarts)");
+                println!(
+                    "Remote access: on (`domovoi-server remote off` keeps it off across restarts)"
+                );
             }
-            systemctl(&["daemon-reload"])?;
+            daemon_reload()?;
             systemctl(&["enable", UNIT])?;
             if *linger {
                 run("loginctl", &["enable-linger"])?;
@@ -210,17 +325,21 @@ pub fn service(base: &crate::Base, exec: &Exec, cmd: &ServiceCmd) -> crate::Fall
                 systemctl(&["restart", UNIT])?;
             }
             if crate::autostart::is_enabled() {
-                println!("warning: launch at login is also on and would start a second server; `domovoi-server autostart off` turns it off");
+                println!(
+                    "warning: launch at login is also on and would start a second server; `domovoi-server autostart off` turns it off"
+                );
             }
             if lingering() == Some(false) {
-                println!("note: lingering is off, so the server starts when you sign in, not at boot (`service install --linger`)");
+                println!(
+                    "note: lingering is off, so the server starts when you sign in, not at boot (`service install --linger`)"
+                );
             }
         }
         ServiceCmd::Uninstall => {
             if path.exists() {
                 systemctl(&["disable", "--now", UNIT])?;
                 std::fs::remove_file(&path)?;
-                systemctl(&["daemon-reload"])?;
+                daemon_reload()?;
                 println!("Removed {}", path.display());
             }
         }
@@ -235,7 +354,12 @@ fn print_status(path: &Path) {
         println!("Service: not installed ({} is missing)", path.display());
         return;
     }
-    println!("Service: {}, {} ({})", state("is-enabled"), state("is-active"), path.display());
+    println!(
+        "Service: {}, {} ({})",
+        state("is-enabled"),
+        state("is-active"),
+        path.display()
+    );
     match lingering() {
         Some(true) => println!("Starts at boot: yes (lingering)"),
         Some(false) => println!("Starts at boot: no, at sign-in (lingering is off)"),
@@ -261,19 +385,33 @@ pub(crate) mod windows {
     /// What the task runs: the launcher (when it is beside the server) and its arguments.
     pub fn action(exec: &Exec, launcher: Option<PathBuf>) -> (PathBuf, String) {
         match launcher {
-            Some(launcher) => (launcher, crate::autostart::command_line(std::iter::once("--supervise".to_owned()).chain(exec.args.iter().cloned()))),
-            None => (exec.exe.clone(), crate::autostart::command_line(exec.args.iter().cloned())),
+            Some(launcher) => (
+                launcher,
+                crate::autostart::command_line(
+                    std::iter::once("--supervise".to_owned()).chain(exec.args.iter().cloned()),
+                ),
+            ),
+            None => (
+                exec.exe.clone(),
+                crate::autostart::command_line(exec.args.iter().cloned()),
+            ),
         }
     }
 
     fn xml_escape(text: &str) -> String {
-        text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+        text.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
     }
 
     /// The task definition (Task Scheduler schema 1.4) for `user`
     /// (`DOMAIN\name`): at their sign-in, in their session, with no time limit.
     pub fn task_xml(user: &str, command: &Path, arguments: &str) -> String {
-        let dir = command.parent().map(|d| d.display().to_string()).unwrap_or_default();
+        let dir = command
+            .parent()
+            .map(|d| d.display().to_string())
+            .unwrap_or_default();
         format!(
             r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
@@ -335,7 +473,10 @@ pub(crate) mod windows {
     #[cfg(windows)]
     /// `schtasks` reads a definition declared UTF-16 as UTF-16 (with its BOM).
     fn utf16_with_bom(text: &str) -> Vec<u8> {
-        std::iter::once(0xFEFF_u16).chain(text.encode_utf16()).flat_map(u16::to_le_bytes).collect()
+        std::iter::once(0xFEFF_u16)
+            .chain(text.encode_utf16())
+            .flat_map(u16::to_le_bytes)
+            .collect()
     }
 
     #[cfg(windows)]
@@ -353,13 +494,17 @@ pub(crate) mod windows {
     /// language (its status column is translated): whether the definition is
     /// on (`/XML`), and the last result code (`/V`).
     fn status() -> Option<String> {
-        let xml = schtasks(&["/Query", "/TN", TASK, "/XML"]).ok()?.replace('\0', "");
+        let xml = schtasks(&["/Query", "/TN", TASK, "/XML"])
+            .ok()?
+            .replace('\0', "");
         if xml.contains("<Enabled>false</Enabled>") {
             return Some("disabled".into());
         }
         let csv = schtasks(&["/Query", "/TN", TASK, "/V", "/FO", "CSV", "/NH"]).ok()?;
         let line = csv.lines().find(|l| !l.trim().is_empty())?;
-        Some(last_result(csv_fields(line).get(LAST_RESULT).map(String::as_str)))
+        Some(last_result(
+            csv_fields(line).get(LAST_RESULT).map(String::as_str),
+        ))
     }
 
     /// The "Last Result" column of `schtasks /Query /V /FO CSV`.
@@ -418,22 +563,42 @@ pub(crate) mod windows {
     #[cfg(windows)]
     pub fn service(base: &crate::Base, exec: &Exec, cmd: &ServiceCmd) -> crate::Fallible {
         match cmd {
-            ServiceCmd::Install { linger, no_start, no_remote } => {
+            ServiceCmd::Install {
+                linger,
+                no_start,
+                no_remote,
+            } => {
                 let new = !installed();
                 let launcher = crate::autostart::launcher_beside(&exec.exe);
                 if launcher.is_none() {
-                    println!("warning: domovoi-server-launcher.exe is not beside {}: the task runs the server itself, in a console window, and does not restart it after a failure", exec.exe.display());
+                    println!(
+                        "warning: domovoi-server-launcher.exe is not beside {}: the task runs the server itself, in a console window, and does not restart it after a failure",
+                        exec.exe.display()
+                    );
                 }
                 let (command, arguments) = action(exec, launcher);
-                let definition = std::env::temp_dir().join(format!("domovoi-task-{}.xml", std::process::id()));
-                std::fs::write(&definition, utf16_with_bom(&task_xml(&user(), &command, &arguments)))?;
-                let created = schtasks(&["/Create", "/TN", TASK, "/XML", &definition.to_string_lossy(), "/F"]);
+                let definition =
+                    std::env::temp_dir().join(format!("domovoi-task-{}.xml", std::process::id()));
+                std::fs::write(
+                    &definition,
+                    utf16_with_bom(&task_xml(&user(), &command, &arguments)),
+                )?;
+                let created = schtasks(&[
+                    "/Create",
+                    "/TN",
+                    TASK,
+                    "/XML",
+                    &definition.to_string_lossy(),
+                    "/F",
+                ]);
                 let _ = std::fs::remove_file(&definition);
                 created?;
                 println!("Scheduled task {TASK:?}: {} {arguments}", command.display());
                 if new && !no_remote && !base.remote.settings().enabled {
                     base.remote.save_enabled(true)?;
-                    println!("Remote access: on (`domovoi-server remote off` keeps it off across restarts)");
+                    println!(
+                        "Remote access: on (`domovoi-server remote off` keeps it off across restarts)"
+                    );
                 }
                 if !no_start {
                     // A server already running from the task is replaced by the new definition's.
@@ -441,10 +606,14 @@ pub(crate) mod windows {
                     schtasks(&["/Run", "/TN", TASK])?;
                 }
                 if crate::autostart::is_enabled() {
-                    println!("warning: launch at login is also on and would start a second server; `domovoi-server autostart off` turns it off");
+                    println!(
+                        "warning: launch at login is also on and would start a second server; `domovoi-server autostart off` turns it off"
+                    );
                 }
                 if *linger {
-                    println!("note: on Windows the task starts when you sign in; starting before anyone signs in needs your password stored with the task (Task Scheduler › Domovoi Server › \"Run whether user is logged on or not\")");
+                    println!(
+                        "note: on Windows the task starts when you sign in; starting before anyone signs in needs your password stored with the task (Task Scheduler › Domovoi Server › \"Run whether user is logged on or not\")"
+                    );
                 }
             }
             ServiceCmd::Uninstall => {
@@ -475,9 +644,15 @@ mod tests {
         assert_eq!(fields[3], "Gotowe", "translated, so not read");
         assert_eq!(fields[8], r#""C:\a b\launcher.exe" --supervise"#);
         assert_eq!(windows::last_result(Some(&fields[6])), "running");
-        assert_eq!(windows::last_result(Some("0")), "ready, its last run ended cleanly");
+        assert_eq!(
+            windows::last_result(Some("0")),
+            "ready, its last run ended cleanly"
+        );
         assert_eq!(windows::last_result(Some("267011")), "ready, not run yet");
-        assert_eq!(windows::last_result(Some("-2147024894")), "ready, its last run failed (0x80070002)");
+        assert_eq!(
+            windows::last_result(Some("-2147024894")),
+            "ready, its last run failed (0x80070002)"
+        );
         assert_eq!(windows::last_result(Some("N/A")), "state unknown");
     }
 
@@ -485,25 +660,48 @@ mod tests {
     fn the_windows_task_runs_the_launcher_supervising_the_headless_server() {
         let exec = Exec {
             exe: PathBuf::from(r"C:\Users\me\AppData\Local\Programs\Domovoi\domovoi-server.exe"),
-            args: vec!["--no-startup-code".into(), "--home-dir".into(), r"C:\Users\me\.domovoi".into(), "--port".into(), "13773".into()],
+            args: vec![
+                "--no-startup-code".into(),
+                "--home-dir".into(),
+                r"C:\Users\me\.domovoi".into(),
+                "--port".into(),
+                "13773".into(),
+            ],
         };
-        let launcher = PathBuf::from(r"C:\Users\me\AppData\Local\Programs\Domovoi\domovoi-server-launcher.exe");
+        let launcher = PathBuf::from(
+            r"C:\Users\me\AppData\Local\Programs\Domovoi\domovoi-server-launcher.exe",
+        );
         let (command, arguments) = windows::action(&exec, Some(launcher.clone()));
         assert_eq!(command, launcher);
-        assert_eq!(arguments, r"--supervise --no-startup-code --home-dir C:\Users\me\.domovoi --port 13773");
+        assert_eq!(
+            arguments,
+            r"--supervise --no-startup-code --home-dir C:\Users\me\.domovoi --port 13773"
+        );
         let xml = windows::task_xml(r"PC\me & co", &command, &arguments);
         assert!(xml.contains(r#"<Command>"C:\Users\me\AppData\Local\Programs\Domovoi\domovoi-server-launcher.exe"</Command>"#), "{xml}");
         assert!(xml.contains(r"<UserId>PC\me &amp; co</UserId>"), "escaped");
-        assert!(xml.contains("<LogonTrigger>") && xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+        assert!(
+            xml.contains("<LogonTrigger>")
+                && xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>")
+        );
         assert!(!xml.contains("--tray"), "headless");
         let (bare, _) = windows::action(&exec, None);
-        assert_eq!(bare, exec.exe, "without the launcher the server runs itself");
+        assert_eq!(
+            bare, exec.exe,
+            "without the launcher the server runs itself"
+        );
     }
 
     fn exec() -> Exec {
         Exec {
             exe: PathBuf::from("/home/me/.local/bin/domovoi-server"),
-            args: vec!["--no-startup-code".into(), "--home-dir".into(), "/home/me/My \"Domovoi\" 100%".into(), "--port".into(), "13773".into()],
+            args: vec![
+                "--no-startup-code".into(),
+                "--home-dir".into(),
+                "/home/me/My \"Domovoi\" 100%".into(),
+                "--port".into(),
+                "13773".into(),
+            ],
         }
     }
 
@@ -511,8 +709,14 @@ mod tests {
     fn the_unit_runs_the_headless_server_and_restarts_it_after_a_failure() {
         let text = unit(&exec());
         assert!(text.contains("\nExecStart=/home/me/.local/bin/domovoi-server --no-startup-code --home-dir \"/home/me/My \\\"Domovoi\\\" 100%%\" --port 13773\n"), "{text}");
-        assert!(!text.contains("--tray"), "no status bar icon without a desktop");
-        assert!(!text.contains("--remote"), "remote access is the saved setting");
+        assert!(
+            !text.contains("--tray"),
+            "no status bar icon without a desktop"
+        );
+        assert!(
+            !text.contains("--remote"),
+            "remote access is the saved setting"
+        );
         assert!(text.contains("\nRestart=on-failure\n"));
         assert!(text.contains("\nTimeoutStopSec=15\n"));
         assert!(text.contains("\nWantedBy=default.target\n"));
@@ -533,10 +737,40 @@ mod tests {
         let path = dir.join(UNIT);
         let text = unit(&exec());
         assert!(write_unit(&path, &text).expect("first write"));
-        assert!(!write_unit(&path, &text).expect("second write"), "unchanged");
+        assert!(
+            !write_unit(&path, &text).expect("second write"),
+            "unchanged"
+        );
         assert_eq!(std::fs::read_to_string(&path).expect("read"), text);
         assert!(write_unit(&path, "changed").expect("third write"));
-        assert_eq!(std::fs::read_dir(&dir).expect("dir").count(), 1, "no staged file left behind");
+        assert_eq!(
+            std::fs::read_dir(&dir).expect("dir").count(),
+            1,
+            "no staged file left behind"
+        );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_oom_watch_copies_the_system_managers_kill_policy() {
+        let unit = "user@1001.service";
+        assert_eq!(
+            oom_watch(unit, "kill", "4252017622", ""),
+            Some(vec![
+                "ManagedOOMMemoryPressure=kill".into(),
+                "ManagedOOMMemoryPressureLimit=99.00%".into(),
+            ])
+        );
+        assert_eq!(
+            oom_watch(unit, "kill", "2147483648", "20s"),
+            Some(vec![
+                "ManagedOOMMemoryPressure=kill".into(),
+                "ManagedOOMMemoryPressureLimit=50.00%".into(),
+                "ManagedOOMMemoryPressureDurationSec=20s".into(),
+            ])
+        );
+        assert_eq!(oom_watch(unit, "auto", "0", "infinity"), None);
+        assert_eq!(oom_watch(unit, "kill", "[not set]", ""), None);
+        assert_eq!(oom_watch("-.slice", "kill", "4252017622", ""), None);
     }
 }

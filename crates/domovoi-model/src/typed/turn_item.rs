@@ -23,12 +23,14 @@
 use super::attachment::ChatAttachment;
 use super::checkpoint::{CheckpointFileSummary, CheckpointFileTotals};
 use super::common::{
-    Actor, ApprovalDecision, CreationSource, HandoffStrategy, IdleCompaction, LinkedThread, McpClientAccess, ModelSelection,
-    ProviderFailureClass, ProviderRef, ProviderRequestKind, SubagentOrigin, Timestamp, double_option, present,
+    Actor, ApprovalDecision, CreationSource, HandoffStrategy, IdleCompaction, LinkedThread,
+    McpClientAccess, ModelSelection, ProviderFailureClass, ProviderRef, ProviderRequestKind,
+    SubagentOrigin, Timestamp, double_option, present,
 };
 use super::ids::{
-    CheckpointId, CheckpointScopeId, ContextHandoffId, EnvironmentId, MessageId, NodeId, PlanId, ProviderDriverKind,
-    ProviderInstanceId, ProviderThreadId, ProviderTurnId, RunId, RuntimeRequestId, ScheduledTaskId, ThreadId, TurnItemId,
+    CheckpointId, CheckpointScopeId, ContextHandoffId, EnvironmentId, MessageId, NodeId, PlanId,
+    ProviderDriverKind, ProviderInstanceId, ProviderThreadId, ProviderTurnId, RunId,
+    RuntimeRequestId, ScheduledTaskId, ThreadId, TurnItemId,
 };
 use super::macros::{string_enum, tagged_union_deserialize};
 use super::message::{MessageContext, NotificationOutcome, NotificationSource};
@@ -245,7 +247,9 @@ impl TurnItem {
     pub fn inline_image_parts_mut(&mut self) -> impl Iterator<Item = &mut Map<String, Value>> {
         let output = match self {
             Self::DynamicTool(tool) => tool.output.as_mut(),
-            Self::Other(item) if item.item_type() == "mcp_tool_call" => item.record.get_mut("output"),
+            Self::Other(item) if item.item_type() == "mcp_tool_call" => {
+                item.record.get_mut("output")
+            }
             _ => None,
         };
         output
@@ -254,7 +258,10 @@ impl TurnItem {
             .into_iter()
             .flatten()
             .filter_map(Value::as_object_mut)
-            .filter(|part| part.get("type").and_then(Value::as_str) == Some("image") && part.contains_key("data"))
+            .filter(|part| {
+                part.get("type").and_then(Value::as_str) == Some("image")
+                    && part.contains_key("data")
+            })
     }
 
     /// Whether a tool call's result still carries an image's bytes inline.
@@ -307,7 +314,9 @@ impl TurnItem {
     /// Adds `text` to the item's growing text, which must be `at` bytes long
     /// now, and moves its `updatedAt`. What it says of the text held:
     pub fn append(&mut self, at: usize, text: &str, updated_at: &Timestamp) -> Appended {
-        let Some(held) = self.growing_text_mut() else { return Appended::Gap };
+        let Some(held) = self.growing_text_mut() else {
+            return Appended::Gap;
+        };
         if held.len() == at {
             held.push_str(text);
             self.set_updated_at(updated_at.clone());
@@ -353,7 +362,10 @@ pub struct UnknownTurnItem {
 impl UnknownTurnItem {
     /// The wire name of the item's type.
     pub fn item_type(&self) -> &str {
-        self.record.get("type").and_then(Value::as_str).unwrap_or_default()
+        self.record
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
     }
 
     /// The whole record, `type` and shared fields included.
@@ -362,7 +374,12 @@ impl UnknownTurnItem {
     }
 
     /// Sets a field every turn item carries, in the record and in what was read out of it.
-    fn set<T: Serialize + Clone>(&mut self, key: &str, field: fn(&mut SharedFields) -> &mut T, value: T) {
+    fn set<T: Serialize + Clone>(
+        &mut self,
+        key: &str,
+        field: fn(&mut SharedFields) -> &mut T,
+        value: T,
+    ) {
         if let Ok(written) = serde_json::to_value(&value) {
             self.record.insert(key.to_owned(), written);
             *field(&mut self.shared) = value;
@@ -442,7 +459,11 @@ string_enum! {
 
 /// The icon shown for a tool's activity.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "_tag", rename_all = "kebab-case", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "_tag",
+    rename_all = "kebab-case",
+    rename_all_fields = "camelCase"
+)]
 pub enum ToolIcon {
     Website {
         page_url: String,
@@ -463,7 +484,11 @@ pub enum ToolIcon {
 
 /// The desktop application a tool acted on.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "_tag", rename_all = "kebab-case", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "_tag",
+    rename_all = "kebab-case",
+    rename_all_fields = "camelCase"
+)]
 pub enum NativeAppReference {
     AppId { app_id: String },
     DisplayName { display_name: String },
@@ -803,9 +828,11 @@ turn_item! {
 }
 
 turn_item! {
-    /// A note from the server in the timeline.
+    /// A note in the timeline. `source` names who issued it, when known.
     pub struct SystemNoticeItem {
         pub message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub source: Option<String>,
     }
 }
 
@@ -826,7 +853,11 @@ pub struct ProviderFailure {
     pub message: String,
     pub code: Option<String>,
     pub retryable: Option<bool>,
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub reset_at: Option<Option<Timestamp>>,
 }
 

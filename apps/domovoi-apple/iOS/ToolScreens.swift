@@ -4,6 +4,64 @@ import UserNotifications
 
 struct DiffScreen: View {
     @ObservedObject var core: Core
+    var body: some View { FilesToolScreen(core: core, initial: .changes) }
+}
+
+struct FilesScreen: View {
+    @ObservedObject var core: Core
+    /// A file to preview as soon as the screen shows (picked in the palette).
+    @MainActor static var reveal: String?
+    var body: some View { FilesToolScreen(core: core, initial: .allFiles) }
+}
+
+/// Changes and the file tree are two views of one workspace. Switching them
+/// stays on this screen, and both stay mounted so their state survives.
+private struct FilesToolScreen: View {
+    @ObservedObject var core: Core
+    let initial: FilesMode
+
+    private var mode: FilesMode { core.view.panel.filesMode }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Picker("Files view", selection: Binding(
+                get: { mode },
+                set: { core.update(.selectFilesMode(mode: $0)) }
+            )) {
+                Text("Changes").tag(FilesMode.changes)
+                Text("All files").tag(FilesMode.allFiles)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .padding(.horizontal, Space.m)
+            .padding(.vertical, Space.xs)
+            Divider()
+            ZStack {
+                DiffContent(core: core)
+                    .opacity(mode == .changes ? 1 : 0)
+                    .allowsHitTesting(mode == .changes)
+                    .accessibilityHidden(mode != .changes)
+                FilesContent(active: mode == .allFiles, core: core)
+                    .opacity(mode == .allFiles ? 1 : 0)
+                    .allowsHitTesting(mode == .allFiles)
+                    .accessibilityHidden(mode != .allFiles)
+            }
+        }
+        .navigationTitle("Files")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            core.update(.showPanel(tab: initial == .changes ? "diff" : "files"))
+        }
+        .refreshable {
+            if mode == .changes {
+                await core.refresh(.selectDiffSource(source: core.view.panel.diff.selectedSource)) { core.view.panel.diff.loading }
+            }
+        }
+    }
+}
+
+struct DiffContent: View {
+    @ObservedObject var core: Core
     @Environment(\.dismiss) private var dismiss
 
     private var diff: DiffPanelView { core.view.panel.diff }
@@ -30,7 +88,7 @@ struct DiffScreen: View {
                             // Quoted into the thread's message, which opens again.
                             let number = line.newLine ?? line.oldLine
                             let place = number.map { "\(file.path):\($0)" } ?? file.path
-                            let marker = line.kind == "add" ? "+" : (line.kind == "del" ? "-" : " ")
+                            let marker = line.kind == .add ? "+" : (line.kind == .del ? "-" : " ")
                             core.update(.appendToDraft(text: "`\(place)`\n```\n\(marker)\(line.text)\n```\n"))
                             dismiss()
                         }).fixedSize()
@@ -50,14 +108,11 @@ struct DiffScreen: View {
                 ContentUnavailableView("No Changes", systemImage: "checkmark.circle", description: Text("Nothing here differs from the last commit."))
             }
         }
-        .navigationTitle("Changes")
-        .navigationBarTitleDisplayMode(.inline)
-        .onAppear { core.update(.showPanel(tab: "diff")) }
-        .refreshable { await core.refresh(.showPanel(tab: "diff")) { core.view.panel.diff.loading } }
     }
 }
 
-struct FilesScreen: View {
+struct FilesContent: View {
+    let active: Bool
     private struct Selection: Identifiable {
         let id: String
     }
@@ -71,13 +126,17 @@ struct FilesScreen: View {
     @State private var previewEditing = false
     @State private var confirmDiscard = false
 
-    /// A file to preview as soon as the screen shows (picked in the palette).
-    @MainActor static var reveal: String?
-
     private var files: FilesPanelView { core.view.panel.files }
 
-    var body: some View {
+    private var fileList: some View {
         List {
+            // Which folder the tree is of (a worktree's own, say).
+            if !files.root.isEmpty {
+                Label((files.root as NSString).lastPathComponent, systemImage: "folder")
+                    .font(TypeRole.sectionHeader)
+                    .lineLimit(1)
+                    .accessibilityLabel("Files in \(files.root)")
+            }
             let entries = query.isEmpty ? files.entries : files.results
             ForEach(entries, id: \.path) { entry in
                 Button {
@@ -129,14 +188,20 @@ struct FilesScreen: View {
             }
         }
         .listStyle(.plain)
-        .searchable(text: $query, prompt: "Find a file")
+    }
+
+    var body: some View {
+        Group {
+            if active {
+                fileList.searchable(text: $query, prompt: "Find a file")
+            } else {
+                fileList
+            }
+        }
         .onChange(of: query) { _, q in core.update(.setFileQuery(query: q)) }
-        .navigationTitle((files.root as NSString).lastPathComponent)
-        .navigationBarTitleDisplayMode(.inline)
         .onAppear {
-            core.update(.showPanel(tab: "files"))
-            if let path = Self.reveal {
-                Self.reveal = nil
+            if let path = FilesScreen.reveal {
+                FilesScreen.reveal = nil
                 previewing = Selection(id: path)
             }
         }
@@ -296,19 +361,17 @@ struct FilePreviewScreen: View {
 struct GitScreen: View {
     @ObservedObject var core: Core
     var openPullRequest: ((String) -> Void)? = nil
-    @State private var message = ""
     @State private var newBranch = ""
     @State private var showNewBranch = false
     /// A stacked action that pushes, waiting for a yes.
     @State private var confirming: String?
     /// A branch to switch to over uncommitted changes, waiting for a yes.
     @State private var switchingTo: String?
-    /// A commit under way: its message clears once it has gone through.
-    @State private var committing = false
 
     private var git: GitPanelView { core.view.panel.git }
     private var hasChanges: Bool { !git.changedFiles.isEmpty }
-    private var hasMessage: Bool { !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    /// Also with a clean tree while there is something to say about the last commit.
+    private var showsCommit: Bool { hasChanges || git.commit.commitGenerating != nil || git.commit.commitError != nil }
     /// Commits pending a push: ahead of the upstream, or a branch never pushed.
     private var canPush: Bool { git.hasRemote && (git.ahead > 0 || !git.hasUpstream) }
 
@@ -370,26 +433,27 @@ struct GitScreen: View {
                         Text("Working tree clean").foregroundStyle(.secondary)
                     }
                     ForEach(git.changedFiles, id: \.path) { file in
-                        FileChangeRow(path: file.path, added: Int(file.insertions), removed: Int(file.deletions))
+                        GitChangedFileRow(
+                            file: file,
+                            diff: git.fileDiffs.first { $0.path == file.path },
+                            setExpanded: { core.update(.setGitFileExpanded(path: file.path, expanded: $0)) },
+                            retry: { core.update(.reloadGitFileDiff(path: file.path)) }
+                        )
                     }
                 }
-                if hasChanges {
-                    Section {
-                        TextField("Commit message", text: $message, axis: .vertical).lineLimit(1...5)
+                if showsCommit {
+                    Section("Commit") {
+                        CommitDraftFields(commit: git.commit) { core.update($0) }
                         Button("Commit") { run("commit") }
-                            .disabled(git.busy || !hasMessage)
+                            .disabled(!git.commit.canCommit)
                         if git.hasRemote {
                             Button("Commit & Push…") { confirming = "commit_push" }
-                                .disabled(git.busy || !hasMessage)
+                                .disabled(!git.commit.canCommit)
                             if git.pullRequest == nil {
-                                Button("Commit, Push & Open PR…") { core.update(.gitAction(action: "commit_push_pr", message: message)) }
-                                    .disabled(git.busy || !hasMessage)
+                                Button("Commit, Push & Open PR…") { run("commit_push_pr") }
+                                    .disabled(!git.commit.canCommit)
                             }
                         }
-                    } header: {
-                        Text("Commit")
-                    } footer: {
-                        if !hasMessage { Text("Commits need a message.") }
                     }
                 }
                 if git.hasRemote {
@@ -450,11 +514,6 @@ struct GitScreen: View {
         } message: { _ in
             Text("There are ^[\(git.changedFiles.count) uncommitted change](inflect: true). Git carries them over when it can and refuses when they'd conflict.")
         }
-        .onChange(of: git.busy) { _, busy in
-            guard !busy, committing else { return }
-            committing = false
-            if git.error == nil { message = "" }
-        }
         .alert("New Branch", isPresented: $showNewBranch) {
             TextField("Name", text: $newBranch)
                 .textInputAutocapitalization(.never)
@@ -490,9 +549,7 @@ struct GitScreen: View {
     }
 
     private func run(_ action: String) {
-        core.update(.gitAction(action: action, message: message))
-        // The message stays until the commit has worked.
-        if action.hasPrefix("commit") { committing = true }
+        core.update(.gitAction(action: action))
     }
 }
 
@@ -519,6 +576,18 @@ struct UsageScreen: View {
                 Section {
                     if let error = usage.error { ErrorRow(error) }
                     UsageSourceNotices(notices: usage.sourceNotices)
+                }
+            }
+            if !usage.balances.isEmpty {
+                Section("Account balances") {
+                    AccountBalancesSection(balances: usage.balances) { core.update($0.refreshEvent) }
+                        .padding(.vertical, Space.xs)
+                }
+            }
+            if !usage.accountUsage.isEmpty {
+                Section("Account usage") {
+                    AccountUsageSection(usages: usage.accountUsage) { core.update($0.refreshEvent) }
+                        .padding(.vertical, Space.xs)
                 }
             }
             // A row, not a full-screen state: the range and totals stay above it.
@@ -716,7 +785,9 @@ struct SettingsScreen: View {
                         Text(mode.label).tag(mode.rawValue)
                     }
                 }
-                LabeledContent("Notifications", value: notificationsLine)
+                NavigationLink(value: Screen.notificationSettings) {
+                    LabeledContent("Notifications & Live Activities", value: notificationsLine)
+                }
                 if notifications == .notDetermined {
                     Button("Turn On Notifications") {
                         AppDelegate.requestPush()

@@ -1,6 +1,8 @@
 package com.crayen.domovoi.core
 
 import android.content.BroadcastReceiver
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -8,6 +10,8 @@ import android.os.Build
 import android.provider.Settings
 import android.util.Log
 import com.crayen.domovoi.BuildConfig
+import com.crayen.domovoi.app.BackgroundActionResultView
+import com.crayen.domovoi.app.CopyOutput
 import com.crayen.domovoi.app.Effect
 import com.crayen.domovoi.app.Event
 import com.crayen.domovoi.app.HttpRequest
@@ -180,6 +184,11 @@ class Core(
                 notifier.post(effect.value, foreground, view.thread.value)
                 resolve(request.id, NotifyOutput.POSTED.bincodeSerialize())
             }
+            is Effect.Copy -> {
+                context.getSystemService(ClipboardManager::class.java)
+                    ?.setPrimaryClip(ClipData.newPlainText("Domovoi", effect.value.text))
+                resolve(request.id, CopyOutput.COPIED.bincodeSerialize())
+            }
             is Effect.Tunnel -> runTunnel(effect.value, request.id)
             is Effect.Store -> {
                 // Cached copies are written off this thread (`StoreEffects`).
@@ -341,44 +350,50 @@ class Core(
         now(Event.Suspend)
     }
 
-    /** Allow or Decline from a notification; `done` runs once the answer has
-     *  gone out (the receiver keeps the process up until then). */
-    fun respondFromNotification(environment: String, thread: String, request: String, decision: String, done: () -> Unit) =
-        answerInBackground(Event.RespondFromNotification(environment, thread, request, decision), thread, done)
+    /** Allow or Decline from a notification; `done` runs once the server has
+     *  confirmed the answer (the receiver keeps the process up until then),
+     *  with what went wrong if it did not. */
+    fun respondFromNotification(environment: String, thread: String, request: String, decision: String, done: (String?) -> Unit) =
+        answerInBackground(environment, thread, request, null, decision, null, done)
 
     /** Allow or Decline from the turn notification, which knows the thread
      *  but not the request: the core answers the approval the thread waits on. */
-    fun respondToThread(environment: String, thread: String, decision: String, done: () -> Unit) =
-        answerInBackground(Event.RespondToThread(environment, thread, decision), thread, done)
+    fun respondToThread(environment: String, thread: String, decision: String, done: (String?) -> Unit) =
+        answerInBackground(environment, thread, null, null, decision, null, done)
 
     /** A question's answer typed in its notification. */
-    fun answerFromNotification(environment: String, thread: String, request: String, question: String, text: String, done: () -> Unit) =
-        answerInBackground(Event.AnswerFromNotification(environment, thread, request, question, text), thread, done)
+    fun answerFromNotification(environment: String, thread: String, request: String, question: String, text: String, done: (String?) -> Unit) =
+        answerInBackground(environment, thread, request, question, "answer", text, done)
 
     /**
      * Sends an answer given outside the app and calls `done` when the server
-     * has it: connected, and the thread no longer waiting. A process started
-     * for this alone has to connect first, so that can take a while; one
-     * already connected is done in a moment. [ANSWER_BUDGET_MS] at most, which
-     * is what a broadcast receiver is given.
+     * has it ([answerOutcome]). A process started for this alone may have to
+     * connect first, so that can take a while; one already connected is done
+     * in a moment. [ANSWER_BUDGET_MS] at most, which is what a broadcast
+     * receiver is given: an answer still under way then counts as not sent.
      */
-    private fun answerInBackground(event: Event, thread: String, done: () -> Unit) {
-        update(event)
+    private fun answerInBackground(environment: String, thread: String, request: String?, question: String?, kind: String, text: String?, done: (String?) -> Unit) {
+        val action = java.util.UUID.randomUUID().toString()
+        update(Event.BackgroundAction(action, environment, thread, request, question, kind, text))
         // After the event, on the core's thread: the view read here already has what it did.
         scope.launch {
             answering += 1
             // The core reconnects for the answer by itself: closed until now, closed again after.
             val wasSuspended = suspended
             suspended = false
-            withTimeoutOrNull(ANSWER_BUDGET_MS) {
-                combine(view.connection, view.sidebar) { c, s -> answerArrived(c.state, s.surfaceThreads.firstOrNull { it.id == thread }?.status) }.first { it }
+            val outcome = withTimeoutOrNull(ANSWER_BUDGET_MS) {
+                val outcome = combine(view.connection, view.sidebar) { c, s ->
+                    answerOutcome(action, c.actionResult, c.state, s.surfaceThreads.firstOrNull { it.id == thread }?.status)
+                }.first { it != null }
                 // What the answer changed is saved before the process may be frozen.
                 delay(ANSWER_SETTLE_MS)
+                outcome
             }
             answering -= 1
             // A process up for this alone is done (`startedWithoutScreen`).
             if ((noScreen || wasSuspended) && backgroundAt != null && !keepAlive && answering == 0) suspendNow()
-            withContext(Dispatchers.Main) { done() }
+            val failure = if (outcome == null) "No answer from the server yet. Open Domovoi to check." else outcome.failure
+            withContext(Dispatchers.Main) { done(failure) }
         }
     }
 
@@ -450,6 +465,21 @@ class Core(
         const val ANSWER_SETTLE_MS = 300L
         val TRACE = BuildConfig.DEBUG && Log.isLoggable("DomovoiTrace", Log.DEBUG)
     }
+}
+
+/** How an answer given outside the app ended: `failure` says what went wrong, null when it went through. */
+internal data class AnswerOutcome(val failure: String?)
+
+/**
+ * The outcome of `action`, or null while it is under way. The server confirms
+ * an answer itself; one the core only queued has arrived when [answerArrived].
+ */
+internal fun answerOutcome(action: String, result: BackgroundActionResultView?, connection: String, status: String?): AnswerOutcome? = when {
+    result == null || result.actionId != action -> null
+    result.status == "queued" -> if (answerArrived(connection, status)) AnswerOutcome(null) else null
+    // Someone answered first: nothing is left to do.
+    result.ok || result.status == "already_resolved" -> AnswerOutcome(null)
+    else -> AnswerOutcome(result.message)
 }
 
 /**

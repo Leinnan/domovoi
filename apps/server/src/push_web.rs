@@ -14,11 +14,14 @@
 //! (`<home>/webpush-vapid.p8`, owner-only). An endpoint answering 404 or 410
 //! is forgotten; one that is unreachable, or busy (429, 5xx), is tried again
 //! a few times ([`RETRY_AFTER`]) while the news still holds. The plaintext is
-//! JSON: `{ environmentId, threadId, title, body, requestId?, question? }`;
+//! JSON: `{ environmentId, threadId, title, body, level, requestId?, question? }`;
 //! only the device can read it, so thread titles are sent (unlike APNs'
 //! `privateAlerts` option, which does not apply here). `requestId` is an
 //! approval the notification can answer; `question` (`{ requestId, id, text }`)
-//! is one question with a typed answer, which it can answer too.
+//! is one question with a typed answer, which it can answer too. `level`
+//! (`time-sensitive`, `active` or `passive`) is how loudly to show it, from
+//! the device's own preferences (`PUT /api/domovoi/push/preferences`), which
+//! also say what is not sent at all.
 //!
 //! Registrations live in `webpush_devices` (made here when missing, not a
 //! numbered migration), one row per endpoint and session; a session that
@@ -34,22 +37,33 @@
 //!
 //! Limits: a question with choices, or several questions, cannot be answered
 //! from the notification; no badge counts and no Live Activity counterpart;
-//! `Urgency` is `high` for approvals and `normal` otherwise; messages wait up
+//! `Urgency` is `high` for a `time-sensitive` level and `normal` otherwise; messages wait up
 //! to a day (`TTL`) at the push service; a paired device can point an
 //! endpoint at any `https` address; FCM is not supported (it needs a Google
 //! project and its credentials).
 
-#![expect(clippy::disallowed_types, clippy::disallowed_macros, reason = "the push message is JSON the device reads, and the registration bodies")]
+#![expect(
+    clippy::disallowed_types,
+    clippy::disallowed_macros,
+    reason = "the push message is JSON the device reads, and the registration bodies"
+)]
 
 use crate::auth::Session;
 use crate::db::Db;
 use crate::state::SharedState;
+use crate::time_fmt::{iso_from_millis, now_millis};
 use axum::extract::{Extension, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
 use base64::Engine;
+use domovoi_model::typed::{
+    NoticeAbout, NoticeCategory, NoticeUrgency, PullRequestSeen, RuntimeRequestKind, ShellStatus,
+    pull_request_notice_urgency, pull_request_notices, pull_requests_seen, rich_notice,
+    shell_status,
+};
+use domovoi_remote::RemotePeer;
 use ring::aead::{AES_128_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use ring::agreement::{ECDH_P256, EphemeralPrivateKey, UnparsedPublicKey, agree_ephemeral};
 use ring::hkdf;
@@ -62,9 +76,6 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
-use crate::time_fmt::{iso_from_millis, now_millis};
-use domovoi_model::typed::{PullRequestSeen, RuntimeRequestKind, ShellStatus, notice, pull_request_notices, pull_requests_seen, shell_status};
-use domovoi_remote::RemotePeer;
 
 /// As `push.rs`: statuses are looked at this long after a burst's first event.
 const DEBOUNCE: Duration = Duration::from_millis(800);
@@ -80,7 +91,11 @@ const TITLE_CHARS: usize = 120;
 const VAPID_LIFETIME_SECS: i64 = 12 * 60 * 60;
 /// The waits before a push that did not get through is sent again; after
 /// the last it is given up.
-const RETRY_AFTER: [Duration; 3] = [Duration::from_secs(2), Duration::from_secs(15), Duration::from_secs(60)];
+const RETRY_AFTER: [Duration; 3] = [
+    Duration::from_secs(2),
+    Duration::from_secs(15),
+    Duration::from_secs(60),
+];
 /// A question's text is user-facing model text: clipped like the title.
 const QUESTION_CHARS: usize = 300;
 
@@ -90,7 +105,9 @@ fn b64(bytes: &[u8]) -> String {
 
 /// Base64url, padded or not.
 fn unb64(text: &str) -> Option<Vec<u8>> {
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(text.trim().trim_end_matches('=')).ok()
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(text.trim().trim_end_matches('='))
+        .ok()
 }
 
 // ---- RFC 8291 ----
@@ -116,7 +133,14 @@ fn expand(prk: &hkdf::Prk, info: &[u8], len: usize) -> Vec<u8> {
 /// The `aes128gcm` body for `plaintext`, from the ECDH secret the sender and
 /// the device share (RFC 8291 §3.4, RFC 8188): `salt ‖ rs ‖ idlen ‖ as_public`
 /// then one record, padded with its last-record delimiter.
-fn encrypt_with(ecdh_secret: &[u8], auth_secret: &[u8], ua_public: &[u8], as_public: &[u8], salt: &[u8; 16], plaintext: &[u8]) -> Result<Vec<u8>, String> {
+fn encrypt_with(
+    ecdh_secret: &[u8],
+    auth_secret: &[u8],
+    ua_public: &[u8],
+    as_public: &[u8],
+    salt: &[u8; 16],
+    plaintext: &[u8],
+) -> Result<Vec<u8>, String> {
     let prk_key = hkdf::Salt::new(hkdf::HKDF_SHA256, auth_secret).extract(ecdh_secret);
     let key_info = [b"WebPush: info\0".as_slice(), ua_public, as_public].concat();
     let ikm = expand(&prk_key, &key_info, 32);
@@ -126,9 +150,17 @@ fn encrypt_with(ecdh_secret: &[u8], auth_secret: &[u8], ua_public: &[u8], as_pub
     let key = LessSafeKey::new(UnboundKey::new(&AES_128_GCM, &cek).map_err(|_| "content key")?);
     let nonce = Nonce::try_assume_unique_for_key(&nonce).map_err(|_| "nonce")?;
     let mut record = [plaintext, &[2u8]].concat();
-    key.seal_in_place_append_tag(nonce, Aad::empty(), &mut record).map_err(|_| "encrypting the message")?;
+    key.seal_in_place_append_tag(nonce, Aad::empty(), &mut record)
+        .map_err(|_| "encrypting the message")?;
     let id_len = u8::try_from(as_public.len()).map_err(|_| "key id too long")?;
-    Ok([salt.as_slice(), &RECORD_SIZE.to_be_bytes(), &[id_len], as_public, &record].concat())
+    Ok([
+        salt.as_slice(),
+        &RECORD_SIZE.to_be_bytes(),
+        &[id_len],
+        as_public,
+        &record,
+    ]
+    .concat())
 }
 
 /// `plaintext` encrypted for a device with public key `ua_public` (65 bytes,
@@ -136,13 +168,27 @@ fn encrypt_with(ecdh_secret: &[u8], auth_secret: &[u8], ua_public: &[u8], as_pub
 /// sender key and salt.
 pub fn encrypt(ua_public: &[u8], auth_secret: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, String> {
     let rng = SystemRandom::new();
-    let ephemeral = EphemeralPrivateKey::generate(&ECDH_P256, &rng).map_err(|_| "making a sender key")?;
-    let as_public = ephemeral.compute_public_key().map_err(|_| "the sender key's public half")?;
+    let ephemeral =
+        EphemeralPrivateKey::generate(&ECDH_P256, &rng).map_err(|_| "making a sender key")?;
+    let as_public = ephemeral
+        .compute_public_key()
+        .map_err(|_| "the sender key's public half")?;
     let mut salt = [0u8; 16];
     rng.fill(&mut salt).map_err(|_| "making a salt")?;
-    let ecdh_secret = agree_ephemeral(ephemeral, &UnparsedPublicKey::new(&ECDH_P256, ua_public), |secret| secret.to_vec())
-        .map_err(|_| "the device's key is not a P-256 point")?;
-    encrypt_with(&ecdh_secret, auth_secret, ua_public, as_public.as_ref(), &salt, plaintext)
+    let ecdh_secret = agree_ephemeral(
+        ephemeral,
+        &UnparsedPublicKey::new(&ECDH_P256, ua_public),
+        |secret| secret.to_vec(),
+    )
+    .map_err(|_| "the device's key is not a P-256 point")?;
+    encrypt_with(
+        &ecdh_secret,
+        auth_secret,
+        ua_public,
+        as_public.as_ref(),
+        &salt,
+        plaintext,
+    )
 }
 
 // ---- VAPID ----
@@ -160,13 +206,16 @@ impl Vapid {
         let der = match std::fs::read(path) {
             Ok(der) => der,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).map_err(|_| "making the VAPID key")?;
-                write_owner_only(path, pkcs8.as_ref()).map_err(|e| format!("writing {}: {e}", path.display()))?;
+                let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
+                    .map_err(|_| "making the VAPID key")?;
+                write_owner_only(path, pkcs8.as_ref())
+                    .map_err(|e| format!("writing {}: {e}", path.display()))?;
                 pkcs8.as_ref().to_vec()
             }
             Err(e) => return Err(format!("reading {}: {e}", path.display())),
         };
-        let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &der, &rng).map_err(|e| format!("{} is not a P-256 key: {e}", path.display()))?;
+        let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &der, &rng)
+            .map_err(|e| format!("{} is not a P-256 key: {e}", path.display()))?;
         Ok(Vapid { key, rng })
     }
 
@@ -177,11 +226,20 @@ impl Vapid {
 
     /// `Authorization` for a push to `endpoint`: `vapid t=<jwt>, k=<key>`.
     fn authorization(&self, endpoint: &str, now_secs: i64) -> Result<String, String> {
-        let header = b64(json!({ "typ": "JWT", "alg": "ES256" }).to_string().as_bytes());
+        let header = b64(json!({ "typ": "JWT", "alg": "ES256" })
+            .to_string()
+            .as_bytes());
         let claims = b64(json!({ "aud": origin(endpoint), "exp": now_secs + VAPID_LIFETIME_SECS, "sub": "mailto:push@domovoi.invalid" }).to_string().as_bytes());
         let input = format!("{header}.{claims}");
-        let signature = self.key.sign(&self.rng, input.as_bytes()).map_err(|_| "signing the VAPID token")?;
-        Ok(format!("vapid t={input}.{}, k={}", b64(signature.as_ref()), self.public_key()))
+        let signature = self
+            .key
+            .sign(&self.rng, input.as_bytes())
+            .map_err(|_| "signing the VAPID token")?;
+        Ok(format!(
+            "vapid t={input}.{}, k={}",
+            b64(signature.as_ref()),
+            self.public_key()
+        ))
     }
 }
 
@@ -218,7 +276,13 @@ fn ensure_table(db: &Db) -> rusqlite::Result<()> {
     })
 }
 
-pub fn register(db: &Db, endpoint: &str, p256dh: &str, auth: &str, session_hash: &str) -> rusqlite::Result<()> {
+pub fn register(
+    db: &Db,
+    endpoint: &str,
+    p256dh: &str,
+    auth: &str,
+    session_hash: &str,
+) -> rusqlite::Result<()> {
     ensure_table(db)?;
     db.with(|c| {
         c.execute(
@@ -232,12 +296,24 @@ pub fn register(db: &Db, endpoint: &str, p256dh: &str, auth: &str, session_hash:
 
 pub fn unregister(db: &Db, endpoint: &str, session_hash: &str) -> rusqlite::Result<()> {
     ensure_table(db)?;
-    db.with(|c| c.execute("DELETE FROM webpush_devices WHERE endpoint = ?1 AND session_hash = ?2", params![endpoint, session_hash]).map(drop))
+    db.with(|c| {
+        c.execute(
+            "DELETE FROM webpush_devices WHERE endpoint = ?1 AND session_hash = ?2",
+            params![endpoint, session_hash],
+        )
+        .map(drop)
+    })
 }
 
 /// Forgets an endpoint its push service no longer knows, whoever registered it.
 fn forget_endpoint(db: &Db, endpoint: &str) -> rusqlite::Result<()> {
-    db.with(|c| c.execute("DELETE FROM webpush_devices WHERE endpoint = ?1", params![endpoint]).map(drop))
+    db.with(|c| {
+        c.execute(
+            "DELETE FROM webpush_devices WHERE endpoint = ?1",
+            params![endpoint],
+        )
+        .map(drop)
+    })
 }
 
 /// Endpoints with at least one live session, one entry per endpoint.
@@ -257,7 +333,12 @@ pub fn devices(db: &Db) -> rusqlite::Result<Vec<WebPushDevice>> {
     for (endpoint, session, p256dh, auth) in rows {
         match out.last_mut() {
             Some(last) if last.endpoint == endpoint => last.sessions.push(session),
-            _ => out.push(WebPushDevice { endpoint, p256dh, auth, sessions: vec![session] }),
+            _ => out.push(WebPushDevice {
+                endpoint,
+                p256dh,
+                auth,
+                sessions: vec![session],
+            }),
         }
     }
     Ok(out)
@@ -269,7 +350,9 @@ fn endpoint_allowed(endpoint: &str) -> bool {
     if endpoint.starts_with("https://") {
         return true;
     }
-    let Some(rest) = endpoint.strip_prefix("http://") else { return false };
+    let Some(rest) = endpoint.strip_prefix("http://") else {
+        return false;
+    };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
     // `http://127.0.0.1@elsewhere/`: the host is what follows the `@`.
     if authority.contains('@') {
@@ -277,14 +360,21 @@ fn endpoint_allowed(endpoint: &str) -> bool {
     }
     let host = match authority.strip_prefix('[') {
         Some(v6) => v6.split(']').next().unwrap_or_default(),
-        None => authority.rsplit_once(':').map_or(authority, |(host, _port)| host),
+        None => authority
+            .rsplit_once(':')
+            .map_or(authority, |(host, _port)| host),
     };
-    host == "localhost" || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    host == "localhost"
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// What a registration must be: an endpoint a push may go to and the device's keys.
 fn valid(endpoint: &str, p256dh: &str, auth: &str) -> bool {
-    let url_ok = endpoint_allowed(endpoint) && endpoint.len() <= 2048 && !endpoint.chars().any(char::is_whitespace);
+    let url_ok = endpoint_allowed(endpoint)
+        && endpoint.len() <= 2048
+        && !endpoint.chars().any(char::is_whitespace);
     let key_ok = unb64(p256dh).is_some_and(|k| k.len() == 65 && k[0] == 4);
     let auth_ok = unb64(auth).is_some_and(|a| a.len() == 16);
     url_ok && key_ok && auth_ok
@@ -303,7 +393,10 @@ struct Registration {
 
 /// `/api/domovoi/push/webpush`, merged into the HTTP router.
 pub fn routes() -> Router<SharedState> {
-    Router::new().route("/api/domovoi/push/webpush", post(register_route).delete(unregister_route).get(key_route))
+    Router::new().route(
+        "/api/domovoi/push/webpush",
+        post(register_route).delete(unregister_route).get(key_route),
+    )
 }
 
 fn reject(status: StatusCode, code: &str) -> Response {
@@ -311,7 +404,11 @@ fn reject(status: StatusCode, code: &str) -> Response {
 }
 
 /// The request's session, with `orchestration:read` (as APNs registration).
-fn session(state: &SharedState, headers: &HeaderMap, peer: Option<&Extension<RemotePeer>>) -> Result<Session, Response> {
+fn session(
+    state: &SharedState,
+    headers: &HeaderMap,
+    peer: Option<&Extension<RemotePeer>>,
+) -> Result<Session, Response> {
     let peer = peer.map(|Extension(RemotePeer(id))| id.to_string());
     match state.auth.authenticate(headers, peer.as_deref()) {
         Ok(Some(s)) if s.permissions.iter().any(|p| p == "orchestration:read") => Ok(s),
@@ -325,7 +422,11 @@ fn vapid(state: &SharedState) -> Result<Vapid, String> {
     Vapid::load_or_create(&state.paths.home.join("webpush-vapid.p8"))
 }
 
-async fn key_route(State(state): State<SharedState>, headers: HeaderMap, peer: Option<Extension<RemotePeer>>) -> Response {
+async fn key_route(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    peer: Option<Extension<RemotePeer>>,
+) -> Response {
     if let Err(r) = session(&state, &headers, peer.as_ref()) {
         return r;
     }
@@ -338,7 +439,12 @@ async fn key_route(State(state): State<SharedState>, headers: HeaderMap, peer: O
     }
 }
 
-async fn register_route(State(state): State<SharedState>, headers: HeaderMap, peer: Option<Extension<RemotePeer>>, Json(body): Json<Registration>) -> Response {
+async fn register_route(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    peer: Option<Extension<RemotePeer>>,
+    Json(body): Json<Registration>,
+) -> Response {
     let session = match session(&state, &headers, peer.as_ref()) {
         Ok(s) => s,
         Err(r) => return r,
@@ -353,7 +459,13 @@ async fn register_route(State(state): State<SharedState>, headers: HeaderMap, pe
             return reject(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
         }
     };
-    match register(&state.store.db(), body.endpoint.trim(), body.p256dh.trim(), body.auth.trim(), &session.token_hash) {
+    match register(
+        &state.store.db(),
+        body.endpoint.trim(),
+        body.p256dh.trim(),
+        body.auth.trim(),
+        &session.token_hash,
+    ) {
         Ok(()) => Json(json!({ "registered": true, "vapidPublicKey": key })).into_response(),
         Err(e) => {
             tracing::error!("web push registration: {e}");
@@ -362,7 +474,12 @@ async fn register_route(State(state): State<SharedState>, headers: HeaderMap, pe
     }
 }
 
-async fn unregister_route(State(state): State<SharedState>, headers: HeaderMap, peer: Option<Extension<RemotePeer>>, Json(body): Json<Registration>) -> Response {
+async fn unregister_route(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    peer: Option<Extension<RemotePeer>>,
+    Json(body): Json<Registration>,
+) -> Response {
     let session = match session(&state, &headers, peer.as_ref()) {
         Ok(s) => s,
         Err(r) => return r,
@@ -400,13 +517,22 @@ impl WebPush {
     pub fn new(vapid: Vapid) -> Result<WebPush, String> {
         // reqwest's rustls backend comes without a crypto provider (see main).
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let client = reqwest::Client::builder().timeout(Duration::from_secs(20)).build().map_err(|e| e.to_string())?;
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(20))
+            .build()
+            .map_err(|e| e.to_string())?;
         Ok(WebPush { client, vapid })
     }
 
     /// Sends `message` to `device`; `topic` replaces an undelivered message
     /// with the same topic, `urgent` asks the service to wake the device.
-    pub async fn deliver(&self, device: &WebPushDevice, message: &Value, topic: &str, urgent: bool) -> Delivery {
+    pub async fn deliver(
+        &self,
+        device: &WebPushDevice,
+        message: &Value,
+        topic: &str,
+        urgent: bool,
+    ) -> Delivery {
         let (Some(ua_public), Some(auth)) = (unb64(&device.p256dh), unb64(&device.auth)) else {
             return Delivery::Failed("the registration's keys are not base64url".into());
         };
@@ -414,7 +540,10 @@ impl WebPush {
             Ok(body) => body,
             Err(e) => return Delivery::Failed(e),
         };
-        let authorization = match self.vapid.authorization(&device.endpoint, now_millis() / 1000) {
+        let authorization = match self
+            .vapid
+            .authorization(&device.endpoint, now_millis() / 1000)
+        {
             Ok(a) => a,
             Err(e) => return Delivery::Failed(e),
         };
@@ -432,8 +561,12 @@ impl WebPush {
             .await;
         match sent {
             Ok(r) if r.status().is_success() => Delivery::Sent,
-            Ok(r) if matches!(r.status().as_u16(), 404 | 410) => Delivery::Gone(r.status().as_u16()),
-            Ok(r) if r.status().as_u16() == 429 || r.status().is_server_error() => Delivery::Later(format!("HTTP {}", r.status())),
+            Ok(r) if matches!(r.status().as_u16(), 404 | 410) => {
+                Delivery::Gone(r.status().as_u16())
+            }
+            Ok(r) if r.status().as_u16() == 429 || r.status().is_server_error() => {
+                Delivery::Later(format!("HTTP {}", r.status()))
+            }
             Ok(r) => Delivery::Failed(format!("HTTP {}", r.status())),
             Err(e) => Delivery::Later(e.to_string()),
         }
@@ -444,19 +577,35 @@ impl WebPush {
 /// Decline), or one question by typing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Answerable<'a> {
-    Approval { request_id: &'a str },
-    Question { request_id: &'a str, question_id: &'a str, text: &'a str },
+    Approval {
+        request_id: &'a str,
+    },
+    Question {
+        request_id: &'a str,
+        question_id: &'a str,
+        text: &'a str,
+    },
 }
 
 /// The message for a thread that needs the user (or finished, or failed).
-pub fn message(environment_id: &str, thread_id: &str, title: &str, body: &str, answerable: Option<Answerable<'_>>) -> Value {
-    let title: String = title.chars().take(TITLE_CHARS).collect();
+pub fn message(
+    environment_id: &str,
+    thread_id: &str,
+    title: &str,
+    body: &str,
+    answerable: Option<Answerable<'_>>,
+) -> Value {
+    let title = crate::util::clip(title, TITLE_CHARS);
     let mut m = json!({ "environmentId": environment_id, "threadId": thread_id, "title": title, "body": body });
     match answerable {
         Some(Answerable::Approval { request_id }) => m["requestId"] = json!(request_id),
         // Not `requestId`: an app from before questions would offer Allow and Decline for it.
-        Some(Answerable::Question { request_id, question_id, text }) => {
-            let text: String = text.chars().take(QUESTION_CHARS).collect();
+        Some(Answerable::Question {
+            request_id,
+            question_id,
+            text,
+        }) => {
+            let text = crate::util::clip(text, QUESTION_CHARS);
             m["question"] = json!({ "requestId": request_id, "id": question_id, "text": text });
         }
         None => {}
@@ -485,7 +634,9 @@ pub fn spawn(state: SharedState) {
         let mut events = state.store.subscribe();
         let (mut statuses, mut pull_requests) = {
             let state = state.clone();
-            tokio::task::spawn_blocking(move || seed(&state)).await.unwrap_or_default()
+            tokio::task::spawn_blocking(move || seed(&state))
+                .await
+                .unwrap_or_default()
         };
         let mut dirty: HashSet<String> = HashSet::new();
         let mut due: Option<tokio::time::Instant> = None;
@@ -524,7 +675,12 @@ pub fn spawn(state: SharedState) {
 }
 
 /// What every thread shows as the notifier starts: its status and its pull requests.
-fn seed(state: &SharedState) -> (HashMap<String, ShellStatus>, HashMap<String, Vec<PullRequestSeen>>) {
+fn seed(
+    state: &SharedState,
+) -> (
+    HashMap<String, ShellStatus>,
+    HashMap<String, Vec<PullRequestSeen>>,
+) {
     let (mut statuses, mut pull_requests) = (HashMap::new(), HashMap::new());
     for (id, _) in state.store.thread_ids().unwrap_or_default() {
         if let Ok(Some(shell)) = crate::orchestration::projection::thread_shell(&state.store, &id) {
@@ -536,23 +692,92 @@ fn seed(state: &SharedState) -> (HashMap<String, ShellStatus>, HashMap<String, V
 }
 
 /// As `push::check_pull_requests`: what happened to a thread's pull requests, to every endpoint whose app is closed.
-fn check_pull_requests(state: &SharedState, sender: &Arc<WebPush>, sends: &Arc<tokio::sync::Semaphore>, seen: &mut HashMap<String, Vec<PullRequestSeen>>, thread_id: &str) {
-    let Ok(Some(shell)) = crate::orchestration::projection::thread_shell(&state.store, thread_id) else { return };
+fn check_pull_requests(
+    state: &SharedState,
+    sender: &Arc<WebPush>,
+    sends: &Arc<tokio::sync::Semaphore>,
+    seen: &mut HashMap<String, Vec<PullRequestSeen>>,
+    thread_id: &str,
+) {
+    let Ok(Some(shell)) = crate::orchestration::projection::thread_shell(&state.store, thread_id)
+    else {
+        return;
+    };
     let now = pull_requests_seen(&shell);
-    let before = seen.insert(thread_id.to_owned(), now.clone()).unwrap_or_default();
+    let before = seen
+        .insert(thread_id.to_owned(), now.clone())
+        .unwrap_or_default();
     for body in pull_request_notices(&before, &now) {
-        let message = Arc::new(message(&state.environment.environment_id, thread_id, &shell.title, &body, None));
-        deliver(state, sender, sends, message, thread_id, false, body, None);
+        let message = message(
+            &state.environment.environment_id,
+            thread_id,
+            &shell.title,
+            &body,
+            None,
+        );
+        let news = News {
+            message,
+            category: NoticeCategory::PullRequest,
+            urgency: pull_request_notice_urgency(&body),
+            project_id: shell.project_id.as_str().to_owned(),
+            thread_id: thread_id.to_owned(),
+            turn_secs: 0,
+            while_status: None,
+            body,
+        };
+        deliver(state, sender, sends, news);
     }
 }
 
-/// Sends a message to every endpoint whose app is closed, each on a task of
-/// its own. `while_status` is the status the message tells of: one that did
-/// not get through is tried again only while the thread still has it (an
-/// approval answered on the computer is no longer news).
-#[expect(clippy::too_many_arguments, reason = "one call site per kind of news")]
-fn deliver(state: &SharedState, sender: &Arc<WebPush>, sends: &Arc<tokio::sync::Semaphore>, message: Arc<Value>, thread_id: &str, urgent: bool, body: String, while_status: Option<ShellStatus>) {
-    let topic = topic(thread_id);
+/// What a message tells of, and what decides who gets it.
+struct News {
+    message: Value,
+    category: NoticeCategory,
+    /// How loud it is for a device that never sent its preferences.
+    urgency: NoticeUrgency,
+    thread_id: String,
+    project_id: String,
+    turn_secs: u32,
+    body: String,
+    /// The status the message tells of: one that did not get through is tried
+    /// again only while the thread still has it (an approval answered on the
+    /// computer is no longer news).
+    while_status: Option<ShellStatus>,
+}
+
+impl News {
+    /// How loudly `device` shows this now, or `None` when it does not want it.
+    fn level_for(&self, db: &Db, device: &WebPushDevice) -> Option<NoticeUrgency> {
+        let (prefs, _) = crate::push::device_prefs(db, &device.sessions);
+        let about = NoticeAbout {
+            category: self.category,
+            thread_id: &self.thread_id,
+            project_id: &self.project_id,
+            turn_secs: self.turn_secs,
+        };
+        match prefs {
+            Some(prefs) => prefs.decide(&about, now_millis()),
+            None => Some(self.urgency),
+        }
+    }
+
+    fn message_at(&self, level: NoticeUrgency) -> Value {
+        let mut message = self.message.clone();
+        message["level"] = json!(level.as_apns_level());
+        message
+    }
+}
+
+/// Sends news to every endpoint whose app is closed and that wants it, each
+/// on a task of its own.
+fn deliver(
+    state: &SharedState,
+    sender: &Arc<WebPush>,
+    sends: &Arc<tokio::sync::Semaphore>,
+    news: News,
+) {
+    let topic = topic(&news.thread_id);
+    let news = Arc::new(news);
     let db = state.store.db();
     for device in devices(&db).unwrap_or_default() {
         // Registered before plain http was refused: not sent to, and forgotten.
@@ -565,16 +790,34 @@ fn deliver(state: &SharedState, sender: &Arc<WebPush>, sends: &Arc<tokio::sync::
         if device.sessions.iter().any(|s| state.connections.is_live(s)) {
             continue;
         }
-        let (state, sender, sends, message, db, topic, thread_id, body) = (state.clone(), sender.clone(), sends.clone(), message.clone(), db.clone(), topic.clone(), thread_id.to_owned(), body.clone());
+        let (state, sender, sends, news, db, topic) = (
+            state.clone(),
+            sender.clone(),
+            sends.clone(),
+            news.clone(),
+            db.clone(),
+            topic.clone(),
+        );
         tokio::spawn(async move {
+            let (thread_id, body) = (&news.thread_id, &news.body);
             let mut waits = RETRY_AFTER.iter();
             loop {
+                // Asked each time: it may have been muted since the last try.
+                let Some(level) = news.level_for(&db, &device) else {
+                    return;
+                };
+                let message = news.message_at(level);
+                let urgent = level == NoticeUrgency::TimeSensitive;
                 let outcome = {
-                    let Ok(_permit) = sends.acquire().await else { return };
+                    let Ok(_permit) = sends.acquire().await else {
+                        return;
+                    };
                     sender.deliver(&device, &message, &topic, urgent).await
                 };
                 let why = match outcome {
-                    Delivery::Sent => return tracing::info!(thread = %thread_id, "web push sent: {body}"),
+                    Delivery::Sent => {
+                        return tracing::info!(thread = %thread_id, "web push sent: {body}");
+                    }
                     Delivery::Gone(status) => {
                         tracing::info!("web push endpoint dropped (HTTP {status})");
                         let _ = forget_endpoint(&db, &device.endpoint);
@@ -583,13 +826,21 @@ fn deliver(state: &SharedState, sender: &Arc<WebPush>, sends: &Arc<tokio::sync::
                     Delivery::Failed(e) => return tracing::warn!("web push failed: {e}"),
                     Delivery::Later(why) => why,
                 };
-                let Some(wait) = waits.next() else { return tracing::warn!("web push given up after {} tries: {why}", RETRY_AFTER.len() + 1) };
-                tracing::info!("web push not delivered ({why}), again in {}s", wait.as_secs());
+                let Some(wait) = waits.next() else {
+                    return tracing::warn!(
+                        "web push given up after {} tries: {why}",
+                        RETRY_AFTER.len() + 1
+                    );
+                };
+                tracing::info!(
+                    "web push not delivered ({why}), again in {}s",
+                    wait.as_secs()
+                );
                 tokio::select! {
                     () = state.shutdown.cancelled() => return,
                     () = tokio::time::sleep(*wait) => {}
                 }
-                if !still_news(&state, &device, &thread_id, while_status) {
+                if !still_news(&state, &device, thread_id, news.while_status) {
                     return;
                 }
             }
@@ -600,30 +851,77 @@ fn deliver(state: &SharedState, sender: &Arc<WebPush>, sends: &Arc<tokio::sync::
 /// Whether a push that did not get through is still worth sending: the app
 /// has not been opened since (it shows the news itself), and the thread still
 /// has the status the push tells of.
-fn still_news(state: &SharedState, device: &WebPushDevice, thread_id: &str, while_status: Option<ShellStatus>) -> bool {
+fn still_news(
+    state: &SharedState,
+    device: &WebPushDevice,
+    thread_id: &str,
+    while_status: Option<ShellStatus>,
+) -> bool {
     if device.sessions.iter().any(|s| state.connections.is_live(s)) {
         return false;
     }
-    let Some(status) = while_status else { return true };
+    let Some(status) = while_status else {
+        return true;
+    };
     matches!(crate::orchestration::projection::thread_shell(&state.store, thread_id), Ok(Some(shell)) if shell_status(&shell) == status)
 }
 
-fn check(state: &SharedState, sender: &Arc<WebPush>, sends: &Arc<tokio::sync::Semaphore>, statuses: &mut HashMap<String, ShellStatus>, thread_id: &str) {
-    let Ok(Some(shell)) = crate::orchestration::projection::thread_shell(&state.store, thread_id) else { return };
+fn check(
+    state: &SharedState,
+    sender: &Arc<WebPush>,
+    sends: &Arc<tokio::sync::Semaphore>,
+    statuses: &mut HashMap<String, ShellStatus>,
+    thread_id: &str,
+) {
+    let Ok(Some(shell)) = crate::orchestration::projection::thread_shell(&state.store, thread_id)
+    else {
+        return;
+    };
     let status = shell_status(&shell);
-    let previous = statuses.insert(thread_id.to_owned(), status).unwrap_or(ShellStatus::Idle);
-    let Some(body) = notice(Some(previous), status) else { return };
-    let pending = shell.pending_runtime_request.as_ref().filter(|_| status == ShellStatus::Approval);
+    let previous = statuses
+        .insert(thread_id.to_owned(), status)
+        .unwrap_or(ShellStatus::Idle);
+    let Some(spec) = rich_notice(Some(previous), &shell) else {
+        return;
+    };
+    let body = spec.body;
+    let pending = shell
+        .pending_runtime_request
+        .as_ref()
+        .filter(|_| status == ShellStatus::Approval);
     // One question with a typed answer is answered from the notification, as an approval is (`push::check`).
-    let question = pending.filter(|p| p.kind == RuntimeRequestKind::UserInput).and_then(|p| crate::push::free_text_question(state, thread_id, p.id.as_str()));
+    let question = pending
+        .filter(|p| p.kind == RuntimeRequestKind::UserInput)
+        .and_then(|p| crate::push::free_text_question(state, thread_id, p.id.as_str()));
     let answerable = match (pending, &question) {
-        (Some(p), _) if p.kind != RuntimeRequestKind::UserInput => Some(Answerable::Approval { request_id: p.id.as_str() }),
-        (Some(p), Some((id, text))) => Some(Answerable::Question { request_id: p.id.as_str(), question_id: id, text }),
+        (Some(p), _) if p.kind != RuntimeRequestKind::UserInput => Some(Answerable::Approval {
+            request_id: p.id.as_str(),
+        }),
+        (Some(p), Some((id, text))) => Some(Answerable::Question {
+            request_id: p.id.as_str(),
+            question_id: id,
+            text,
+        }),
         _ => None,
     };
-    let urgent = status == ShellStatus::Approval;
-    let message = Arc::new(message(&state.environment.environment_id, thread_id, &shell.title, body, answerable));
-    deliver(state, sender, sends, message, thread_id, urgent, body.to_owned(), Some(status));
+    let message = message(
+        &state.environment.environment_id,
+        thread_id,
+        &shell.title,
+        body,
+        answerable,
+    );
+    let news = News {
+        message,
+        category: spec.category,
+        urgency: spec.urgency,
+        thread_id: thread_id.to_owned(),
+        project_id: shell.project_id.as_str().to_owned(),
+        turn_secs: crate::push::turn_secs(&shell),
+        body: body.to_owned(),
+        while_status: Some(status),
+    };
+    deliver(state, sender, sends, news);
 }
 
 #[cfg(test)]
@@ -638,32 +936,66 @@ mod tests {
     /// header and ciphertext it prints.
     #[test]
     fn encryption_matches_rfc_8291_appendix_a() {
-        let as_public = d("BP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A8");
-        let ua_public = d("BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4");
+        let as_public = d(
+            "BP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A8",
+        );
+        let ua_public = d(
+            "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4",
+        );
         let salt: [u8; 16] = d("DGv6ra1nlYgDCS1FRnbzlw").try_into().expect("16 bytes");
         let auth = d("BTBZMqHH6r4Tts7J_aSIgg");
         let ecdh = d("kyrL1jIIOHEzg3sM2ZWRHDRB62YACZhhSlknJ672kSs");
         let plaintext = d("V2hlbiBJIGdyb3cgdXAsIEkgd2FudCB0byBiZSBhIHdhdGVybWVsb24");
-        let body = encrypt_with(&ecdh, &auth, &ua_public, &as_public, &salt, &plaintext).expect("encrypted");
-        let header = d("DGv6ra1nlYgDCS1FRnbzlwAAEABBBP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A8");
+        let body = encrypt_with(&ecdh, &auth, &ua_public, &as_public, &salt, &plaintext)
+            .expect("encrypted");
+        let header = d(
+            "DGv6ra1nlYgDCS1FRnbzlwAAEABBBP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A8",
+        );
         assert_eq!(&body[..header.len()], header.as_slice());
-        assert_eq!(b64(&body[header.len()..]), "8pfeW0KbunFT06SuDKoJH9Ql87S1QUrdirN6GcG7sFz1y1sqLgVi1VhjVkHsUoEsbI_0LpXMuGvnzQ");
+        assert_eq!(
+            b64(&body[header.len()..]),
+            "8pfeW0KbunFT06SuDKoJH9Ql87S1QUrdirN6GcG7sFz1y1sqLgVi1VhjVkHsUoEsbI_0LpXMuGvnzQ"
+        );
     }
 
     #[test]
     fn a_message_says_what_its_notification_can_answer() {
         let plain = message("srv", "t1", "Fix the tests", "Finished", None);
-        assert_eq!(plain, json!({ "environmentId": "srv", "threadId": "t1", "title": "Fix the tests", "body": "Finished" }));
-        let approval = message("srv", "t1", "Fix the tests", "Needs your approval", Some(Answerable::Approval { request_id: "rq1" }));
+        assert_eq!(
+            plain,
+            json!({ "environmentId": "srv", "threadId": "t1", "title": "Fix the tests", "body": "Finished" })
+        );
+        let approval = message(
+            "srv",
+            "t1",
+            "Fix the tests",
+            "Needs your approval",
+            Some(Answerable::Approval { request_id: "rq1" }),
+        );
         assert_eq!(approval["requestId"], "rq1");
         assert!(approval.get("question").is_none());
         // A question keeps out of `requestId`, which an older app reads as an approval.
         let asked = "Which branch? ".repeat(40);
-        let question = message("srv", "t1", "Fix the tests", "Needs your approval", Some(Answerable::Question { request_id: "rq2", question_id: "q1", text: &asked }));
+        let question = message(
+            "srv",
+            "t1",
+            "Fix the tests",
+            "Needs your approval",
+            Some(Answerable::Question {
+                request_id: "rq2",
+                question_id: "q1",
+                text: &asked,
+            }),
+        );
         assert!(question.get("requestId").is_none());
         assert_eq!(question["question"]["requestId"], "rq2");
         assert_eq!(question["question"]["id"], "q1");
-        assert_eq!(question["question"]["text"].as_str().map(|t| t.chars().count()), Some(QUESTION_CHARS));
+        assert_eq!(
+            question["question"]["text"]
+                .as_str()
+                .map(|t| t.chars().count()),
+            Some(QUESTION_CHARS)
+        );
     }
 
     #[test]
@@ -671,12 +1003,30 @@ mod tests {
         let key = b64(&[[4u8].as_slice(), &[7u8; 64]].concat());
         let auth = b64(&[1u8; 16]);
         assert!(valid("https://ntfy.sh/upAbc?up=1", &key, &auth));
-        assert!(!valid("ftp://x", &key, &auth) && !valid("https://x", &auth, &auth) && !valid("https://x", &key, &key));
+        assert!(
+            !valid("ftp://x", &key, &auth)
+                && !valid("https://x", &auth, &auth)
+                && !valid("https://x", &key, &key)
+        );
         // Plain http only to this machine itself.
-        assert!(!valid("http://ntfy.example.org/upAbc", &key, &auth) && !valid("http://192.168.1.20:8080/upAbc", &key, &auth));
-        assert!(endpoint_allowed("http://127.0.0.1:8080/up/a") && endpoint_allowed("http://localhost/up") && endpoint_allowed("http://[::1]:8080/up"));
-        assert!(!endpoint_allowed("http://127.0.0.1@ntfy.example.org/up") && !endpoint_allowed("http://localhost.example.org/up") && !endpoint_allowed("http://127.0.0.1.example.org/up"));
-        assert_eq!(origin("https://push.example.org:8443/wpush/v2/abc"), "https://push.example.org:8443");
+        assert!(
+            !valid("http://ntfy.example.org/upAbc", &key, &auth)
+                && !valid("http://192.168.1.20:8080/upAbc", &key, &auth)
+        );
+        assert!(
+            endpoint_allowed("http://127.0.0.1:8080/up/a")
+                && endpoint_allowed("http://localhost/up")
+                && endpoint_allowed("http://[::1]:8080/up")
+        );
+        assert!(
+            !endpoint_allowed("http://127.0.0.1@ntfy.example.org/up")
+                && !endpoint_allowed("http://localhost.example.org/up")
+                && !endpoint_allowed("http://127.0.0.1.example.org/up")
+        );
+        assert_eq!(
+            origin("https://push.example.org:8443/wpush/v2/abc"),
+            "https://push.example.org:8443"
+        );
         assert_eq!(topic("6421f1e6-14f6-4d7a-89b3-6e82dac38210").len(), 32);
 
         let dir = std::env::temp_dir().join(format!("domovoi-vapid-{}", std::process::id()));
@@ -684,21 +1034,98 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("dir");
         let path = dir.join("webpush-vapid.p8");
         let vapid = Vapid::load_or_create(&path).expect("made");
-        assert_eq!(Vapid::load_or_create(&path).expect("read again").public_key(), vapid.public_key(), "the same key next time");
+        assert_eq!(
+            Vapid::load_or_create(&path)
+                .expect("read again")
+                .public_key(),
+            vapid.public_key(),
+            "the same key next time"
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(&path).expect("file").permissions().mode() & 0o777, 0o600);
+            assert_eq!(
+                std::fs::metadata(&path).expect("file").permissions().mode() & 0o777,
+                0o600
+            );
         }
-        let auth = vapid.authorization("https://push.example.org/wpush/abc", 1000).expect("signed");
-        let token = auth.strip_prefix("vapid t=").and_then(|rest| rest.split(", k=").next()).expect("vapid t=…, k=…");
-        let claims: Value = serde_json::from_slice(&d(token.split('.').nth(1).expect("claims"))).expect("JSON");
+        let auth = vapid
+            .authorization("https://push.example.org/wpush/abc", 1000)
+            .expect("signed");
+        let token = auth
+            .strip_prefix("vapid t=")
+            .and_then(|rest| rest.split(", k=").next())
+            .expect("vapid t=…, k=…");
+        let claims: Value =
+            serde_json::from_slice(&d(token.split('.').nth(1).expect("claims"))).expect("JSON");
         assert_eq!(claims["aud"], "https://push.example.org");
         assert_eq!(claims["exp"], 1000 + VAPID_LIFETIME_SECS);
         // The signature verifies with the public key the token names.
         let (input, signature) = token.rsplit_once('.').expect("signed token");
         let public = d(auth.rsplit("k=").next().expect("key"));
-        ring::signature::UnparsedPublicKey::new(&ring::signature::ECDSA_P256_SHA256_FIXED, public).verify(input.as_bytes(), &d(signature)).expect("valid ES256");
+        ring::signature::UnparsedPublicKey::new(&ring::signature::ECDSA_P256_SHA256_FIXED, public)
+            .verify(input.as_bytes(), &d(signature))
+            .expect("valid ES256");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A device's own preferences say what it is sent and how loudly; one
+    /// that never sent any gets everything.
+    #[test]
+    fn a_device_is_sent_what_it_wants() {
+        use domovoi_model::typed::{AlertMode, DevicePushPrefs};
+        let db = Db::open_in_memory().expect("db");
+        db.with(|c| {
+            c.execute(
+                "INSERT INTO auth_sessions (token_hash, subject, scopes, permissions, created_at, expires_at, expires_at_ms) VALUES ('s1', 's', '[]', '[]', '', '', ?1)",
+                params![now_millis() + 60_000],
+            )
+        })
+        .expect("a session");
+        let device = WebPushDevice {
+            endpoint: "https://push.example.org/a".into(),
+            p256dh: String::new(),
+            auth: String::new(),
+            sessions: vec!["s1".into()],
+        };
+        let news = |category, turn_secs| News {
+            message: message("srv", "t1", "Title", "Body", None),
+            category,
+            urgency: NoticeUrgency::Active,
+            thread_id: "t1".into(),
+            project_id: "p1".into(),
+            turn_secs,
+            body: "Body".into(),
+            while_status: None,
+        };
+        let level = |category, secs| news(category, secs).level_for(&db, &device);
+        assert_eq!(
+            level(NoticeCategory::Completed, 1),
+            Some(NoticeUrgency::Active),
+            "no preferences"
+        );
+        let save = |prefs: &DevicePushPrefs| {
+            crate::push::save_device_prefs(&db, "s1", prefs, None).expect("saved");
+        };
+        let mut prefs = DevicePushPrefs {
+            failures: AlertMode::Off,
+            min_completion_secs: 20,
+            ..DevicePushPrefs::default()
+        };
+        save(&prefs);
+        assert_eq!(level(NoticeCategory::Failed, 60), None, "off");
+        assert_eq!(level(NoticeCategory::Completed, 5), None, "a short turn");
+        let quiet = level(NoticeCategory::Completed, 60).expect("a long turn");
+        assert_eq!(
+            news(NoticeCategory::Completed, 60).message_at(quiet)["level"],
+            "passive"
+        );
+        prefs.muted_threads = vec!["t1".into()];
+        save(&prefs);
+        assert_eq!(level(NoticeCategory::Approval, 0), None, "muted");
+        prefs.muted_threads.clear();
+        prefs.paused_until_ms = Some(now_millis() + 60_000);
+        save(&prefs);
+        assert_eq!(level(NoticeCategory::Approval, 0), None, "paused");
     }
 }

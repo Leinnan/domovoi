@@ -6,8 +6,9 @@ use crate::update::{Cmd, call};
 use crate::view::{ChoiceView, MachineHandoffView};
 use crux_core::{Command, render::render};
 use domovoi_model::typed::{
-    InteractionMode, MachineHandoff, MachineHandoffCancel, MachineHandoffDestination, MachineHandoffOptions, MachineHandoffPhase as Phase,
-    MachineHandoffProject, MachineHandoffQuery, MachineHandoffStart, MachineHandoffTarget,
+    InteractionMode, MachineHandoff, MachineHandoffCancel, MachineHandoffDestination,
+    MachineHandoffOptions, MachineHandoffPhase as Phase, MachineHandoffProject,
+    MachineHandoffQuery, MachineHandoffStart, MachineHandoffTarget,
 };
 use serde::Deserialize;
 
@@ -42,7 +43,11 @@ pub fn locked(model: &Model, thread_id: &str) -> bool {
 }
 
 fn enabled(model: &Model) -> bool {
-    model.settings.as_ref().and_then(|settings| settings.linked_environments_enabled) == Some(true)
+    model
+        .settings
+        .as_ref()
+        .and_then(|settings| settings.linked_environments_enabled)
+        == Some(true)
 }
 
 fn query(model: &Model, environment: Option<String>) -> MachineHandoffQuery {
@@ -76,12 +81,21 @@ pub fn act(model: &mut Model, action: &str, value: String) -> Cmd {
     if action == "open" {
         model.handoff = State {
             thread_id,
-            proposal_id: handoff.as_ref().filter(|h| h.phase == Phase::Proposed).map(|h| h.id.clone()),
+            proposal_id: handoff
+                .as_ref()
+                .filter(|h| h.phase == Phase::Proposed)
+                .map(|h| h.id.clone()),
             opened: true,
-            prompt: handoff.as_ref().and_then(|h| h.continuation_prompt.clone()).unwrap_or_default(),
+            prompt: handoff
+                .as_ref()
+                .and_then(|h| h.continuation_prompt.clone())
+                .unwrap_or_default(),
             ..Default::default()
         };
-        if handoff.as_ref().is_some_and(|h| h.phase == Phase::Transferring) {
+        if handoff
+            .as_ref()
+            .is_some_and(|h| h.phase == Phase::Transferring)
+        {
             return render();
         }
         return if enabled(model) && model.connection == Connection::Connected {
@@ -91,7 +105,9 @@ pub fn act(model: &mut Model, action: &str, value: String) -> Cmd {
         };
     }
     if action == "openDestination" {
-        if let Some((environment, id)) = handoff.and_then(|h| Some((h.environment_id?, h.destination_thread_id?))) {
+        if let Some((environment, id)) =
+            handoff.and_then(|h| Some((h.environment_id?, h.destination_thread_id?)))
+        {
             if let Some(target) = model
                 .environments
                 .iter()
@@ -113,13 +129,21 @@ pub fn act(model: &mut Model, action: &str, value: String) -> Cmd {
                 model.handoff.opening_destination = Some((environment, id.as_str().to_owned()));
                 return cmd;
             }
-            model.toast("info", "Pair this app with the destination to open the moved thread.");
+            model.toast(
+                "info",
+                "Pair this app with the destination to open the moved thread.",
+            );
             return render();
         }
         return Command::done();
     }
-    if model.connection != Connection::Connected && !matches!(action, "close" | "prompt" | "pairing") {
-        model.toast("error", "Reconnect to the source before moving this thread.");
+    if model.connection != Connection::Connected
+        && !matches!(action, "close" | "prompt" | "pairing")
+    {
+        model.toast(
+            "error",
+            "Reconnect to the source before moving this thread.",
+        );
         return render();
     }
 
@@ -145,7 +169,12 @@ pub fn act(model: &mut Model, action: &str, value: String) -> Cmd {
         "pairing" => model.handoff.pairing = value,
         "enable" => {
             model.handoff.loading = true;
-            return call(model, requests::enable_handoff_links(), Route::HandoffEnabled(thread_id)).and(render());
+            return call(
+                model,
+                requests::enable_handoff_links(),
+                Route::HandoffEnabled(thread_id),
+            )
+            .and(render());
         }
         "link" => {
             let text = if value.is_empty() {
@@ -153,8 +182,11 @@ pub fn act(model: &mut Model, action: &str, value: String) -> Cmd {
             } else {
                 value
             };
-            let Some(link) = crate::environments::parse_link(&text).filter(|link| link.code.is_some()) else {
-                model.handoff.error = Some("Enter a Domovoi pairing link with a fresh pairing code.".into());
+            let Some(link) =
+                crate::environments::parse_link(&text).filter(|link| link.code.is_some())
+            else {
+                model.handoff.error =
+                    Some("Enter a Domovoi pairing link with a fresh pairing code.".into());
                 return render();
             };
             let expected = handoff
@@ -164,7 +196,11 @@ pub fn act(model: &mut Model, action: &str, value: String) -> Cmd {
             model.handoff.loading = true;
             return call(
                 model,
-                requests::handoff_link(&link.ticket, link.code.as_deref().unwrap_or_default(), expected),
+                requests::handoff_link(
+                    &link.ticket,
+                    link.code.as_deref().unwrap_or_default(),
+                    expected,
+                ),
                 Route::HandoffLinked(thread_id),
             )
             .and(render());
@@ -185,7 +221,10 @@ pub fn act(model: &mut Model, action: &str, value: String) -> Cmd {
             return call(
                 model,
                 requests::handoff_clone(&query(model, Some(environment_id.clone()))),
-                Route::HandoffCloned { thread_id, environment_id },
+                Route::HandoffCloned {
+                    thread_id,
+                    environment_id,
+                },
             )
             .and(render());
         }
@@ -202,7 +241,11 @@ pub fn act(model: &mut Model, action: &str, value: String) -> Cmd {
             let Some(target) = model.handoff.target.as_ref() else {
                 return Command::done();
             };
-            if !target.projects.iter().any(|candidate| candidate.id == model.handoff.project) {
+            if !target
+                .projects
+                .iter()
+                .any(|candidate| candidate.id == model.handoff.project)
+            {
                 return Command::done();
             }
             let Some(provider) = model.handoff.model.and_then(|i| target.models.get(i)) else {
@@ -227,7 +270,12 @@ pub fn act(model: &mut Model, action: &str, value: String) -> Cmd {
             };
             model.handoff.loading = true;
             model.handoff.error = None;
-            return call(model, requests::handoff_start(&input), Route::HandoffStarted(thread_id)).and(render());
+            return call(
+                model,
+                requests::handoff_start(&input),
+                Route::HandoffStarted(thread_id),
+            )
+            .and(render());
         }
         _ => return Command::done(),
     }
@@ -277,13 +325,17 @@ pub fn answered(model: &mut Model, route: &Route, result: Result<Answer, String>
                 return render();
             }
             if let Some(options) = &mut model.handoff.options {
-                options.peers.retain(|p| p.environment_id != link.environment_id);
-                options.peers.push(domovoi_model::typed::MachineHandoffPeer {
-                    environment_id: link.environment_id.clone(),
-                    label: link.label,
-                    writable: true,
-                    error: None,
-                });
+                options
+                    .peers
+                    .retain(|p| p.environment_id != link.environment_id);
+                options
+                    .peers
+                    .push(domovoi_model::typed::MachineHandoffPeer {
+                        environment_id: link.environment_id.clone(),
+                        label: link.label,
+                        writable: true,
+                        error: None,
+                    });
             }
             model.handoff.environment = link.environment_id.clone();
             model.handoff.target = None;
@@ -323,19 +375,26 @@ pub fn answered(model: &mut Model, route: &Route, result: Result<Answer, String>
                         .models
                         .iter()
                         .position(|m| {
-                            m.selection.model == source.model_selection.model && m.selection.instance_id == source.provider_instance_id
+                            m.selection.model == source.model_selection.model
+                                && m.selection.instance_id == source.provider_instance_id
                         })
                         .or_else(|| {
-                            let mut matches =
-                                target.models.iter().enumerate().filter(|(_, m)| {
-                                    m.selection.model == source.model_selection.model && driver.driver.as_str() == m.driver
-                                });
+                            let mut matches = target.models.iter().enumerate().filter(|(_, m)| {
+                                m.selection.model == source.model_selection.model
+                                    && driver.driver.as_str() == m.driver
+                            });
                             let first = matches.next();
-                            first.filter(|_| matches.next().is_none()).map(|(index, _)| index)
+                            first
+                                .filter(|_| matches.next().is_none())
+                                .map(|(index, _)| index)
                         })
                 });
                 if let Some(target) = &options.target {
-                    if !target.projects.iter().any(|p| p.id == model.handoff.project) {
+                    if !target
+                        .projects
+                        .iter()
+                        .any(|p| p.id == model.handoff.project)
+                    {
                         model.handoff.project = if target.projects.len() == 1 {
                             target.projects[0].id.clone()
                         } else {
@@ -374,7 +433,11 @@ pub fn opened_environment(model: &mut Model) -> Cmd {
     let Some((environment, thread)) = model.handoff.opening_destination.take() else {
         return Command::done();
     };
-    if model.environment.as_ref().is_some_and(|e| e.environment_id.as_str() == environment) {
+    if model
+        .environment
+        .as_ref()
+        .is_some_and(|e| e.environment_id.as_str() == environment)
+    {
         crate::update::select_thread(model, thread)
     } else {
         model.toast("error", "That pairing link points to a different machine.");
@@ -432,7 +495,10 @@ pub fn view(model: &Model, thread_id: &str) -> Option<MachineHandoffView> {
         can_open: !picker
             && model.connection == Connection::Connected
             && ((matches!(phase, None | Some(Phase::Proposed | Phase::Failed))
-                && source.is_some_and(|t| t.archived_at.is_none() && (t.active_run_id.is_none() || phase == Some(Phase::Proposed))))
+                && source.is_some_and(|t| {
+                    t.archived_at.is_none()
+                        && (t.active_run_id.is_none() || phase == Some(Phase::Proposed))
+                }))
                 || handoff
                     .as_ref()
                     .is_some_and(|h| h.phase == Phase::Transferring && h.error.is_some())),
@@ -442,8 +508,14 @@ pub fn view(model: &Model, thread_id: &str) -> Option<MachineHandoffView> {
         locked: handoff.as_ref().is_some_and(MachineHandoff::locked),
         linked_enabled: enabled(model),
         loading: picker && editing.loading,
-        repository: editing.options.as_ref().map_or(String::new(), |o| o.repository.clone()),
-        clone_url: editing.options.as_ref().map_or(String::new(), |o| o.clone_url.clone()),
+        repository: editing
+            .options
+            .as_ref()
+            .map_or(String::new(), |o| o.repository.clone()),
+        clone_url: editing
+            .options
+            .as_ref()
+            .map_or(String::new(), |o| o.clone_url.clone()),
         peers,
         environment: editing.environment.clone(),
         projects: editing
@@ -469,8 +541,17 @@ pub fn view(model: &Model, thread_id: &str) -> Option<MachineHandoffView> {
         permissions,
         prompt: editing.prompt.clone(),
         pairing: editing.pairing.clone(),
-        can_clone: editing.target.as_ref().is_some_and(|t| t.projects.is_empty())
-            && editing.options.as_ref().is_some_and(|o| !o.clone_url.is_empty()),
-        can_confirm: picker && !editing.loading && !editing.project.is_empty() && editing.model.is_some(),
+        can_clone: editing
+            .target
+            .as_ref()
+            .is_some_and(|t| t.projects.is_empty())
+            && editing
+                .options
+                .as_ref()
+                .is_some_and(|o| !o.clone_url.is_empty()),
+        can_confirm: picker
+            && !editing.loading
+            && !editing.project.is_empty()
+            && editing.model.is_some(),
     })
 }

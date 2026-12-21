@@ -2,48 +2,11 @@
 //! document generation shared across all native shells.
 
 use crate::view::{ArtifactSummaryView, ArtifactVersionView};
-use std::collections::HashMap;
 
-pub fn is_html_path(path: &str) -> bool {
-    path.rsplit_once('.')
-        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm"))
-}
-
-/// Maps a file path's extension to an artifact kind, if previewable as an artifact.
-pub fn artifact_kind_for_path(path: &str) -> Option<&'static str> {
-    let (_, ext) = path.rsplit_once('.')?;
-    match ext.to_ascii_lowercase().as_str() {
-        "html" | "htm" => Some("html"),
-        "svg" => Some("svg"),
-        "jsx" | "tsx" => Some("react"),
-        "mmd" | "mermaid" => Some("mermaid"),
-        _ => None,
-    }
-}
-
-/// Maps a fenced code block language to an artifact kind, if previewable.
-pub fn artifact_kind_for_language(lang: &str) -> Option<&'static str> {
-    match lang.trim().to_ascii_lowercase().as_str() {
-        "html" | "htm" => Some("html"),
-        "svg" => Some("svg"),
-        "jsx" | "tsx" | "react" => Some("react"),
-        "mermaid" | "mmd" => Some("mermaid"),
-        _ => None,
-    }
-}
-
-/// Normalizes an explicit artifact kind string.
-pub fn normalize_kind(kind: &str) -> &'static str {
-    match kind.trim().to_ascii_lowercase().as_str() {
-        "html" | "htm" | "text/html" => "html",
-        "svg" | "image/svg+xml" => "svg",
-        "react" | "jsx" | "tsx" | "application/vnd.ant.react" => "react",
-        "mermaid" | "mmd" | "application/vnd.ant.mermaid" => "mermaid",
-        "markdown" | "md" | "text/markdown" => "markdown",
-        "hosted" => "hosted",
-        _ => "code",
-    }
-}
+pub use domovoi_model::artifacts::{
+    artifact_kind_for_language, artifact_kind_for_path, artifact_link_path, extract_title,
+    is_html_document, is_svg_document,
+};
 
 /// Markdown destinations are URL-encoded, unlike file-change record paths.
 #[cfg(test)]
@@ -52,159 +15,17 @@ pub fn html_link_path(destination: &str) -> Option<String> {
     let decoded = percent_encoding::percent_decode_str(path)
         .decode_utf8()
         .ok()?;
-    is_html_path(&decoded).then(|| decoded.into_owned())
-}
-
-/// Decodes a markdown link destination if it points to any previewable workspace artifact.
-pub fn artifact_link_path(destination: &str) -> Option<String> {
-    if destination.contains("://") && !destination.starts_with("file://") {
-        return None;
-    }
-    let path = destination.split(['?', '#']).next()?;
-    let decoded = percent_encoding::percent_decode_str(path)
-        .decode_utf8()
-        .ok()?;
-    artifact_kind_for_path(&decoded).map(|_| decoded.into_owned())
-}
-
-pub fn is_html_document(source: &str) -> bool {
-    let source = source.trim();
-    let start = source
-        .split_once('>')
-        .map_or("", |(prefix, _)| prefix)
-        .to_ascii_lowercase();
-    let end = source.len().saturating_sub("</html>".len());
-    (start == "<html"
-        || start.starts_with("<html ")
-        || start.split_whitespace().eq(["<!doctype", "html"]))
-        && source
-            .get(end..)
-            .is_some_and(|suffix| suffix.eq_ignore_ascii_case("</html>"))
-}
-
-pub fn is_svg_document(source: &str) -> bool {
-    let trimmed = source.trim();
-    let body = if trimmed.starts_with("<?xml") {
-        trimmed.split_once("?>").map_or("", |(_, rest)| rest.trim_start())
-    } else {
-        trimmed
-    };
-    let lower_start = body.get(..4).map(str::to_ascii_lowercase);
-    let end = body.len().saturating_sub("</svg>".len());
-    lower_start.as_deref() == Some("<svg")
-        && body
-            .get(end..)
-            .is_some_and(|suffix| suffix.eq_ignore_ascii_case("</svg>"))
-}
-
-/// Extracts a human-readable title for an artifact from its source or path.
-pub fn extract_title(kind: &str, source: &str, fallback_path: Option<&str>) -> String {
-    if let Some(title) = extract_title_from_source(kind, source) {
-        return title;
-    }
-    if let Some(path) = fallback_path.map(str::trim).filter(|p| !p.is_empty()) {
-        return crate::tools::file_name(path).to_owned();
-    }
-    match kind {
-        "html" => "HTML artifact",
-        "svg" => "SVG graphic",
-        "react" => "React component",
-        "mermaid" => "Mermaid diagram",
-        "markdown" => "Markdown document",
-        "hosted" => "Claude artifact",
-        _ => "Code artifact",
-    }
-    .to_owned()
-}
-
-fn extract_title_from_source(kind: &str, source: &str) -> Option<String> {
-    match kind {
-        "html" | "svg" => {
-            let lower = source.to_ascii_lowercase();
-            let start = lower.find("<title>")? + "<title>".len();
-            let end = lower[start..].find("</title>")? + start;
-            let raw = source.get(start..end)?.trim();
-            clean_title(raw)
-        }
-        "react" => {
-            for line in source.lines().take(60) {
-                let t = line.trim();
-                for prefix in [
-                    "export default function ",
-                    "export function ",
-                    "function ",
-                    "export default const ",
-                    "const ",
-                ] {
-                    if let Some(rest) = t.strip_prefix(prefix) {
-                        let name: String = rest
-                            .chars()
-                            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                            .collect();
-                        if name.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
-                            return Some(name);
-                        }
-                    }
-                }
-            }
-            None
-        }
-        "markdown" => {
-            for line in source.lines().take(20) {
-                let t = line.trim();
-                if let Some(rest) = t.strip_prefix("# ") {
-                    return clean_title(rest);
-                }
-            }
-            None
-        }
-        _ => None,
-    }
-}
-
-fn clean_title(raw: &str) -> Option<String> {
-    let single: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    let trimmed = single.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    Some(trimmed.chars().take(80).collect())
-}
-
-fn normalize_workspace_path(root: &str, path: &str, allowed: fn(&str) -> bool) -> Option<String> {
-    let root = root.replace('\\', "/");
-    let path = path.replace('\\', "/");
-    let path = path.strip_prefix("file://").unwrap_or(&path);
-    // `file:///C:/…` names `C:/…`.
-    let path = path.strip_prefix('/').filter(|p| crate::tools::is_windows_path(p)).unwrap_or(path);
-    let relative = if path.starts_with('/') || path.as_bytes().get(1) == Some(&b':') {
-        // A Windows root matches without regard to case.
-        crate::tools::strip_root(path, &root).filter(|rest| !rest.is_empty())?
-    } else {
-        path
-    };
-    if root.is_empty() || !allowed(relative) || relative.contains([':', '?', '#', '\0']) {
-        return None;
-    }
-    let mut components = Vec::new();
-    for segment in relative.split('/') {
-        match segment {
-            ".." => return None,
-            "" | "." => {}
-            component => components.push(component),
-        }
-    }
-    Some(components.join("/"))
+    domovoi_model::artifacts::is_html_path(&decoded).then(|| decoded.into_owned())
 }
 
 #[boltffi::export]
 pub fn workspace_html_path(root: &str, path: &str) -> Option<String> {
-    normalize_workspace_path(root, path, is_html_path)
+    domovoi_model::artifacts::workspace_html_path(root, path)
 }
 
 #[boltffi::export]
 pub fn workspace_artifact_path(root: &str, path: &str) -> Option<String> {
-    normalize_workspace_path(root, path, |p| artifact_kind_for_path(p).is_some())
+    domovoi_model::artifacts::workspace_artifact_path(root, path)
 }
 
 fn attribute(text: &str) -> String {
@@ -239,7 +60,12 @@ pub fn html_preview_document(source: &str, interactive: bool) -> String {
 ///   `self.origin === 'null'` and blocking WebRTC, and bridges uncaught JS
 ///   errors read-only to native shells (`domovoiArtifact` / `DomovoiArtifact`).
 #[boltffi::export]
-pub fn artifact_preview_document(kind: &str, source: &str, interactive: bool, dark: bool) -> String {
+pub fn artifact_preview_document(
+    kind: &str,
+    source: &str,
+    interactive: bool,
+    dark: bool,
+) -> String {
     if source.len() > 2 * 1024 * 1024 {
         return String::new();
     }
@@ -337,205 +163,46 @@ window.addEventListener('message', (ev) => {{
 
 // ---- Unified thread artifact collection & version grouping ----
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CollectedVersion {
-    pub version: u32,
-    pub item_id: String,
-    pub summary: String,
-    pub source: Option<String>,
-    pub path: Option<String>,
-    pub hosted_url: Option<String>,
-}
+pub use domovoi_model::artifacts::{
+    Collector, DiscoveredArtifact as CollectedArtifact, DiscoveredVersion as CollectedVersion,
+    EntryInput,
+};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CollectedArtifact {
-    pub id: String,
-    pub title: String,
-    pub kind: String,
-    pub language: String,
-    pub path: Option<String>,
-    pub hosted_url: Option<String>,
-    pub streaming: bool,
-    pub versions: Vec<CollectedVersion>,
-}
-
-impl CollectedArtifact {
-    pub fn latest(&self) -> Option<&CollectedVersion> {
-        self.versions.last()
-    }
-
-    pub fn summary_view(&self) -> ArtifactSummaryView {
-        let latest = self.latest();
-        ArtifactSummaryView {
-            id: self.id.clone(),
-            title: self.title.clone(),
-            kind: self.kind.clone(),
-            language: self.language.clone(),
-            latest_version: latest.map_or(1, |v| v.version),
-            version_count: self.versions.len() as u32,
-            item_id: latest.map(|v| v.item_id.clone()).unwrap_or_default(),
-            path: self.path.clone(),
-            hosted_url: self.hosted_url.clone(),
-            streaming: self.streaming,
-        }
-    }
-
-    pub fn version_views(&self) -> Vec<ArtifactVersionView> {
-        self.versions
-            .iter()
-            .map(|v| ArtifactVersionView {
-                version: v.version,
-                summary: v.summary.clone(),
-                item_id: v.item_id.clone(),
-            })
-            .collect()
+/// Inline block anchors end in their block index. Transcript row IDs can
+/// contain colons of their own.
+pub fn row_anchor<'a>(artifact_id: &str, item_id: &'a str) -> &'a str {
+    if artifact_id.starts_with("inline:")
+        && let Some((row, index)) = item_id.rsplit_once(':')
+        && index.parse::<usize>().is_ok()
+    {
+        row
+    } else {
+        item_id
     }
 }
 
-/// Accumulates artifacts in chronological order, grouping updates by id/path/title
-/// into sequential versions (`v1`, `v2`, ...) and returning newest-updated first.
-#[derive(Default)]
-pub struct Collector {
-    order: Vec<String>,
-    by_id: HashMap<String, CollectedArtifact>,
-    title_keys: HashMap<String, String>,
-}
-
-pub struct EntryInput {
-    pub explicit_id: Option<String>,
-    pub item_id: String,
-    pub title: String,
-    pub kind: String,
-    pub language: String,
-    pub source: Option<String>,
-    pub path: Option<String>,
-    pub hosted_url: Option<String>,
-    pub summary: String,
-    pub streaming: bool,
-}
-
-impl Collector {
-    /// Registers an artifact occurrence and returns `(artifact_id, version_number)`.
-    pub fn push(&mut self, input: EntryInput) -> (String, u32) {
-        let key = if let Some(id) = input.explicit_id.filter(|s| !s.trim().is_empty()) {
-            id
-        } else if let Some(path) = input.path.as_deref().filter(|s| !s.trim().is_empty()) {
-            format!("file:{path}")
-        } else {
-            let norm_title = input.title.trim().to_ascii_lowercase();
-            let generic = matches!(
-                norm_title.as_str(),
-                "" | "html artifact" | "svg graphic" | "react component" | "mermaid diagram" | "markdown document" | "code artifact" | "claude artifact"
-            );
-            if !generic {
-                let tkey = format!("{}:{norm_title}", input.kind);
-                if let Some(existing) = self.title_keys.get(&tkey) {
-                    existing.clone()
-                } else {
-                    let id = format!("inline:{}", input.item_id);
-                    self.title_keys.insert(tkey, id.clone());
-                    id
-                }
-            } else {
-                format!("inline:{}", input.item_id)
-            }
-        };
-
-        if let Some(art) = self.by_id.get_mut(&key) {
-            if !input.title.trim().is_empty() {
-                art.title = input.title;
-            }
-            if !input.kind.is_empty() {
-                art.kind = input.kind;
-            }
-            if !input.language.is_empty() {
-                art.language = input.language;
-            }
-            if input.path.is_some() {
-                art.path = input.path.clone();
-            }
-            if input.hosted_url.is_some() {
-                art.hosted_url = input.hosted_url.clone();
-            }
-            art.streaming = input.streaming;
-            // Avoid duplicating identical file-only references (e.g. a markdown link
-            // referring to a file that was just written).
-            let duplicate_ref = input.source.is_none()
-                && art.versions.last().is_some_and(|last| last.path == input.path && last.source.is_none());
-            let version = if duplicate_ref {
-                art.versions.last().map_or(1, |v| v.version)
-            } else if art.versions.last().is_some_and(|last| last.item_id == input.item_id) {
-                if let Some(last) = art.versions.last_mut() {
-                    if input.source.is_some() {
-                        last.source = input.source;
-                    }
-                    if input.hosted_url.is_some() {
-                        last.hosted_url = input.hosted_url;
-                    }
-                    if !input.summary.is_empty() {
-                        last.summary = input.summary;
-                    }
-                }
-                art.versions.last().map_or(1, |v| v.version)
-            } else {
-                let next = art.versions.last().map_or(1, |v| v.version + 1);
-                art.versions.push(CollectedVersion {
-                    version: next,
-                    item_id: input.item_id,
-                    summary: input.summary,
-                    source: input.source,
-                    path: input.path,
-                    hosted_url: input.hosted_url,
-                });
-                next
-            };
-            // Move to most-recently-updated end.
-            self.order.retain(|id| id != &key);
-            self.order.push(key.clone());
-            (key, version)
-        } else {
-            let art = CollectedArtifact {
-                id: key.clone(),
-                title: input.title,
-                kind: input.kind,
-                language: input.language,
-                path: input.path.clone(),
-                hosted_url: input.hosted_url.clone(),
-                streaming: input.streaming,
-                versions: vec![CollectedVersion {
-                    version: 1,
-                    item_id: input.item_id,
-                    summary: input.summary,
-                    source: input.source,
-                    path: input.path,
-                    hosted_url: input.hosted_url,
-                }],
-            };
-            self.order.push(key.clone());
-            self.by_id.insert(key.clone(), art);
-            (key, 1)
-        }
-    }
-
-    /// Returns collected artifacts newest-updated first.
-    pub fn finish(mut self) -> Vec<CollectedArtifact> {
-        self.order
-            .into_iter()
-            .rev()
-            .filter_map(|id| self.by_id.remove(&id))
-            .collect()
+pub fn summary_view(item: domovoi_model::artifacts::GalleryArtifact) -> ArtifactSummaryView {
+    let item_id = row_anchor(&item.id, &item.item_id).to_owned();
+    ArtifactSummaryView {
+        id: item.id,
+        title: item.title,
+        kind: item.kind,
+        language: item.language,
+        latest_version: item.latest_version,
+        version_count: item.version_count,
+        item_id,
+        path: item.path,
+        hosted_url: item.hosted_url,
+        streaming: item.streaming,
     }
 }
 
-/// Extracts a `https://claude.ai/...` artifact URL from tool output text.
-pub fn extract_claude_url(text: &str) -> Option<String> {
-    for token in text.split_whitespace() {
-        let cleaned = token.trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>' | ',' | '.'));
-        if cleaned.starts_with("https://claude.ai/") || cleaned.starts_with("https://www.claude.ai/") {
-            return Some(cleaned.to_owned());
-        }
+pub fn version_view(version: domovoi_model::artifacts::GalleryVersion) -> ArtifactVersionView {
+    ArtifactVersionView {
+        version: version.version,
+        summary: version.summary,
+        item_id: version.item_id,
     }
-    None
 }
 
 #[cfg(test)]
@@ -547,14 +214,33 @@ mod tests {
     #[test]
     fn paths_in_a_windows_worktree() {
         let root = r"C:\Users\Me\Work";
-        assert_eq!(workspace_html_path(root, r"C:\Users\Me\Work\docs\index.html").as_deref(), Some("docs/index.html"));
-        assert_eq!(workspace_html_path(root, "c:/users/me/work/docs/index.html").as_deref(), Some("docs/index.html"));
-        assert_eq!(workspace_html_path(root, "file:///C:/Users/Me/Work/index.html").as_deref(), Some("index.html"));
-        assert_eq!(workspace_artifact_path(root, r"charts\diagram.svg").as_deref(), Some("charts/diagram.svg"));
-        for path in [r"C:\Users\Me\Work2\index.html", r"D:\Users\Me\Work\index.html", r"..\escape.html"] {
+        assert_eq!(
+            workspace_html_path(root, r"C:\Users\Me\Work\docs\index.html").as_deref(),
+            Some("docs/index.html")
+        );
+        assert_eq!(
+            workspace_html_path(root, "c:/users/me/work/docs/index.html").as_deref(),
+            Some("docs/index.html")
+        );
+        assert_eq!(
+            workspace_html_path(root, "file:///C:/Users/Me/Work/index.html").as_deref(),
+            Some("index.html")
+        );
+        assert_eq!(
+            workspace_artifact_path(root, r"charts\diagram.svg").as_deref(),
+            Some("charts/diagram.svg")
+        );
+        for path in [
+            r"C:\Users\Me\Work2\index.html",
+            r"D:\Users\Me\Work\index.html",
+            r"..\escape.html",
+        ] {
             assert!(workspace_html_path(root, path).is_none(), "{path}");
         }
-        assert_eq!(extract_title("html", "", Some(r"C:\Users\Me\Work\docs\report.html")), "report.html");
+        assert_eq!(
+            extract_title("html", "", Some(r"C:\Users\Me\Work\docs\report.html")),
+            "report.html"
+        );
     }
 
     #[test]
@@ -582,7 +268,10 @@ mod tests {
             "index.html#anchor",
         ] {
             assert!(workspace_html_path("/tmp/work", path).is_none(), "{path}");
-            assert!(workspace_artifact_path("/tmp/work", path).is_none(), "{path}");
+            assert!(
+                workspace_artifact_path("/tmp/work", path).is_none(),
+                "{path}"
+            );
         }
     }
 
@@ -609,11 +298,33 @@ mod tests {
             " <!DOCTYPE html>\n<html><title>Sales Report</title><p>Hi</p></html> "
         ));
         assert!(!is_html_document("A fragment\n<html><p>Hi</p></html>"));
-        assert!(is_svg_document("<svg viewBox=\"0 0 10 10\"><title>Flow</title></svg>"));
-        assert_eq!(extract_title("html", "<html><head><title>Sales Report</title></head></html>", None), "Sales Report");
-        assert_eq!(extract_title("react", "export default function PricingCalc() { return null; }", None), "PricingCalc");
-        assert_eq!(extract_title("svg", "<svg><title>System Map</title></svg>", None), "System Map");
-        assert_eq!(extract_title("markdown", "# Architecture Notes\nBody", None), "Architecture Notes");
+        assert!(is_svg_document(
+            "<svg viewBox=\"0 0 10 10\"><title>Flow</title></svg>"
+        ));
+        assert_eq!(
+            extract_title(
+                "html",
+                "<html><head><title>Sales Report</title></head></html>",
+                None
+            ),
+            "Sales Report"
+        );
+        assert_eq!(
+            extract_title(
+                "react",
+                "export default function PricingCalc() { return null; }",
+                None
+            ),
+            "PricingCalc"
+        );
+        assert_eq!(
+            extract_title("svg", "<svg><title>System Map</title></svg>", None),
+            "System Map"
+        );
+        assert_eq!(
+            extract_title("markdown", "# Architecture Notes\nBody", None),
+            "Architecture Notes"
+        );
 
         let source = "</iframe><script>window.example = true</script>";
         let preview = html_preview_document(source, false);
@@ -659,6 +370,9 @@ mod tests {
         let all = c.finish();
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].versions.len(), 2);
-        assert_eq!(all[0].hosted_url.as_deref(), Some("https://claude.ai/artifact/dash"));
+        assert_eq!(
+            all[0].hosted_url.as_deref(),
+            Some("https://claude.ai/artifact/dash")
+        );
     }
 }

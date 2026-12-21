@@ -2,12 +2,15 @@
 
 use super::attachment::ChatAttachment;
 use super::common::{
-    Actor, CreationSource, InteractionMode, LinkedThread, McpClientAccess, ModelSelection, RuntimeMode, Timestamp, double_option,
+    Actor, CreationSource, InteractionMode, LinkedThread, McpClientAccess, ModelSelection,
+    RuntimeMode, Timestamp, double_option,
 };
 use super::ids::{
-    CommandId, GuestMessageId, GuestShareId, NodeId, ProjectId, ProviderInstanceId, ProviderThreadId, ProviderTurnId, RunId, ThreadId,
+    CommandId, GuestMessageId, GuestShareId, NodeId, ProjectId, ProviderInstanceId,
+    ProviderThreadId, ProviderTurnId, RunId, ThreadId,
 };
 use super::macros::string_enum;
+use super::provider::ModelBackendRef;
 use super::pull_request::{LinkedPullRequest, PullRequestLink};
 use serde::{Deserialize, Serialize};
 use serde_json::Number;
@@ -23,6 +26,11 @@ pub struct AppThread {
     pub title: String,
     pub provider_instance_id: ProviderInstanceId,
     pub model_selection: ModelSelection,
+    /// The model API this work was created with. Absent on records written
+    /// before backends were recorded; those are resolved from their history
+    /// and are never rebound by a default change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_backend: Option<ModelBackendRef>,
     pub runtime_mode: RuntimeMode,
     pub interaction_mode: InteractionMode,
     pub branch: Option<String>,
@@ -32,67 +40,150 @@ pub struct AppThread {
     /// folder or in a worktree made elsewhere.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_branch: Option<String>,
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub linked_pull_request: Option<Option<LinkedPullRequest>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pull_requests: Option<Vec<PullRequestLink>>,
     /// Issues linked to the thread; absent from servers that predate linking.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issues: Option<Vec<super::issue::ThreadIssueLink>>,
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub branch_pull_request: Option<Option<LinkedPullRequest>>,
     pub active_provider_thread_id: Option<ProviderThreadId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history_origin: Option<HistoryOrigin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine_handoff: Option<super::MachineHandoff>,
+    /// MCP servers and skills switched for this thread alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_overrides: Option<super::ThreadToolOverrides>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link_origin: Option<LinkOrigin>,
     // Optional in the schema, but t3code stores `null` on threads launched over MCP.
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub delegated_from: Option<Option<LinkedThread>>,
     pub lineage: ThreadLineage,
     pub forked_from: Option<ForkSource>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
     pub archived_at: Option<Timestamp>,
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub settled_override: Option<Option<SettledOverride>>,
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub settled_at: Option<Option<Timestamp>>,
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub unsettled_at: Option<Option<Timestamp>>,
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub snoozed_until: Option<Option<Timestamp>>,
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub snoozed_at: Option<Option<Timestamp>>,
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub last_snooze_wake_at: Option<Option<Timestamp>>,
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub limit_recovery: Option<Option<LimitRecovery>>,
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub guest_share: Option<Option<GuestShare>>,
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub pinned_at: Option<Option<Timestamp>>,
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub auto_settle_disabled_at: Option<Option<Timestamp>>,
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub pin_order_key: Option<Option<String>>,
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub active_order_key: Option<Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tags: Option<Vec<String>>,
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub last_visited_at: Option<Option<Timestamp>>,
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub opens: Option<Option<ThreadOpens>>,
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub title_regeneration: Option<Option<TitleRegeneration>>,
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub last_title_regeneration: Option<Option<LastTitleRegeneration>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rollback_request_id: Option<CommandId>,
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub rollback_failure: Option<Option<RollbackFailure>>,
     pub deleted_at: Option<Timestamp>,
 }
@@ -145,7 +236,11 @@ pub struct ThreadLineage {
 
 /// The point a thread was forked from.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub enum ForkSource {
     Run {
         thread_id: ThreadId,

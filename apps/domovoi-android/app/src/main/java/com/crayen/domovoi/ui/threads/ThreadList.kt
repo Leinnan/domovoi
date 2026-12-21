@@ -33,7 +33,9 @@ import androidx.compose.material.icons.outlined.CloudOff
 import androidx.compose.material.icons.outlined.ManageSearch
 import androidx.compose.material.icons.outlined.Merge
 import androidx.compose.material.icons.outlined.Palette
+import androidx.compose.material.icons.outlined.PanTool
 import androidx.compose.material.icons.outlined.Tag
+import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material.icons.outlined.Archive
 import androidx.compose.material.icons.outlined.Bedtime
 import androidx.compose.material.icons.outlined.CalendarMonth
@@ -47,8 +49,12 @@ import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.CreateNewFolder
 import androidx.compose.material.icons.outlined.Inventory2
+import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.Layers
+import androidx.compose.material.icons.outlined.SmartToy
 import androidx.compose.material.icons.outlined.MarkChatUnread
+import androidx.compose.material.icons.outlined.Notifications
+import androidx.compose.material.icons.outlined.NotificationsOff
 import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.MergeType
@@ -174,6 +180,7 @@ fun ThreadListPane(core: Core, nav: Navigator, snackbars: SnackbarHostState, sel
             RowAction.Archive -> core.update(Event.ArchiveThread(thread.id, !thread.archived))
             RowAction.Delete -> deleting = thread
             RowAction.CopyId -> Unit
+            RowAction.Mute -> core.update(Event.MuteThread(thread.id, !thread.muted))
         }
     }
 
@@ -198,6 +205,7 @@ fun ThreadListPane(core: Core, nav: Navigator, snackbars: SnackbarHostState, sel
                 title = { ServerMenu(core, nav) },
                 actions = {
                     IconButton(onClick = { core.update(Event.OpenPalette) }) { Icon(Icons.Outlined.Search, "Command palette") }
+                    IconButton(onClick = { nav.open(Screen.HostTerminals) }) { Icon(Icons.Outlined.Terminal, "Terminals") }
                     AddProjectMenu(addActions)
                 },
                 scrollBehavior = scroll,
@@ -669,6 +677,18 @@ private fun spokenLabel(thread: ThreadRowView): String {
         if (snoozed) "Snoozed until ${SnoozeTimes.label(thread.snoozedUntilMs)}" else "",
         if (thread.unread) "Unread" else "",
         if (thread.pinned) "Pinned" else "",
+        if (thread.secretPending) "Needs a secret" else "",
+        if (thread.muted) "Muted" else "",
+        when (thread.activeSubagentCount) {
+            0u -> ""
+            1u -> "1 subagent working"
+            else -> "${thread.activeSubagentCount} subagents working"
+        },
+        when (thread.waitingChildCount) {
+            0u -> ""
+            1u -> "1 child waiting"
+            else -> "${thread.waitingChildCount} children waiting"
+        },
         when {
             thread.scheduledTaskCount == 0u -> ""
             thread.scheduledTaskCount > 1u -> "${thread.scheduledTaskCount} scheduled tasks"
@@ -703,13 +723,24 @@ private fun RowTime(thread: ThreadRowView) {
 }
 
 /**
- * The row's marks, into the row or flow that holds them: scheduled tasks,
+ * The row's marks, into the row or flow that holds them: a secret it waits
+ * for, subagents, scheduled tasks,
  * fork, worktree, source, pin, issue and pull request. The row speaks for
  * them (`spokenLabel`), so the icons carry no description of their own.
  */
 @Composable
 private fun RowMarks(thread: ThreadRowView, size: Dp = 12.dp) {
     val quiet = MaterialTheme.colorScheme.onSurfaceVariant
+    if (thread.secretPending) Icon(Icons.Outlined.Key, null, modifier = Modifier.size(size), tint = MaterialTheme.colorScheme.error)
+    if (thread.muted) Icon(Icons.Outlined.NotificationsOff, null, modifier = Modifier.size(size), tint = quiet)
+    if (thread.activeSubagentCount > 0u) {
+        Icon(Icons.Outlined.SmartToy, null, modifier = Modifier.size(size), tint = quiet)
+        Text("${thread.activeSubagentCount}", style = MaterialTheme.typography.labelSmall, color = quiet)
+    }
+    if (thread.waitingChildCount > 0u) {
+        Icon(Icons.Outlined.PanTool, null, modifier = Modifier.size(size), tint = LocalTints.current.caution)
+        Text("${thread.waitingChildCount}", style = MaterialTheme.typography.labelSmall, color = LocalTints.current.caution)
+    }
     if (thread.scheduledTaskCount > 0u) {
         Icon(Icons.Outlined.CalendarMonth, null, modifier = Modifier.size(size), tint = if (thread.scheduledActive) MaterialTheme.colorScheme.primary else quiet)
     }
@@ -910,7 +941,7 @@ private fun settleLabel(thread: ThreadRowView, byStatus: Boolean) = when {
     else -> if (thread.settled) "Unsettle" else "Settle"
 }
 
-private enum class RowAction { Pin, Unread, Snooze, Wake, Settle, CopyId, Archive, Delete }
+private enum class RowAction { Pin, Unread, Snooze, Wake, Settle, Mute, CopyId, Archive, Delete }
 
 /** Everything a row can do, on a long press. */
 @Composable
@@ -932,6 +963,10 @@ private fun ThreadActionsSheet(thread: ThreadRowView, byStatus: Boolean, onDismi
         if (!thread.unread) action("Mark as unread", Icons.Outlined.MarkChatUnread, RowAction.Unread)
         if (thread.snoozedUntilMs > 0) action("Wake now", Icons.Outlined.WbSunny, RowAction.Wake) else action("Snooze…", Icons.Outlined.Bedtime, RowAction.Snooze)
         action(settleLabel(thread, byStatus), Icons.Outlined.Inventory2, RowAction.Settle)
+        action(
+            if (thread.muted) "Unmute notifications" else "Mute notifications",
+            if (thread.muted) Icons.Outlined.Notifications else Icons.Outlined.NotificationsOff, RowAction.Mute,
+        )
         HorizontalDivider(Modifier.padding(vertical = Space.xs))
         ListItem(
             headlineContent = { Text("Copy thread ID") },

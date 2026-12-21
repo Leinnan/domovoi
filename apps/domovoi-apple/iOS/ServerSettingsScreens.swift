@@ -127,6 +127,12 @@ struct ServerHubScreen: View {
                             Label("Providers", systemImage: "cpu")
                         }
                     }
+                    NavigationLink(value: Screen.models) {
+                        Label("Models", systemImage: "square.stack.3d.up")
+                    }
+                    NavigationLink(value: Screen.agentTools) {
+                        Label("Tools", systemImage: "wrench.and.screwdriver")
+                    }
                     NavigationLink(value: Screen.serverProjects) {
                         LabeledContent {
                             if isConnected {
@@ -419,6 +425,15 @@ struct ServerSettingsScreen: View {
                     }
                 }
             }
+            Section("Subagents & Side Chats") {
+                Picker("Open in", selection: Binding(
+                    get: { core.view.settings.sideThreadOpenTarget == "main" ? "main" : "panel" },
+                    set: { core.update(.setSideThreadOpenTarget(target: $0)) }
+                )) {
+                    Text("Side panel").tag("panel")
+                    Text("Main view").tag("main")
+                }
+            }
         }
         .overlay {
             // Not a spinner forever: the settings come from a server.
@@ -443,14 +458,45 @@ struct ServerSettingsScreen: View {
     }
 }
 
+/// Models to star, hide and put in order. Editing shows the reorder controls
+/// for favorites, sections and the models within a section.
+struct ModelsSettingsScreen: View {
+    @ObservedObject var core: Core
+
+    var body: some View {
+        ModelsSettingsSection(core: core)
+            .navigationTitle("Models")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                if core.view.connection.state == "connected" {
+                    EditButton()
+                }
+            }
+    }
+}
+
+/// The MCP servers and skill switches every agent gets.
+struct AgentToolsScreen: View {
+    @ObservedObject var core: Core
+
+    var body: some View {
+        Form { AgentToolsSection(core: core) }
+            .modifier(AgentToolsSheets(core: core))
+            .navigationTitle("Tools")
+            .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
 /// The agents on the server: installed, signed in, how many models.
 struct ProvidersScreen: View {
     @ObservedObject var core: Core
+    let openTerminals: () -> Void
     @State private var editing: ProviderEditing?
 
     var body: some View {
         Form {
             ServerContextSection(core: core)
+            ModelServicesSection(core: core)
             ForEach(core.view.settings.providers, id: \.instanceId) { p in
                 Section {
                     LabeledContent("Status") {
@@ -463,20 +509,39 @@ struct ProvidersScreen: View {
                     if !p.version.isEmpty { LabeledContent("Version", value: p.version) }
                     if !p.auth.isEmpty { LabeledContent("Account", value: p.auth) }
                     LabeledContent("Models", value: "\(p.modelCount)")
-                    if !p.limits.isEmpty { LabeledContent("Limits", value: p.limits) }
+                    if let limits = core.view.usage.limits.first(where: { $0.instanceId == p.instanceId }), !limits.windows.isEmpty {
+                        VStack(alignment: .leading, spacing: Space.s) {
+                            HStack(alignment: .firstTextBaseline) {
+                                Text("Limits")
+                                Spacer()
+                                if !limits.checked.isEmpty {
+                                    Text(limits.checked == "now" ? "Updated now" : "Updated \(limits.checked) ago")
+                                        .font(TypeRole.meta)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            LimitWindowsList(windows: limits.windows)
+                        }
+                        .padding(.vertical, Space.xxs)
+                    } else if !p.limits.isEmpty {
+                        LabeledContent("Limits", value: p.limits)
+                    }
                     if !p.message.isEmpty { Text(p.message).font(TypeRole.meta).foregroundStyle(.secondary) }
-                    ProviderSetupRows(provider: p, update: { core.update($0) }, edit: { editing = $0 })
+                    ProviderSetupRows(provider: p, update: { core.update($0) }, edit: { editing = $0 }, openTerminal: openTerminals)
                 } header: {
                     Text(p.name.isEmpty ? p.instanceId : p.name)
                 }
             }
             Section {
                 Button("Check Again") { core.update(.refreshProviders) }
+                if core.view.settings.canAddClaude {
+                    Button("Add Claude Account") { editing = .newClaude() }
+                }
                 if core.view.settings.canAddAntigravity {
                     Button("Add Antigravity Account") { editing = .newAntigravity() }
                 }
             } footer: {
-                Text("Other agents sign in and install on the server itself, in their command-line tools. Antigravity signs in here: Google returns to the server's machine, so from this device paste the address the browser ended on.")
+                Text("Other agents sign in and install on the server itself, in their command-line tools. Claude signs in here in a terminal on the server. Antigravity signs in here too: Google returns to the server's machine, so from this device paste the address the browser ended on.")
             }
             Section("Failover Pools & Availability") {
                 FailoverPoolsBody(core: core)
@@ -487,10 +552,11 @@ struct ProvidersScreen: View {
         .sheet(item: $editing) { draft in
             NavigationStack {
                 ProviderInstanceEditor(editing: draft, update: { core.update($0) }) { editing = nil }
-                    .navigationTitle(draft.edit.instanceId.isEmpty ? "New Account" : "Edit Account")
+                    .navigationTitle(draft.title)
                     .navigationBarTitleDisplayMode(.inline)
             }
         }
+        .modelServiceEditor(core: core)
         .onAppear { core.update(.loadSettings(section: "providers")) }
         .onChange(of: core.view.connection.state) { _, state in
             if state == "connected" { core.update(.loadSettings(section: "providers")) }

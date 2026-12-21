@@ -35,11 +35,18 @@ const OLD_SANDBOX_ENV: &str = "T3CODE_SERVER_BROWSER_SANDBOX";
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum LaunchError {
     /// No browser is installed (t3code: `PreviewBrowserUnsupportedError`).
-    #[error("Domovoi's headless browser is not available on this machine: no Chrome, Chromium or Edge is installed. Install one, or set {BINARY_ENV} to its executable, then try again.")]
+    #[error(
+        "Domovoi's headless browser is not available on this machine: no Chrome, Chromium or Edge is installed. Install one, or set {BINARY_ENV} to its executable, then try again."
+    )]
     Unavailable,
     /// This build has no browser (`--no-default-features` without `preview-browser`).
-    #[cfg_attr(feature = "preview-browser", expect(dead_code, reason = "only a build without the browser says so"))]
-    #[error("This Domovoi server was built without its headless browser (the `preview-browser` feature).")]
+    #[cfg_attr(
+        feature = "preview-browser",
+        expect(dead_code, reason = "only a build without the browser says so")
+    )]
+    #[error(
+        "This Domovoi server was built without its headless browser (the `preview-browser` feature)."
+    )]
     NotBuilt,
     #[error("The server preview browser could not start: {0}")]
     Failed(String),
@@ -72,11 +79,26 @@ fn is_executable(path: &Path) -> bool {
 
 /// The newest `chrome-headless-shell` installed under `home`, if any.
 fn installed_shell(home: &Path) -> Option<PathBuf> {
-    let root = home.join("tools").join("chrome-headless-shell").join(shell_platform()?);
-    let name = if cfg!(windows) { "chrome-headless-shell.exe" } else { "chrome-headless-shell" };
-    let mut versions: Vec<String> = std::fs::read_dir(&root).ok()?.flatten().filter_map(|e| e.file_name().into_string().ok()).filter(|n| !n.starts_with('.')).collect();
+    let root = home
+        .join("tools")
+        .join("chrome-headless-shell")
+        .join(shell_platform()?);
+    let name = if cfg!(windows) {
+        "chrome-headless-shell.exe"
+    } else {
+        "chrome-headless-shell"
+    };
+    let mut versions: Vec<String> = std::fs::read_dir(&root)
+        .ok()?
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| !n.starts_with('.'))
+        .collect();
     versions.sort_by(|a, b| version_key(b).cmp(&version_key(a)));
-    versions.into_iter().map(|v| root.join(v).join(name)).find(|p| is_executable(p))
+    versions
+        .into_iter()
+        .map(|v| root.join(v).join(name))
+        .find(|p| is_executable(p))
 }
 
 fn version_key(v: &str) -> Vec<u64> {
@@ -109,7 +131,15 @@ fn system_browsers() -> Vec<PathBuf> {
             }
         }
     }
-    let names = ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "microsoft-edge", "microsoft-edge-stable", "chrome"];
+    let names = [
+        "google-chrome",
+        "google-chrome-stable",
+        "chromium",
+        "chromium-browser",
+        "microsoft-edge",
+        "microsoft-edge-stable",
+        "chrome",
+    ];
     if let Some(paths) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&paths) {
             found.extend(names.iter().map(|name| dir.join(name)));
@@ -122,9 +152,15 @@ fn system_browsers() -> Vec<PathBuf> {
 pub fn executable(home: &Path) -> Result<PathBuf, LaunchError> {
     if let Some(path) = std::env::var_os(BINARY_ENV).filter(|v| !v.is_empty()) {
         let path = PathBuf::from(path);
-        return if is_executable(&path) { Ok(path) } else { Err(LaunchError::Unavailable) };
+        return if is_executable(&path) {
+            Ok(path)
+        } else {
+            Err(LaunchError::Unavailable)
+        };
     }
-    installed_shell(home).or_else(|| system_browsers().into_iter().find(|p| is_executable(p))).ok_or(LaunchError::Unavailable)
+    installed_shell(home)
+        .or_else(|| system_browsers().into_iter().find(|p| is_executable(p)))
+        .ok_or(LaunchError::Unavailable)
 }
 
 /// A browser process and its DevTools endpoint. Dropping it kills the process.
@@ -178,27 +214,45 @@ pub async fn launch(exe: &Path, user_data: &Path, scratch: bool) -> Result<Proce
         "--hide-crash-restore-bubble",
     ]);
     cmd.arg(format!("--user-data-dir={}", user_data.display()));
-    if [SANDBOX_ENV, OLD_SANDBOX_ENV].iter().any(|name| std::env::var(name).as_deref() == Ok("0")) {
+    if [SANDBOX_ENV, OLD_SANDBOX_ENV]
+        .iter()
+        .any(|name| std::env::var(name).as_deref() == Ok("0"))
+    {
         cmd.arg("--no-sandbox");
     }
     cmd.arg("about:blank");
-    cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
     let mut child = cmd.spawn().map_err(|e| failed(&e))?;
     let mut tree = Some(crate::process::Tree::of(child.id()));
     let deadline = tokio::time::Instant::now() + LAUNCH_TIMEOUT;
     loop {
         if let Ok(text) = std::fs::read_to_string(&port_file) {
             let mut lines = text.lines();
-            if let (Some(port), Some(path)) = (lines.next().and_then(|p| p.trim().parse::<u16>().ok()), lines.next()) {
+            if let (Some(port), Some(path)) = (
+                lines.next().and_then(|p| p.trim().parse::<u16>().ok()),
+                lines.next(),
+            ) {
                 let _tree = tree.take().unwrap_or_default();
-                return Ok(Process { port, path: path.trim().to_owned(), child, _tree, scratch: scratch.then(|| user_data.to_owned()) });
+                return Ok(Process {
+                    port,
+                    path: path.trim().to_owned(),
+                    child,
+                    _tree,
+                    scratch: scratch.then(|| user_data.to_owned()),
+                });
             }
         }
         if let Ok(Some(status)) = child.try_wait() {
-            return Err(LaunchError::Failed(format!("the browser exited at start ({status})")));
+            return Err(LaunchError::Failed(format!(
+                "the browser exited at start ({status})"
+            )));
         }
         if tokio::time::Instant::now() >= deadline {
-            return Err(LaunchError::Failed("the browser did not open its DevTools endpoint within 20 seconds".into()));
+            return Err(LaunchError::Failed(
+                "the browser did not open its DevTools endpoint within 20 seconds".into(),
+            ));
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -210,12 +264,30 @@ pub fn profile_dir(userdata: &Path, profile_id: &str) -> PathBuf {
     let encoded: String = profile_id
         .bytes()
         .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')' => (b as char).to_string(),
+            b'A'..=b'Z'
+            | b'a'..=b'z'
+            | b'0'..=b'9'
+            | b'-'
+            | b'_'
+            | b'.'
+            | b'!'
+            | b'~'
+            | b'*'
+            | b'\''
+            | b'('
+            | b')' => (b as char).to_string(),
             _ => format!("%{b:02X}"),
         })
         .collect();
-    let encoded = if profile_id == "." || profile_id == ".." { encoded.replace('.', "%2E") } else { encoded };
-    userdata.join("server-browser").join("profiles").join(encoded)
+    let encoded = if profile_id == "." || profile_id == ".." {
+        encoded.replace('.', "%2E")
+    } else {
+        encoded
+    };
+    userdata
+        .join("server-browser")
+        .join("profiles")
+        .join(encoded)
 }
 
 #[cfg(test)]
@@ -225,9 +297,18 @@ mod tests {
     #[test]
     fn profile_folders_are_one_level_and_named_by_id() {
         let root = Path::new("/u");
-        assert_eq!(profile_dir(root, "default"), Path::new("/u/server-browser/profiles/default"));
-        assert_eq!(profile_dir(root, "a/b"), Path::new("/u/server-browser/profiles/a%2Fb"));
-        assert_eq!(profile_dir(root, ".."), Path::new("/u/server-browser/profiles/%2E%2E"));
+        assert_eq!(
+            profile_dir(root, "default"),
+            Path::new("/u/server-browser/profiles/default")
+        );
+        assert_eq!(
+            profile_dir(root, "a/b"),
+            Path::new("/u/server-browser/profiles/a%2Fb")
+        );
+        assert_eq!(
+            profile_dir(root, ".."),
+            Path::new("/u/server-browser/profiles/%2E%2E")
+        );
         assert!(version_key("157.0.8103.78") > version_key("99.1"));
     }
 

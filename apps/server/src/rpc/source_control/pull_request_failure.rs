@@ -6,8 +6,8 @@
 //! `unavailableRequirement`).
 
 use crate::gh::{self, GhError, GhReason};
-use serde::Serialize;
 use domovoi_model::typed::PullRequestListResult;
+use serde::Serialize;
 
 /// GitHub's provider kind.
 pub const PROVIDER: &str = "github";
@@ -107,27 +107,53 @@ pub enum Failure {
 impl Failure {
     /// The project's host is one whose pull requests cannot be browsed here.
     pub fn unsupported() -> Self {
-        Failure::Unavailable { reason: UnavailableReason::ProviderUnsupported, provider: None, requirement: None, list_result: None }
+        Failure::Unavailable {
+            reason: UnavailableReason::ProviderUnsupported,
+            provider: None,
+            requirement: None,
+            list_result: None,
+        }
     }
 
     /// `operation` went wrong, for the reason `detail` gives.
     pub fn operation(operation: &str, detail: impl Into<String>) -> Self {
-        Failure::Operation { operation: operation.to_owned(), detail: detail.into(), reason: None, list_result: None }
+        Failure::Operation {
+            operation: operation.to_owned(),
+            detail: detail.into(),
+            reason: None,
+            list_result: None,
+        }
     }
 
     /// `operation` asked for something the host does not have.
     pub fn not_found(operation: &str, detail: impl Into<String>) -> Self {
-        Failure::Operation { operation: operation.to_owned(), detail: detail.into(), reason: Some(OperationReason::NotFound), list_result: None }
+        Failure::Operation {
+            operation: operation.to_owned(),
+            detail: detail.into(),
+            reason: Some(OperationReason::NotFound),
+            list_result: None,
+        }
     }
 
     /// A failed `gh` or `glab` of `provider`'s host under `operation`:
     /// without the tool or a credential
     /// the host is unavailable, anything else is this operation's failure.
     pub fn from_cli(operation: &str, provider: Provider, e: &GhError) -> Self {
-        let unavailable = |reason, requirement| Failure::Unavailable { reason, provider: Some(provider.kind()), requirement: Some(requirement), list_result: None };
+        let unavailable = |reason, requirement| Failure::Unavailable {
+            reason,
+            provider: Some(provider.kind()),
+            requirement: Some(requirement),
+            list_result: None,
+        };
         match e.reason {
-            GhReason::MissingTool => unavailable(UnavailableReason::CliMissing, provider.requirement_missing()),
-            GhReason::Unauthenticated => unavailable(UnavailableReason::CliUnauthenticated, provider.requirement_unauthenticated()),
+            GhReason::MissingTool => unavailable(
+                UnavailableReason::CliMissing,
+                provider.requirement_missing(),
+            ),
+            GhReason::Unauthenticated => unavailable(
+                UnavailableReason::CliUnauthenticated,
+                provider.requirement_unauthenticated(),
+            ),
             GhReason::NotFound => Failure::not_found(operation, e.detail.clone()),
             _ => Failure::operation(operation, e.detail.clone()),
         }
@@ -136,7 +162,9 @@ impl Failure {
     /// The failure with the listing it leaves a client to show.
     pub fn with_list(mut self, list: PullRequestListResult) -> Self {
         match &mut self {
-            Failure::Unavailable { list_result, .. } | Failure::Operation { list_result, .. } => *list_result = Some(Box::new(list)),
+            Failure::Unavailable { list_result, .. } | Failure::Operation { list_result, .. } => {
+                *list_result = Some(Box::new(list))
+            }
         }
         self
     }
@@ -158,27 +186,49 @@ mod tests {
     use std::collections::BTreeMap;
 
     fn gh_error(reason: GhReason) -> GhError {
-        GhError { reason, detail: "what gh said".into() }
+        GhError {
+            reason,
+            detail: "what gh said".into(),
+        }
     }
 
     #[test]
     fn failures_are_written_as_tagged_errors() {
-        assert_eq!(json!(Failure::unsupported()), json!({ "_tag": "PullRequestUnavailableError", "reason": "provider-unsupported" }));
         assert_eq!(
-            json!(Failure::from_cli("detail", Provider::GitHub, &gh_error(GhReason::MissingTool))),
+            json!(Failure::unsupported()),
+            json!({ "_tag": "PullRequestUnavailableError", "reason": "provider-unsupported" })
+        );
+        assert_eq!(
+            json!(Failure::from_cli(
+                "detail",
+                Provider::GitHub,
+                &gh_error(GhReason::MissingTool)
+            )),
             json!({ "_tag": "PullRequestUnavailableError", "reason": "cli-missing", "provider": "github", "requirement": gh::REQUIREMENT_MISSING })
         );
         assert_eq!(
-            json!(Failure::from_cli("detail", Provider::GitHub, &gh_error(GhReason::Unauthenticated))),
+            json!(Failure::from_cli(
+                "detail",
+                Provider::GitHub,
+                &gh_error(GhReason::Unauthenticated)
+            )),
             json!({ "_tag": "PullRequestUnavailableError", "reason": "cli-unauthenticated", "provider": "github", "requirement": gh::REQUIREMENT_UNAUTHENTICATED })
         );
         assert_eq!(
-            json!(Failure::from_cli("detail", Provider::GitHub, &gh_error(GhReason::NotFound))),
+            json!(Failure::from_cli(
+                "detail",
+                Provider::GitHub,
+                &gh_error(GhReason::NotFound)
+            )),
             json!({ "_tag": "PullRequestOperationError", "operation": "detail", "detail": "what gh said", "reason": "not-found" })
         );
         for reason in [GhReason::RateLimited, GhReason::Forbidden, GhReason::Failed] {
             assert_eq!(
-                json!(Failure::from_cli("comment", Provider::GitHub, &gh_error(reason))),
+                json!(Failure::from_cli(
+                    "comment",
+                    Provider::GitHub,
+                    &gh_error(reason)
+                )),
                 json!({ "_tag": "PullRequestOperationError", "operation": "comment", "detail": "what gh said" })
             );
         }
@@ -187,7 +237,10 @@ mod tests {
             json!({ "_tag": "PullRequestOperationError", "operation": "update", "detail": "Nothing was changed." })
         );
         assert_eq!(
-            json!(Failure::not_found("activity", "The pull request was not found.")),
+            json!(Failure::not_found(
+                "activity",
+                "The pull request was not found."
+            )),
             json!({ "_tag": "PullRequestOperationError", "operation": "activity", "detail": "The pull request was not found.", "reason": "not-found" })
         );
     }
@@ -195,20 +248,38 @@ mod tests {
     #[test]
     fn a_failed_listing_carries_what_there_is_to_show() {
         let list = PullRequestListResult {
-            viewers: BTreeMap::new(), providers: vec![], entries: vec![], errors: vec![], truncated: false, next_cursors: BTreeMap::new(),
+            viewers: BTreeMap::new(),
+            providers: vec![],
+            entries: vec![],
+            errors: vec![],
+            truncated: false,
+            next_cursors: BTreeMap::new(),
         };
         let shown = json!({ "viewers": {}, "providers": [], "entries": [], "errors": [], "truncated": false, "nextCursors": {} });
         assert_eq!(
-            json!(Failure::from_cli("list", Provider::GitHub, &gh_error(GhReason::Unauthenticated)).with_list(list.clone())),
+            json!(
+                Failure::from_cli(
+                    "list",
+                    Provider::GitHub,
+                    &gh_error(GhReason::Unauthenticated)
+                )
+                .with_list(list.clone())
+            ),
             json!({ "_tag": "PullRequestUnavailableError", "reason": "cli-unauthenticated", "provider": "github",
                     "requirement": gh::REQUIREMENT_UNAUTHENTICATED, "listResult": shown })
         );
         assert_eq!(
-            json!(Failure::from_cli("list", Provider::GitHub, &gh_error(GhReason::NotFound)).with_list(list.clone())),
+            json!(
+                Failure::from_cli("list", Provider::GitHub, &gh_error(GhReason::NotFound))
+                    .with_list(list.clone())
+            ),
             json!({ "_tag": "PullRequestOperationError", "operation": "list", "detail": "what gh said", "reason": "not-found", "listResult": shown })
         );
         assert_eq!(
-            json!(Failure::from_cli("list", Provider::GitHub, &gh_error(GhReason::Failed)).with_list(list)),
+            json!(
+                Failure::from_cli("list", Provider::GitHub, &gh_error(GhReason::Failed))
+                    .with_list(list)
+            ),
             json!({ "_tag": "PullRequestOperationError", "operation": "list", "detail": "what gh said", "listResult": shown })
         );
     }
@@ -216,21 +287,48 @@ mod tests {
     #[test]
     fn gitlab_failures_name_glab() {
         assert_eq!(
-            json!(Failure::from_cli("detail", Provider::GitLab, &gh_error(GhReason::MissingTool))),
+            json!(Failure::from_cli(
+                "detail",
+                Provider::GitLab,
+                &gh_error(GhReason::MissingTool)
+            )),
             json!({ "_tag": "PullRequestUnavailableError", "reason": "cli-missing", "provider": "gitlab", "requirement": crate::glab::REQUIREMENT_MISSING })
         );
         assert_eq!(
-            json!(Failure::from_cli("detail", Provider::GitLab, &gh_error(GhReason::Unauthenticated))),
+            json!(Failure::from_cli(
+                "detail",
+                Provider::GitLab,
+                &gh_error(GhReason::Unauthenticated)
+            )),
             json!({ "_tag": "PullRequestUnavailableError", "reason": "cli-unauthenticated", "provider": "gitlab", "requirement": crate::glab::REQUIREMENT_UNAUTHENTICATED })
         );
-        assert_eq!(cli_detail(Provider::GitLab, &gh_error(GhReason::MissingTool)), crate::glab::REQUIREMENT_MISSING);
-        assert_eq!((Provider::of("gitlab"), Provider::of("github"), Provider::of("bitbucket")), (Some(Provider::GitLab), Some(Provider::GitHub), None));
+        assert_eq!(
+            cli_detail(Provider::GitLab, &gh_error(GhReason::MissingTool)),
+            crate::glab::REQUIREMENT_MISSING
+        );
+        assert_eq!(
+            (
+                Provider::of("gitlab"),
+                Provider::of("github"),
+                Provider::of("bitbucket")
+            ),
+            (Some(Provider::GitLab), Some(Provider::GitHub), None)
+        );
     }
 
     #[test]
     fn a_host_row_names_what_the_host_needs() {
-        assert_eq!(cli_detail(Provider::GitHub, &gh_error(GhReason::MissingTool)), gh::REQUIREMENT_MISSING);
-        assert_eq!(cli_detail(Provider::GitHub, &gh_error(GhReason::Unauthenticated)), gh::REQUIREMENT_UNAUTHENTICATED);
-        assert_eq!(cli_detail(Provider::GitHub, &gh_error(GhReason::RateLimited)), "what gh said");
+        assert_eq!(
+            cli_detail(Provider::GitHub, &gh_error(GhReason::MissingTool)),
+            gh::REQUIREMENT_MISSING
+        );
+        assert_eq!(
+            cli_detail(Provider::GitHub, &gh_error(GhReason::Unauthenticated)),
+            gh::REQUIREMENT_UNAUTHENTICATED
+        );
+        assert_eq!(
+            cli_detail(Provider::GitHub, &gh_error(GhReason::RateLimited)),
+            "what gh said"
+        );
     }
 }

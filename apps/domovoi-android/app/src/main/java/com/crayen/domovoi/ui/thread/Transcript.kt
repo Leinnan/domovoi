@@ -158,7 +158,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.crayen.domovoi.app.BackgroundTaskView
+import com.crayen.domovoi.app.DiffChangeKind
 import com.crayen.domovoi.app.DiffFileView
+import com.crayen.domovoi.app.DiffLineKind
 import com.crayen.domovoi.app.Event
 import com.crayen.domovoi.app.FieldView
 import com.crayen.domovoi.app.ItemView
@@ -169,6 +171,7 @@ import com.crayen.domovoi.app.QueuedMessageView
 import com.crayen.domovoi.app.SideChatView
 import com.crayen.domovoi.app.ThreadLinkView
 import com.crayen.domovoi.app.ThreadPageView
+import com.crayen.domovoi.app.TranscriptRowKind
 import com.crayen.domovoi.app.WorkingActivityView
 import com.crayen.domovoi.ui.common.ArtifactCard
 import com.crayen.domovoi.ui.common.ImageTiles
@@ -264,8 +267,8 @@ fun Transcript(thread: ThreadPageView, retryBlocked: Boolean, actions: Transcrip
     }
     LaunchedEffect(atEnd) { if (atEnd) unseen = false }
     // Sending: back to the end, where the message is.
-    val sent = remember(thread.id) { arrayOf<Any?>(thread.pendingSends.size, thread.items.lastOrNull { it.kind == "user" }?.id) }
-    val lastUser = thread.items.lastOrNull { it.kind == "user" }?.id
+    val sent = remember(thread.id) { arrayOf<Any?>(thread.pendingSends.size, thread.items.lastOrNull { it.kind == TranscriptRowKind.USER }?.id) }
+    val lastUser = thread.items.lastOrNull { it.kind == TranscriptRowKind.USER }?.id
     LaunchedEffect(thread.pendingSends.size, lastUser) {
         val more = thread.pendingSends.size > sent[0] as Int || (sent[1] != null && lastUser != null && lastUser != sent[1])
         sent[0] = thread.pendingSends.size
@@ -286,7 +289,10 @@ fun Transcript(thread: ThreadPageView, retryBlocked: Boolean, actions: Transcrip
             if (reduceMotion) state.scrollToItem(row) else state.animateScrollToItem(row)
         }
     }
-    LaunchedEffect(active, step) { scrollTo(active) }
+    val targetLoaded = lines.any { line ->
+        line is Line.Item && line.item.id == active || line is Line.Group && line.items.any { it.id == active }
+    }
+    LaunchedEffect(active, step, targetLoaded) { if (targetLoaded) scrollTo(active) }
 
     Box(modifier) {
         LazyColumn(
@@ -426,34 +432,37 @@ private fun rowActions(
     ask: ((itemId: String, quote: String) -> Unit)?,
 ): List<RowAction> = buildList {
     when (item.kind) {
-        "user", "assistant", "plan" -> {
-            add(RowAction(if (item.kind == "user") "Copy" else "Copy Markdown", Icons.Outlined.ContentCopy) { copy(item.text) })
+        TranscriptRowKind.USER, TranscriptRowKind.ASSISTANT, TranscriptRowKind.PLAN -> {
+            add(RowAction(if (item.kind == TranscriptRowKind.USER) "Copy" else "Copy Markdown", Icons.Outlined.ContentCopy) { copy(item.text) })
             add(RowAction("Select text", Icons.Outlined.Description, select))
-            if (ask != null) add(RowAction(if (item.kind == "plan") "Ask about this plan" else "Ask about this message", Icons.Outlined.QuestionAnswer) { ask(item.id, "") })
-            if (item.kind == "user" && actions.canEdit) add(RowAction("Edit and send again", Icons.Outlined.Edit) { actions.send(Event.EditMessage(item.text)) })
+            if (ask != null) add(RowAction(if (item.kind == TranscriptRowKind.PLAN) "Ask about this plan" else "Ask about this message", Icons.Outlined.QuestionAnswer) { ask(item.id, "") })
+            if (item.kind == TranscriptRowKind.USER && actions.canEdit) add(RowAction("Edit and send again", Icons.Outlined.Edit) { actions.send(Event.EditMessage(item.text)) })
             // The last reply of a finished turn: a new thread that goes on from here (it opens once created).
             if (item.canForkHere) add(RowAction("Fork from here", Icons.AutoMirrored.Outlined.CallSplit) { actions.send(Event.ForkFromItem(item.id)) })
         }
-        "error" -> add(RowAction("Copy error", Icons.Outlined.ContentCopy) { copy(item.title) })
-        "command", "tool" -> {
+        TranscriptRowKind.ERROR -> add(RowAction("Copy error", Icons.Outlined.ContentCopy) { copy(item.title) })
+        TranscriptRowKind.COMMAND, TranscriptRowKind.TOOL -> {
             // The command as run when the line shows something shorter; a tool call whole (what it did, its input, arguments, code, output).
-            val command = item.kind == "command"
+            val command = item.kind == TranscriptRowKind.COMMAND
             val any = if (command) item.text.isNotEmpty() || item.title.isNotEmpty() else hasToolText(item)
             if (any) {
                 add(RowAction(if (command) "Copy command" else "Copy", Icons.Outlined.ContentCopy) { copy(if (command) item.text.ifEmpty { item.title } else toolText(item)) })
             }
             item.output?.takeIf { it.isNotEmpty() }?.let { out -> add(RowAction("Copy output", Icons.Outlined.ContentCopy) { copy(out) }) }
         }
-        "reasoning" -> {
+        TranscriptRowKind.REASONING -> {
             add(RowAction("Copy thinking", Icons.Outlined.ContentCopy) { copy(item.text) })
             add(RowAction("Select text", Icons.Outlined.Description, select))
         }
-        "file_change" -> {
+        TranscriptRowKind.FILECHANGE -> {
             add(RowAction("Copy path", Icons.Outlined.ContentCopy) { copy(item.diff?.path ?: item.title) })
-            item.diff?.takeIf { it.hunks.isNotEmpty() }?.let { diff ->
-                add(RowAction("Copy changed lines", Icons.Outlined.ContentCopy) { copy(diff.hunks.flatMap { it.lines }.joinToString("\n") { it.text }) })
+            // The core builds the changed lines from the record on demand: a
+            // folded row keeps no hunks, so this works without opening it.
+            item.diff?.takeIf { it.hunks.isNotEmpty() || it.additions + it.deletions > 0u }?.let {
+                add(RowAction("Copy changed lines", Icons.Outlined.ContentCopy) { actions.send(Event.CopyChangedLines(item.id)) })
             }
         }
+        else -> Unit
     }
 }
 
@@ -464,9 +473,9 @@ private fun ItemRow(item: ItemView, retryBlocked: Boolean, actions: TranscriptAc
     var selecting by remember { mutableStateOf(false) }
     val haptics = LocalHapticFeedback.current
     val context = LocalContext.current
-    val hasMenu = item.kind in setOf("user", "assistant", "plan", "error", "command", "tool", "reasoning", "file_change")
+    val hasMenu = item.kind in setOf(TranscriptRowKind.USER, TranscriptRowKind.ASSISTANT, TranscriptRowKind.PLAN, TranscriptRowKind.ERROR, TranscriptRowKind.COMMAND, TranscriptRowKind.TOOL, TranscriptRowKind.REASONING, TranscriptRowKind.FILECHANGE)
     // A finished reply or plan can be asked about in a side chat.
-    val ask = actions.askInSideChat?.takeIf { (item.kind == "assistant" || item.kind == "plan") && !item.streaming }
+    val ask = actions.askInSideChat?.takeIf { (item.kind == TranscriptRowKind.ASSISTANT || item.kind == TranscriptRowKind.PLAN) && !item.streaming }
     val openMenu = { haptics.performHapticFeedback(HapticFeedbackType.LongPress); menu = true }
     val copy = { text: String -> copyText(context, text) }
     val select = { selecting = true }
@@ -573,13 +582,13 @@ private fun ItemContent(
 ) {
     val tints = LocalTints.current
     when (item.kind) {
-        "todo" -> Collapsible(
+        TranscriptRowKind.TODO -> Collapsible(
             item.title.ifEmpty { "To-dos" }, Icons.Outlined.Checklist, startCollapsed = item.collapsed,
             trailing = item.progress.ifEmpty { null },
         ) {
             TodoSteps(item.todos)
         }
-        "user" -> Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+        TranscriptRowKind.USER -> Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
             Spacer(Modifier.width(48.dp))
             Surface(color = MaterialTheme.colorScheme.primaryContainer, shape = RoundedCornerShape(20.dp, 20.dp, 6.dp, 20.dp)) {
                 Column(Modifier.padding(horizontal = Space.l, vertical = Space.m), horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(Space.s)) {
@@ -588,7 +597,16 @@ private fun ItemContent(
                         androidx.compose.material3.TextButton(onClick = { uri.openUri(issue.issueUrl) }) { Text(issue.issueLabel) }
                     }
                     if (item.images.isNotEmpty()) ImageTiles(item.images)
-                    if (item.text.isNotEmpty()) {
+                    if (item.segments.isNotEmpty()) {
+                        // Mentions as chips; a thread's opens it.
+                        val said = spokenSegments(item.segments)
+                        val colors = MaterialTheme.colorScheme
+                        Text(
+                            mentionText(item.segments, colors.primary, colors.surface.copy(alpha = 0.6f), actions.openThread),
+                            style = MaterialTheme.typography.bodyLarge, color = colors.onPrimaryContainer,
+                            modifier = Modifier.semantics { contentDescription = "You: $said" },
+                        )
+                    } else if (item.text.isNotEmpty()) {
                         // Said with who wrote it: only the bubble's side and colour tell a reader that.
                         val said = item.text
                         Text(
@@ -605,7 +623,7 @@ private fun ItemContent(
                 }
             }
         }
-        "assistant" -> Column(verticalArrangement = Arrangement.spacedBy(Space.s)) {
+        TranscriptRowKind.ASSISTANT -> Column(verticalArrangement = Arrangement.spacedBy(Space.s)) {
             MarkdownBlocks(
                 item.blocks,
                 streaming = item.streaming,
@@ -615,7 +633,7 @@ private fun ItemContent(
             )
             if (item.streaming && item.blocks.lastOrNull()?.kind.let { it == null || it in setOf("code", "table_row", "rule") }) StreamingCaret()
         }
-        "artifact" -> {
+        TranscriptRowKind.ARTIFACT -> {
             val aid = item.artifactId
             val version = item.artifactVersion.takeIf { it > 0u } ?: 1u
             ArtifactCard(
@@ -632,28 +650,28 @@ private fun ItemContent(
                 } else null,
             )
         }
-        "reasoning" -> Collapsible("Thinking", Icons.Outlined.Psychology, startCollapsed = item.collapsed, onLongClick = onMenu, spokenActions = spokenActions) {
+        TranscriptRowKind.REASONING -> Collapsible("Thinking", Icons.Outlined.Psychology, startCollapsed = item.collapsed, onLongClick = onMenu, spokenActions = spokenActions) {
             Text(item.text, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        "command", "file_change", "tool" -> ToolRow(item, actions, onMenu, spokenActions)
-        "question" -> {
+        TranscriptRowKind.COMMAND, TranscriptRowKind.FILECHANGE, TranscriptRowKind.TOOL -> ToolRow(item, actions, onMenu, spokenActions)
+        TranscriptRowKind.QUESTION -> {
             val waiting = item.status == "waiting"
             StateCard(
                 icon = Icons.Outlined.HelpOutline, tint = if (waiting) tints.question else null,
                 title = item.title, subtitle = if (waiting) "Waiting for your answer" else item.text.ifEmpty { "Skipped" },
             )
         }
-        "approval" -> {
+        TranscriptRowKind.APPROVAL -> {
             val waiting = item.status == "waiting"
             StateCard(
                 icon = Icons.Filled.PanTool, tint = if (waiting) tints.caution else null,
                 title = item.title, subtitle = if (waiting) "Waiting for approval" else "Answered",
             )
         }
-        "plan" -> PlanCard(item, actions)
-        "checkpoint" -> CheckpointRow(item, actions)
-        "subagent" -> SubagentRow(item, actions)
-        "error" -> Surface(color = MaterialTheme.colorScheme.errorContainer, shape = MaterialTheme.shapes.medium, modifier = Modifier.fillMaxWidth()) {
+        TranscriptRowKind.PLAN -> PlanCard(item, actions)
+        TranscriptRowKind.CHECKPOINT -> CheckpointRow(item, actions)
+        TranscriptRowKind.SUBAGENT -> SubagentRow(item, actions)
+        TranscriptRowKind.ERROR -> Surface(color = MaterialTheme.colorScheme.errorContainer, shape = MaterialTheme.shapes.medium, modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.padding(Space.m), verticalArrangement = Arrangement.spacedBy(Space.s)) {
                 Row(horizontalArrangement = Arrangement.spacedBy(Space.s)) {
                     Icon(Icons.Filled.Warning, null, tint = MaterialTheme.colorScheme.onErrorContainer, modifier = Modifier.size(18.dp))
@@ -674,12 +692,34 @@ private fun ItemContent(
             }
         }
         // A compaction or handoff: its summary under the title.
-        "notice" -> if (item.text.isNotEmpty()) {
+        TranscriptRowKind.NOTICE -> if (item.notice != null) NoticeCard(item, actions) else if (item.text.isNotEmpty()) {
             Collapsible(item.title, Icons.Outlined.Info, startCollapsed = item.collapsed) {
                 SelectionContainer { Text(item.text, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant) }
             }
         } else NoticeLine(item.title)
         else -> NoticeLine(item.title)
+    }
+}
+
+/** A note addressed to the reader: its words as written, a warning in its own colour (`NoticeRow`). */
+@Composable
+private fun NoticeCard(item: ItemView, actions: TranscriptActions) {
+    val warning = item.notice?.tone == "warning"
+    val caution = LocalTints.current.caution
+    val title = if (warning) caution else MaterialTheme.colorScheme.onSurfaceVariant
+    Surface(
+        color = if (warning) caution.copy(alpha = 0.12f) else MaterialTheme.colorScheme.surfaceContainerLow,
+        shape = MaterialTheme.shapes.medium, modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(Space.m), verticalArrangement = Arrangement.spacedBy(Space.s)) {
+            // The title says "Warning" too, so colour alone doesn't tell.
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.s)) {
+                Icon(if (warning) Icons.Filled.Warning else Icons.Outlined.Info, null, tint = title, modifier = Modifier.size(18.dp))
+                Text(item.title, style = MaterialTheme.typography.titleSmall, color = title)
+            }
+            if (item.blocks.isNotEmpty()) MarkdownBlocks(item.blocks, onOpenArtifact = actions.openArtifact, onOpenWorkspaceArtifact = actions.openWorkspaceArtifact)
+            if (item.truncated) ShowAll { actions.send(Event.ExpandItem(item.id)) }
+        }
     }
 }
 
@@ -899,7 +939,7 @@ private fun Collapsible(
 }
 
 /** A step's icon by what it did (`ItemView.icon`), or by its kind when the core gave none. */
-private fun stepIcon(icon: String, kind: String): ImageVector = when (icon) {
+private fun stepIcon(icon: String, kind: TranscriptRowKind): ImageVector = when (icon) {
     "read" -> Icons.Outlined.Description
     "image" -> Icons.Outlined.Image
     "search" -> Icons.Outlined.Search
@@ -915,8 +955,8 @@ private fun stepIcon(icon: String, kind: String): ImageVector = when (icon) {
     "wait" -> Icons.Outlined.Schedule
     "tool" -> Icons.Outlined.Build
     else -> when (kind) {
-        "command" -> Icons.Outlined.Terminal
-        "file_change" -> Icons.Outlined.Edit
+        TranscriptRowKind.COMMAND -> Icons.Outlined.Terminal
+        TranscriptRowKind.FILECHANGE -> Icons.Outlined.Edit
         else -> Icons.Outlined.Build
     }
 }
@@ -979,7 +1019,11 @@ private fun ToolRow(item: ItemView, actions: TranscriptActions, onMenu: (() -> U
                             role = Role.Button,
                             onClickLabel = if (open) "Close" else "Open",
                             onLongClickLabel = "Actions".takeIf { onMenu != null }, onLongClick = onMenu,
-                        ) { expanded = !open } else Modifier,
+                        ) {
+                            expanded = !open
+                            // A file change's diff is built when its row opens.
+                            if (!open && item.kind == TranscriptRowKind.FILECHANGE) actions.send(Event.ExpandItem(item.id))
+                        } else Modifier,
                 ),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(Space.s),
@@ -1004,7 +1048,7 @@ private fun ToolRow(item: ItemView, actions: TranscriptActions, onMenu: (() -> U
                 // At the usual size the buttons are 28 high whatever they say; large text needs the room it takes.
                 val previewHeight = if (large) Modifier.heightIn(min = 28.dp) else Modifier.height(28.dp)
                 val fileArtifactId = item.artifactId
-                if (item.kind == "file_change" && fileArtifactId != null && !item.streaming) {
+                if (item.kind == TranscriptRowKind.FILECHANGE && fileArtifactId != null && !item.streaming) {
                     TextButton(
                         onClick = { actions.openArtifact(fileArtifactId, item.artifactVersion.takeIf { it > 0u }, false) },
                         contentPadding = PaddingValues(horizontal = Space.s, vertical = 0.dp),
@@ -1012,7 +1056,7 @@ private fun ToolRow(item: ItemView, actions: TranscriptActions, onMenu: (() -> U
                     ) {
                         Text("Preview", style = MaterialTheme.typography.labelSmall)
                     }
-                } else if (item.kind == "file_change" && !item.streaming) {
+                } else if (item.kind == TranscriptRowKind.FILECHANGE && !item.streaming) {
                     // Web pages the edit wrote, drawn from the workspace.
                     val pages = item.artifactPaths.filter(::isHtmlPath)
                     if (pages.isNotEmpty()) {
@@ -1037,7 +1081,7 @@ private fun ToolRow(item: ItemView, actions: TranscriptActions, onMenu: (() -> U
                     if (!large) StepBadge(item.badge, item.badgeTone)
                 } else if (item.status == "interrupted") StatusDot(item.status)
                 // A failed exit is in the badge ("exit 101"); a clean one gets a quiet check.
-                if (item.kind == "command" && item.status != "running" && item.exitCode == 0L) {
+                if (item.kind == TranscriptRowKind.COMMAND && item.status != "running" && item.exitCode == 0L) {
                     Icon(Icons.Outlined.Check, "Exited successfully", tint = tints.success, modifier = Modifier.size(14.dp))
                 }
                 if (item.status == "running" || item.status == "waiting") StatusDot(item.status)
@@ -1069,7 +1113,7 @@ private fun ToolBody(item: ItemView, failed: Boolean, actions: TranscriptActions
         SelectionContainer {
             Text(
                 item.text, fontFamily = Mono, fontSize = 12.sp, lineHeight = 16.sp,
-                color = if (item.kind == "file_change" && failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
+                color = if (item.kind == TranscriptRowKind.FILECHANGE && failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
             )
         }
     }
@@ -1078,13 +1122,13 @@ private fun ToolBody(item: ItemView, failed: Boolean, actions: TranscriptActions
     if (item.blocks.isNotEmpty()) MarkdownBlocks(item.blocks)
     val output = item.output?.takeIf { it.isNotEmpty() }
     when {
-        output != null && item.kind == "command" -> CommandOutputTail(item.text.ifEmpty { item.title }, output)
+        output != null && item.kind == TranscriptRowKind.COMMAND -> CommandOutputTail(item.text.ifEmpty { item.title }, output)
         output != null -> Text(
             output, fontFamily = Mono, fontSize = 12.sp, lineHeight = 16.sp,
             maxLines = if (item.truncated) 40 else Int.MAX_VALUE, overflow = TextOverflow.Ellipsis,
         )
         // A command whose line opens but printed nothing (yet).
-        item.kind == "command" && item.blocks.isEmpty() && item.links.isEmpty() && item.images.isEmpty() -> Text(
+        item.kind == TranscriptRowKind.COMMAND && item.blocks.isEmpty() && item.links.isEmpty() && item.images.isEmpty() -> Text(
             if (item.status == "running") "Running…" else "No output",
             style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -1196,7 +1240,7 @@ private fun ToolLinks(links: List<LinkView>) {
 
 /** A step's state: a pulsing dot while it runs or waits, "Stopped" when cut short. */
 @Composable
-private fun StatusDot(status: String) {
+internal fun StatusDot(status: String) {
     when (status) {
         "running", "waiting" -> {
             val color = if (status == "running") MaterialTheme.colorScheme.primary else LocalTints.current.caution
@@ -1244,7 +1288,7 @@ private fun StepGroup(summary: String, items: List<ItemView>, live: Boolean, act
     val running = items.any { it.status == "running" || it.status == "waiting" }
     val stopped = items.any { it.status == "interrupted" }
     val failed = items.any { it.status == "failed" || it.badgeTone == "failed" }
-    val icons = items.map { it.icon.ifEmpty { if (it.kind == "file_change") "edit" else if (it.kind == "command") "command" else "" } }
+    val icons = items.map { it.icon.ifEmpty { if (it.kind == TranscriptRowKind.FILECHANGE) "edit" else if (it.kind == TranscriptRowKind.COMMAND) "command" else "" } }
     val icon = when {
         "edit" in icons -> Icons.Outlined.Edit
         "command" in icons -> Icons.Outlined.Terminal
@@ -1438,14 +1482,36 @@ private fun SubagentRow(item: ItemView, actions: TranscriptActions) {
             StatusDot(item.status)
             Icon(Icons.Outlined.Groups, null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp))
             Text(item.title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, maxLines = 2, modifier = Modifier.weight(1f))
+            if (item.subagentOrigin.isNotEmpty()) {
+                val origin = when (item.subagentOrigin) { "native" -> "Native"; "remote" -> "Remote"; else -> "Delegated" }
+                Surface(color = MaterialTheme.colorScheme.surfaceContainerHighest, shape = MaterialTheme.shapes.small) {
+                    Text(origin, style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp))
+                }
+            }
+            // The model a delegated task runs on.
+            if (item.badge.isNotEmpty()) Text(item.badge, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
         }
-        if (item.canStop || item.childThreadId.isNotEmpty()) {
+        val metaLine = when {
+            item.subagentMeta.isNotEmpty() -> item.subagentMeta
+            item.durationMs > 0 -> "${(item.durationMs / 1000).coerceAtLeast(1)}s"
+            item.startedMs > 0 -> "Started"
+            else -> ""
+        }
+        if (metaLine.isNotEmpty()) {
+            Text(metaLine, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+        }
+        if (item.canStop || item.childThreadId.isNotEmpty() || !item.output.isNullOrBlank()) {
             Row(horizontalArrangement = Arrangement.spacedBy(Space.s)) {
                 if (item.canStop) OutlinedButton(onClick = { actions.send(Event.StopSubagent(item.id)) }) {
                     Icon(Icons.Outlined.StopCircle, null, modifier = Modifier.size(16.dp)); Spacer(Modifier.width(Space.xs)); Text("Stop")
                 }
                 if (item.childThreadId.isNotEmpty()) OutlinedButton(onClick = { actions.openThread(item.childThreadId) }) {
                     Icon(Icons.AutoMirrored.Outlined.OpenInNew, null, modifier = Modifier.size(16.dp)); Spacer(Modifier.width(Space.xs)); Text("Open")
+                }
+                item.output?.takeIf { it.isNotBlank() }?.let { out ->
+                    OutlinedButton(onClick = { actions.send(Event.QuoteSubagentResult(item.title, out)) }) {
+                        Text("Quote")
+                    }
                 }
             }
         }
@@ -1690,10 +1756,10 @@ private fun SelectTextSheet(text: String, onAsk: ((String) -> Unit)?, onDismiss:
 fun DiffFileHeader(file: DiffFileView, modifier: Modifier = Modifier) {
     val tints = LocalTints.current
     val change = when (file.change) {
-        "added" -> "Added" to tints.success
-        "deleted" -> "Deleted" to MaterialTheme.colorScheme.error
-        "renamed" -> "Renamed" to MaterialTheme.colorScheme.tertiary
-        "binary" -> "Binary" to MaterialTheme.colorScheme.onSurfaceVariant
+        DiffChangeKind.ADDED -> "Added" to tints.success
+        DiffChangeKind.DELETED -> "Deleted" to MaterialTheme.colorScheme.error
+        DiffChangeKind.RENAMED -> "Renamed" to MaterialTheme.colorScheme.tertiary
+        DiffChangeKind.BINARY -> "Binary" to MaterialTheme.colorScheme.onSurfaceVariant
         else -> null
     }
     val old = file.oldPath?.takeIf { it != file.path }
@@ -1726,17 +1792,17 @@ fun DiffFileBody(file: DiffFileView, onLine: ((String) -> Unit)? = null) {
             Text(hunk.header, fontFamily = Mono, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = Space.s, vertical = Space.xxs))
             hunk.lines.forEach { line ->
                 val bg = when (line.kind) {
-                    "add" -> tints.success.copy(alpha = 0.16f)
-                    "del" -> MaterialTheme.colorScheme.error.copy(alpha = 0.14f)
+                    DiffLineKind.ADD -> tints.success.copy(alpha = 0.16f)
+                    DiffLineKind.DEL -> MaterialTheme.colorScheme.error.copy(alpha = 0.14f)
                     else -> Color.Transparent
                 }
-                val mark = when (line.kind) { "add" -> "+"; "del" -> "−"; else -> " " }
+                val mark = when (line.kind) { DiffLineKind.ADD -> "+"; DiffLineKind.DEL -> "−"; else -> " " }
                 val number = (line.newLine ?: line.oldLine)?.toString()?.padStart(4) ?: "    "
-                val asks = onLine != null && line.kind != "note"
+                val asks = onLine != null && line.kind != DiffLineKind.NOTE
                 // Quoted into the thread's message.
                 val ask = {
                     val place = (line.newLine ?: line.oldLine)?.let { "${file.path}:$it" } ?: file.path
-                    val marker = when (line.kind) { "add" -> "+"; "del" -> "-"; else -> " " }
+                    val marker = when (line.kind) { DiffLineKind.ADD -> "+"; DiffLineKind.DEL -> "-"; else -> " " }
                     onLine?.invoke("`$place`\n```\n$marker${line.text}\n```\n")
                     Unit
                 }
@@ -1746,7 +1812,7 @@ fun DiffFileBody(file: DiffFileView, onLine: ((String) -> Unit)? = null) {
                     modifier = Modifier.background(bg).padding(horizontal = Space.s)
                         // The colour and the sign as a word ("Added, line 12: …"); asking about the line is also an action, with no long press.
                         .then(
-                            if (asks || line.kind == "add" || line.kind == "del") Modifier.semantics {
+                            if (asks || line.kind == DiffLineKind.ADD || line.kind == DiffLineKind.DEL) Modifier.semantics {
                                 spokenDiffLine(line.kind, line.newLine ?: line.oldLine, line.text)?.let { contentDescription = it }
                                 if (asks) customActions = listOf(CustomAccessibilityAction("Ask about this line") { ask(); true })
                             } else Modifier,
@@ -1759,7 +1825,7 @@ fun DiffFileBody(file: DiffFileView, onLine: ((String) -> Unit)? = null) {
 }
 
 /** A changed line as it is said: "Added, line 12: let x = 1"; null for a line that only gives context (its number and text are read as drawn). */
-private fun spokenDiffLine(kind: String, number: UInt?, text: String): String? {
-    val change = when (kind) { "add" -> "Added"; "del" -> "Removed"; else -> return null }
+private fun spokenDiffLine(kind: DiffLineKind, number: UInt?, text: String): String? {
+    val change = when (kind) { DiffLineKind.ADD -> "Added"; DiffLineKind.DEL -> "Removed"; else -> return null }
     return if (number != null) "$change, line $number: $text" else "$change: $text"
 }

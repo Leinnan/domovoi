@@ -4,8 +4,8 @@
 use anyhow::{Result, bail};
 use clap::Parser;
 use crux_core::type_generation::facet::{Config, TypeRegistry};
-use std::path::PathBuf;
 use domovoi_core::delta::FfiApp;
+use std::path::PathBuf;
 
 #[derive(Parser)]
 struct Args {

@@ -7,8 +7,6 @@ $script:DomovoiRepo = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 $script:DomovoiWork = Join-Path $script:DomovoiRepo "target\windows-package"
 $script:DomovoiRelease = Join-Path $script:DomovoiWork "release"
 $script:DomovoiDist = Join-Path $script:DomovoiRepo "dist\windows"
-# What cargo keeps in a profile folder: not part of the runtime.
-$script:CargoOwn = @(".fingerprint", "build", "deps", "examples", "incremental", ".cargo-lock")
 
 function Invoke-DomovoiChecked([string]$What, [scriptblock]$Command) {
     & $Command
@@ -36,15 +34,40 @@ function Get-DomovoiVersion {
     return $version
 }
 
+# Raven's library with the C runtime linked in: the released one
+# (tools/raven/sdk.sh) uses the runtime's DLLs, which Windows doesn't bring.
+# Built from the source cargo has for the bindings, so both are one revision.
+function Build-DomovoiRavenLibrary {
+    if ($null -eq (Get-Command cmake -ErrorAction SilentlyContinue)) { throw "cmake not found: install CMake, or run this in a Visual Studio developer shell" }
+    Push-Location $script:DomovoiRepo
+    try {
+        $metadata = cargo metadata --format-version 1 --locked --features domovoi-raven/raven-ui
+        if ($LASTEXITCODE -ne 0) { throw "cargo metadata failed with exit code $LASTEXITCODE" }
+    } finally { Pop-Location }
+    $bindings = @(($metadata | ConvertFrom-Json).packages | Where-Object { $_.name -eq "raven-gui" })
+    if ($bindings.Count -ne 1) { throw "Expected one raven-gui package, found $($bindings.Count)" }
+    # <source>\bindings\rust\Cargo.toml
+    $source = Split-Path (Split-Path (Split-Path $bindings[0].manifest_path))
+    $build = Join-Path $script:DomovoiWork "raven-build"
+    $sdk = Join-Path $script:DomovoiWork "raven"
+    Write-Host "==> Building Raven's library (static C runtime)"
+    # Out-Host: what cmake prints is not what this function returns.
+    Invoke-DomovoiChecked "Configuring Raven" {
+        cmake -S $source -B $build -A x64 -DRAVEN_BUILD_SHARED=OFF -DRAVEN_BUILD_TESTS=OFF -DRAVEN_BUILD_EXAMPLES=OFF -DRAVEN_BUILD_TOOLS=OFF -DRAVEN_MSVC_STATIC_RUNTIME=ON | Out-Host
+    }
+    Invoke-DomovoiChecked "Building Raven" { cmake --build $build --config Release --parallel | Out-Host }
+    Invoke-DomovoiChecked "Installing Raven" { cmake --install $build --config Release --prefix $sdk | Out-Host }
+    $lib = Join-Path $sdk "lib"
+    if (-not (Test-Path -LiteralPath (Join-Path $lib "raven.lib") -PathType Leaf)) { throw "The Raven build has no raven.lib in $lib" }
+    return $lib
+}
+
 function Invoke-DomovoiReleaseBuild([string[]]$Packages) {
     Write-Host "==> Building $($Packages -join ', ') (x64 release, static C runtime)"
-    # What an earlier build left beside the exe may be another revision of the
-    # Windows App Runtime: cleared, and staged again by the build script.
-    if (Test-Path -LiteralPath $script:DomovoiRelease) {
-        Get-ChildItem -LiteralPath $script:DomovoiRelease -Force | Where-Object { $_.Name -notin $script:CargoOwn } |
-            ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force }
+    if ($Packages -contains "domovoi-raven") {
+        $env:RAVEN_LIB_DIR = Build-DomovoiRavenLibrary
+        $env:RAVEN_STATIC = "1"
     }
-    (Get-Item -LiteralPath (Join-Path $script:DomovoiRepo "apps\domovoi-windows\build.rs")).LastWriteTime = Get-Date
     $saved = @{ RUSTFLAGS = $env:RUSTFLAGS; RUSTC_WRAPPER = $env:RUSTC_WRAPPER }
     $env:RUSTFLAGS = "-C target-feature=+crt-static"
     # sccache can pass the Windows command-line limit on the big links.
@@ -53,25 +76,14 @@ function Invoke-DomovoiReleaseBuild([string[]]$Packages) {
         Push-Location $script:DomovoiRepo
         $cargoArgs = @("build", "--locked", "--release", "--target-dir", $script:DomovoiWork)
         foreach ($p in $Packages) { $cargoArgs += @("--package", $p) }
+        # Without its feature cargo leaves the app's executable out, quietly.
+        if ($Packages -contains "domovoi-raven") { $cargoArgs += @("--features", "domovoi-raven/raven-ui") }
         Invoke-DomovoiChecked "The release build" { cargo @cargoArgs }
     } finally {
         Pop-Location
         $env:RUSTFLAGS = $saved.RUSTFLAGS
         $env:RUSTC_WRAPPER = $saved.RUSTC_WRAPPER
     }
-}
-
-# The WinUI app's runtime: everything the build script staged beside it.
-function Copy-DomovoiRuntime([string]$To) {
-    foreach ($required in @("Microsoft.WindowsAppRuntime.dll", "Microsoft.ui.xaml.dll", "resources.pri")) {
-        if (-not (Test-Path -LiteralPath (Join-Path $script:DomovoiRelease $required))) { throw "The build has no $required beside Domovoi.exe" }
-    }
-    Get-ChildItem -LiteralPath $script:DomovoiRelease -Force | Where-Object {
-        # Lock files (cargo's, windows-reactor-setup's) start with a dot.
-        $_.Name -notin $script:CargoOwn -and -not $_.Name.StartsWith(".") -and $_.Extension -notin @(".exe", ".pdb", ".d", ".rlib", ".lib", ".exp")
-    } | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $To -Recurse }
-    $files = @(Get-ChildItem -LiteralPath $To -Recurse -File)
-    Write-Host "    runtime: $($files.Count) files, $([math]::Round(($files | Measure-Object Length -Sum).Sum / 1MB)) MB"
 }
 
 # The image names none of `Names` (the DLLs a static C runtime does without).
@@ -104,7 +116,7 @@ function Invoke-DomovoiWix([string[]]$WixArgs) {
     } finally { Pop-Location }
 }
 
-function New-DomovoiMsi([string]$Msi, [string]$Flavor, [string]$Version, [string]$BinDir, [string]$RuntimeDir, [string]$IconFile) {
+function New-DomovoiMsi([string]$Msi, [string]$Flavor, [string]$Version, [string]$BinDir, [string]$IconFile) {
     Write-Host "==> Building $(Split-Path -Leaf $Msi)"
     New-Item -ItemType Directory -Path $script:DomovoiWork -Force | Out-Null
     # The UI and util extensions of the same WiX, kept under target (`.wix`).
@@ -113,10 +125,10 @@ function New-DomovoiMsi([string]$Msi, [string]$Flavor, [string]$Version, [string
     Remove-Item -LiteralPath $Msi -Force -ErrorAction SilentlyContinue
     Invoke-DomovoiWix @("build", (Join-Path $PSScriptRoot "domovoi.wxs"), "-o", $Msi, "-arch", "x64",
         "-ext", "WixToolset.UI.wixext", "-ext", "WixToolset.Util.wixext",
-        "-d", "Version=$Version", "-d", "Flavor=$Flavor", "-d", "BinDir=$BinDir", "-d", "RuntimeDir=$RuntimeDir", "-d", "IconFile=$IconFile")
-    # WiX takes each file's language from its version resource; the runtime's
-    # name dozens, or ones the installer doesn't know, and validation fails.
-    # Nothing is installed by language: every file is neutral.
+        "-d", "Version=$Version", "-d", "Flavor=$Flavor", "-d", "BinDir=$BinDir", "-d", "IconFile=$IconFile")
+    # WiX takes each file's language from its version resource, and validation
+    # fails on one the installer doesn't know. Nothing is installed by
+    # language: every file is neutral.
     $installer = New-Object -ComObject WindowsInstaller.Installer
     $database = $installer.OpenDatabase($Msi, 1)
     try {
@@ -152,6 +164,12 @@ function Test-DomovoiServerRuns([string]$Folder) {
 # Being alive proves little: a UI thread stuck in startup leaves a process with no window.
 function Test-DomovoiClientOpens([string]$Folder) {
     Write-Host "==> Starting the unpacked app"
+    # The app draws with Vulkan, which comes with a graphics driver. A build
+    # machine may have none (GitHub's runners).
+    if (-not (Test-Path -LiteralPath (Join-Path $env:SystemRoot "System32\vulkan-1.dll"))) {
+        Write-Warning "This machine has no Vulkan driver: the app was not started. Start it once on a PC with a graphics driver."
+        return
+    }
     if (-not ('DomovoiWindowProbe' -as [type])) {
         Add-Type @'
 using System;
@@ -169,7 +187,7 @@ public static class DomovoiWindowProbe {
             uint owner; GetWindowThreadProcessId(window, out owner);
             if (owner == process && IsWindowVisible(window)) {
                 var name = new StringBuilder(256); GetClassName(window, name, 256);
-                if (name.ToString() == "WinUIDesktopWin32WindowClass") { found = true; return false; }
+                if (name.ToString() == "Raven_Window") { found = true; return false; }
             }
             return true;
         }, IntPtr.Zero);
@@ -188,7 +206,7 @@ public static class DomovoiWindowProbe {
     $env:DOMOVOI_NO_REGISTER = "1"
     $said = Join-Path $data "stderr.txt"
     try {
-        $app = Start-Process -FilePath (Join-Path $Folder "Domovoi.exe") -WorkingDirectory $Folder -PassThru -RedirectStandardError $said
+        $app = Start-Process -FilePath (Join-Path $Folder "domovoi-raven.exe") -WorkingDirectory $Folder -PassThru -RedirectStandardError $said
     } finally {
         $env:DOMOVOI_DATA = $saved.DOMOVOI_DATA
         $env:DOMOVOI_STORE = $saved.DOMOVOI_STORE
@@ -198,7 +216,7 @@ public static class DomovoiWindowProbe {
         $deadline = (Get-Date).AddSeconds(30)
         while (-not [DomovoiWindowProbe]::HasWindow([uint32]$app.Id)) {
             if ($app.HasExited) { throw "The unpacked app ended while starting, with code $($app.ExitCode): $(Get-Content -Raw -LiteralPath $said -ErrorAction SilentlyContinue)" }
-            if ((Get-Date) -gt $deadline) { throw "The unpacked app opened no window within 30 seconds" }
+            if ((Get-Date) -gt $deadline) { throw "The unpacked app opened no window within 30 seconds: $(Get-Content -Raw -LiteralPath $said -ErrorAction SilentlyContinue)" }
             Start-Sleep -Milliseconds 250
         }
         if ($app.WaitForExit(3000)) { throw "The unpacked app ended after opening its window, with code $($app.ExitCode)" }

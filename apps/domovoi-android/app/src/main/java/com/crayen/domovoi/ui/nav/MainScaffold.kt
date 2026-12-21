@@ -74,12 +74,16 @@ import com.crayen.domovoi.ui.share.ShareSheetHost
 import com.crayen.domovoi.ui.settings.AccessScreen
 import com.crayen.domovoi.ui.settings.ArchivedThreadsScreen
 import com.crayen.domovoi.ui.settings.MaintenanceScreen
+import com.crayen.domovoi.ui.settings.AgentToolsScreen
+import com.crayen.domovoi.ui.settings.ModelsSettingsScreen
+import com.crayen.domovoi.ui.settings.NotificationSettingsScreen
 import com.crayen.domovoi.ui.settings.ProvidersScreen
 import com.crayen.domovoi.ui.settings.ScheduledTasksScreen
 import com.crayen.domovoi.ui.settings.ServerHubScreen
 import com.crayen.domovoi.ui.settings.ServerProjectsScreen
 import com.crayen.domovoi.ui.settings.ServerSettingsScreen
 import com.crayen.domovoi.ui.settings.SettingsScreen
+import com.crayen.domovoi.ui.terminal.HostTerminalsScreen
 import com.crayen.domovoi.ui.terminal.TerminalScreen
 import com.crayen.domovoi.ui.threads.ThreadListPane
 import com.crayen.domovoi.ui.tools.DiffScreen
@@ -261,6 +265,16 @@ fun MainScaffold(core: Core) {
         if (stacks.values.none { Screen.SideChat in it } && core.view.sideChat.value != null) core.update(Event.CloseSideChat)
     }
 
+    // The Terminals workspace streams while it is somewhere on a stack: a
+    // thread's terminal opened over it is not leaving it.
+    val showingTerminals = stacks.values.any { Screen.HostTerminals in it }
+    var terminalsOpened by remember { mutableStateOf(false) }
+    LaunchedEffect(showingTerminals) {
+        if (showingTerminals) core.update(Event.OpenHostTerminals)
+        else if (terminalsOpened) core.update(Event.CloseHostTerminals)
+        terminalsOpened = showingTerminals
+    }
+
     val inDetail = tab == Tab.Threads && stack.size > 1
     val layout = when {
         expanded -> NavigationSuiteScaffoldDefaults.navigationSuiteType(windowInfo)
@@ -294,7 +308,7 @@ fun MainScaffold(core: Core) {
                 "action:new-thread" -> threadsNav.show(Screen.NewThread)
                 "action:scratch" -> awaitingScratch = true
                 "action:diff" -> threadsNav.open(Screen.Diff)
-                "action:artifacts" -> threadsNav.open(Screen.Artifacts)
+                "action:artifacts" -> if (core.view.thread.value?.artifactPresence == com.crayen.domovoi.app.ArtifactPresence.PRESENT) threadsNav.open(Screen.Artifacts)
                 "action:files" -> threadsNav.open(Screen.Files)
                 "action:git" -> threadsNav.open(Screen.Git)
                 "action:terminal" -> threadsNav.open(Screen.Terminal)
@@ -420,7 +434,7 @@ private fun Content(core: Core, tab: Tab, stack: SnapshotStateList<Screen>, nav:
             val tool = ListDetailSceneStrategy.extraPane()
             entry<Screen.Diff>(metadata = tool) { DiffScreen(core, threadNav, onBack = threadNav::back) }
             entry<Screen.Artifacts>(metadata = tool) { ArtifactsScreen(core, onBack = threadNav::back) }
-            entry<Screen.Files>(metadata = tool) { FilesScreen(core, onBack = threadNav::back) }
+            entry<Screen.Files>(metadata = tool) { FilesScreen(core, threadNav, onBack = threadNav::back) }
             entry<Screen.Git>(metadata = tool) {
                 GitScreen(
                     core,
@@ -433,6 +447,12 @@ private fun Content(core: Core, tab: Tab, stack: SnapshotStateList<Screen>, nav:
                 )
             }
             entry<Screen.Terminal>(metadata = tool) { TerminalScreen(core, onBack = threadNav::back) }
+            entry<Screen.HostTerminals> {
+                HostTerminalsScreen(core, onBack = nav::back, openThreadTerminal = { id ->
+                    nav.open(Screen.Thread(id))
+                    nav.open(Screen.Terminal)
+                })
+            }
             entry<Screen.SideChat>(metadata = tool) { SideChatScreen(core, threadNav, onClose = { core.update(Event.CloseSideChat) }) }
             entry<Screen.ImportSessions> { ImportSessionsScreen(core, onBack = nav::back) }
             entry<Screen.BrowseFolders> { FolderBrowserScreen(core, threadsNav, onBack = nav::back) }
@@ -445,10 +465,13 @@ private fun Content(core: Core, tab: Tab, stack: SnapshotStateList<Screen>, nav:
             entry<Screen.Usage> { UsageScreen(core) }
             entry<Screen.Settings> { SettingsScreen(core, nav) }
             entry<Screen.ServerHub> { key -> ServerHubScreen(core, key.environmentId, nav) }
+            entry<Screen.Notifications> { NotificationSettingsScreen(core, onBack = nav::back) }
             entry<Screen.ServerSettings> { ServerSettingsScreen(core, onBack = nav::back) }
             entry<Screen.ServerProjects> { ServerProjectsScreen(core, nav, onBack = nav::back) }
             entry<Screen.ArchivedThreads> { ArchivedThreadsScreen(core, onBack = nav::back) }
-            entry<Screen.Providers> { ProvidersScreen(core, onBack = nav::back) }
+            entry<Screen.Providers> { ProvidersScreen(core, onBack = nav::back, openTerminals = { nav.open(Screen.HostTerminals) }) }
+            entry<Screen.Models> { ModelsSettingsScreen(core, onBack = nav::back) }
+            entry<Screen.AgentTools> { AgentToolsScreen(core, onBack = nav::back) }
             entry<Screen.ScheduledTasks> { ScheduledTasksScreen(core, onBack = nav::back, openThread = { threadsNav.show(Screen.Thread(it)) }) }
             entry<Screen.Maintenance> { MaintenanceScreen(core, onBack = nav::back) }
             entry<Screen.Access> { AccessScreen(core, onBack = nav::back) }

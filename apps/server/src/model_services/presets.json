@@ -1,0 +1,100 @@
+[
+  {
+    "id": "deepseek",
+    "label": "DeepSeek",
+    "version": 1,
+    "description": "DeepSeek's own API: Anthropic-compatible for Claude Code, Responses for Codex. Billed to the DeepSeek account.",
+    "docsUrl": "https://api-docs.deepseek.com/quick_start/agent_integrations/claude_code/",
+    "keyUrl": "https://platform.deepseek.com/api_keys",
+    "endpoints": {
+      "anthropic": {
+        "url": "https://api.deepseek.com/anthropic",
+        "auth": "bearer",
+        "roles": {
+          "main": "deepseek-flash[1m]",
+          "opus": "deepseek-flash[1m]",
+          "sonnet": "deepseek-flash[1m]",
+          "haiku": "deepseek-flash",
+          "subagent": "deepseek-flash"
+        },
+        "effort": "max",
+        "autoCompactWindow": 786432
+      },
+      "responses": { "url": "https://api.deepseek.com" }
+    },
+    "models": [
+      { "id": "deepseek-flash[1m]", "label": "DeepSeek Flash (1M)", "contextWindow": 1048576, "agents": ["claudeAgent"] },
+      { "id": "deepseek-flash", "label": "DeepSeek Flash", "contextWindow": 1048576, "reasoningEfforts": ["low", "high", "max"] },
+      { "id": "deepseek-v4-pro", "label": "DeepSeek V4 Pro", "contextWindow": 1048576, "reasoningEfforts": ["low", "high", "max"] }
+    ],
+    "credentialPolicy": "required",
+    "balance": "deepseek"
+  },
+  {
+    "id": "zai",
+    "label": "Z.ai (GLM)",
+    "version": 1,
+    "description": "GLM models through Z.ai's GLM Coding Plan endpoints: Anthropic-compatible for Claude Code, Responses for Codex.",
+    "docsUrl": "https://docs.z.ai/devpack/tool/claude",
+    "keyUrl": "https://z.ai/manage-apikey/apikey-list",
+    "endpoints": {
+      "anthropic": {
+        "url": "https://api.z.ai/api/anthropic",
+        "auth": "bearer",
+        "roles": {
+          "main": "glm-5.4[1m]",
+          "opus": "glm-5.4[1m]",
+          "sonnet": "glm-5.4[1m]",
+          "haiku": "glm-5.3-flash[1m]",
+          "subagent": "glm-5.3-flash[1m]"
+        },
+        "autoCompactWindow": 1000000
+      },
+      "responses": { "url": "https://api.z.ai/api/v1" }
+    },
+    "models": [
+      { "id": "glm-5.4[1m]", "label": "GLM-5.4 (1M)", "agents": ["claudeAgent"] },
+      { "id": "glm-5.3-flash[1m]", "label": "GLM-5.3 Flash (1M)", "agents": ["claudeAgent"] },
+      { "id": "glm-5.4", "label": "GLM-5.4", "agents": ["codex"] },
+      { "id": "glm-5.3", "label": "GLM-5.3", "agents": ["codex"] },
+      { "id": "glm-5.3-flash", "label": "GLM-5.3 Flash", "agents": ["codex"] }
+    ],
+    "credentialPolicy": "required",
+    "usage": "zai",
+    "errorHints": {
+      "1113": "Z.ai found no Coding Plan quota or balance for this key. A Coding Plan is used only by a key made under the Personal Coding Plan tab of z.ai's API keys page; a standard API key draws on the account balance instead. A plan bought on open.bigmodel.cn may need that site's addresses instead.",
+      "1309": "The GLM Coding Plan has expired. Renew it at z.ai.",
+      "1311": "The GLM Coding Plan does not include this model. Pick one it does."
+    }
+  },
+  {
+    "id": "local-anthropic",
+    "label": "Self-hosted (Anthropic API)",
+    "version": 1,
+    "description": "A server on this machine or your network that speaks the Anthropic Messages API, such as a LiteLLM proxy or Ollama. Enter its address and the model ids it serves.",
+    "selfHosted": true,
+    "endpoints": {
+      "anthropic": { "url": "http://localhost:4000", "auth": "bearer" }
+    },
+    "credentialPolicy": "optional"
+  },
+  {
+    "id": "local-responses",
+    "label": "Self-hosted (Responses API)",
+    "version": 1,
+    "description": "A server on this machine or your network that speaks the OpenAI Responses API, such as vLLM, LM Studio or Ollama. Enter its address and the model ids it serves.",
+    "selfHosted": true,
+    "endpoints": {
+      "responses": { "url": "http://localhost:11434/v1" }
+    },
+    "credentialPolicy": "optional"
+  },
+  {
+    "id": "custom",
+    "label": "Custom",
+    "version": 1,
+    "description": "Any other API that speaks the Anthropic Messages API (for Claude Code) or the OpenAI Responses API (for Codex).",
+    "endpoints": {},
+    "credentialPolicy": "required"
+  }
+]

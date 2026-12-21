@@ -64,7 +64,8 @@ const IDLE_READERS: usize = 4;
 /// (`domovoi-server pair` writes the same file from another process).
 /// Every connection's: temporary b-trees (sorts, `DISTINCT`) in memory, and an
 /// 8 MiB page cache (SQLite's default is 2 MiB).
-const CONNECTION_PRAGMAS: &str = "PRAGMA busy_timeout=5000; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-8192;";
+const CONNECTION_PRAGMAS: &str =
+    "PRAGMA busy_timeout=5000; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-8192;";
 
 /// How often the background checkpoint copies the WAL into the database.
 const CHECKPOINT_EVERY: std::time::Duration = std::time::Duration::from_millis(500);
@@ -75,19 +76,26 @@ const CHECKPOINT_EVERY: std::time::Duration = std::time::Duration::from_millis(5
 /// holding the writer meanwhile: a launch or a flush now and then took several
 /// times as long. A PASSIVE checkpoint waits on no writer or reader, so the
 /// commit's own checkpoint is only a backstop.
-fn checkpoint_in_background(path: std::path::PathBuf, open: std::sync::Weak<ReentrantMutex<Writer>>) {
-    let spawned = std::thread::Builder::new().name("db-checkpoint".into()).spawn(move || {
-        let Ok(conn) = Connection::open(&path) else { return };
-        if conn.execute_batch(CONNECTION_PRAGMAS).is_err() {
-            return;
-        }
-        while open.strong_count() > 0 {
-            std::thread::sleep(CHECKPOINT_EVERY);
-            if let Err(e) = conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(())) {
-                tracing::debug!("background checkpoint: {e}");
+fn checkpoint_in_background(
+    path: std::path::PathBuf,
+    open: std::sync::Weak<ReentrantMutex<Writer>>,
+) {
+    let spawned = std::thread::Builder::new()
+        .name("db-checkpoint".into())
+        .spawn(move || {
+            let Ok(conn) = Connection::open(&path) else {
+                return;
+            };
+            if conn.execute_batch(CONNECTION_PRAGMAS).is_err() {
+                return;
             }
-        }
-    });
+            while open.strong_count() > 0 {
+                std::thread::sleep(CHECKPOINT_EVERY);
+                if let Err(e) = conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(())) {
+                    tracing::debug!("background checkpoint: {e}");
+                }
+            }
+        });
     if let Err(e) = spawned {
         tracing::warn!("no background checkpoint (commits checkpoint themselves): {e}");
     }
@@ -370,6 +378,19 @@ const MIGRATIONS: &[&str] = &[
         WHERE deleted = 0 AND json_extract(record, '$.machineHandoff.phase') IN ('pending', 'preparing', 'transferring');
     CREATE INDEX machine_handoff_continuation ON thread_entities(thread_id)
         WHERE kind = 'runs' AND json_extract(record, '$.ordinal') = 1 AND json_extract(record, '$.status') = 'queued';",
+    // 24: standalone shells the host keeps itself, keyed by the terminal alone.
+    "CREATE TABLE host_terminal_descriptors (
+        terminal_id TEXT PRIMARY KEY,
+        cwd TEXT NOT NULL, reported_cwd TEXT, shell TEXT NOT NULL, label TEXT NOT NULL, cols INTEGER NOT NULL, rows INTEGER NOT NULL,
+        exit_code INTEGER, updated_at TEXT NOT NULL, screen TEXT);",
+    // 25: per-session push preferences, E2EE alert keys, and Live Activity kind.
+    "CREATE TABLE push_device_prefs (
+        session_hash TEXT PRIMARY KEY,
+        prefs_json TEXT NOT NULL,
+        e2ee_public_key TEXT,
+        updated_at TEXT NOT NULL
+    );
+    ALTER TABLE push_activities ADD COLUMN kind TEXT NOT NULL DEFAULT 'thread';",
 ];
 
 impl Db {
@@ -381,11 +402,16 @@ impl Db {
         let conn = Connection::open(path)?;
         // NORMAL is safe with WAL: a crash of the server loses nothing; only a
         // power loss can undo the last commits, never corrupt the file.
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;")?;
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;",
+        )?;
         conn.execute_batch(CONNECTION_PRAGMAS)?;
         let db = Db {
             writer: Arc::new(ReentrantMutex::new(Writer::new(conn))),
-            readers: Some(Arc::new(Readers { path: path.to_owned(), idle: Mutex::new(Vec::new()) })),
+            readers: Some(Arc::new(Readers {
+                path: path.to_owned(),
+                idle: Mutex::new(Vec::new()),
+            })),
         };
         db.migrate()?;
         checkpoint_in_background(path.to_owned(), Arc::downgrade(&db.writer));
@@ -394,7 +420,12 @@ impl Db {
 
     #[cfg(test)]
     pub fn open_in_memory() -> Result<Self, OpenError> {
-        let db = Db { writer: Arc::new(ReentrantMutex::new(Writer::new(Connection::open_in_memory()?))), readers: None };
+        let db = Db {
+            writer: Arc::new(ReentrantMutex::new(Writer::new(
+                Connection::open_in_memory()?,
+            ))),
+            readers: None,
+        };
         db.migrate()?;
         Ok(db)
     }
@@ -404,7 +435,10 @@ impl Db {
     ///
     /// Inside a batch it reads on the writer instead, so the batch sees its
     /// own uncommitted writes.
-    pub fn read<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> rusqlite::Result<T> {
+    pub fn read<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<T> {
         if self.readers.is_none() || self.writer.is_owned_by_current_thread() {
             let guard = self.writer.lock();
             // Borrowed already only when called from inside a `with` closure:
@@ -414,7 +448,9 @@ impl Db {
             }
         }
         let Some(readers) = &self.readers else {
-            return Err(rusqlite::Error::InvalidParameterName("read from inside a write on an in-memory database".into()));
+            return Err(rusqlite::Error::InvalidParameterName(
+                "read from inside a write on an in-memory database".into(),
+            ));
         };
         let idle = crate::util::locked(&readers.idle).pop();
         let conn = match idle {
@@ -422,7 +458,8 @@ impl Db {
             None => {
                 let c = Connection::open_with_flags(
                     &readers.path,
-                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                        | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
                 )?;
                 c.execute_batch(CONNECTION_PRAGMAS)?;
                 c
@@ -441,7 +478,10 @@ impl Db {
         let mut conn = guard.conn.borrow_mut();
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if version > MIGRATIONS.len() as i64 {
-            return Err(OpenError::Newer { found: version, known: MIGRATIONS.len() });
+            return Err(OpenError::Newer {
+                found: version,
+                known: MIGRATIONS.len(),
+            });
         }
         for (i, sql) in MIGRATIONS.iter().enumerate().skip(version as usize) {
             let tx = conn.transaction()?;
@@ -454,10 +494,15 @@ impl Db {
 
     /// Runs `f` on the writer. A transaction `f` opens must be a savepoint
     /// (`Connection::savepoint`): inside a batch it nests in the batch's.
-    pub fn with<T>(&self, f: impl FnOnce(&mut Connection) -> rusqlite::Result<T>) -> rusqlite::Result<T> {
+    pub fn with<T>(
+        &self,
+        f: impl FnOnce(&mut Connection) -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<T> {
         let guard = self.writer.lock();
         let mut conn = guard.conn.try_borrow_mut().map_err(|_| {
-            rusqlite::Error::InvalidParameterName("the writer was used from inside a write on it".into())
+            rusqlite::Error::InvalidParameterName(
+                "the writer was used from inside a write on it".into(),
+            )
         })?;
         f(&mut conn)
     }
@@ -469,14 +514,20 @@ impl Db {
     ///
     /// `f` must not await or hand work to another thread that writes: the
     /// writer stays locked for the whole of it.
-    pub fn batch<T, E: From<rusqlite::Error>>(&self, f: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+    pub fn batch<T, E: From<rusqlite::Error>>(
+        &self,
+        f: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
         let guard = self.writer.lock();
         if guard.pending.borrow().is_some() {
             return f();
         }
         guard.conn.borrow().execute_batch("BEGIN IMMEDIATE")?;
         *guard.pending.borrow_mut() = Some(Vec::new());
-        let open = OpenBatch { writer: &guard, done: false };
+        let open = OpenBatch {
+            writer: &guard,
+            done: false,
+        };
         let result = f();
         open.finish(result.is_ok())?;
         result
@@ -516,7 +567,9 @@ impl Db {
         if to.exists() {
             return Err(rusqlite::Error::InvalidPath(to.to_owned()));
         }
-        let Some(target) = to.to_str() else { return Err(rusqlite::Error::InvalidPath(to.to_owned())) };
+        let Some(target) = to.to_str() else {
+            return Err(rusqlite::Error::InvalidPath(to.to_owned()));
+        };
         self.with(|c| c.execute("VACUUM INTO ?1", params![target]).map(|_| ()))?;
         if let Err(e) = crate::util::tighten(to) {
             tracing::warn!("{} could not be made private: {e}", to.display());
@@ -526,8 +579,10 @@ impl Db {
 
     pub fn meta_get(&self, key: &str) -> rusqlite::Result<Option<String>> {
         self.with(|c| {
-            c.query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| r.get(0))
-                .optional()
+            c.query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| {
+                r.get(0)
+            })
+            .optional()
         })
     }
 
@@ -545,7 +600,10 @@ impl Db {
 
 impl Writer {
     fn new(conn: Connection) -> Self {
-        Writer { conn: RefCell::new(conn), pending: RefCell::new(None) }
+        Writer {
+            conn: RefCell::new(conn),
+            pending: RefCell::new(None),
+        }
     }
 }
 
@@ -570,7 +628,9 @@ impl OpenBatch<'_> {
         }
         drop(conn);
         // In order, the notifications last.
-        let (committed, notify): (Vec<_>, Vec<_>) = deferred.into_iter().partition(|(when, _)| *when == When::Committed);
+        let (committed, notify): (Vec<_>, Vec<_>) = deferred
+            .into_iter()
+            .partition(|(when, _)| *when == When::Committed);
         for (_, f) in committed.into_iter().chain(notify) {
             f();
         }
@@ -599,13 +659,37 @@ mod tests {
     fn allowed_tools_are_kept_under_the_tools_new_names() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(MIGRATIONS[12]).unwrap();
-        for rule in ["mcp__t3__t3_thread_read", "mcp__t3__html_render", "mcp__domovoi__html_render", "Bash(ls)", "mcp__other__t3_thing"] {
-            conn.execute("INSERT INTO thread_permission_rules VALUES ('t1', 'claudeAgent', ?1, 'now')", [rule]).unwrap();
+        for rule in [
+            "mcp__t3__t3_thread_read",
+            "mcp__t3__html_render",
+            "mcp__domovoi__html_render",
+            "Bash(ls)",
+            "mcp__other__t3_thing",
+        ] {
+            conn.execute(
+                "INSERT INTO thread_permission_rules VALUES ('t1', 'claudeAgent', ?1, 'now')",
+                [rule],
+            )
+            .unwrap();
         }
         conn.execute_batch(MIGRATIONS[17]).unwrap();
-        let mut rules: Vec<String> = conn.prepare("SELECT rule FROM thread_permission_rules").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+        let mut rules: Vec<String> = conn
+            .prepare("SELECT rule FROM thread_permission_rules")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
         rules.sort();
-        assert_eq!(rules, ["Bash(ls)", "mcp__domovoi__html_render", "mcp__domovoi__thread_read", "mcp__other__t3_thing"]);
+        assert_eq!(
+            rules,
+            [
+                "Bash(ls)",
+                "mcp__domovoi__html_render",
+                "mcp__domovoi__thread_read",
+                "mcp__other__t3_thing"
+            ]
+        );
     }
 
     #[cfg(unix)]
@@ -613,7 +697,8 @@ mod tests {
     fn the_database_files_are_private_new_or_old() {
         use std::os::unix::fs::PermissionsExt;
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        let dir = std::env::temp_dir().join(format!("domovoi-db-private-{}", crate::util::new_uuid()));
+        let dir =
+            std::env::temp_dir().join(format!("domovoi-db-private-{}", crate::util::new_uuid()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("domovoi.sqlite");
 
@@ -639,43 +724,67 @@ mod tests {
     }
 
     fn meta(db: &Db) -> Option<String> {
-        db.read(|c| c.query_row("SELECT value FROM meta WHERE key = 'k'", [], |r| r.get(0)).optional()).unwrap()
+        db.read(|c| {
+            c.query_row("SELECT value FROM meta WHERE key = 'k'", [], |r| r.get(0))
+                .optional()
+        })
+        .unwrap()
     }
 
     #[test]
     fn a_database_from_a_newer_server_does_not_open() {
-        let dir = std::env::temp_dir().join(format!("domovoi-db-newer-{}", crate::util::new_uuid()));
+        let dir =
+            std::env::temp_dir().join(format!("domovoi-db-newer-{}", crate::util::new_uuid()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("domovoi.sqlite");
         drop(Db::open(&path).unwrap());
         let newer = MIGRATIONS.len() as i64 + 1;
-        Connection::open(&path).unwrap().execute_batch(&format!("PRAGMA user_version = {newer}")).unwrap();
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(&format!("PRAGMA user_version = {newer}"))
+            .unwrap();
         match Db::open(&path) {
-            Err(OpenError::Newer { found, known }) => assert_eq!((found, known), (newer, MIGRATIONS.len())),
+            Err(OpenError::Newer { found, known }) => {
+                assert_eq!((found, known), (newer, MIGRATIONS.len()))
+            }
             other => panic!("opened a newer database: {:?}", other.err()),
         }
         // Nothing was changed: the version is still the newer one.
-        let version: i64 = Connection::open(&path).unwrap().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        let version: i64 = Connection::open(&path)
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(version, newer);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_backup_is_a_whole_private_copy_and_never_replaces_a_file() {
-        let dir = std::env::temp_dir().join(format!("domovoi-db-backup-{}", crate::util::new_uuid()));
+        let dir =
+            std::env::temp_dir().join(format!("domovoi-db-backup-{}", crate::util::new_uuid()));
         std::fs::create_dir_all(&dir).unwrap();
         let db = Db::open(&dir.join("domovoi.sqlite")).unwrap();
         db.meta_set("k", "v").unwrap();
         let copy = dir.join("copy.sqlite");
         db.backup_to(&copy).unwrap();
         db.meta_set("k", "later").unwrap();
-        assert_eq!(meta(&Db::open(&copy).unwrap()).as_deref(), Some("v"), "the copy is as of the backup");
+        assert_eq!(
+            meta(&Db::open(&copy).unwrap()).as_deref(),
+            Some("v"),
+            "the copy is as of the backup"
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(&copy).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(
+                std::fs::metadata(&copy).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
         }
-        assert!(db.backup_to(&copy).is_err(), "an existing file is not written over");
+        assert!(
+            db.backup_to(&copy).is_err(),
+            "an existing file is not written over"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -687,7 +796,11 @@ mod tests {
             db.meta_set("k", "v")?;
             let ran = ran.clone();
             db.after_commit(move || ran.store(true, std::sync::atomic::Ordering::SeqCst));
-            assert_eq!(meta(&db).as_deref(), Some("v"), "the batch sees its own write");
+            assert_eq!(
+                meta(&db).as_deref(),
+                Some("v"),
+                "the batch sees its own write"
+            );
             Err(rusqlite::Error::QueryReturnedNoRows)
         });
         assert!(r.is_err());
@@ -703,13 +816,19 @@ mod tests {
             for i in 0..3 {
                 db.with(|c| {
                     let sp = c.savepoint()?;
-                    sp.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('k', ?1)", params![i.to_string()])?;
+                    sp.execute(
+                        "INSERT OR REPLACE INTO meta (key, value) VALUES ('k', ?1)",
+                        params![i.to_string()],
+                    )?;
                     sp.commit()
                 })?;
                 let order = order.clone();
                 db.after_commit(move || order.lock().unwrap().push(i));
             }
-            assert!(order.lock().unwrap().is_empty(), "nothing runs before the commit");
+            assert!(
+                order.lock().unwrap().is_empty(),
+                "nothing runs before the commit"
+            );
             Ok::<_, rusqlite::Error>(())
         })
         .unwrap();
@@ -733,7 +852,10 @@ mod tests {
             Ok::<_, rusqlite::Error>(())
         })
         .unwrap();
-        assert_eq!(*order.lock().unwrap(), vec!["state 1", "state 2", "tell 1", "tell 2"]);
+        assert_eq!(
+            *order.lock().unwrap(),
+            vec!["state 1", "state 2", "tell 1", "tell 2"]
+        );
         // With no batch open, each runs at once.
         db.after_commit_notify(note("now"));
         assert_eq!(order.lock().unwrap().last(), Some(&"now"));
@@ -765,18 +887,32 @@ mod tests {
         let reader = db.clone();
         let seen = std::thread::spawn(move || {
             reader.read(|c| {
-                let before: String = c.query_row("SELECT value FROM meta WHERE key = 'k'", [], |r| r.get(0))?;
+                let before: String =
+                    c.query_row("SELECT value FROM meta WHERE key = 'k'", [], |r| r.get(0))?;
                 reading.send(()).unwrap();
                 // Still inside the read while the write happens.
-                write_done.recv_timeout(std::time::Duration::from_secs(5)).expect("the write went ahead");
+                write_done
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .expect("the write went ahead");
                 Ok(before)
             })
         });
         read_started.recv().unwrap();
         db.meta_set("k", "after").unwrap();
         written.send(()).unwrap();
-        assert_eq!(seen.join().unwrap().unwrap(), "before", "a read sees the database as it started");
-        assert_eq!(db.read(|c| c.query_row("SELECT value FROM meta WHERE key = 'k'", [], |r| r.get::<_, String>(0))).unwrap(), "after");
+        assert_eq!(
+            seen.join().unwrap().unwrap(),
+            "before",
+            "a read sees the database as it started"
+        );
+        assert_eq!(
+            db.read(
+                |c| c.query_row("SELECT value FROM meta WHERE key = 'k'", [], |r| r
+                    .get::<_, String>(0))
+            )
+            .unwrap(),
+            "after"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

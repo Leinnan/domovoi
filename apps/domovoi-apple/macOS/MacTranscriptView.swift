@@ -237,6 +237,8 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
     private var heightFlushScheduled = false
     private var isSettlingHeights = false
     private var visibleSettleScheduled = false
+    private var streamingSettlePending = false
+    private var streamingSettleIds: Set<String> = []
     private var widthRelayoutScheduled = false
     private var observers: [NSObjectProtocol] = []
 
@@ -565,8 +567,55 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
                 updateScrollState(following: false, unseen: true)
             }
             // A visible hosted row whose content changed (a streaming step, a status)
-            // is measured now, so it never draws a frame at its old height.
-            settleVisibleRowHeights(invalidated: Set(changedRows.map { entries[$0].id }))
+            // is measured at most once per 16 ms frame instead of inside every token flush.
+            let hasVisibleHosted = changedRows.contains { row in
+                visibleRange.location != NSNotFound
+                    && row >= visibleRange.location
+                    && row < visibleRange.location + visibleRange.length
+                    && !entries[row].isNativeProseEligible
+                    && !entries[row].isNativeUserEligible
+            }
+            if hasVisibleHosted {
+                scheduleStreamingSettle(invalidated: changedRows.compactMap { row -> String? in
+                    let e = entries[row]
+                    return (!e.isNativeProseEligible && !e.isNativeUserEligible) ? e.id : nil
+                })
+            }
+            return
+        }
+
+        // Fast path 1b: pure tail append (new reply, tool call, or checkpoint appended).
+        if nextEntries.count > previousEntries.count,
+           zip(previousEntries, nextEntries).allSatisfy({ $0.id == $1.id }) {
+            let oldCount = previousEntries.count
+            var changedPrefix = IndexSet()
+            for idx in 0..<oldCount where previousEntries[idx].cacheToken != nextEntries[idx].cacheToken {
+                changedPrefix.insert(idx)
+            }
+            setEntries(nextEntries)
+            let inserted = IndexSet(integersIn: oldCount..<nextEntries.count)
+            let visibleRange = tableView.rows(in: scrollView.contentView.bounds)
+            performWithoutAnimation {
+                if !changedPrefix.isEmpty {
+                    for row in changedPrefix {
+                        if visibleRange.location != NSNotFound,
+                           row >= visibleRange.location,
+                           row < visibleRange.location + visibleRange.length,
+                           let cell = tableView.view(atColumn: 0, row: row, makeIfNecessary: false) {
+                            reconfigure(cell: cell, for: entries[row], row: row)
+                        }
+                    }
+                    tableView.noteHeightOfRows(withIndexesChanged: changedPrefix)
+                }
+                tableView.insertRows(at: inserted, withAnimation: [])
+                tableView.tile()
+            }
+            if isFollowingBottom, !isUserLiveScrolling {
+                scrollToBottom(animated: false)
+            } else if rowsChanged, thread.working {
+                updateScrollState(following: false, unseen: true)
+            }
+            scheduleVisibleSettle()
             return
         }
 
@@ -976,6 +1025,21 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
         }
     }
 
+    /// Frame-rate-caps `sizeThatFits` passes for streaming hosted rows to at most once
+    /// per 16 ms frame, preventing synchronous layout thrash on fast token bursts.
+    private func scheduleStreamingSettle(invalidated: [String]) {
+        streamingSettleIds.formUnion(invalidated)
+        guard !streamingSettlePending else { return }
+        streamingSettlePending = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(16)) { [weak self] in
+            guard let self else { return }
+            self.streamingSettlePending = false
+            let ids = self.streamingSettleIds
+            self.streamingSettleIds.removeAll()
+            self.settleVisibleRowHeights(invalidated: ids)
+        }
+    }
+
     /// Coalesces measuring rows that scrolled into view into one pass per turn of the
     /// run loop, outside the scroll notification itself.
     private func scheduleVisibleSettle() {
@@ -1247,38 +1311,46 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
         case .line(.item(let prepared)):
             let item = prepared.item
             switch item.kind {
-            case "command", "tool", "file_change", "reasoning", "todo", "checkpoint":
+            case .command, .tool, .fileChange, .reasoning, .todo, .checkpoint:
                 return item.images.isEmpty ? 46 : 176
-            case "artifact", "question", "approval", "error":
+            case .artifact, .question, .approval, .error:
                 return 68
-            case "plan":
+            case .plan:
                 return 240
-            case "subagent":
+            case .subagent:
                 return 110
-            case "user":
+            case .user:
                 let textLines = max(1, (item.text.count / charsPerLine) + 1)
                 let imageH: CGFloat = item.images.isEmpty ? 0 : (item.images.count == 1 ? 188 : 104)
                 return CGFloat(textLines) * 20 * scale + imageH + 44 + MacMessageActionsView.rowHeight
-            case "assistant":
-                var est: CGFloat = 0
-                for block in item.blocks {
-                    switch block.kind {
-                    case "code", "html_source", "html_document", "svg_document":
-                        let lines = min(CodeHighlight.lineCount(block.text), PreparedMarkdownBlock.codeFoldedLines)
-                        est += 48 + CGFloat(max(1, lines)) * 17 * scale + 28
-                    case "table_row":
-                        est += 30 * scale
-                    case "rule":
-                        est += 18
-                    default:
-                        let lines = max(1, (block.text.count / charsPerLine) + 1)
-                        est += CGFloat(lines) * 20 * scale + Space.m
-                    }
-                }
+            case .assistant:
+                let est = estimateBlocksHeight(item.blocks, charsPerLine: charsPerLine, scale: scale)
                 return max(32, est) + MacMessageActionsView.rowHeight
             default:
+                if item.notice != nil {
+                    return estimateBlocksHeight(item.blocks, charsPerLine: charsPerLine, scale: scale) + 48
+                }
                 return 48
             }
         }
+    }
+
+    private func estimateBlocksHeight(_ blocks: [MarkdownBlock], charsPerLine: Int, scale: CGFloat) -> CGFloat {
+        var est: CGFloat = 0
+        for block in blocks {
+            switch block.kind {
+            case "code", "html_source", "html_document", "svg_document":
+                let lines = min(CodeHighlight.lineCount(block.text), PreparedMarkdownBlock.codeFoldedLines)
+                est += 48 + CGFloat(max(1, lines)) * 17 * scale + 28
+            case "table_row":
+                est += 30 * scale
+            case "rule":
+                est += 18
+            default:
+                let lines = max(1, (block.text.count / charsPerLine) + 1)
+                est += CGFloat(lines) * 20 * scale + Space.m
+            }
+        }
+        return est
     }
 }

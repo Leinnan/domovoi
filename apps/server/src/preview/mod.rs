@@ -9,9 +9,18 @@
 //!
 //! The tab records themselves are `crate::rpc::preview`.
 
-#[cfg_attr(not(feature = "preview-browser"), expect(dead_code, reason = "without the browser nothing is launched"))]
+#[cfg_attr(
+    not(feature = "preview-browser"),
+    expect(dead_code, reason = "without the browser nothing is launched")
+)]
 pub mod chrome;
-#[cfg_attr(not(feature = "preview-browser"), expect(dead_code, reason = "without the browser nothing reads what agents ask"))]
+#[cfg_attr(
+    not(feature = "preview-browser"),
+    expect(
+        dead_code,
+        reason = "without the browser nothing reads what agents ask"
+    )
+)]
 pub mod host;
 pub mod stream;
 pub mod tunnel;
@@ -25,10 +34,10 @@ mod page;
 
 use crate::auth::Session;
 use crate::state::SharedState;
+use crate::wire::auth::AuthInvalidError;
 use axum::Extension;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use crate::wire::auth::AuthInvalidError;
 use domovoi_model::typed::{InternalRejection, RequestRejection, ScopeRequiredRejection};
 use domovoi_remote::RemotePeer;
 
@@ -40,7 +49,11 @@ fn trace_id() -> String {
 }
 
 fn unauthorized(reason: &str) -> Response {
-    (StatusCode::UNAUTHORIZED, axum::Json(AuthInvalidError::new(reason, trace_id()))).into_response()
+    (
+        StatusCode::UNAUTHORIZED,
+        axum::Json(AuthInvalidError::new(reason, trace_id())),
+    )
+        .into_response()
 }
 
 /// t3code `failEnvironmentScopeRequired` (HTTP 403).
@@ -56,15 +69,27 @@ fn scope_required(permission: &str) -> Response {
 
 fn internal(e: impl std::fmt::Display) -> Response {
     tracing::error!("internal error: {e}");
-    let rejection = RequestRejection::Internal(InternalRejection { code: "internal_error".into(), reason: None, trace_id: None });
+    let rejection = RequestRejection::Internal(InternalRejection {
+        code: "internal_error".into(),
+        reason: None,
+        trace_id: None,
+    });
     (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(rejection)).into_response()
 }
 
 /// Who a media request is from: a WebSocket ticket in the query
 /// (`wsTicket`), else the request's bearer token; either way a session
 /// holding `permission`.
-pub fn authenticate_media(state: &SharedState, headers: &HeaderMap, peer: &Peer, ticket: Option<&str>, permission: &str) -> Result<Session, Response> {
-    let peer = peer.as_ref().map(|Extension(RemotePeer(id))| id.to_string());
+pub fn authenticate_media(
+    state: &SharedState,
+    headers: &HeaderMap,
+    peer: &Peer,
+    ticket: Option<&str>,
+    permission: &str,
+) -> Result<Session, Response> {
+    let peer = peer
+        .as_ref()
+        .map(|Extension(RemotePeer(id))| id.to_string());
     let session = match ticket.filter(|t| !t.trim().is_empty()) {
         Some(ticket) => match state.auth.redeem_ws_ticket(ticket, peer.as_deref()) {
             Ok(Some(s)) => s,
@@ -73,11 +98,23 @@ pub fn authenticate_media(state: &SharedState, headers: &HeaderMap, peer: &Peer,
         },
         None => match state.auth.authenticate(headers, peer.as_deref()) {
             Ok(Some(s)) => s,
-            Ok(None) => return Err(unauthorized(if crate::auth::bearer_token(headers).is_some() { "invalid_credential" } else { "missing_credential" })),
+            Ok(None) => {
+                return Err(unauthorized(
+                    if crate::auth::bearer_token(headers).is_some() {
+                        "invalid_credential"
+                    } else {
+                        "missing_credential"
+                    },
+                ));
+            }
             Err(e) => return Err(internal(e)),
         },
     };
-    if session.permissions.iter().any(|p| p == permission) { Ok(session) } else { Err(scope_required(permission)) }
+    if session.permissions.iter().any(|p| p == permission) {
+        Ok(session)
+    } else {
+        Err(scope_required(permission))
+    }
 }
 
 /// How often a long-lived media socket checks that its session still stands.

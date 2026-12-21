@@ -206,7 +206,18 @@ pub struct PrReviewResult {
 
 /// Stable host-side key used by review lookups and progress subscriptions.
 pub fn pull_request_review_key(host: &str, repository: &str, number: u64) -> String {
-    let clean = |value: &str| value.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '.' { c } else { '_' }).collect::<String>();
+    let clean = |value: &str| {
+        value
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '.' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect::<String>()
+    };
     format!("{}__{}__{number}", clean(host), clean(repository))
 }
 

@@ -9,9 +9,9 @@
 //! rules are `domovoi_model::typed::Thread`'s, the same as the SQL projection's.
 
 use crate::store::StoredEvent;
+use domovoi_model::typed::{Thread, ThreadShell};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use domovoi_model::typed::{Thread, ThreadShell};
 
 /// Threads kept; the least recently used one leaves first.
 const CAPACITY: usize = 32;
@@ -37,11 +37,17 @@ impl ThreadCache {
     /// Applies a committed thread event to its thread, if it is cached. Call
     /// with the writer lock held, after the commit.
     pub fn apply(&self, stored: &StoredEvent) {
-        let Some(event) = &stored.thread_event else { return };
+        let Some(event) = &stored.thread_event else {
+            return;
+        };
         let mut guard = crate::util::locked(&self.entries);
         // An entry loaded after the event (inside the batch that wrote it,
         // before the batch published) already holds it.
-        if let Some(e) = guard.0.get_mut(&stored.aggregate_id).filter(|e| stored.sequence > e.sequence) {
+        if let Some(e) = guard
+            .0
+            .get_mut(&stored.aggregate_id)
+            .filter(|e| stored.sequence > e.sequence)
+        {
             Arc::make_mut(&mut e.thread).apply(event.clone());
             e.sequence = stored.sequence;
         }
@@ -59,11 +65,23 @@ impl ThreadCache {
         let (entries, clock) = &mut *guard;
         *clock += 1;
         if entries.len() >= CAPACITY && !entries.contains_key(thread_id) {
-            if let Some(oldest) = entries.iter().min_by_key(|(_, e)| e.used).map(|(k, _)| k.clone()) {
+            if let Some(oldest) = entries
+                .iter()
+                .min_by_key(|(_, e)| e.used)
+                .map(|(k, _)| k.clone())
+            {
                 entries.remove(&oldest);
             }
         }
-        entries.insert(thread_id.to_owned(), Entry { thread: Arc::new(thread), sequence, shell: None, used: *clock });
+        entries.insert(
+            thread_id.to_owned(),
+            Entry {
+                thread: Arc::new(thread),
+                sequence,
+                shell: None,
+                used: *clock,
+            },
+        );
     }
 
     /// The thread as of the latest applied event, shared with the cache.

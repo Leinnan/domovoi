@@ -38,6 +38,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
+import com.crayen.domovoi.app.ArtifactPresence
 import com.crayen.domovoi.app.PlanProgressView
 import com.crayen.domovoi.app.TaskProgressView
 import com.crayen.domovoi.ui.common.MarkdownBlocks
@@ -126,6 +127,7 @@ import androidx.compose.ui.unit.dp
 import com.crayen.domovoi.app.ContextUsageView
 import com.crayen.domovoi.app.ThreadPageView
 import com.crayen.domovoi.app.Event
+import com.crayen.domovoi.app.PanelTab
 import com.crayen.domovoi.app.FindView
 import com.crayen.domovoi.core.Core
 import androidx.compose.foundation.layout.offset
@@ -158,6 +160,7 @@ import com.crayen.domovoi.ui.common.watch
 import com.crayen.domovoi.ui.nav.Navigator
 import com.crayen.domovoi.ui.nav.Screen
 import com.crayen.domovoi.ui.threads.NameDialog
+import com.crayen.domovoi.ui.settings.ThreadToolsDialog
 import com.crayen.domovoi.ui.theme.LocalTints
 import com.crayen.domovoi.ui.theme.Mono
 import com.crayen.domovoi.ui.theme.Space
@@ -191,6 +194,7 @@ fun ThreadScreen(core: Core, threadId: String, nav: Navigator, snackbars: Snackb
     var artifacts by remember(threadId) { mutableStateOf(false) }
     var artifactJump by remember(threadId) { mutableStateOf<String?>(null) }
     var progress by remember(threadId) { mutableStateOf(false) }
+    var showAgents by remember(threadId) { mutableStateOf(false) }
     var contextDetails by remember { mutableStateOf(false) }
     var info by remember { mutableStateOf(false) }
     var linkingPr by remember { mutableStateOf(false) }
@@ -201,7 +205,7 @@ fun ThreadScreen(core: Core, threadId: String, nav: Navigator, snackbars: Snackb
             // With artifacts beside the thread, the transcript lays out first
             // and the pane follows (`ThreadTranscriptPresented` below).
             val panel = core.view.panel.value
-            core.update(if (panel.open && panel.tab == "artifacts") Event.SelectThreadForPresentation(threadId) else Event.SelectThread(threadId))
+            core.update(if (panel.open && panel.tab == PanelTab.ARTIFACTS) Event.SelectThreadForPresentation(threadId) else Event.SelectThread(threadId))
         }
         delay(15_000)
         val t = core.view.thread.value
@@ -227,7 +231,7 @@ fun ThreadScreen(core: Core, threadId: String, nav: Navigator, snackbars: Snackb
     val actions = remember(nav, threadId, dark, canAsk) {
         TranscriptActions(
             send = core::update,
-            openThread = { nav.show(Screen.Thread(it)) },
+            openThread = { nav.open(Screen.Thread(it)) },
             openDiff = { nav.open(Screen.Diff) },
             openArtifact = { artifactId, version, codeMode ->
                 core.update(Event.OpenArtifact(threadId, artifactId, version, dark))
@@ -299,14 +303,19 @@ fun ThreadScreen(core: Core, threadId: String, nav: Navigator, snackbars: Snackb
                 },
                 actions = {
                     thread?.usage?.let { UsageMeter(it) { contextDetails = true } }
-                    if (thread != null && thread.artifactCount > 0u) {
+                    if (thread != null && thread.artifactPresence == ArtifactPresence.PRESENT) {
                         IconButton(onClick = {
                             core.update(Event.ShowPanel("artifacts"))
                             nav.open(Screen.Artifacts)
                         }) {
                             // The count is in the icon's name already.
-                            BadgedBox(badge = { Badge(Modifier.clearAndSetSemantics {}) { Text("${thread.artifactCount}") } }) {
-                                Icon(Icons.Outlined.AutoAwesome, "Artifacts (${thread.artifactCount})")
+                            val label = if (thread.artifactCount > 0u) "Artifacts (${thread.artifactCount})" else "Artifacts"
+                            if (thread.artifactCount > 0u) {
+                                BadgedBox(badge = { Badge(Modifier.clearAndSetSemantics {}) { Text("${thread.artifactCount}") } }) {
+                                    Icon(Icons.Outlined.AutoAwesome, label)
+                                }
+                            } else {
+                                Icon(Icons.Outlined.AutoAwesome, label)
                             }
                         }
                     }
@@ -353,15 +362,17 @@ fun ThreadScreen(core: Core, threadId: String, nav: Navigator, snackbars: Snackb
                                     )
                                 }
                                 HorizontalDivider()
-                                DropdownMenuItem(
-                                    text = { Text(if (thread.artifactCount > 0u) "Artifacts (${thread.artifactCount})" else "Artifacts") },
-                                    leadingIcon = { Icon(Icons.Outlined.AutoAwesome, null) },
-                                    onClick = {
-                                        menu = false
-                                        core.update(Event.ShowPanel("artifacts"))
-                                        nav.open(Screen.Artifacts)
-                                    },
-                                )
+                                if (thread.artifactPresence == ArtifactPresence.PRESENT) {
+                                    DropdownMenuItem(
+                                        text = { Text(if (thread.artifactCount > 0u) "Artifacts (${thread.artifactCount})" else "Artifacts") },
+                                        leadingIcon = { Icon(Icons.Outlined.AutoAwesome, null) },
+                                        onClick = {
+                                            menu = false
+                                            core.update(Event.ShowPanel("artifacts"))
+                                            nav.open(Screen.Artifacts)
+                                        },
+                                    )
+                                }
                                 if (canAsk) {
                                     DropdownMenuItem(
                                         text = { Text("New side chat") }, leadingIcon = { Icon(Icons.Outlined.QuestionAnswer, null) },
@@ -385,6 +396,18 @@ fun ThreadScreen(core: Core, threadId: String, nav: Navigator, snackbars: Snackb
                                     core.update(Event.ArchiveThread(thread.id, !thread.archived))
                                     if (!thread.archived) nav.back()
                                 })
+                                if (thread.tools != null) {
+                                    DropdownMenuItem(text = { Text("Tools…") }, onClick = {
+                                        menu = false
+                                        core.update(Event.ThreadTools("open", "", ""))
+                                    })
+                                }
+                                if (thread.threadMove != null) {
+                                    DropdownMenuItem(text = { Text("Move to project…") }, onClick = {
+                                        menu = false
+                                        core.update(Event.ThreadMove("open", ""))
+                                    })
+                                }
                                 if (thread.machineHandoff?.let { it.canOpen && !it.locked } == true) {
                                     DropdownMenuItem(text = { Text("Continue on another machine…") }, onClick = {
                                         menu = false
@@ -421,6 +444,12 @@ fun ThreadScreen(core: Core, threadId: String, nav: Navigator, snackbars: Snackb
                                     text = { Text("Fork thread") }, leadingIcon = { Icon(Icons.AutoMirrored.Outlined.CallSplit, null) }, enabled = thread.canFork,
                                     onClick = { menu = false; forking = true; core.update(Event.ForkThread(thread.id)) },
                                 )
+                                if (thread.canContinueInClaudeCode) {
+                                    DropdownMenuItem(
+                                        text = { Text("Continue in Claude Code") }, leadingIcon = { Icon(Icons.Outlined.Terminal, null) },
+                                        onClick = { menu = false; core.update(Event.ContinueInClaudeCode); nav.open(Screen.Terminal) },
+                                    )
+                                }
                                 val parent = thread.parent
                                 if (thread.canMergeBack && parent != null) {
                                     DropdownMenuItem(text = { Text("Merge back into “${parent.title}”") }, leadingIcon = { Icon(Icons.AutoMirrored.Outlined.Undo, null) }, onClick = { menu = false; core.update(Event.MergeBack) })
@@ -446,11 +475,17 @@ fun ThreadScreen(core: Core, threadId: String, nav: Navigator, snackbars: Snackb
         snackbarHost = { SnackbarHost(snackbars) },
         bottomBar = {
             Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).navigationBarsPadding().imePadding(), horizontalAlignment = Alignment.CenterHorizontally) {
-                // Subagents and side threads that wait on you: one banner each.
-                thread?.waitingChildren?.forEach { child ->
-                    WaitingChildBanner(child, Modifier.widthIn(max = Space.column)) {
-                        core.update(Event.SelectThread(child.threadId))
-                        nav.show(Screen.Thread(child.threadId))
+                // Actionable approvals/questions/secrets bubbled from child threads.
+                val bubbled = thread?.bubbledRequests.orEmpty()
+                bubbled.forEach { req ->
+                    BubbledRequestCard(req, core::update, actions.openThread, Modifier.widthIn(max = Space.column))
+                }
+                if (bubbled.isEmpty()) {
+                    // Subagents and side threads that wait on you: one banner each.
+                    thread?.waitingChildren?.forEach { child ->
+                        WaitingChildBanner(child, Modifier.widthIn(max = Space.column)) {
+                            nav.open(Screen.Thread(child.threadId))
+                        }
                     }
                 }
                 val requests = thread?.pendingRequests.orEmpty()
@@ -461,12 +496,32 @@ fun ThreadScreen(core: Core, threadId: String, nav: Navigator, snackbars: Snackb
                 AnimatedVisibility(secrets.isNotEmpty(), enter = slideInVertically { it } + fadeIn(), exit = slideOutVertically { it } + fadeOut()) {
                     SecretRequestBar(secrets, core::update, Modifier.widthIn(max = Space.column))
                 }
-                if (thread != null && (thread.plan != null || thread.tasks != null)) {
-                    WorkProgressStrip(thread.plan, thread.tasks, Modifier.widthIn(max = Space.column)) { progress = true }
+                if (thread != null && (thread.plan != null || thread.tasks != null || thread.agents != null)) {
+                    Row(
+                        modifier = Modifier.widthIn(max = Space.column).fillMaxWidth().padding(horizontal = Space.m, vertical = Space.xxs),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(Space.s),
+                    ) {
+                        if (thread.plan != null || thread.tasks != null) {
+                            WorkProgressStrip(thread.plan, thread.tasks, Modifier.weight(1f)) { progress = true }
+                        } else {
+                            Spacer(Modifier.weight(1f))
+                        }
+                        thread.agents?.let { agents ->
+                            AgentsPillButton(agents, onClick = { showAgents = true })
+                        }
+                    }
                 }
                 thread?.machineHandoff?.let { MachineHandoffCard(it, core::update) }
-                if (thread?.machineHandoff?.locked != true) {
-                    Composer(core, Modifier.widthIn(max = Space.column).fillMaxWidth())
+                thread?.threadMove?.takeIf { it.picker }?.let { ThreadMoveDialog(it, core::update) }
+                thread?.tools?.takeIf { it.open }?.let { ThreadToolsDialog(it, core::update) }
+                thread?.delegates?.takeIf { it.isNotEmpty() }?.let { delegates ->
+                    DelegatesStrip(delegates, core::update, actions.openThread, Modifier.widthIn(max = Space.column))
+                }
+                if (thread?.isReadOnlySubagent == true) {
+                    ProviderSubagentBar(thread, core::update, actions.openThread, Modifier.widthIn(max = Space.column))
+                } else if (thread?.machineHandoff?.locked != true) {
+                    Composer(core, Modifier.widthIn(max = Space.column).fillMaxWidth()) { nav.open(Screen.Models) }
                 }
             }
         },
@@ -521,6 +576,14 @@ fun ThreadScreen(core: Core, threadId: String, nav: Navigator, snackbars: Snackb
             artifactJump = item
             artifacts = false
         }
+    }
+    if (showAgents && thread != null) {
+        AgentsRosterSheet(
+            thread = thread,
+            send = core::update,
+            openThread = actions.openThread,
+            onDismiss = { showAgents = false },
+        )
     }
     if (progress && thread != null) {
         WorkProgressSheet(thread.plan, thread.tasks, onDismiss = { progress = false }, onOpenArtifact = { id, version, code ->
@@ -678,6 +741,7 @@ private fun UsageMeter(usage: SessionUsageView, onClick: () -> Unit) {
     val textColor = when {
         context != null -> contextColor(context, MaterialTheme.colorScheme.onSurfaceVariant)
         fullest != null && fullest.high -> limitColor(fullest)
+        usage.balance?.let { it.observed && !it.usable } == true -> MaterialTheme.colorScheme.error
         else -> MaterialTheme.colorScheme.onSurfaceVariant
     }
     val alert = when (usage.limitAlert) {
@@ -710,7 +774,19 @@ private fun UsageMeter(usage: SessionUsageView, onClick: () -> Unit) {
             }
         }
         Text(
-            if (ring != null) "${ring.first}%" else context?.label.orEmpty(),
+            when {
+                ring != null -> "${ring.first}%"
+                context != null -> context.label
+                usage.balance != null -> {
+                    val b = usage.balance!!
+                    when {
+                        b.observed && !b.usable -> "Exhausted"
+                        b.amounts.isNotEmpty() -> "${b.amounts.first().currency} ${b.amounts.first().total}"
+                        else -> "Balance"
+                    }
+                }
+                else -> ""
+            },
             style = MaterialTheme.typography.labelMedium,
             color = textColor,
         )
@@ -726,6 +802,14 @@ private fun usageSummary(usage: SessionUsageView): List<String> = buildList {
         add("$provider ${fullest.label}: ${fullest.percent}% used" + if (fullest.resets.isNotEmpty()) ", resets ${fullest.resets}" else "")
     } else if (provider != null && usage.limitsNotice.isNotEmpty()) {
         add("$provider limits: ${usage.limitsNotice}")
+    }
+    usage.balance?.let { b ->
+        when {
+            b.observed && b.amounts.isNotEmpty() -> add("${b.provider} balance: ${b.amounts.joinToString(" · ") { "${it.currency} ${it.total}" }}")
+            b.observed && !b.usable -> add("${b.provider} balance exhausted")
+            b.issue.isNotEmpty() -> add(b.issue)
+            else -> add("${b.provider} balance: not checked yet")
+        }
     }
 }
 
@@ -812,6 +896,33 @@ private fun UsageDetailsSheet(usage: SessionUsageView, onCompact: () -> Unit, on
                     }
                 }
             }
+            usage.balance?.let { balance ->
+                if (usage.context != null || usage.limits != null) HorizontalDivider()
+                Row(verticalAlignment = Alignment.Bottom) {
+                    Text("${balance.provider} balance", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f).semantics { heading() })
+                    if (balance.checked.isNotEmpty()) {
+                        Text(
+                            if (balance.checked == "now") "Checked now" else "Checked ${balance.checked} ago",
+                            style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                if (balance.observed && balance.amounts.isNotEmpty()) {
+                    balance.amounts.forEach { amount ->
+                        Text("${amount.currency} ${amount.total}", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+                    }
+                } else if (balance.observed) {
+                    Text("No balance reported.", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                } else if (balance.issue.isEmpty()) {
+                    Text(if (balance.refreshing) "Checking balance…" else "Not checked yet.", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                if (balance.observed && !balance.usable) {
+                    Text("${balance.provider} says this account cannot currently make requests.", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)
+                }
+                if (balance.issue.isNotEmpty()) {
+                    Text(balance.issue, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
             HorizontalDivider()
             TextButton(onClick = onShowAll, modifier = Modifier.fillMaxWidth()) { Text("All usage") }
             Spacer(Modifier.height(Space.xl))
@@ -831,7 +942,7 @@ private fun StatRow(label: String, value: String, strong: Boolean = false) {
 @Composable
 private fun WaitingChildBanner(child: ThreadLinkView, modifier: Modifier = Modifier, open: () -> Unit) {
     val tint = LocalTints.current.caution
-    val relation = when (child.relation) { "subagent" -> "Subagent"; "fork" -> "Fork"; "side" -> "Side thread"; else -> "Thread" }
+    val relation = when (child.relation) { "subagent" -> "Subagent"; "fork" -> "Fork"; "side_chat" -> "Side thread"; else -> "Thread" }
     Surface(
         color = tint.copy(alpha = 0.12f),
         shape = MaterialTheme.shapes.medium,
@@ -932,7 +1043,7 @@ fun NewThreadScreen(core: Core, nav: Navigator, snackbars: SnackbarHostState, sh
         snackbarHost = { SnackbarHost(snackbars) },
         bottomBar = { Column(Modifier.background(MaterialTheme.colorScheme.surface).navigationBarsPadding().imePadding()) {
             IssueComposerControls(core, composer)
-            Composer(core)
+            Composer(core) { nav.open(Screen.Models) }
         } },
     ) { padding ->
         Column(

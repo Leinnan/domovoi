@@ -1,6 +1,6 @@
 {
   "fixture": true,
-  "env": { "DOMOVOI_CLAUDE_BINARY": "$DIR/bin/claude-stub" },
+  "env": { "DOMOVOI_CLAUDE_ACP_BINARY": "$DIR/bin/claude-stub" },
   "normalize": [["\\b20[0-9]{2}-[0-9]{2}-[0-9]{2}-", "<date>-"]],
   "cases": [
     { "tag": "projects.mutate", "payload": { "type": "project.create", "commandId": "m1", "projectId": "p-missing", "title": "missing", "workspaceRoot": "$DIR/nope" }, "expect": "failure", "error": "ProjectMutationError", "note": "the folder does not exist" },

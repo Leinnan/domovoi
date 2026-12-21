@@ -32,18 +32,29 @@ fn main() {
 }
 
 /// The log is started afresh at a launch once it is past this (1 MiB).
-#[cfg_attr(not(windows), allow(dead_code, reason = "the launcher only runs on Windows"))]
+#[cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "the launcher only runs on Windows")
+)]
 const LOG_LIMIT: u64 = 1024 * 1024;
 
 /// The time now, UTC, as `2026-11-25T19:17:03Z`.
-#[cfg_attr(not(windows), allow(dead_code, reason = "the launcher only runs on Windows"))]
+#[cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "the launcher only runs on Windows")
+)]
 fn utc_now() -> String {
-    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
     civil(secs)
 }
 
 /// `secs` since 1970 as a UTC time (Howard Hinnant's days-to-civil).
-#[cfg_attr(not(windows), allow(dead_code, reason = "the launcher only runs on Windows"))]
+#[cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "the launcher only runs on Windows")
+)]
 fn civil(secs: u64) -> String {
     let (days, rest) = (secs / 86_400, secs % 86_400);
     let z = days as i64 + 719_468;
@@ -55,16 +66,27 @@ fn civil(secs: u64) -> String {
     let day = doy - (153 * mp + 2) / 5 + 1;
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = yoe + era * 400 + i64::from(month <= 2);
-    format!("{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z", rest / 3600, rest % 3600 / 60, rest % 60)
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rest / 3600,
+        rest % 3600 / 60,
+        rest % 60
+    )
 }
 
 /// When to start the server again after it failed.
-#[cfg_attr(not(windows), allow(dead_code, reason = "the launcher only runs on Windows"))]
+#[cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "the launcher only runs on Windows")
+)]
 struct Backoff {
     next: std::time::Duration,
 }
 
-#[cfg_attr(not(windows), allow(dead_code, reason = "the launcher only runs on Windows"))]
+#[cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "the launcher only runs on Windows")
+)]
 impl Backoff {
     const FIRST: std::time::Duration = std::time::Duration::from_secs(5);
     const MOST: std::time::Duration = std::time::Duration::from_secs(300);
@@ -94,10 +116,13 @@ mod windows {
 
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
         JobObjectExtendedLimitInformation, SetInformationJobObject,
     };
-    use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE};
+    use windows_sys::Win32::System::Threading::{
+        CREATE_NO_WINDOW, OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+    };
 
     /// A job that ends the server when the launcher goes away. Its children
     /// leave it at once (silent breakaway): an editor the server opened stays
@@ -114,10 +139,16 @@ mod windows {
             let job = Job(handle);
             // SAFETY: an all-zero structure is "no limits"; two are set.
             let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
-            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
+            info.BasicLimitInformation.LimitFlags =
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
             // SAFETY: `info` is this information class's structure, with its size.
             let ok = unsafe {
-                SetInformationJobObject(job.0, JobObjectExtendedLimitInformation, (&raw const info).cast(), std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32)
+                SetInformationJobObject(
+                    job.0,
+                    JobObjectExtendedLimitInformation,
+                    (&raw const info).cast(),
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                )
             };
             (ok != 0).then_some(job)
         }
@@ -142,19 +173,30 @@ mod windows {
     }
 
     fn server() -> Option<PathBuf> {
-        Some(std::env::current_exe().ok()?.with_file_name("domovoi-server.exe")).filter(|p| p.is_file())
+        Some(
+            std::env::current_exe()
+                .ok()?
+                .with_file_name("domovoi-server.exe"),
+        )
+        .filter(|p| p.is_file())
     }
 
     /// The launcher's log, opened for appending; `None` when there is no
     /// writable place for it (the server is started all the same).
     fn log_file() -> Option<std::fs::File> {
-        let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Domovoi").join("logs");
+        let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
+            .join("Domovoi")
+            .join("logs");
         std::fs::create_dir_all(&dir).ok()?;
         let path = dir.join("launcher.log");
         if std::fs::metadata(&path).is_ok_and(|m| m.len() > super::LOG_LIMIT) {
             let _ = std::fs::rename(&path, dir.join("launcher.old.log"));
         }
-        std::fs::OpenOptions::new().create(true).append(true).open(path).ok()
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .ok()
     }
 
     fn note(log: Option<&std::fs::File>, line: &str) {
@@ -172,20 +214,41 @@ mod windows {
         }
         let log = log_file();
         if let Some(f) = log.as_ref().and_then(|f| f.try_clone().ok()) {
-            std::panic::set_hook(Box::new(move |info| note(Some(&f), &format!("launcher panicked: {info}"))));
+            std::panic::set_hook(Box::new(move |info| {
+                note(Some(&f), &format!("launcher panicked: {info}"))
+            }));
         }
         let Some(server) = server() else {
-            note(log.as_ref(), "domovoi-server.exe is not beside the launcher: nothing to start");
+            note(
+                log.as_ref(),
+                "domovoi-server.exe is not beside the launcher: nothing to start",
+            );
             return 3;
         };
         let job = Job::new();
         let mut backoff = super::Backoff::new();
         loop {
             let started = Instant::now();
-            note(log.as_ref(), &format!("starting {} {}", server.display(), args.iter().map(|a| a.to_string_lossy()).collect::<Vec<_>>().join(" ")));
+            note(
+                log.as_ref(),
+                &format!(
+                    "starting {} {}",
+                    server.display(),
+                    args.iter()
+                        .map(|a| a.to_string_lossy())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                ),
+            );
             // Its stderr goes to the log: a panic before its own log starts is kept.
-            let stderr = log.as_ref().and_then(|f| f.try_clone().ok()).map_or_else(std::process::Stdio::null, std::process::Stdio::from);
-            #[expect(clippy::disallowed_methods, reason = "the launcher's one child: the server it exists to start")]
+            let stderr = log
+                .as_ref()
+                .and_then(|f| f.try_clone().ok())
+                .map_or_else(std::process::Stdio::null, std::process::Stdio::from);
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the launcher's one child: the server it exists to start"
+            )]
             let child = std::process::Command::new(&server)
                 .args(&args)
                 .stdin(std::process::Stdio::null())
@@ -212,7 +275,14 @@ mod windows {
                 return code;
             }
             let wait = backoff.after(started.elapsed());
-            note(log.as_ref(), &format!("it exited with code {code} after {}s; starting it again in {}s", started.elapsed().as_secs(), wait.as_secs()));
+            note(
+                log.as_ref(),
+                &format!(
+                    "it exited with code {code} after {}s; starting it again in {}s",
+                    started.elapsed().as_secs(),
+                    wait.as_secs()
+                ),
+            );
             std::thread::sleep(wait);
         }
     }
@@ -226,7 +296,11 @@ mod tests {
     #[test]
     fn log_times_are_utc_dates() {
         assert_eq!(super::civil(0), "1970-01-01T00:00:00Z");
-        assert_eq!(super::civil(951_782_400), "2000-02-29T00:00:00Z", "a leap day");
+        assert_eq!(
+            super::civil(951_782_400),
+            "2000-02-29T00:00:00Z",
+            "a leap day"
+        );
         assert_eq!(super::civil(1_795_634_223), "2026-11-25T19:17:03Z");
     }
 
@@ -236,6 +310,10 @@ mod tests {
         let quick = Duration::from_secs(1);
         let waits: Vec<u64> = (0..8).map(|_| b.after(quick).as_secs()).collect();
         assert_eq!(waits, [5, 10, 20, 40, 80, 160, 300, 300]);
-        assert_eq!(b.after(Duration::from_secs(700)).as_secs(), 5, "ran ten minutes: a fresh start");
+        assert_eq!(
+            b.after(Duration::from_secs(700)).as_secs(),
+            5,
+            "ran ten minutes: a fresh start"
+        );
     }
 }

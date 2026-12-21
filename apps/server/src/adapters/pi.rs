@@ -12,13 +12,20 @@
 //! and questions come from the extension's dialogs (`extension_ui_request`).
 //! `/compact` runs pi's `compact` instead of a prompt.
 
-#![expect(clippy::disallowed_types, clippy::disallowed_macros, reason = "pi's RPC records, tool arguments and results, and session entries")]
+#![expect(
+    clippy::disallowed_types,
+    clippy::disallowed_macros,
+    reason = "pi's RPC records, tool arguments and results, and session entries"
+)]
 
 use super::turn::{Turn, TurnEnd, WindowUse, Work, decision_allows};
 use super::{Control, TurnInput};
 use crate::orchestration::commands::Answers;
 use crate::pi_rpc::{DEFAULT_TIMEOUT, LIFECYCLE_TIMEOUT, Launch, PiEvent, PiRpc, SHORT_TIMEOUT};
-use domovoi_model::typed::{FileChangeDetail, ProviderRequestKind, ProviderSessionStatus, ProviderThreadStatus, QuestionOption, TurnItemStatus, UserInputQuestion};
+use domovoi_model::typed::{
+    FileChangeDetail, ProviderRequestKind, ProviderSessionStatus, ProviderThreadStatus,
+    QuestionOption, TurnItemStatus, UserInputQuestion,
+};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -37,23 +44,27 @@ const SETTLE_PROBES: u32 = 3;
 const SETTLE_RETRY: Duration = Duration::from_millis(100);
 /// pi refuses a prompt that races a compaction it already started.
 const COMPACTING_REJECTION: &str = "Cannot submit a prompt while compaction is in progress";
-const IDLE_DECLINED: &str = "Pi asked for something outside a Domovoi turn, where nobody could answer.";
+const IDLE_DECLINED: &str =
+    "Pi asked for something outside a Domovoi turn, where nobody could answer.";
 
 /// Writes the bundled extension to `<userdata>/caches` (staged, then renamed,
 /// so a pi starting meanwhile never reads half a file); returns its path.
 pub fn write_extension(userdata: &Path) -> Result<PathBuf, String> {
     let dir = userdata.join("caches");
-    std::fs::create_dir_all(&dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("could not create {}: {e}", dir.display()))?;
     let path = dir.join(EXTENSION_FILE);
     let source = EXTENSION_SOURCE.replace("__DOMOVOI_MCP_SERVER__", crate::mcp::SERVER_NAME);
     if std::fs::read_to_string(&path).is_ok_and(|s| s == source) {
         return Ok(path);
     }
     let staged = dir.join(format!(".{EXTENSION_FILE}.{}", crate::util::new_uuid()));
-    std::fs::write(&staged, &source).and_then(|()| std::fs::rename(&staged, &path)).map_err(|e| {
-        let _ = std::fs::remove_file(&staged);
-        format!("could not write the pi extension: {e}")
-    })?;
+    std::fs::write(&staged, &source)
+        .and_then(|()| std::fs::rename(&staged, &path))
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&staged);
+            format!("could not write the pi extension: {e}")
+        })?;
     Ok(path)
 }
 
@@ -98,7 +109,10 @@ pub fn entries(data: &Value) -> Option<Entries> {
             return None;
         }
     }
-    Some(Entries { by_id, leaf: data["leafId"].as_str().map(str::to_owned) })
+    Some(Entries {
+        by_id,
+        leaf: data["leafId"].as_str().map(str::to_owned),
+    })
 }
 
 pub struct Walk {
@@ -114,12 +128,16 @@ pub fn walk(tree: &Entries, stop: Option<&str>) -> Option<Walk> {
     let mut user_entries = vec![];
     let mut current = tree.leaf.clone();
     let reached_stop = loop {
-        let Some(id) = current else { break stop.is_none() };
+        let Some(id) = current else {
+            break stop.is_none();
+        };
         if Some(id.as_str()) == stop {
             break true;
         }
         // An entry the listing doesn't have: the walk can't go on.
-        let Some(entry) = tree.by_id.get(&id) else { break stop.is_none() };
+        let Some(entry) = tree.by_id.get(&id) else {
+            break stop.is_none();
+        };
         if !seen.insert(id.clone()) {
             return None;
         }
@@ -128,7 +146,10 @@ pub fn walk(tree: &Entries, stop: Option<&str>) -> Option<Walk> {
         }
         current = entry.parent.clone();
     };
-    Some(Walk { user_entries, reached_stop })
+    Some(Walk {
+        user_entries,
+        reached_stop,
+    })
 }
 
 /// The first user entry after `through` on the active branch: where a copy
@@ -145,18 +166,40 @@ pub fn next_user_entry(tree: &Entries, through: &str) -> Option<String> {
 
 async fn short_lived(cwd: &str, fork: Option<&str>) -> Result<Arc<PiRpc>, String> {
     let exe = crate::providers::executable(crate::pi_rpc::PI_TOOL)?;
-    let launch = Launch { short_lived: true, no_extensions: true, no_tools: true, fork: fork.map(str::to_owned), user_args: crate::pi_rpc::user_launch_args()?, ..Launch::default() };
-    let (rpc, mut events) = PiRpc::spawn(&exe, &launch, cwd, &crate::pi_rpc::environment("approval-required", None), |_, _| {}).map_err(|e| format!("could not start pi: {e}"))?;
+    let launch = Launch {
+        short_lived: true,
+        no_extensions: true,
+        no_tools: true,
+        fork: fork.map(str::to_owned),
+        user_args: crate::pi_rpc::user_launch_args()?,
+        ..Launch::default()
+    };
+    let (rpc, mut events) = PiRpc::spawn(
+        &exe,
+        &launch,
+        cwd,
+        &crate::pi_rpc::environment("approval-required", None),
+        |_, _| {},
+    )
+    .map_err(|e| format!("could not start pi: {e}"))?;
     tokio::spawn(async move { while events.recv().await.is_some() {} });
     Ok(rpc)
 }
 
 fn session_file(state: &Value) -> Result<String, String> {
-    state["sessionFile"].as_str().filter(|f| !f.is_empty()).map(str::to_owned).ok_or_else(|| "Pi did not report a session file.".to_owned())
+    state["sessionFile"]
+        .as_str()
+        .filter(|f| !f.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| "Pi did not report a session file.".to_owned())
 }
 
 fn not_cancelled(data: &Value, what: &str) -> Result<(), String> {
-    if data["cancelled"] == true { Err(format!("A pi extension cancelled the {what}.")) } else { Ok(()) }
+    if data["cancelled"] == true {
+        Err(format!("A pi extension cancelled the {what}."))
+    } else {
+        Ok(())
+    }
 }
 
 /// A new session file copied from `source`, keeping its conversation through
@@ -165,12 +208,23 @@ pub async fn fork_file(source: &str, cwd: &str, through: Option<&str>) -> Result
     let rpc = short_lived(cwd, Some(source)).await?;
     let result = async {
         if let Some(at) = through {
-            let tree = entries(&rpc.request(json!({ "type": "get_entries" }), DEFAULT_TIMEOUT).await?).ok_or("Pi's session tree could not be read.")?;
+            let tree = entries(
+                &rpc.request(json!({ "type": "get_entries" }), DEFAULT_TIMEOUT)
+                    .await?,
+            )
+            .ok_or("Pi's session tree could not be read.")?;
             if let Some(cut) = next_user_entry(&tree, at) {
-                not_cancelled(&rpc.request(json!({ "type": "fork", "entryId": cut }), LIFECYCLE_TIMEOUT).await?, "fork")?;
+                not_cancelled(
+                    &rpc.request(json!({ "type": "fork", "entryId": cut }), LIFECYCLE_TIMEOUT)
+                        .await?,
+                    "fork",
+                )?;
             }
         }
-        session_file(&rpc.request(json!({ "type": "get_state" }), DEFAULT_TIMEOUT).await?)
+        session_file(
+            &rpc.request(json!({ "type": "get_state" }), DEFAULT_TIMEOUT)
+                .await?,
+        )
     }
     .await;
     rpc.terminate().await;
@@ -182,9 +236,26 @@ pub async fn fork_file(source: &str, cwd: &str, through: Option<&str>) -> Result
 pub async fn rollback_file(source: &str, cwd: &str, before: &str) -> Result<String, String> {
     let rpc = short_lived(cwd, None).await?;
     let result = async {
-        not_cancelled(&rpc.request(json!({ "type": "switch_session", "sessionPath": source }), LIFECYCLE_TIMEOUT).await?, "session switch")?;
-        not_cancelled(&rpc.request(json!({ "type": "fork", "entryId": before }), LIFECYCLE_TIMEOUT).await?, "rollback")?;
-        session_file(&rpc.request(json!({ "type": "get_state" }), DEFAULT_TIMEOUT).await?)
+        not_cancelled(
+            &rpc.request(
+                json!({ "type": "switch_session", "sessionPath": source }),
+                LIFECYCLE_TIMEOUT,
+            )
+            .await?,
+            "session switch",
+        )?;
+        not_cancelled(
+            &rpc.request(
+                json!({ "type": "fork", "entryId": before }),
+                LIFECYCLE_TIMEOUT,
+            )
+            .await?,
+            "rollback",
+        )?;
+        session_file(
+            &rpc.request(json!({ "type": "get_state" }), DEFAULT_TIMEOUT)
+                .await?,
+        )
     }
     .await;
     rpc.terminate().await;
@@ -196,6 +267,8 @@ pub async fn rollback_file(source: &str, cwd: &str, before: &str) -> Result<Stri
 // ---------------------------------------------------------------------------
 
 pub struct PiSession {
+    /// What of the user's tools it could not be given, until the thread says so.
+    problems: std::sync::Mutex<Vec<String>>,
     rpc: Arc<PiRpc>,
     events: Arc<Mutex<mpsc::UnboundedReceiver<PiEvent>>>,
     pub runtime_mode: String,
@@ -217,7 +290,12 @@ pub struct PiSession {
 impl PiSession {
     /// Starts pi for a thread: on its session file when it has one, on a copy
     /// of the fork source for a forked thread's first turn, else on a new session.
-    pub async fn start(input: &TurnInput, native_thread_id: Option<String>, userdata: &Path, log_dir: PathBuf) -> Result<Arc<Self>, String> {
+    pub async fn start(
+        input: &TurnInput,
+        native_thread_id: Option<String>,
+        userdata: &Path,
+        log_dir: PathBuf,
+    ) -> Result<Arc<Self>, String> {
         let exe = crate::providers::executable(crate::pi_rpc::PI_TOOL)?;
         let user_args = crate::pi_rpc::user_launch_args()?;
         let extension = write_extension(userdata)?;
@@ -230,22 +308,62 @@ impl PiSession {
                 None
             }
             (Some(file), _) => Some(file),
-            (None, Some((source, through))) => Some(fork_file(source, &input.cwd, through.as_deref().filter(|t| !t.starts_with(PENDING_REF))).await?),
+            (None, Some((source, through))) => Some(
+                fork_file(
+                    source,
+                    &input.cwd,
+                    through.as_deref().filter(|t| !t.starts_with(PENDING_REF)),
+                )
+                .await?,
+            ),
             (None, None) => None,
         };
-        let mut env = crate::pi_rpc::environment(&input.runtime_mode, crate::mcp::session_for(&input.thread_id));
-        env.push((EXTENSION_PATH_ENV.into(), Some(extension.to_string_lossy().into_owned())));
-        let launch = Launch { extension: Some(extension), user_args, ..Launch::default() };
-        let log = crate::logging::protocol_log(log_dir.join(format!("pi-{}.ndjson", crate::util::new_uuid())));
-        let (rpc, events) = PiRpc::spawn(&exe, &launch, &input.cwd, &env, log).map_err(|e| format!("could not start pi: {e}"))?;
+        let mut env = crate::pi_rpc::environment(
+            &input.runtime_mode,
+            crate::mcp::session_for(&input.thread_id),
+        );
+        let (tools, problems) = crate::agent_tools::agents::pi(&input.tools);
+        env.push((crate::pi_rpc::TOOLS_ENV.into(), tools));
+        env.push((
+            EXTENSION_PATH_ENV.into(),
+            Some(extension.to_string_lossy().into_owned()),
+        ));
+        let launch = Launch {
+            extension: Some(extension),
+            user_args,
+            ..Launch::default()
+        };
+        let log = crate::logging::protocol_log(
+            log_dir.join(format!("pi-{}.ndjson", crate::util::new_uuid())),
+        );
+        let (rpc, events) = PiRpc::spawn(&exe, &launch, &input.cwd, &env, log)
+            .map_err(|e| format!("could not start pi: {e}"))?;
         let opened = async {
             if let Some(file) = &native {
-                not_cancelled(&rpc.request(json!({ "type": "switch_session", "sessionPath": file }), LIFECYCLE_TIMEOUT).await?, "session switch")?;
+                not_cancelled(
+                    &rpc.request(
+                        json!({ "type": "switch_session", "sessionPath": file }),
+                        LIFECYCLE_TIMEOUT,
+                    )
+                    .await?,
+                    "session switch",
+                )?;
             }
-            let state = rpc.request(json!({ "type": "get_state" }), DEFAULT_TIMEOUT).await?;
+            let state = rpc
+                .request(json!({ "type": "get_state" }), DEFAULT_TIMEOUT)
+                .await?;
             let file = session_file(&state)?;
-            let models = rpc.request(json!({ "type": "get_available_models" }), DEFAULT_TIMEOUT).await.ok().and_then(|d| d["models"].as_array().cloned()).unwrap_or_default();
-            let leaf = rpc.request(json!({ "type": "get_entries" }), DEFAULT_TIMEOUT).await.ok().and_then(|d| d["leafId"].as_str().map(str::to_owned));
+            let models = rpc
+                .request(json!({ "type": "get_available_models" }), DEFAULT_TIMEOUT)
+                .await
+                .ok()
+                .and_then(|d| d["models"].as_array().cloned())
+                .unwrap_or_default();
+            let leaf = rpc
+                .request(json!({ "type": "get_entries" }), DEFAULT_TIMEOUT)
+                .await
+                .ok()
+                .and_then(|d| d["leafId"].as_str().map(str::to_owned));
             Ok::<_, String>((state, file, models, leaf))
         }
         .await;
@@ -257,12 +375,16 @@ impl PiSession {
             }
         };
         Ok(Arc::new(PiSession {
+            problems: std::sync::Mutex::new(problems),
             rpc,
             events: Arc::new(Mutex::new(events)),
             runtime_mode: input.runtime_mode.clone(),
             cwd: input.cwd.clone(),
             session_file: std::sync::Mutex::new(file),
-            baseline: (state["model"].clone(), state["thinkingLevel"].as_str().map(str::to_owned)),
+            baseline: (
+                state["model"].clone(),
+                state["thinkingLevel"].as_str().map(str::to_owned),
+            ),
             current_model: std::sync::Mutex::new(state["model"].clone()),
             models,
             last_leaf: std::sync::Mutex::new(leaf),
@@ -270,6 +392,10 @@ impl PiSession {
             idle: Default::default(),
             broken: AtomicBool::new(false),
         }))
+    }
+
+    pub fn take_problems(&self) -> Vec<String> {
+        std::mem::take(&mut *crate::util::locked(&self.problems))
     }
 
     pub fn session_file(&self) -> String {
@@ -316,9 +442,17 @@ impl PiSession {
         match r["type"].as_str() {
             Some("agent_start") => {
                 tracing::warn!(session = %self.session_file(), "pi started work outside a turn; stopping it");
-                let _ = self.rpc.request(json!({ "type": "abort" }), SHORT_TIMEOUT).await;
+                let _ = self
+                    .rpc
+                    .request(json!({ "type": "abort" }), SHORT_TIMEOUT)
+                    .await;
             }
-            Some("extension_ui_request") if matches!(r["method"].as_str(), Some("select" | "confirm" | "input" | "editor")) => {
+            Some("extension_ui_request")
+                if matches!(
+                    r["method"].as_str(),
+                    Some("select" | "confirm" | "input" | "editor")
+                ) =>
+            {
                 tracing::info!(title = %r["title"], "{IDLE_DECLINED}");
                 if let Some(id) = r["id"].as_str() {
                     let _ = self.rpc.send(&json!({ "type": "extension_ui_response", "id": id, "cancelled": true })).await;
@@ -342,11 +476,28 @@ impl PiSession {
     pub async fn rollback(&self, before: &str) -> Result<String, String> {
         self.stop_idle_drain().await;
         let result = async {
-            not_cancelled(&self.rpc.request(json!({ "type": "fork", "entryId": before }), LIFECYCLE_TIMEOUT).await?, "rollback")?;
-            let state = self.rpc.request(json!({ "type": "get_state" }), DEFAULT_TIMEOUT).await?;
+            not_cancelled(
+                &self
+                    .rpc
+                    .request(
+                        json!({ "type": "fork", "entryId": before }),
+                        LIFECYCLE_TIMEOUT,
+                    )
+                    .await?,
+                "rollback",
+            )?;
+            let state = self
+                .rpc
+                .request(json!({ "type": "get_state" }), DEFAULT_TIMEOUT)
+                .await?;
             let file = session_file(&state)?;
             *crate::util::locked(&self.session_file) = file.clone();
-            let leaf = self.rpc.request(json!({ "type": "get_entries" }), DEFAULT_TIMEOUT).await.ok().and_then(|d| d["leafId"].as_str().map(str::to_owned));
+            let leaf = self
+                .rpc
+                .request(json!({ "type": "get_entries" }), DEFAULT_TIMEOUT)
+                .await
+                .ok()
+                .and_then(|d| d["leafId"].as_str().map(str::to_owned));
             *crate::util::locked(&self.last_leaf) = leaf;
             Ok::<_, String>(file)
         }
@@ -360,27 +511,63 @@ impl PiSession {
     /// The model, thinking level and service tier the selection asks for.
     async fn apply_selection(&self, input: &TurnInput) -> Result<(), String> {
         let selection = &input.model_selection;
-        let wanted = if selection.model == crate::providers::PI_DEFAULT_MODEL || selection.model.is_empty() {
-            self.baseline.0["provider"].as_str().zip(self.baseline.0["id"].as_str()).map(|(p, i)| (p.to_owned(), i.to_owned()))
+        let wanted = if selection.model == crate::providers::PI_DEFAULT_MODEL
+            || selection.model.is_empty()
+        {
+            self.baseline.0["provider"]
+                .as_str()
+                .zip(self.baseline.0["id"].as_str())
+                .map(|(p, i)| (p.to_owned(), i.to_owned()))
         } else {
-            Some(crate::pi_rpc::resolve_model_slug(&selection.model, &self.models).ok_or_else(|| format!("Pi has no model `{}`.", selection.model))?)
+            Some(
+                crate::pi_rpc::resolve_model_slug(&selection.model, &self.models)
+                    .ok_or_else(|| format!("Pi has no model `{}`.", selection.model))?,
+            )
         };
         let current = crate::util::locked(&self.current_model).clone();
         let switched = match &wanted {
-            Some((p, i)) if current["provider"].as_str() != Some(p.as_str()) || current["id"].as_str() != Some(i.as_str()) => {
-                let model = self.rpc.request(json!({ "type": "set_model", "provider": p, "modelId": i }), DEFAULT_TIMEOUT).await?;
-                *crate::util::locked(&self.current_model) = if model.is_object() { model } else { json!({ "provider": p, "id": i }) };
+            Some((p, i))
+                if current["provider"].as_str() != Some(p.as_str())
+                    || current["id"].as_str() != Some(i.as_str()) =>
+            {
+                let model = self
+                    .rpc
+                    .request(
+                        json!({ "type": "set_model", "provider": p, "modelId": i }),
+                        DEFAULT_TIMEOUT,
+                    )
+                    .await?;
+                *crate::util::locked(&self.current_model) = if model.is_object() {
+                    model
+                } else {
+                    json!({ "provider": p, "id": i })
+                };
                 true
             }
             _ => false,
         };
         // A model switch resets the level, so it is set again; `default` keeps pi's own.
-        let level = super::claude::chosen(selection, &["thinking"]).map(str::to_owned).or_else(|| (switched || selection.model == crate::providers::PI_DEFAULT_MODEL).then(|| self.baseline.1.clone()).flatten());
+        let level = super::claude::chosen(selection, &["thinking"])
+            .map(str::to_owned)
+            .or_else(|| {
+                (switched || selection.model == crate::providers::PI_DEFAULT_MODEL)
+                    .then(|| self.baseline.1.clone())
+                    .flatten()
+            });
         if let Some(level) = level {
-            self.rpc.request(json!({ "type": "set_thinking_level", "level": level }), DEFAULT_TIMEOUT).await?;
+            self.rpc
+                .request(
+                    json!({ "type": "set_thinking_level", "level": level }),
+                    DEFAULT_TIMEOUT,
+                )
+                .await?;
         }
         if let Some(tier) = super::claude::chosen(selection, &["serviceTier"]) {
-            let tier = if tier == crate::providers::PI_STANDARD_SERVICE_TIER { "" } else { tier };
+            let tier = if tier == crate::providers::PI_STANDARD_SERVICE_TIER {
+                ""
+            } else {
+                tier
+            };
             let data = self.rpc.request(json!({ "type": "prompt", "message": format!("/domovoi-service-tier {tier}").trim_end() }), DEFAULT_TIMEOUT).await?;
             if !matches!(data["disposition"].as_str(), None | Some("handled")) {
                 return Err("Pi ran the service tier command as a message: the Domovoi extension did not load.".into());
@@ -394,10 +581,20 @@ impl PiSession {
     }
 
     /// Runs one turn. Returns the turn and whether the process can take another.
-    pub async fn run_turn(&self, mut turn: Turn, input: TurnInput, mut controls: mpsc::UnboundedReceiver<Control>) -> (Turn, bool) {
+    pub async fn run_turn(
+        &self,
+        mut turn: Turn,
+        input: TurnInput,
+        mut controls: mpsc::UnboundedReceiver<Control>,
+    ) -> (Turn, bool) {
         self.stop_idle_drain().await;
         let file = self.session_file();
-        turn.session(ProviderSessionStatus::Ready, &input.cwd, &input.model_selection.model, None);
+        turn.session(
+            ProviderSessionStatus::Ready,
+            &input.cwd,
+            &input.model_selection.model,
+            None,
+        );
         turn.thread_status(ProviderThreadStatus::Active, Some(&file));
         let mut events = self.events.lock().await;
         // What came since the last turn is not this one's.
@@ -415,7 +612,13 @@ impl PiSession {
             return (turn, self.usable());
         }
         if let Some(title) = input.title.as_deref().filter(|t| !t.trim().is_empty()) {
-            let _ = self.rpc.request(json!({ "type": "set_session_name", "name": title }), DEFAULT_TIMEOUT).await;
+            let _ = self
+                .rpc
+                .request(
+                    json!({ "type": "set_session_name", "name": title }),
+                    DEFAULT_TIMEOUT,
+                )
+                .await;
         }
         turn.turn_started(&format!("{PENDING_REF}{}", crate::util::new_uuid()));
 
@@ -432,7 +635,11 @@ impl PiSession {
                     cmd["customInstructions"] = json!(i);
                 }
                 // A compaction takes as long as a model call over the whole conversation.
-                let _ = compact_tx.send(rpc.request(cmd, Duration::from_secs(30 * 60)).await.map_err(String::from));
+                let _ = compact_tx.send(
+                    rpc.request(cmd, Duration::from_secs(30 * 60))
+                        .await
+                        .map_err(String::from),
+                );
             });
         } else {
             match self.prompt(&input.text, &input.images).await {
@@ -444,7 +651,10 @@ impl PiSession {
                 }
                 Ok(_) => {}
                 Err(e) => {
-                    turn.complete(TurnEnd::Failed, Some(&format!("Pi refused the message: {e}")));
+                    turn.complete(
+                        TurnEnd::Failed,
+                        Some(&format!("Pi refused the message: {e}")),
+                    );
                     return (turn, self.usable());
                 }
             }
@@ -516,6 +726,9 @@ impl PiSession {
                         let sent = self.prompt(&text, &images).await.map(|_| ());
                         let _ = reply.send(sent.map_err(|e| e.to_string()));
                     }
+                    Control::AwaitBackground { reply, .. } => {
+                        let _ = reply.send(vec![]);
+                    }
                     Control::StopSubagent { reply, .. } => {
                         let _ = reply.send(Err("Pi subagents can't be stopped one by one.".into()));
                     }
@@ -563,7 +776,11 @@ impl PiSession {
         (turn, usable)
     }
 
-    async fn prompt(&self, text: &str, images: &[(String, PathBuf)]) -> Result<Value, crate::pi_rpc::RpcError> {
+    async fn prompt(
+        &self,
+        text: &str,
+        images: &[(String, PathBuf)],
+    ) -> Result<Value, crate::pi_rpc::RpcError> {
         use base64::Engine as _;
         let images: Vec<Value> = images
             .iter()
@@ -576,18 +793,30 @@ impl PiSession {
         // A prompt that races a compaction pi started by itself is sent again once it ends.
         for _ in 0..30 {
             match self.rpc.request(cmd.clone(), DEFAULT_TIMEOUT).await {
-                Err(crate::pi_rpc::RpcError::Refused(e)) if e.contains(COMPACTING_REJECTION) => tokio::time::sleep(Duration::from_secs(1)).await,
+                Err(crate::pi_rpc::RpcError::Refused(e)) if e.contains(COMPACTING_REJECTION) => {
+                    tokio::time::sleep(Duration::from_secs(1)).await
+                }
                 other => return other,
             }
         }
-        Err(crate::pi_rpc::RpcError::Refused(COMPACTING_REJECTION.into()))
+        Err(crate::pi_rpc::RpcError::Refused(
+            COMPACTING_REJECTION.into(),
+        ))
     }
 
     /// Whether pi is done: not streaming, compacting, or holding queued
     /// messages. `None` if it didn't answer.
     async fn settled(&self) -> Option<bool> {
-        let s = self.rpc.request(json!({ "type": "get_state" }), DEFAULT_TIMEOUT).await.ok()?;
-        Some(s["isStreaming"] != true && s["isCompacting"] != true && s["pendingMessageCount"].as_u64().unwrap_or(0) == 0)
+        let s = self
+            .rpc
+            .request(json!({ "type": "get_state" }), DEFAULT_TIMEOUT)
+            .await
+            .ok()?;
+        Some(
+            s["isStreaming"] != true
+                && s["isCompacting"] != true
+                && s["pendingMessageCount"].as_u64().unwrap_or(0) == 0,
+        )
     }
 
     /// After a turn: its user entry as its ref (what rollback and fork cut
@@ -598,7 +827,12 @@ impl PiSession {
         if let Some(leaf) = &previous {
             since["since"] = json!(leaf);
         }
-        let tree = self.rpc.request(since, DEFAULT_TIMEOUT).await.ok().and_then(|d| entries(&d));
+        let tree = self
+            .rpc
+            .request(since, DEFAULT_TIMEOUT)
+            .await
+            .ok()
+            .and_then(|d| entries(&d));
         if let Some(tree) = tree {
             match walk(&tree, previous.as_deref()) {
                 // The walk reached the previous leaf: everything after it is this turn's.
@@ -608,18 +842,27 @@ impl PiSession {
                     }
                 }
                 // Rewound or replaced (an extension navigated the tree): no ref is safe to cut at.
-                _ => tracing::info!("pi's session tree moved outside the turn; no turn ref recorded"),
+                _ => {
+                    tracing::info!("pi's session tree moved outside the turn; no turn ref recorded")
+                }
             }
             *crate::util::locked(&self.last_leaf) = tree.leaf.clone();
         }
-        if let Ok(stats) = self.rpc.request(json!({ "type": "get_session_stats" }), SHORT_TIMEOUT).await
+        if let Ok(stats) = self
+            .rpc
+            .request(json!({ "type": "get_session_stats" }), SHORT_TIMEOUT)
+            .await
             && let Some(used) = stats["contextUsage"]["tokens"].as_u64()
         {
             let t = &stats["tokens"];
             turn.token_usage(WindowUse {
                 used_tokens: used,
-                max_tokens: stats["contextUsage"]["contextWindow"].as_u64().or_else(|| self.context_window()),
-                input_tokens: t["input"].as_u64().unwrap_or(0) + t["cacheRead"].as_u64().unwrap_or(0) + t["cacheWrite"].as_u64().unwrap_or(0),
+                max_tokens: stats["contextUsage"]["contextWindow"]
+                    .as_u64()
+                    .or_else(|| self.context_window()),
+                input_tokens: t["input"].as_u64().unwrap_or(0)
+                    + t["cacheRead"].as_u64().unwrap_or(0)
+                    + t["cacheWrite"].as_u64().unwrap_or(0),
                 cached_input_tokens: t["cacheRead"].as_u64().unwrap_or(0),
                 output_tokens: t["output"].as_u64().unwrap_or(0),
                 reasoning_output_tokens: 0,
@@ -629,8 +872,17 @@ impl PiSession {
         }
     }
 
-    async fn respond(&self, turn: &mut Turn, state: &mut TurnState, request_id: &str, decision: &str, answers: Option<&Answers>) {
-        let Some(dialog) = state.dialogs.remove(request_id) else { return };
+    async fn respond(
+        &self,
+        turn: &mut Turn,
+        state: &mut TurnState,
+        request_id: &str,
+        decision: &str,
+        answers: Option<&Answers>,
+    ) {
+        let Some(dialog) = state.dialogs.remove(request_id) else {
+            return;
+        };
         let mut reply = json!({ "type": "extension_ui_response", "id": dialog.native_id });
         if dialog.method == "confirm" {
             match decision {
@@ -642,8 +894,13 @@ impl PiSession {
                 crate::util::locked(&self.approvals).insert(dialog.key.clone());
             }
         } else {
-            match answers.and_then(|a| a.get(&dialog.native_id)).and_then(answer_text) {
-                Some(text) if decision_allows(decision) || decision.is_empty() => reply["value"] = json!(text),
+            match answers
+                .and_then(|a| a.get(&dialog.native_id))
+                .and_then(answer_text)
+            {
+                Some(text) if decision_allows(decision) || decision.is_empty() => {
+                    reply["value"] = json!(text)
+                }
                 _ => reply["cancelled"] = json!(true),
             }
         }
@@ -668,7 +925,11 @@ impl PiSession {
                         turn.assistant(&id, &text, true, None);
                     }
                     "text_end" => {
-                        let text = e["content"].as_str().map(str::to_owned).or_else(|| state.texts.remove(&id)).unwrap_or_default();
+                        let text = e["content"]
+                            .as_str()
+                            .map(str::to_owned)
+                            .or_else(|| state.texts.remove(&id))
+                            .unwrap_or_default();
                         state.texts.remove(&id);
                         turn.assistant(&id, &text, false, None);
                     }
@@ -677,12 +938,30 @@ impl PiSession {
                         text.push_str(e["delta"].as_str().unwrap_or_default());
                         let text = text.clone();
                         let len = text.len();
-                        turn.item_streaming(&id, Work::Reasoning { text, streaming: true }, len);
+                        turn.item_streaming(
+                            &id,
+                            Work::Reasoning {
+                                text,
+                                streaming: true,
+                            },
+                            len,
+                        );
                     }
                     "thinking_end" => {
-                        let text = e["content"].as_str().map(str::to_owned).or_else(|| state.texts.remove(&id)).unwrap_or_default();
+                        let text = e["content"]
+                            .as_str()
+                            .map(str::to_owned)
+                            .or_else(|| state.texts.remove(&id))
+                            .unwrap_or_default();
                         state.texts.remove(&id);
-                        turn.item(&id, Work::Reasoning { text, streaming: false }, TurnItemStatus::Completed);
+                        turn.item(
+                            &id,
+                            Work::Reasoning {
+                                text,
+                                streaming: false,
+                            },
+                            TurnItemStatus::Completed,
+                        );
                     }
                     _ => {}
                 }
@@ -690,7 +969,14 @@ impl PiSession {
             "message_end" if r["message"]["role"] == "assistant" => {
                 let m = &r["message"];
                 match m["stopReason"].as_str() {
-                    Some("error") => state.failure = Some(m["errorMessage"].as_str().unwrap_or("Pi's model call failed.").to_owned()),
+                    Some("error") => {
+                        state.failure = Some(
+                            m["errorMessage"]
+                                .as_str()
+                                .unwrap_or("Pi's model call failed.")
+                                .to_owned(),
+                        )
+                    }
                     Some("aborted") => state.aborted = true,
                     _ => {}
                 }
@@ -710,14 +996,24 @@ impl PiSession {
                 }
             }
             ty @ ("tool_execution_start" | "tool_execution_update" | "tool_execution_end") => {
-                let Some(id) = r["toolCallId"].as_str() else { return };
+                let Some(id) = r["toolCallId"].as_str() else {
+                    return;
+                };
                 let name = r["toolName"].as_str().unwrap_or("tool").to_owned();
                 if ty == "tool_execution_start" {
                     state.tool_args.insert(id.to_owned(), r["args"].clone());
                 }
-                let args = if r["args"].is_null() { state.tool_args.get(id).cloned().unwrap_or(Value::Null) } else { r["args"].clone() };
+                let args = if r["args"].is_null() {
+                    state.tool_args.get(id).cloned().unwrap_or(Value::Null)
+                } else {
+                    r["args"].clone()
+                };
                 let ended = ty == "tool_execution_end";
-                let result = if ended { &r["result"] } else { &r["partialResult"] };
+                let result = if ended {
+                    &r["result"]
+                } else {
+                    &r["partialResult"]
+                };
                 let status = match (ended, r["isError"] == true) {
                     (false, _) => TurnItemStatus::Running,
                     (true, true) if state.interrupted => TurnItemStatus::Interrupted,
@@ -735,7 +1031,13 @@ impl PiSession {
             "compaction_start" => {
                 state.compaction += 1;
                 state.compacting = true;
-                turn.item(&format!("{base}:compaction:{}", state.compaction), Work::Compaction { before_token_count: None }, TurnItemStatus::Running);
+                turn.item(
+                    &format!("{base}:compaction:{}", state.compaction),
+                    Work::Compaction {
+                        before_token_count: None,
+                    },
+                    TurnItemStatus::Running,
+                );
             }
             "compaction_end" => {
                 state.compacting = false;
@@ -744,12 +1046,21 @@ impl PiSession {
                 let status = if r["aborted"] == true {
                     TurnItemStatus::Cancelled
                 } else if r["errorMessage"].as_str().is_some() && r["willRetry"] != true {
-                    state.failure.get_or_insert(format!("Compaction failed: {}", r["errorMessage"].as_str().unwrap_or_default()));
+                    state.failure.get_or_insert(format!(
+                        "Compaction failed: {}",
+                        r["errorMessage"].as_str().unwrap_or_default()
+                    ));
                     TurnItemStatus::Failed
                 } else {
                     TurnItemStatus::Completed
                 };
-                turn.item(&id, Work::Compaction { before_token_count: before }, status);
+                turn.item(
+                    &id,
+                    Work::Compaction {
+                        before_token_count: before,
+                    },
+                    status,
+                );
             }
             "auto_retry_start" => {
                 let message = format!(
@@ -757,16 +1068,36 @@ impl PiSession {
                     r["attempt"].as_u64().unwrap_or(1),
                     r["maxAttempts"].as_u64().unwrap_or(1),
                     r["delayMs"].as_u64().unwrap_or(0).div_ceil(1000),
-                    r["errorMessage"].as_str().unwrap_or("the model call failed")
+                    r["errorMessage"]
+                        .as_str()
+                        .unwrap_or("the model call failed")
                 );
-                turn.item(&format!("{base}:retry:{}", r["attempt"]), Work::Notice { message }, TurnItemStatus::Completed);
+                turn.item(
+                    &format!("{base}:retry:{}", r["attempt"]),
+                    Work::Notice { message },
+                    TurnItemStatus::Completed,
+                );
             }
             "auto_retry_end" if r["success"] == false => {
-                state.failure = Some(r["finalError"].as_str().unwrap_or("Pi gave up retrying the model call.").to_owned());
+                state.failure = Some(
+                    r["finalError"]
+                        .as_str()
+                        .unwrap_or("Pi gave up retrying the model call.")
+                        .to_owned(),
+                );
             }
             "extension_error" => {
-                let message = format!("Pi extension {} failed ({}): {}", extension_name(r["extensionPath"].as_str()), r["event"].as_str().unwrap_or("event"), r["error"].as_str().unwrap_or("unknown error"));
-                turn.item(&format!("{base}:extension-error:{}", crate::util::new_uuid()), Work::Notice { message }, TurnItemStatus::Failed);
+                let message = format!(
+                    "Pi extension {} failed ({}): {}",
+                    extension_name(r["extensionPath"].as_str()),
+                    r["event"].as_str().unwrap_or("event"),
+                    r["error"].as_str().unwrap_or("unknown error")
+                );
+                turn.item(
+                    &format!("{base}:extension-error:{}", crate::util::new_uuid()),
+                    Work::Notice { message },
+                    TurnItemStatus::Failed,
+                );
             }
             "extension_ui_request" => self.dialog(turn, state, r).await,
             _ => {}
@@ -774,21 +1105,33 @@ impl PiSession {
     }
 
     async fn dialog(&self, turn: &mut Turn, state: &mut TurnState, r: &Value) {
-        let (Some(method), Some(native_id)) = (r["method"].as_str(), r["id"].as_str()) else { return };
+        let (Some(method), Some(native_id)) = (r["method"].as_str(), r["id"].as_str()) else {
+            return;
+        };
         let title = r["title"].as_str().unwrap_or(method).to_owned();
         let message = r["message"].as_str().unwrap_or_default().to_owned();
         match method {
             "notify" => {
                 if !message.is_empty() {
-                    turn.item(&format!("notify:{native_id}"), Work::Notice { message }, TurnItemStatus::Completed);
+                    turn.item(
+                        &format!("notify:{native_id}"),
+                        Work::Notice { message },
+                        TurnItemStatus::Completed,
+                    );
                 }
                 return;
             }
             "select" | "confirm" | "input" | "editor" => {}
             // What Domovoi's extension passes on of an account's limits.
             "setStatus" if r["statusKey"] == crate::usage_limits::PI_LIMITS_STATUS => {
-                if let Some(status) = r["statusText"].as_str().and_then(|text| serde_json::from_str::<Value>(text).ok()) {
-                    crate::usage_limits::merge_shown(&turn.instance, crate::usage_limits::pi_windows(&status));
+                if let Some(status) = r["statusText"]
+                    .as_str()
+                    .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                {
+                    crate::usage_limits::merge_shown(
+                        &turn.instance,
+                        crate::usage_limits::pi_windows(&status),
+                    );
                 }
                 return;
             }
@@ -797,18 +1140,42 @@ impl PiSession {
         }
         let key = format!("{}:{title}{message}", title.len());
         if method == "confirm" && crate::util::locked(&self.approvals).contains(&key) {
-            let _ = self.rpc.send(&json!({ "type": "extension_ui_response", "id": native_id, "confirmed": true })).await;
+            let _ = self
+                .rpc
+                .send(
+                    &json!({ "type": "extension_ui_response", "id": native_id, "confirmed": true }),
+                )
+                .await;
             return;
         }
         let request_id = if method == "confirm" {
-            let prompt = if message.is_empty() { title.clone() } else { message };
+            let prompt = if message.is_empty() {
+                title.clone()
+            } else {
+                message
+            };
             turn.open_request(native_id, native_id, approval_kind(&title), &prompt)
         } else {
-            turn.open_user_input(native_id, native_id, vec![question(native_id, method, &title, r)])
+            turn.open_user_input(
+                native_id,
+                native_id,
+                vec![question(native_id, method, &title, r)],
+            )
         };
         // pi resolves the dialog itself when its timeout passes (0: never).
-        let expires = r["timeout"].as_u64().filter(|t| *t > 0).map(|t| tokio::time::Instant::now() + Duration::from_millis(t));
-        state.dialogs.insert(request_id, Dialog { native_id: native_id.to_owned(), method: method.to_owned(), key, expires });
+        let expires = r["timeout"]
+            .as_u64()
+            .filter(|t| *t > 0)
+            .map(|t| tokio::time::Instant::now() + Duration::from_millis(t));
+        state.dialogs.insert(
+            request_id,
+            Dialog {
+                native_id: native_id.to_owned(),
+                method: method.to_owned(),
+                key,
+                expires,
+            },
+        );
     }
 }
 
@@ -856,7 +1223,10 @@ struct Dialog {
 
 /// The extension asks `Allow <tool>?`: edits and writes as file changes.
 pub fn approval_kind(title: &str) -> ProviderRequestKind {
-    match title.strip_prefix("Allow ").and_then(|t| t.strip_suffix('?')) {
+    match title
+        .strip_prefix("Allow ")
+        .and_then(|t| t.strip_suffix('?'))
+    {
         Some("edit" | "write") => ProviderRequestKind::FileChange,
         _ => ProviderRequestKind::Command,
     }
@@ -864,24 +1234,58 @@ pub fn approval_kind(title: &str) -> ProviderRequestKind {
 
 /// A `select`, `input` or `editor` dialog as a question keyed by its native id.
 pub fn question(native_id: &str, method: &str, title: &str, r: &Value) -> UserInputQuestion {
-    let option = |label: &str, description: &str, value: &str| QuestionOption { label: label.to_owned(), description: description.to_owned(), value: Some(value.to_owned()), preview: None };
+    let option = |label: &str, description: &str, value: &str| QuestionOption {
+        label: label.to_owned(),
+        description: description.to_owned(),
+        value: Some(value.to_owned()),
+        preview: None,
+    };
     let options = match method {
-        "select" => r["options"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|o| if o.is_empty() { option("Empty value", "Empty value", "") } else { option(o, o, o) }).collect(),
+        "select" => r["options"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(|o| {
+                if o.is_empty() {
+                    option("Empty value", "Empty value", "")
+                } else {
+                    option(o, o, o)
+                }
+            })
+            .collect(),
         "editor" => vec![],
-        _ => vec![option("Submit empty value", "Send an empty string to the extension.", "")],
+        _ => vec![option(
+            "Submit empty value",
+            "Send an empty string to the extension.",
+            "",
+        )],
     };
     // Select and editor dialogs carry only a title: show it once, as the question.
-    let detail = [r["message"].as_str(), r["placeholder"].as_str()].into_iter().flatten().find(|t| !t.trim().is_empty());
-    let title = if title.trim().is_empty() { "Question" } else { title };
+    let detail = [r["message"].as_str(), r["placeholder"].as_str()]
+        .into_iter()
+        .flatten()
+        .find(|t| !t.trim().is_empty());
+    let title = if title.trim().is_empty() {
+        "Question"
+    } else {
+        title
+    };
     UserInputQuestion {
         id: native_id.to_owned(),
-        header: if detail.is_some() { title.to_owned() } else { "Question".to_owned() },
+        header: if detail.is_some() {
+            title.to_owned()
+        } else {
+            "Question".to_owned()
+        },
         question: detail.unwrap_or(title).to_owned(),
         options,
         multi_select: None,
         allow_custom_answer: (method != "select").then_some(true),
-        initial_answer: (method == "editor").then(|| r["prefill"].as_str().unwrap_or_default().to_owned()),
+        initial_answer: (method == "editor")
+            .then(|| r["prefill"].as_str().unwrap_or_default().to_owned()),
         required: None,
+        url: None,
     }
 }
 
@@ -897,18 +1301,35 @@ fn answer_text(v: &Value) -> Option<String> {
 fn content_text(content: &Value) -> String {
     match content {
         Value::String(s) => s.clone(),
-        Value::Array(blocks) => blocks.iter().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect(),
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter(|b| b["type"] == "text")
+            .filter_map(|b| b["text"].as_str())
+            .collect(),
         _ => String::new(),
     }
 }
 
 fn extension_name(path: Option<&str>) -> String {
-    let Some(path) = path else { return "Pi extension".into() };
+    let Some(path) = path else {
+        return "Pi extension".into();
+    };
     let parts: Vec<&str> = path.split(['/', '\\']).filter(|p| !p.is_empty()).collect();
-    let file = parts.last().map(|f| f.rsplit_once('.').map_or(*f, |(n, _)| n)).unwrap_or_default();
+    let file = parts
+        .last()
+        .map(|f| f.rsplit_once('.').map_or(*f, |(n, _)| n))
+        .unwrap_or_default();
     // A folder extension loads from its index file: the folder names it.
-    let name = if file == "index" { parts.len().checked_sub(2).map_or(file, |i| parts[i]) } else { file };
-    if name.is_empty() { "Pi extension".into() } else { name.to_owned() }
+    let name = if file == "index" {
+        parts.len().checked_sub(2).map_or(file, |i| parts[i])
+    } else {
+        file
+    };
+    if name.is_empty() {
+        "Pi extension".into()
+    } else {
+        name.to_owned()
+    }
 }
 
 /// A pi tool call as a turn item: shell commands, file edits, or a generic tool.
@@ -916,22 +1337,53 @@ pub fn tool_work(name: &str, args: &Value, result: &Value, ended: bool, is_error
     let text = content_text(&result["content"]);
     match name {
         "bash" | "powershell" => {
-            let exit_code = result["structuredContent"]["exit_code"].as_i64().or_else(|| result["details"]["exitCode"].as_i64()).or_else(|| ended.then_some(i64::from(is_error)));
-            Work::Command { input: args["command"].as_str().unwrap_or_default().to_owned(), output: (!text.is_empty()).then_some(text), exit_code }
+            let exit_code = result["structuredContent"]["exit_code"]
+                .as_i64()
+                .or_else(|| result["details"]["exitCode"].as_i64())
+                .or_else(|| ended.then_some(i64::from(is_error)));
+            Work::Command {
+                input: args["command"].as_str().unwrap_or_default().to_owned(),
+                output: (!text.is_empty()).then_some(text),
+                exit_code,
+            }
         }
-        "edit" | "write" if args["path"].as_str().or(args["file_path"].as_str()).is_some() => {
-            let path = args["path"].as_str().or(args["file_path"].as_str()).unwrap_or_default();
-            let file_name = Path::new(path).file_name().map_or_else(|| path.to_owned(), |n| n.to_string_lossy().into_owned());
+        "edit" | "write"
+            if args["path"]
+                .as_str()
+                .or(args["file_path"].as_str())
+                .is_some() =>
+        {
+            let path = args["path"]
+                .as_str()
+                .or(args["file_path"].as_str())
+                .unwrap_or_default();
+            let file_name = Path::new(path)
+                .file_name()
+                .map_or_else(|| path.to_owned(), |n| n.to_string_lossy().into_owned());
             let operation = if name == "write" { "add" } else { "update" };
-            let patch = result["details"]["patch"].as_str().map(str::to_owned).or_else(|| (is_error && !text.trim().is_empty()).then(|| text.clone()));
+            let patch = result["details"]["patch"]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| (is_error && !text.trim().is_empty()).then(|| text.clone()));
             let texts = if name == "write" {
-                args["content"].as_str().map(|c| (String::new(), c.to_owned()))
+                args["content"]
+                    .as_str()
+                    .map(|c| (String::new(), c.to_owned()))
             } else {
-                args["oldText"].as_str().zip(args["newText"].as_str()).map(|(o, n)| (o.to_owned(), n.to_owned()))
+                args["oldText"]
+                    .as_str()
+                    .zip(args["newText"].as_str())
+                    .map(|(o, n)| (o.to_owned(), n.to_owned()))
             };
             Work::FileChange {
                 file_name,
-                changes: vec![FileChangeDetail { operation: operation.into(), path: path.to_owned(), old_path: None, file_type: None, mime_type: None }],
+                changes: vec![FileChangeDetail {
+                    operation: operation.into(),
+                    path: path.to_owned(),
+                    old_path: None,
+                    file_type: None,
+                    mime_type: None,
+                }],
                 texts,
                 patch,
                 error: None,
@@ -939,7 +1391,16 @@ pub fn tool_work(name: &str, args: &Value, result: &Value, ended: bool, is_error
         }
         _ => {
             let output = tool_output(result, name);
-            Work::Tool { name: name.to_owned(), input: if args.is_null() { json!({}) } else { args.clone() }, output, viewed_image_path: None }
+            Work::Tool {
+                name: name.to_owned(),
+                input: if args.is_null() {
+                    json!({})
+                } else {
+                    args.clone()
+                },
+                output,
+                viewed_image_path: None,
+            }
         }
     }
 }
@@ -953,11 +1414,16 @@ fn tool_output(result: &Value, name: &str) -> Option<Value> {
         _ => vec![],
     };
     let mut structured = result["structuredContent"].clone();
-    let mcp = name.starts_with("mcp__") && result["details"]["server"].is_string() && structured["content"].is_array();
+    let mcp = name.starts_with("mcp__")
+        && result["details"]["server"].is_string()
+        && structured["content"].is_array();
     if mcp {
         structured = structured["structuredContent"].clone();
     }
-    if structured.as_str().is_some_and(|s| s == content_text(&Value::Array(content.clone()))) {
+    if structured
+        .as_str()
+        .is_some_and(|s| s == content_text(&Value::Array(content.clone())))
+    {
         structured = Value::Null;
     }
     if !structured.is_null() && serde_json::to_vec(&structured).map_or(0, |b| b.len()) > 64 * 1024 {
@@ -991,40 +1457,94 @@ mod tests {
     #[test]
     fn a_turn_walk_stops_at_the_previous_leaf() {
         // u1 -> a1 | u2 -> a2 -> u3(steer) -> a3
-        let t = tree(json!([e("u1", None, true), e("a1", Some("u1"), false), e("u2", Some("a1"), true), e("a2", Some("u2"), false), e("u3", Some("a2"), true), e("a3", Some("u3"), false)]), "a3");
+        let t = tree(
+            json!([
+                e("u1", None, true),
+                e("a1", Some("u1"), false),
+                e("u2", Some("a1"), true),
+                e("a2", Some("u2"), false),
+                e("u3", Some("a2"), true),
+                e("a3", Some("u3"), false)
+            ]),
+            "a3",
+        );
         let w = walk(&t, Some("a1")).unwrap();
         assert!(w.reached_stop);
-        assert_eq!(w.user_entries, ["u3", "u2"], "newest first: the turn's own entry is the last");
-        assert!(!walk(&t, Some("gone")).unwrap().reached_stop, "a rewound or replaced tree does not reach the old leaf");
+        assert_eq!(
+            w.user_entries,
+            ["u3", "u2"],
+            "newest first: the turn's own entry is the last"
+        );
+        assert!(
+            !walk(&t, Some("gone")).unwrap().reached_stop,
+            "a rewound or replaced tree does not reach the old leaf"
+        );
         assert_eq!(next_user_entry(&t, "u1").as_deref(), Some("u2"));
-        assert_eq!(next_user_entry(&t, "u3"), None, "through the latest turn: nothing to cut");
+        assert_eq!(
+            next_user_entry(&t, "u3"),
+            None,
+            "through the latest turn: nothing to cut"
+        );
     }
 
     #[test]
     fn a_tree_that_is_not_one_is_refused() {
-        assert!(entries(&json!({ "entries": [e("x", None, true), e("x", None, false)] })).is_none(), "an id twice");
+        assert!(
+            entries(&json!({ "entries": [e("x", None, true), e("x", None, false)] })).is_none(),
+            "an id twice"
+        );
         assert!(entries(&json!({ "entries": [{ "id": "x", "parentId": 3 }] })).is_none());
-        let cyclic = tree(json!([e("a", Some("b"), true), e("b", Some("a"), false)]), "a");
+        let cyclic = tree(
+            json!([e("a", Some("b"), true), e("b", Some("a"), false)]),
+            "a",
+        );
         assert!(walk(&cyclic, None).is_none());
     }
 
     #[test]
     fn compact_is_a_command_only_by_itself() {
         assert_eq!(parse_compact(" /compact "), Some(None));
-        assert_eq!(parse_compact("/compact keep the API notes"), Some(Some("keep the API notes".into())));
+        assert_eq!(
+            parse_compact("/compact keep the API notes"),
+            Some(Some("keep the API notes".into()))
+        );
         assert_eq!(parse_compact("/compacted"), None);
         assert_eq!(parse_compact("please /compact"), None);
     }
 
     #[test]
     fn dialogs_become_approvals_and_questions() {
-        assert_eq!(approval_kind("Allow edit?"), ProviderRequestKind::FileChange);
+        assert_eq!(
+            approval_kind("Allow edit?"),
+            ProviderRequestKind::FileChange
+        );
         assert_eq!(approval_kind("Allow bash?"), ProviderRequestKind::Command);
         let q = question("d1", "select", "Pick", &json!({ "options": ["a", ""] }));
-        assert_eq!((q.header.as_str(), q.question.as_str()), ("Question", "Pick"));
-        assert_eq!(q.options.iter().map(|o| o.label.as_str()).collect::<Vec<_>>(), ["a", "Empty value"]);
-        let q = question("d2", "editor", "Edit", &json!({ "message": "The commit message", "prefill": "fix:" }));
-        assert_eq!((q.header.as_str(), q.question.as_str(), q.initial_answer.as_deref()), ("Edit", "The commit message", Some("fix:")));
+        assert_eq!(
+            (q.header.as_str(), q.question.as_str()),
+            ("Question", "Pick")
+        );
+        assert_eq!(
+            q.options
+                .iter()
+                .map(|o| o.label.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "Empty value"]
+        );
+        let q = question(
+            "d2",
+            "editor",
+            "Edit",
+            &json!({ "message": "The commit message", "prefill": "fix:" }),
+        );
+        assert_eq!(
+            (
+                q.header.as_str(),
+                q.question.as_str(),
+                q.initial_answer.as_deref()
+            ),
+            ("Edit", "The commit message", Some("fix:"))
+        );
         assert_eq!(answer_text(&json!(["x", "y"])).as_deref(), Some("x"));
     }
 
@@ -1032,24 +1552,51 @@ mod tests {
     fn tools_become_commands_file_changes_or_tools() {
         let ok = json!({ "content": [{ "type": "text", "text": "hi\n" }], "details": { "exitCode": 0 } });
         match tool_work("bash", &json!({ "command": "echo hi" }), &ok, true, false) {
-            Work::Command { input, output, exit_code } => assert_eq!((input.as_str(), output.as_deref(), exit_code), ("echo hi", Some("hi\n"), Some(0))),
+            Work::Command {
+                input,
+                output,
+                exit_code,
+            } => assert_eq!(
+                (input.as_str(), output.as_deref(), exit_code),
+                ("echo hi", Some("hi\n"), Some(0))
+            ),
             _ => panic!("not a command"),
         }
         let patch = json!({ "content": [], "details": { "patch": "--- a\n+++ b\n" } });
-        match tool_work("edit", &json!({ "path": "/w/src/a.rs", "oldText": "x", "newText": "y" }), &patch, true, false) {
-            Work::FileChange { file_name, patch, texts, .. } => {
+        match tool_work(
+            "edit",
+            &json!({ "path": "/w/src/a.rs", "oldText": "x", "newText": "y" }),
+            &patch,
+            true,
+            false,
+        ) {
+            Work::FileChange {
+                file_name,
+                patch,
+                texts,
+                ..
+            } => {
                 assert_eq!(file_name, "a.rs");
                 assert_eq!(patch.as_deref(), Some("--- a\n+++ b\n"));
                 assert_eq!(texts, Some(("x".into(), "y".into())));
             }
             _ => panic!("not a file change"),
         }
-        match tool_work("read", &json!({ "path": "a" }), &json!({ "content": [{ "type": "text", "text": "body" }] }), true, false) {
+        match tool_work(
+            "read",
+            &json!({ "path": "a" }),
+            &json!({ "content": [{ "type": "text", "text": "body" }] }),
+            true,
+            false,
+        ) {
             Work::Tool { output, .. } => assert_eq!(output, Some(json!("body"))),
             _ => panic!("not a tool"),
         }
         assert_eq!(extension_name(Some("/x/ext/index.ts")), "ext");
-        assert_eq!(extension_name(Some("/x/caches/domovoi-pi-extension.ts")), "domovoi-pi-extension");
+        assert_eq!(
+            extension_name(Some("/x/caches/domovoi-pi-extension.ts")),
+            "domovoi-pi-extension"
+        );
     }
 
     #[test]
@@ -1057,9 +1604,16 @@ mod tests {
         let u = std::env::temp_dir().join(format!("domovoi-pi-ext-{}", crate::util::new_uuid()));
         let p = write_extension(&u).unwrap();
         let text = std::fs::read_to_string(&p).unwrap();
-        assert!(text.contains(&format!("const SERVER = \"{}\";", crate::mcp::SERVER_NAME)) && !text.contains("__DOMOVOI_MCP_SERVER__"));
+        assert!(
+            text.contains(&format!("const SERVER = \"{}\";", crate::mcp::SERVER_NAME))
+                && !text.contains("__DOMOVOI_MCP_SERVER__")
+        );
         assert_eq!(write_extension(&u).unwrap(), p);
-        assert_eq!(std::fs::read_dir(p.parent().unwrap()).unwrap().count(), 1, "nothing staged is left");
+        assert_eq!(
+            std::fs::read_dir(p.parent().unwrap()).unwrap().count(),
+            1,
+            "nothing staged is left"
+        );
         let _ = std::fs::remove_dir_all(u);
     }
 }

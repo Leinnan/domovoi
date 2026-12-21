@@ -173,7 +173,7 @@ object ModeInfo {
  * and one button that is Send, Steer or Stop as the turn needs.
  */
 @Composable
-fun Composer(core: Core, modifier: Modifier = Modifier) {
+fun Composer(core: Core, modifier: Modifier = Modifier, manageModels: () -> Unit = {}) {
     val composer by core.view.composer.watch()
     val threadId by core.view.threadId.watch()
     val context = LocalContext.current
@@ -298,15 +298,16 @@ fun Composer(core: Core, modifier: Modifier = Modifier) {
     Column(modifier.fillMaxWidth().padding(horizontal = Space.s, vertical = Space.xs), verticalArrangement = Arrangement.spacedBy(Space.s)) {
         ProviderNotice(composer) { core.update(Event.RefreshProviders) }
         val mention = composer.mention
-        if (mention != null && mention.suggestions.isNotEmpty()) {
+        if (mention != null && mention.items.isNotEmpty()) {
             ChipRow {
-                mention.suggestions.forEachIndexed { index, entry ->
+                mention.items.forEachIndexed { index, item ->
                     // The one the keyboard's arrows have reached (Enter or Tab takes it).
                     val highlighted = index == mention.highlighted.toInt()
                     SuggestionChip(
-                        onClick = { core.update(Event.PickMention(entry.path)) },
-                        label = { Text(entry.name) },
-                        icon = { Icon(if (entry.directory) Icons.Outlined.Folder else Icons.Outlined.Description, null, modifier = Modifier.size(16.dp)) },
+                        onClick = { core.update(Event.PickMention(item.id)) },
+                        label = { Text(item.label) },
+                        icon = { Icon(mentionIcon(item.kind), null, modifier = Modifier.size(16.dp)) },
+                        modifier = Modifier.semantics { contentDescription = item.spoken() },
                         colors = if (highlighted) SuggestionChipDefaults.suggestionChipColors(
                             containerColor = MaterialTheme.colorScheme.secondaryContainer,
                             labelColor = MaterialTheme.colorScheme.onSecondaryContainer,
@@ -330,6 +331,25 @@ fun Composer(core: Core, modifier: Modifier = Modifier) {
                         icon = { Icon(Icons.Outlined.AutoAwesome, null, modifier = Modifier.size(16.dp)) },
                         modifier = Modifier.spokenCommand("Skill", skill),
                     )
+                }
+            }
+        }
+        val promptSuggestion = composer.promptSuggestion?.takeIf {
+            field.text.isEmpty() && mention == null && composer.slashCommands.isEmpty() && composer.skills.isEmpty()
+        }
+        if (promptSuggestion != null) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = { core.update(Event.AcceptPromptSuggestion) }) { Text("Use suggestion") }
+                Text(
+                    promptSuggestion,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                IconButton(onClick = { core.update(Event.DismissPromptSuggestion) }) {
+                    Icon(Icons.Outlined.Close, "Dismiss prompt suggestion", modifier = Modifier.size(18.dp))
                 }
             }
         }
@@ -402,7 +422,7 @@ fun Composer(core: Core, modifier: Modifier = Modifier) {
                                 // takes the first slash command or skill; with no list open,
                                 // Up and Down step through the thread's earlier prompts.
                                 if (e.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
-                                val picking = composer.mention?.suggestions?.isNotEmpty() == true
+                                val picking = composer.mention?.items?.isNotEmpty() == true
                                 val accept = e.key == Key.Enter || e.key == Key.NumPadEnter || e.key == Key.Tab
                                 val listing = picking || composer.slashCommands.isNotEmpty() || composer.skills.isNotEmpty()
                                 val caret = field.selection
@@ -439,6 +459,15 @@ fun Composer(core: Core, modifier: Modifier = Modifier) {
                                     !picking && accept && !e.isShiftPressed && composer.skills.isNotEmpty() -> {
                                         if (field.text != composer.draft) core.update(Event.SetDraft(field.text))
                                         core.update(Event.PickSkill(composer.skills.first().name))
+                                        true
+                                    }
+                                    // Tab only: Enter in an empty field stays the keyboard's own.
+                                    !listing && e.key == Key.Tab && !e.isShiftPressed && composer.promptSuggestion != null && field.text.isEmpty() -> {
+                                        core.update(Event.AcceptPromptSuggestion)
+                                        true
+                                    }
+                                    !listing && e.key == Key.Escape && composer.promptSuggestion != null && field.text.isEmpty() -> {
+                                        core.update(Event.DismissPromptSuggestion)
                                         true
                                     }
                                     else -> false
@@ -547,7 +576,7 @@ fun Composer(core: Core, modifier: Modifier = Modifier) {
             }
         }
     }
-    options?.let { ComposerOptionsSheet(core, it) { options = null } }
+    options?.let { ComposerOptionsSheet(core, it, manageModels) { options = null } }
     if (stashList) {
         LaunchedEffect(composer.stash.isEmpty()) { if (composer.stash.isEmpty()) stashList = false }
         StashSheet(composer.stash, restore = { stashList = false; core.update(Event.RestoreStash(it.toUInt())) }, drop = { core.update(Event.DropStash(it.toUInt())) }) { stashList = false }

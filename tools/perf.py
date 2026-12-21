@@ -25,7 +25,7 @@ Measurements are the divan benches (median per bench), and every line
 `PERF <name> <value> <unit>` the ignored `perf_*` tests print. All of them are
 costs: lower is better.
 
-Groups (`--only`): bench, store, load, remote, real. `real` needs a copy of a real
+Groups (`--only`): bench, memory, store, load, remote, real. `real` needs a copy of a real
 home (`--real-home`, default `.reference/perf-home` when it exists); it is
 copied again before it is opened and never written.
 """
@@ -58,12 +58,13 @@ BUILDS = [
     ("bench", "bench-frames", ["bench", "--no-run", "-p", "domovoi-rpc", "--bench", "frames"], ("frames", "bench"), BENCH_ARGS),
     ("bench", "bench-thread", ["bench", "--no-run", "-p", "domovoi-model", "--bench", "thread"], ("thread", "bench"), BENCH_ARGS),
     ("bench", "bench-view", ["bench", "--no-run", "-p", "domovoi_core", "--bench", "view"], ("view", "bench"), BENCH_ARGS),
+    ("memory", "core-memory", ["bench", "--no-run", "-p", "domovoi_core", "--bench", "core_memory"], ("core_memory", "bench"), []),
     ("store", "server-unit", ["test", "--release", "--no-run", "-p", "domovoi-server", "--bin", "domovoi-server"], ("domovoi-server", "bin-test"), PERF_TEST_ARGS),
     ("load", "provider-turns", ["test", "--release", "--no-run", "-p", "domovoi-server", "--test", "provider_turns"], ("provider_turns", "test"), PERF_TEST_ARGS),
     ("remote", "remote-access", ["test", "--release", "--no-run", "-p", "domovoi-server", "--test", "remote_access"], ("remote_access", "test"), PERF_TEST_ARGS),
 ]
 SERVER = "domovoi-server"
-GROUPS = ["bench", "store", "load", "remote", "real"]
+GROUPS = ["bench", "memory", "store", "load", "remote", "real"]
 # Within `server-unit`: the real-home measurement is its own group.
 REAL_TEST = "perf_real_home"
 

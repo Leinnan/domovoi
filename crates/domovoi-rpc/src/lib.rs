@@ -4,16 +4,19 @@
 //! ([`packed`]). With the `server` feature, the loop that serves a connection
 //! ([`connection`]) and the table of methods it calls ([`router`]).
 
-#![allow(clippy::disallowed_types, reason = "the RPC framing: a payload is JSON until the handler's own type reads it")]
+#![allow(
+    clippy::disallowed_types,
+    reason = "the RPC framing: a payload is JSON until the handler's own type reads it"
+)]
 
+#[cfg(feature = "axum")]
+pub mod axum_ws;
 #[cfg(feature = "server")]
 pub mod connection;
 pub mod message;
 pub mod packed;
 #[cfg(feature = "server")]
 pub mod router;
-#[cfg(feature = "axum")]
-pub mod axum_ws;
 
 #[cfg(feature = "server")]
 pub use connection::{ConnectionOptions, serve_connection};

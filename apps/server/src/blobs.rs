@@ -73,15 +73,23 @@ impl Variant {
 
     /// The size this rendering of a `width` × `height` image has.
     pub fn fit(self, (width, height): (u32, u32)) -> (u32, u32) {
-        let (short, long) = (width.min(height).max(1) as f64, width.max(height).max(1) as f64);
+        let (short, long) = (
+            width.min(height).max(1) as f64,
+            width.max(height).max(1) as f64,
+        );
         let scale = match self {
             Self::Display => (DISPLAY_EDGE as f64 / long).min(1.0),
-            Self::Thumb => (THUMB_SHORT_EDGE as f64 / short).min(THUMB_LONG_EDGE as f64 / long).min(1.0),
+            Self::Thumb => (THUMB_SHORT_EDGE as f64 / short)
+                .min(THUMB_LONG_EDGE as f64 / long)
+                .min(1.0),
         };
         if scale >= 1.0 {
             (width, height)
         } else {
-            (((width as f64 * scale).round() as u32).max(1), ((height as f64 * scale).round() as u32).max(1))
+            (
+                ((width as f64 * scale).round() as u32).max(1),
+                ((height as f64 * scale).round() as u32).max(1),
+            )
         }
     }
 }
@@ -106,7 +114,12 @@ fn extension(mime: &str) -> &'static str {
     }
 }
 
-const EXTENSIONS: [(&str, &str); 4] = [("png", "image/png"), ("jpg", "image/jpeg"), ("gif", "image/gif"), ("webp", "image/webp")];
+const EXTENSIONS: [(&str, &str); 4] = [
+    ("png", "image/png"),
+    ("jpg", "image/jpeg"),
+    ("gif", "image/gif"),
+    ("webp", "image/webp"),
+];
 
 pub fn root(userdata: &Path) -> PathBuf {
     userdata.join("blobs")
@@ -118,7 +131,10 @@ fn shard(userdata: &Path, sha: &str) -> PathBuf {
 
 /// A lowercase hex SHA-256.
 pub fn is_sha(text: &str) -> bool {
-    text.len() == 64 && text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    text.len() == 64
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -155,12 +171,18 @@ pub fn put(userdata: &Path, bytes: &[u8], mime: &str) -> io::Result<Blob> {
     if !path.is_file() {
         write_atomically(&path, bytes)?;
     }
-    Ok(Blob { sha, mime, width: size.width as u32, height: size.height as u32 })
+    Ok(Blob {
+        sha,
+        mime,
+        width: size.width as u32,
+        height: size.height as u32,
+    })
 }
 
 /// Files already stored, by path, size and modification time, so a file
 /// shown again is not read and hashed again.
-static FILES: parking_lot::Mutex<Option<HashMap<(PathBuf, u64, SystemTime), Blob>>> = parking_lot::const_mutex(None);
+static FILES: parking_lot::Mutex<Option<HashMap<(PathBuf, u64, SystemTime), Blob>>> =
+    parking_lot::const_mutex(None);
 const FILES_KEPT: usize = 4096;
 
 /// Stores an image file (see [`put`]); a file stored before and unchanged
@@ -171,7 +193,11 @@ pub fn put_file(userdata: &Path, path: &Path, mime: &str) -> io::Result<Blob> {
         return Err(invalid("image too large"));
     }
     let key = (path.to_owned(), meta.len(), meta.modified()?);
-    if let Some(blob) = FILES.lock().as_ref().and_then(|files| files.get(&key)).cloned()
+    if let Some(blob) = FILES
+        .lock()
+        .as_ref()
+        .and_then(|files| files.get(&key))
+        .cloned()
         && find(userdata, &blob.sha).is_some()
     {
         return Ok(blob);
@@ -192,14 +218,22 @@ pub fn find(userdata: &Path, sha: &str) -> Option<(PathBuf, &'static str)> {
         return None;
     }
     let dir = shard(userdata, sha);
-    EXTENSIONS.iter().map(|(ext, mime)| (dir.join(format!("{sha}.{ext}")), *mime)).find(|(path, _)| path.is_file())
+    EXTENSIONS
+        .iter()
+        .map(|(ext, mime)| (dir.join(format!("{sha}.{ext}")), *mime))
+        .find(|(path, _)| path.is_file())
 }
 
 /// A stored blob, as [`put`] answered it.
 pub fn get(userdata: &Path, sha: &str) -> Option<Blob> {
     let (path, mime) = find(userdata, sha)?;
     let size = imagesize::size(&path).ok()?;
-    Some(Blob { sha: sha.to_owned(), mime, width: size.width as u32, height: size.height as u32 })
+    Some(Blob {
+        sha: sha.to_owned(),
+        mime,
+        width: size.width as u32,
+        height: size.height as u32,
+    })
 }
 
 /// The blob stored for `key` (a digest of what it was made from, such as a
@@ -238,7 +272,12 @@ pub fn variant(userdata: &Path, sha: &str, variant: Variant) -> Option<(PathBuf,
     }
     let dir = shard(userdata, sha);
     let made = |ext: &str| dir.join(format!("{sha}.{}.{ext}", variant.name()));
-    let existing = || [("jpg", "image/jpeg"), ("png", "image/png")].into_iter().map(|(ext, mime)| (made(ext), mime)).find(|(path, _)| path.is_file());
+    let existing = || {
+        [("jpg", "image/jpeg"), ("png", "image/png")]
+            .into_iter()
+            .map(|(ext, mime)| (made(ext), mime))
+            .find(|(path, _)| path.is_file())
+    };
     if let Some(found) = existing() {
         return Some(found);
     }
@@ -246,7 +285,11 @@ pub fn variant(userdata: &Path, sha: &str, variant: Variant) -> Option<(PathBuf,
     if let Some(found) = existing() {
         return Some(found);
     }
-    let quality = if variant == Variant::Thumb { THUMB_QUALITY } else { DISPLAY_QUALITY };
+    let quality = if variant == Variant::Thumb {
+        THUMB_QUALITY
+    } else {
+        DISPLAY_QUALITY
+    };
     let (bytes, mime) = render(&std::fs::read(&original).ok()?, target, quality)?;
     let path = made(if mime == "image/png" { "png" } else { "jpg" });
     write_atomically(&path, &bytes).ok()?;
@@ -256,7 +299,9 @@ pub fn variant(userdata: &Path, sha: &str, variant: Variant) -> Option<(PathBuf,
 /// `bytes` scaled to `target`: JPEG at `quality`, or PNG when the image is
 /// see-through anywhere.
 pub fn render(bytes: &[u8], target: (u32, u32), quality: u8) -> Option<(Vec<u8>, &'static str)> {
-    let mut reader = image::ImageReader::new(io::Cursor::new(bytes)).with_guessed_format().ok()?;
+    let mut reader = image::ImageReader::new(io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(MAX_PIXELS * 4);
     reader.limits(limits);
@@ -296,7 +341,14 @@ struct Claims {
 /// A signed token for a blob, and when it stops working: the same all day.
 fn token(userdata: &Path, sha: &str) -> io::Result<(String, i64)> {
     let expires_at = (crate::time_fmt::now_millis() / DAY_MS + TTL_DAYS) * DAY_MS;
-    let token = attachments::sign_asset_claims(userdata, &Claims { kind: KIND.into(), sha: sha.to_owned(), expires_at })?;
+    let token = attachments::sign_asset_claims(
+        userdata,
+        &Claims {
+            kind: KIND.into(),
+            sha: sha.to_owned(),
+            expires_at,
+        },
+    )?;
     Ok((token, expires_at))
 }
 
@@ -309,23 +361,41 @@ fn url(token: &str, variant: Variant) -> String {
 /// URLs, its size and SHA-256. `refresh_at` is when the client should ask
 /// again (the source may change, as a project file does), if sooner than the
 /// token stops working.
-pub fn asset(userdata: &Path, blob: &Blob, refresh_at: Option<i64>, source_path: Option<String>) -> io::Result<AssetCreateUrlResult> {
+pub fn asset(
+    userdata: &Path,
+    blob: &Blob,
+    refresh_at: Option<i64>,
+    source_path: Option<String>,
+) -> io::Result<AssetCreateUrlResult> {
     let (token, expires_at) = token(userdata, &blob.sha)?;
     let size = (blob.width, blob.height);
     let display = url(&token, Variant::Display);
-    let thumbnail = if blob.mime == "image/gif" || Variant::Thumb.fit(size) == size { display.clone() } else { url(&token, Variant::Thumb) };
+    let thumbnail = if blob.mime == "image/gif" || Variant::Thumb.fit(size) == size {
+        display.clone()
+    } else {
+        url(&token, Variant::Thumb)
+    };
     Ok(AssetCreateUrlResult {
         relative_url: display,
-        expires_at: refresh_at.map_or(expires_at, |at| at.min(expires_at)).into(),
+        expires_at: refresh_at
+            .map_or(expires_at, |at| at.min(expires_at))
+            .into(),
         source_path,
-        image_dimensions: Some(AssetImageDimensions { width: u64::from(blob.width), height: u64::from(blob.height) }),
+        image_dimensions: Some(AssetImageDimensions {
+            width: u64::from(blob.width),
+            height: u64::from(blob.height),
+        }),
         file_revision: Some(blob.sha.clone()),
         thumbnail_url: Some(thumbnail),
     })
 }
 
 /// The file a blob URL serves, its type and SHA-256, while the token is valid.
-pub fn read(userdata: &Path, token: &str, which: Variant) -> Option<(PathBuf, &'static str, String)> {
+pub fn read(
+    userdata: &Path,
+    token: &str,
+    which: Variant,
+) -> Option<(PathBuf, &'static str, String)> {
     let claims: Claims = attachments::verify_asset_claims(userdata, token)?;
     if claims.kind != KIND || claims.expires_at <= crate::time_fmt::now_millis() {
         return None;
@@ -338,12 +408,28 @@ pub fn read(userdata: &Path, token: &str, which: Variant) -> Option<(PathBuf, &'
 /// keeps its `mimeType` and gains `blob` (the SHA-256), `width` and `height`
 /// in place of `data`. A part whose bytes are not an image every client
 /// draws keeps them (it is left out when sent).
-#[expect(clippy::disallowed_types, reason = "a tool's result is whatever shape the tool defines (MCP `CallToolResult` here)")]
+#[expect(
+    clippy::disallowed_types,
+    reason = "a tool's result is whatever shape the tool defines (MCP `CallToolResult` here)"
+)]
 pub fn externalize(userdata: &Path, item: &mut domovoi_model::typed::TurnItem) {
     use base64::Engine;
     for part in item.inline_image_parts_mut() {
-        let Some(mime) = part.get("mimeType").and_then(serde_json::Value::as_str).and_then(web_mime) else { continue };
-        let Some(bytes) = part.get("data").and_then(serde_json::Value::as_str).and_then(|data| base64::engine::general_purpose::STANDARD.decode(data.trim()).ok())
+        let Some(mime) = part
+            .get("mimeType")
+            .and_then(serde_json::Value::as_str)
+            .and_then(web_mime)
+        else {
+            continue;
+        };
+        let Some(bytes) = part
+            .get("data")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|data| {
+                base64::engine::general_purpose::STANDARD
+                    .decode(data.trim())
+                    .ok()
+            })
         else {
             continue;
         };
@@ -370,9 +456,13 @@ mod tests {
     }
 
     fn png(width: u32, height: u32, alpha: u8) -> Vec<u8> {
-        let image = image::RgbaImage::from_fn(width, height, |x, y| image::Rgba([(x % 256) as u8, (y % 256) as u8, 128, alpha]));
+        let image = image::RgbaImage::from_fn(width, height, |x, y| {
+            image::Rgba([(x % 256) as u8, (y % 256) as u8, 128, alpha])
+        });
         let mut out = io::Cursor::new(Vec::new());
-        image::DynamicImage::ImageRgba8(image).write_to(&mut out, image::ImageFormat::Png).unwrap();
+        image::DynamicImage::ImageRgba8(image)
+            .write_to(&mut out, image::ImageFormat::Png)
+            .unwrap();
         out.into_inner()
     }
 
@@ -390,21 +480,36 @@ mod tests {
         let u = userdata();
         let bytes = png(1600, 1200, 255);
         let blob = put(&u, &bytes, "image/png").unwrap();
-        assert_eq!((blob.width, blob.height, blob.mime), (1600, 1200, "image/png"));
-        assert_eq!(put(&u, &bytes, "IMAGE/PNG").unwrap(), blob, "the same bytes are the same blob");
+        assert_eq!(
+            (blob.width, blob.height, blob.mime),
+            (1600, 1200, "image/png")
+        );
+        assert_eq!(
+            put(&u, &bytes, "IMAGE/PNG").unwrap(),
+            blob,
+            "the same bytes are the same blob"
+        );
         assert_eq!(get(&u, &blob.sha), Some(blob.clone()));
         assert!(put(&u, &bytes, "image/svg+xml").is_err());
         assert!(put(&u, b"not an image", "image/png").is_err());
 
         let (display, mime) = variant(&u, &blob.sha, Variant::Display).unwrap();
-        assert_eq!((display, mime), find(&u, &blob.sha).unwrap(), "small enough already");
+        assert_eq!(
+            (display, mime),
+            find(&u, &blob.sha).unwrap(),
+            "small enough already"
+        );
         let (thumb, mime) = variant(&u, &blob.sha, Variant::Thumb).unwrap();
         assert_eq!(mime, "image/jpeg", "an opaque image becomes JPEG");
         let bytes = std::fs::read(&thumb).unwrap();
         assert!(bytes.starts_with(&[0xFF, 0xD8]));
         let size = imagesize::blob_size(&bytes).unwrap();
         assert_eq!((size.width, size.height), (800, 600));
-        assert_eq!(variant(&u, &blob.sha, Variant::Thumb).unwrap().0, thumb, "made once");
+        assert_eq!(
+            variant(&u, &blob.sha, Variant::Thumb).unwrap().0,
+            thumb,
+            "made once"
+        );
         std::fs::remove_dir_all(u).unwrap();
     }
 
@@ -426,24 +531,56 @@ mod tests {
         let b = asset(&u, &blob, None, None).unwrap();
         assert_eq!(a, b, "the same URL all day");
         assert_eq!(a.file_revision.as_deref(), Some(blob.sha.as_str()));
-        assert_eq!(a.image_dimensions, Some(AssetImageDimensions { width: 1600, height: 1200 }));
+        assert_eq!(
+            a.image_dimensions,
+            Some(AssetImageDimensions {
+                width: 1600,
+                height: 1200
+            })
+        );
         let thumb = a.thumbnail_url.clone().unwrap();
-        assert!(thumb.ends_with("/thumb") && a.relative_url.ends_with("/display"), "{thumb}");
-        let token = a.relative_url.strip_prefix(&format!("{ROUTE_PREFIX}/")).unwrap().strip_suffix("/display").unwrap();
+        assert!(
+            thumb.ends_with("/thumb") && a.relative_url.ends_with("/display"),
+            "{thumb}"
+        );
+        let token = a
+            .relative_url
+            .strip_prefix(&format!("{ROUTE_PREFIX}/"))
+            .unwrap()
+            .strip_suffix("/display")
+            .unwrap();
         assert_eq!(read(&u, token, Variant::Display).unwrap().2, blob.sha);
         let (payload, signature) = token.split_once('.').unwrap();
-        assert!(read(&u, &format!("{payload}.{}", signature.chars().rev().collect::<String>()), Variant::Display).is_none());
+        assert!(
+            read(
+                &u,
+                &format!("{payload}.{}", signature.chars().rev().collect::<String>()),
+                Variant::Display
+            )
+            .is_none()
+        );
         let refreshed = asset(&u, &blob, Some(5), None).unwrap();
-        assert_eq!(refreshed.expires_at, 5.into(), "asked again when the source may change");
+        assert_eq!(
+            refreshed.expires_at,
+            5.into(),
+            "asked again when the source may change"
+        );
 
         let small = put(&u, &png(300, 200, 255), "image/png").unwrap();
         let small = asset(&u, &small, None, None).unwrap();
-        assert_eq!(small.thumbnail_url.as_deref(), Some(small.relative_url.as_str()), "one download for a small image");
+        assert_eq!(
+            small.thumbnail_url.as_deref(),
+            Some(small.relative_url.as_str()),
+            "one download for a small image"
+        );
         std::fs::remove_dir_all(u).unwrap();
     }
 
     #[test]
-    #[expect(clippy::disallowed_macros, reason = "an MCP result is a foreign format")]
+    #[expect(
+        clippy::disallowed_macros,
+        reason = "an MCP result is a foreign format"
+    )]
     fn a_tool_results_images_move_into_the_store() {
         use base64::Engine;
         let u = userdata();
@@ -460,7 +597,14 @@ mod tests {
         assert!(!item.has_inline_images());
         let part = item.image_parts().next().unwrap();
         let sha = part["blob"].as_str().unwrap();
-        assert_eq!((part["width"].as_u64(), part["height"].as_u64(), part["mimeType"].as_str()), (Some(20), Some(10), Some("image/png")));
+        assert_eq!(
+            (
+                part["width"].as_u64(),
+                part["height"].as_u64(),
+                part["mimeType"].as_str()
+            ),
+            (Some(20), Some(10), Some("image/png"))
+        );
         assert!(find(&u, sha).is_some());
         std::fs::remove_dir_all(u).unwrap();
     }

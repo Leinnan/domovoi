@@ -17,6 +17,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CloudOff
 import androidx.compose.material.icons.outlined.PowerSettingsNew
 import androidx.compose.material.icons.outlined.Sync
+import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
@@ -38,6 +39,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.crayen.domovoi.app.ConnectionView
 import com.crayen.domovoi.app.Event
+import com.crayen.domovoi.app.MachineWarningView
 import com.crayen.domovoi.core.Core
 import com.crayen.domovoi.ui.theme.Space
 import kotlinx.coroutines.delay
@@ -55,10 +57,32 @@ private fun bannerKind(c: ConnectionView, retryAt: Long?): BannerKind? {
     }
 }
 
-/** What the connection is doing when it isn't simply connected (`ConnectionBanner`). */
+/** The server's machine is nearly out of memory or disk (`MachineWarningBanner`). */
+@Composable
+private fun MachineWarningBanner(warning: MachineWarningView, hide: () -> Unit) {
+    Surface(
+        color = MaterialTheme.colorScheme.tertiaryContainer, contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+        shape = MaterialTheme.shapes.large, modifier = Modifier.fillMaxWidth().padding(horizontal = Space.m, vertical = Space.xs),
+    ) {
+        Row(Modifier.padding(horizontal = Space.l, vertical = Space.m), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.m)) {
+            Icon(Icons.Outlined.WarningAmber, null)
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(Space.xxs)) {
+                Text(warning.title, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                Text(warning.detail, style = MaterialTheme.typography.bodySmall)
+            }
+            FilledTonalButton(onClick = hide) { Text("Hide") }
+        }
+    }
+}
+
+/** What the connection is doing when it isn't simply connected (`ConnectionBanner`), or what the server's machine runs out of. */
 @Composable
 fun ConnectionBanner(core: Core, modifier: Modifier = Modifier) {
     val c by core.view.connection.watch()
+    c.machineWarning?.let { warning ->
+        MachineWarningBanner(warning) { core.update(Event.HideMachineWarning) }
+        return
+    }
     val retryAt by core.retryAt.watch()
     val kind = bannerKind(c, retryAt)
     AnimatedVisibility(kind != null, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut(), modifier = modifier) {

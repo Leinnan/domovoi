@@ -98,7 +98,7 @@ struct TerminalPane: View {
             if let split = terminal.split {
                 TerminalSplitPanes(core: core, split: split, activeId: terminal.active?.id)
             } else if let screen = terminal.active {
-                TerminalScreen(core: core, screen: screen)
+                TerminalScreen(screen: screen, input: .thread(core))
             } else {
                 ContentUnavailableView("No terminal", systemImage: "terminal", description: Text(core.view.thread == nil ? "Open a thread to use terminals." : "Press + to open one in the thread's folder."))
             }
@@ -107,7 +107,7 @@ struct TerminalPane: View {
 }
 
 /// A name for the active terminal, typed in a popover.
-private struct RenameTerminalForm: View {
+struct RenameTerminalForm: View {
     @Binding var name: String
     let save: (String) -> Void
     let cancel: () -> Void
@@ -161,7 +161,7 @@ struct TerminalSplitPanes: View {
     }
 
     private func pane(_ screen: TerminalScreenView) -> some View {
-        TerminalScreen(core: core, screen: screen, pane: true, selected: screen.id == activeId)
+        TerminalScreen(screen: screen, input: .pane(core, terminalId: screen.id), selected: screen.id == activeId)
             .overlay {
                 Rectangle().strokeBorder(Color.accentColor.opacity(screen.id == activeId ? 0.5 : 0), lineWidth: 1)
             }
@@ -191,11 +191,58 @@ struct TerminalSplitPanes: View {
     }
 }
 
+/// Where a drawn terminal's input goes: the open thread's terminals, or the
+/// server's Terminals workspace.
+@MainActor
+struct TerminalInput {
+    let key: (_ key: String, _ text: String, _ ctrl: Bool, _ alt: Bool) -> Void
+    let paste: (String) -> Void
+    let scroll: (Int32) -> Void
+    let resize: (_ rows: UInt32, _ cols: UInt32) -> Void
+    /// Clears the screen and its scrollback; the core then sends ⌃L for a
+    /// fresh prompt (⌘K stays the Command Palette). The workspace has none.
+    var clear: (() -> Void)?
+    /// Takes the keyboard from the other pane.
+    var select: (() -> Void)?
+
+    /// The thread's active terminal.
+    static func thread(_ core: Core) -> TerminalInput {
+        TerminalInput(
+            key: { core.update(.terminalKey(key: $0, text: $1, ctrl: $2, alt: $3)) },
+            paste: { core.update(.terminalPaste(text: $0)) },
+            scroll: { core.update(.terminalScroll(lines: $0)) },
+            resize: { core.update(.terminalResize(rows: $0, cols: $1)) },
+            clear: { core.update(.clearTerminal) }
+        )
+    }
+
+    /// One of the thread's two panes: sized on its own, and selected by a click.
+    static func pane(_ core: Core, terminalId: String) -> TerminalInput {
+        let thread = thread(core)
+        return TerminalInput(
+            key: thread.key,
+            paste: thread.paste,
+            scroll: thread.scroll,
+            resize: { core.update(.terminalPaneResize(terminalId: terminalId, rows: $0, cols: $1)) },
+            clear: thread.clear,
+            select: { core.update(.selectTerminal(terminalId: terminalId)) }
+        )
+    }
+
+    /// The workspace's selected terminal.
+    static func workspace(_ core: Core, terminalId: String) -> TerminalInput {
+        TerminalInput(
+            key: { core.update(.workspaceKey(key: $0, text: $1, ctrl: $2, alt: $3)) },
+            paste: { core.update(.workspacePaste(text: $0)) },
+            scroll: { core.update(.workspaceScroll(lines: $0)) },
+            resize: { core.update(.workspaceResize(terminalId: terminalId, rows: $0, cols: $1)) }
+        )
+    }
+}
+
 struct TerminalScreen: View {
-    @ObservedObject var core: Core
     let screen: TerminalScreenView
-    /// One of two panes: sized on its own, and selected by a click.
-    var pane = false
+    let input: TerminalInput
     /// The terminal the keyboard goes to.
     var selected = true
     @State private var focused = false
@@ -226,11 +273,11 @@ struct TerminalScreen: View {
                         .offset(x: 6 + CGFloat(screen.cursorCol) * Self.cell.width, y: 6 + CGFloat(screen.cursorRow) * Self.cell.height)
                 }
                 KeyCatcher(focused: $focused, onKey: handle, menu: menu) { rows in
-                    core.update(.terminalScroll(lines: Int32(rows)))
+                    input.scroll(Int32(rows))
                 }
                 .frame(width: geo.size.width, height: geo.size.height)
                 if screen.scrollbackOffset > 0 {
-                    Button { core.update(.terminalScroll(lines: -Int32(screen.scrollbackOffset))) } label: {
+                    Button { input.scroll(-Int32(screen.scrollbackOffset)) } label: {
                         Label("\(screen.scrollbackOffset) of \(max(screen.scrollbackMax, screen.scrollbackOffset)) lines back", systemImage: "arrow.down.to.line").font(.caption)
                     }
                     .buttonStyle(.borderless)
@@ -251,7 +298,7 @@ struct TerminalScreen: View {
             .onChange(of: screen.id) { _, _ in resize(geo.size) }
             .onChange(of: screen.watching) { _, _ in resize(geo.size) }
             .onChange(of: focused) { _, now in
-                if now, pane, !selected { core.update(.selectTerminal(terminalId: screen.id)) }
+                if now, !selected { input.select?() }
             }
         }
     }
@@ -262,11 +309,7 @@ struct TerminalScreen: View {
         let cols = UInt32(min(max(10, (size.width - 12) / Self.cell.width), 1000))
         let rows = UInt32(min(max(2, (size.height - 12) / Self.cell.height), 500))
         guard cols != screen.cols || rows != screen.rows else { return }
-        if pane {
-            core.update(.terminalPaneResize(terminalId: screen.id, rows: rows, cols: cols))
-        } else {
-            core.update(.terminalResize(rows: rows, cols: cols))
-        }
+        input.resize(rows, cols)
     }
 
     private func attributed(_ line: TerminalLineView) -> AttributedString {
@@ -289,13 +332,7 @@ struct TerminalScreen: View {
     private var screenText: String { screen.plainText }
 
     private func paste() {
-        if let text = NSPasteboard.general.string(forType: .string) { core.update(.terminalPaste(text: text)) }
-    }
-
-    /// Clears the screen and its scrollback; the core then sends ⌃L for a
-    /// fresh prompt (⌘K stays the Command Palette).
-    private func clear() {
-        core.update(.clearTerminal)
+        if let text = NSPasteboard.general.string(forType: .string) { input.paste(text) }
     }
 
     private func menu() -> NSMenu {
@@ -304,8 +341,10 @@ struct TerminalScreen: View {
         let pasteItem = ClosureMenuItem("Paste", action: paste)
         pasteItem.isEnabled = NSPasteboard.general.string(forType: .string) != nil
         menu.addItem(pasteItem)
-        menu.addItem(.separator())
-        menu.addItem(ClosureMenuItem("Clear", action: clear))
+        if let clear = input.clear {
+            menu.addItem(.separator())
+            menu.addItem(ClosureMenuItem("Clear", action: clear))
+        }
         return menu
     }
 
@@ -338,12 +377,12 @@ struct TerminalScreen: View {
         default: nil
         }
         if let named {
-            core.update(.terminalKey(key: named, text: "", ctrl: ctrl, alt: alt))
+            input.key(named, "", ctrl, alt)
             return true
         }
         let text = ctrl ? (event.charactersIgnoringModifiers ?? "") : (event.characters ?? "")
         guard !text.isEmpty else { return false }
-        core.update(.terminalKey(key: "char", text: text, ctrl: ctrl, alt: alt && !ctrl))
+        input.key("char", text, ctrl, alt && !ctrl)
         return true
     }
 }

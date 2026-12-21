@@ -7,11 +7,12 @@
 //! field here; one it never sends is left out of the record.
 
 use crate::rpc::Never;
-use serde::{Deserialize, Serialize};
 use domovoi_model::typed::{
-    ModelSelection, ProjectId, PullRequestAction, PullRequestActor, PullRequestCheck, PullRequestLabel, PullRequestMergeMethod, PullRequestMergeability,
-    PullRequestState, ThreadId, Timestamp,
+    ModelSelection, ProjectId, PullRequestAction, PullRequestActor, PullRequestCheck,
+    PullRequestLabel, PullRequestMergeMethod, PullRequestMergeability, PullRequestState, ThreadId,
+    Timestamp,
 };
+use serde::{Deserialize, Serialize};
 
 // ---------------------------------------------------------------------------
 // Closed sets of strings
@@ -667,9 +668,16 @@ pub struct ReviewGuide {
 #[serde(tag = "_tag")]
 pub enum GuideRun {
     #[serde(rename_all = "camelCase")]
-    Running { head_sha: String, started_at: Timestamp },
+    Running {
+        head_sha: String,
+        started_at: Timestamp,
+    },
     #[serde(rename_all = "camelCase")]
-    Failed { head_sha: String, failed_at: Timestamp, detail: String },
+    Failed {
+        head_sha: String,
+        failed_at: Timestamp,
+        detail: String,
+    },
 }
 
 /// The result of `pullRequests.reviewGuide` and `pullRequests.generateReviewGuide` (`PullRequestReviewGuideResult`).

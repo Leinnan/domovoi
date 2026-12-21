@@ -2,10 +2,10 @@ use crate::auth::{Auth, Session};
 use crate::providers::ProviderRegistry;
 use crate::settings::Settings;
 use crate::store::Store;
-use std::path::PathBuf;
-use std::sync::Arc;
 use crate::wire::environment::EnvironmentDescriptor;
 use domovoi_model::typed::{ServerConfigOf, ServerObservability, ServerProvider};
+use std::path::PathBuf;
+use std::sync::Arc;
 use tokio::sync::{RwLock, broadcast};
 
 /// The server's config as it sends it: `ServerConfig` with the settings as
@@ -30,7 +30,12 @@ impl Paths {
         for d in [&home, &userdata, &logs] {
             create_private_dir(d)?;
         }
-        Ok(Paths { home, userdata, logs, projects_root })
+        Ok(Paths {
+            home,
+            userdata,
+            logs,
+            projects_root,
+        })
     }
 
     /// What in a home must be readable by this user only: the folders with
@@ -41,7 +46,11 @@ impl Paths {
         let userdata = home.join("userdata");
         let mut paths = vec![userdata.clone(), userdata.join("logs"), home.join("remote")];
         paths.extend(crate::db::files(&userdata.join("domovoi.sqlite")));
-        paths.extend([home.join("remote.json"), home.join("remote").join("ticket"), userdata.join("attachment-signing-key")]);
+        paths.extend([
+            home.join("remote.json"),
+            home.join("remote").join("ticket"),
+            userdata.join("attachment-signing-key"),
+        ]);
         paths
     }
 
@@ -62,7 +71,10 @@ impl Paths {
         let mut warnings = Vec::new();
         #[cfg(unix)]
         if let Err(why) = make_home_private(&self.home) {
-            warnings.push(format!("{} is left readable by other users: {why}", self.home.display()));
+            warnings.push(format!(
+                "{} is left readable by other users: {why}",
+                self.home.display()
+            ));
         }
         for path in Self::private_paths(&self.home) {
             if let Err(e) = crate::util::tighten(&path) {
@@ -88,7 +100,8 @@ pub(crate) fn create_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
     let made = {
         #[cfg(unix)]
         {
-            std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700).create(dir)
+            std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
+                .create(dir)
         }
         #[cfg(not(unix))]
         {
@@ -121,13 +134,20 @@ fn make_home_private(home: &std::path::Path) -> Result<(), String> {
     if resolved.parent().is_none() {
         return Err("it is the root folder".into());
     }
-    if dirs::home_dir().and_then(|h| std::fs::canonicalize(h).ok()).is_some_and(|h| h == resolved) {
-        return Err("it is your own home folder; give the server a folder of its own with --home-dir".into());
+    if dirs::home_dir()
+        .and_then(|h| std::fs::canonicalize(h).ok())
+        .is_some_and(|h| h == resolved)
+    {
+        return Err(
+            "it is your own home folder; give the server a folder of its own with --home-dir"
+                .into(),
+        );
     }
     if !crate::util::owned_by_this_user(&meta) {
         return Err("another user owns it".into());
     }
-    std::fs::set_permissions(home, std::fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())
+    std::fs::set_permissions(home, std::fs::Permissions::from_mode(0o700))
+        .map_err(|e| e.to_string())
 }
 
 pub struct AppState {
@@ -136,6 +156,7 @@ pub struct AppState {
     pub auth: Auth,
     pub store: Store,
     pub providers: ProviderRegistry,
+    pub prompt_suggestions: Arc<crate::prompt_suggestions::Service>,
     pub settings: RwLock<Settings>,
     /// Working directory the server was started in (welcome payload, config cwd).
     pub cwd: String,
@@ -184,16 +205,23 @@ impl AppState {
             keybindings: kb.keybindings.into(),
             issues: kb.issues.into(),
             providers: self.providers.snapshot().await.into(),
-            last_used_model_selections: self.store.last_used_model_selections(None).inspect_err(|error| {
-                tracing::warn!(%error, "Could not read the last-used model selections");
-            }).ok(),
+            last_used_model_selections: self
+                .store
+                .last_used_model_selections(None)
+                .inspect_err(|error| {
+                    tracing::warn!(%error, "Could not read the last-used model selections");
+                })
+                .ok(),
             terminal_details: Some(true),
             thread_windows: Some(true),
             thread_handoffs: Some(true),
+            thread_moves: Some(true),
+            agent_tools: Some(true),
             observability: ServerObservability {
                 logs_directory_path: self.paths.logs.to_string_lossy().into_owned(),
                 local_tracing_enabled: crate::trace_writer::enabled(),
-                otlp_traces_source: crate::trace_writer::otlp_traces_url().map(|_| domovoi_model::typed::OtlpEndpointSource::Settings),
+                otlp_traces_source: crate::trace_writer::otlp_traces_url()
+                    .map(|_| domovoi_model::typed::OtlpEndpointSource::Settings),
                 otlp_traces_enabled: crate::trace_writer::otlp_traces_url().is_some(),
                 otlp_traces_url: crate::trace_writer::otlp_traces_url(),
                 otlp_traces_variable: None,

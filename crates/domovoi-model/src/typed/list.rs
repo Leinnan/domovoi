@@ -39,19 +39,28 @@ impl<T> ForwardList<T> {
     /// The elements read, and the ones left out as they were sent, each in
     /// the order they came.
     pub fn into_parts(self) -> (Vec<T>, Vec<Value>) {
-        (self.items, self.unread.into_iter().map(|(_, sent)| sent).collect())
+        (
+            self.items,
+            self.unread.into_iter().map(|(_, sent)| sent).collect(),
+        )
     }
 }
 
 impl<T> Default for ForwardList<T> {
     fn default() -> Self {
-        Self { items: Vec::new(), unread: Vec::new() }
+        Self {
+            items: Vec::new(),
+            unread: Vec::new(),
+        }
     }
 }
 
 impl<T> From<Vec<T>> for ForwardList<T> {
     fn from(items: Vec<T>) -> Self {
-        Self { items, unread: Vec::new() }
+        Self {
+            items,
+            unread: Vec::new(),
+        }
     }
 }
 
@@ -98,7 +107,10 @@ impl<T: Serialize> Serialize for ForwardList<T> {
 impl<'de, T: DeserializeOwned> Deserialize<'de> for ForwardList<T> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let sent = Vec::<Value>::deserialize(deserializer)?;
-        let mut list = Self { items: Vec::with_capacity(sent.len()), unread: Vec::new() };
+        let mut list = Self {
+            items: Vec::with_capacity(sent.len()),
+            unread: Vec::new(),
+        };
         for (index, element) in sent.into_iter().enumerate() {
             match T::deserialize(&element) {
                 Ok(item) => list.items.push(item),
@@ -119,7 +131,10 @@ mod tests {
         let sent = json!([1, "two", 3, { "four": 4 }]);
         let list: ForwardList<u64> = serde_json::from_value(sent.clone()).unwrap();
         assert_eq!((&*list, list.unread()), (&[1, 3][..], 2));
-        assert_eq!(list.left_out().collect::<Vec<_>>(), [&json!("two"), &json!({ "four": 4 })]);
+        assert_eq!(
+            list.left_out().collect::<Vec<_>>(),
+            [&json!("two"), &json!({ "four": 4 })]
+        );
         assert_eq!(serde_json::to_value(&list).unwrap(), sent);
     }
 }

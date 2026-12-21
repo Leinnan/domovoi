@@ -18,8 +18,8 @@ use super::checkpoint::{Checkpoint, CheckpointScope};
 use super::common::Timestamp;
 use super::context::{ContextHandoff, ContextTransfer};
 use super::ids::{
-    CheckpointId, CheckpointScopeId, CommandId, EventId, NodeId, ProviderDriverKind, ProviderInstanceId, ProviderSessionId,
-    RawEventId, RunId, ThreadId,
+    CheckpointId, CheckpointScopeId, CommandId, EventId, NodeId, ProviderDriverKind,
+    ProviderInstanceId, ProviderSessionId, RawEventId, RunId, ThreadId,
 };
 use super::message::ConversationMessage;
 use super::plan::PlanArtifact;
@@ -78,7 +78,8 @@ impl DomainEvent {
             Some(_) => return Err(E::custom("`type` is not a string")),
             None => return Err(E::missing_field("type")),
         };
-        let in_event = |error: serde_json::Error| E::custom(format_args!("event `{event_type}`: {error}"));
+        let in_event =
+            |error: serde_json::Error| E::custom(format_args!("event `{event_type}`: {error}"));
         Ok(Self {
             id: required(&mut fields, "id").map_err(in_event)?,
             thread_id: required(&mut fields, "threadId").map_err(in_event)?,
@@ -195,6 +196,7 @@ event_bodies! {
     "run.created" => RunCreated(Box<Run>),
     "run.updated" => RunUpdated(Box<Run>),
     "run.background-work-cancelled" => RunBackgroundWorkCancelled(RunBackgroundWorkCancelled),
+    "run.output-submitted" => RunOutputSubmitted(RunOutputSubmitted),
     "run-attempt.created" => RunAttemptCreated(Box<RunAttempt>),
     "run-attempt.updated" => RunAttemptUpdated(Box<RunAttempt>),
     "node.updated" => NodeUpdated(Box<ExecutionNode>),
@@ -243,13 +245,17 @@ impl EventBody {
     pub fn record(&self) -> Option<RecordRef> {
         Some(match self {
             Self::RunCreated(run) | Self::RunUpdated(run) => RecordRef::Run(run.id.clone()),
-            Self::RunAttemptCreated(attempt) | Self::RunAttemptUpdated(attempt) => RecordRef::Attempt(attempt.id.clone()),
+            Self::RunAttemptCreated(attempt) | Self::RunAttemptUpdated(attempt) => {
+                RecordRef::Attempt(attempt.id.clone())
+            }
             Self::NodeUpdated(node) => RecordRef::Node(node.id.clone()),
             Self::SubagentUpdated(subagent) => RecordRef::Subagent(subagent.id.clone()),
             Self::ProviderSessionAttached(session) | Self::ProviderSessionUpdated(session) => {
                 RecordRef::ProviderSession(session.id.clone())
             }
-            Self::ProviderThreadUpdated(provider_thread) => RecordRef::ProviderThread(provider_thread.id.clone()),
+            Self::ProviderThreadUpdated(provider_thread) => {
+                RecordRef::ProviderThread(provider_thread.id.clone())
+            }
             Self::ProviderTurnUpdated(turn) => RecordRef::ProviderTurn(turn.id.clone()),
             Self::RuntimeRequestUpdated(request) => RecordRef::RuntimeRequest(request.id.clone()),
             Self::MessageUpdated(message) => RecordRef::Message(message.id.clone()),
@@ -264,6 +270,7 @@ impl EventBody {
             Self::Thread { .. }
             | Self::ThreadPullRequestLinkUpdated(_)
             | Self::RunBackgroundWorkCancelled(_)
+            | Self::RunOutputSubmitted(_)
             | Self::ProviderSessionDetached(_)
             | Self::CheckpointRollbackRequested(_)
             | Self::Unknown(_) => return None,
@@ -311,6 +318,7 @@ thread_changes! {
     Unsnoozed = "thread.unsnoozed",
     Pinned = "thread.pinned",
     AutoSettleSet = "thread.auto-settle-set",
+    ToolOverridesSet = "thread.tool-overrides-set",
     Unpinned = "thread.unpinned",
     PinReordered = "thread.pin-reordered",
     ActiveReordered = "thread.active-reordered",
@@ -354,6 +362,15 @@ impl UnknownEvent {
 pub struct RunBackgroundWorkCancelled {
     pub run_id: RunId,
     pub restart_cancelled_background_work: Vec<CancelledBackgroundWork>,
+}
+
+/// The result a run returned as data (`OrchestrationV2RunOutputSubmitted`).
+/// An event of its own: whoever updates a run may hold a copy from before it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunOutputSubmitted {
+    pub run_id: RunId,
+    pub output: super::run::RunOutput,
 }
 
 /// A provider session that is no longer attached to the thread

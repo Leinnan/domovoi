@@ -7,7 +7,11 @@
 //! stdin stays open until the process is stopped: on EOF pi quits without
 //! running its SIGTERM handler.
 
-#![expect(clippy::disallowed_types, clippy::disallowed_macros, reason = "pi's RPC commands, responses and events")]
+#![expect(
+    clippy::disallowed_types,
+    clippy::disallowed_macros,
+    reason = "pi's RPC commands, responses and events"
+)]
 
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -20,12 +24,18 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin};
 use tokio::sync::{Mutex, mpsc, oneshot};
 
-pub const PI_TOOL: crate::providers::Tool = crate::providers::Tool { program: "pi", label: "Pi", env: "DOMOVOI_PI_BINARY" };
+pub const PI_TOOL: crate::providers::Tool = crate::providers::Tool {
+    program: "pi",
+    label: "Pi",
+    env: "DOMOVOI_PI_BINARY",
+};
 /// Extra arguments for every `pi --mode rpc` Domovoi starts.
 pub const PI_ARGS_ENV: &str = "DOMOVOI_PI_ARGS";
 /// What the bundled extension reads (see `adapters/pi_extension.ts`).
 pub const RUNTIME_MODE_ENV: &str = "DOMOVOI_PI_RUNTIME_MODE";
 pub const MCP_URL_ENV: &str = "DOMOVOI_MCP_URL";
+/// The user's MCP servers and the skills switched off, as JSON.
+pub const TOOLS_ENV: &str = "DOMOVOI_PI_TOOLS";
 pub const MCP_TOKEN_ENV: &str = "DOMOVOI_MCP_TOKEN";
 
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -40,16 +50,67 @@ const TERMINATION_GRACE: Duration = Duration::from_secs(1);
 const MAX_RECORD_BYTES: usize = 64 * 1024 * 1024;
 
 const RESERVED: &[&str] = &[
-    "--continue", "-c", "--export", "--fork", "--help", "-h", "--list-models", "--mode", "--no-session", "--print", "-p", "--resume", "-r", "--session",
-    "--session-id", "--version", "-v",
+    "--continue",
+    "-c",
+    "--export",
+    "--fork",
+    "--help",
+    "-h",
+    "--list-models",
+    "--mode",
+    "--no-session",
+    "--print",
+    "-p",
+    "--resume",
+    "-r",
+    "--session",
+    "--session-id",
+    "--version",
+    "-v",
 ];
 const WITH_VALUES: &[&str] = &[
-    "--api-key", "--append-system-prompt", "--exclude-tools", "-xt", "--extension", "-e", "--model", "--models", "--name", "-n", "--prompt-template",
-    "--provider", "--session-dir", "--skill", "--system-prompt", "--theme", "--thinking", "--tools", "-t", "--tui-mode", "--use-theme",
+    "--api-key",
+    "--append-system-prompt",
+    "--exclude-tools",
+    "-xt",
+    "--extension",
+    "-e",
+    "--model",
+    "--models",
+    "--name",
+    "-n",
+    "--prompt-template",
+    "--provider",
+    "--session-dir",
+    "--skill",
+    "--system-prompt",
+    "--theme",
+    "--thinking",
+    "--tools",
+    "-t",
+    "--tui-mode",
+    "--use-theme",
 ];
 const WITHOUT_VALUES: &[&str] = &[
-    "--approve", "-a", "--no-approve", "-na", "--no-builtin-tools", "-nbt", "--no-context-files", "-nc", "--no-extensions", "-ne", "--no-prompt-templates",
-    "-np", "--no-skills", "-ns", "--no-themes", "--no-tools", "-nt", "--offline", "--verbose",
+    "--approve",
+    "-a",
+    "--no-approve",
+    "-na",
+    "--no-builtin-tools",
+    "-nbt",
+    "--no-context-files",
+    "-nc",
+    "--no-extensions",
+    "-ne",
+    "--no-prompt-templates",
+    "-np",
+    "--no-skills",
+    "-ns",
+    "--no-themes",
+    "--no-tools",
+    "-nt",
+    "--offline",
+    "--verbose",
 ];
 
 /// Splits a command line as a shell would: whitespace separates, single
@@ -100,7 +161,9 @@ pub fn resolve_launch_args(line: &str) -> Result<Vec<String>, String> {
     let args: Vec<String> = tokenize(line)
         .into_iter()
         .flat_map(|a| match a.split_once('=') {
-            Some((opt, value)) if !opt.is_empty() && WITH_VALUES.contains(&opt) => vec![opt.to_owned(), value.to_owned()],
+            Some((opt, value)) if !opt.is_empty() && WITH_VALUES.contains(&opt) => {
+                vec![opt.to_owned(), value.to_owned()]
+            }
             _ => vec![a],
         })
         .collect();
@@ -108,8 +171,13 @@ pub fn resolve_launch_args(line: &str) -> Result<Vec<String>, String> {
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
-        if let Some(r) = RESERVED.iter().find(|r| a == **r || (r.starts_with("--") && a.starts_with(&format!("{r}=")))) {
-            return Err(format!("Pi launch argument '{r}' is controlled by Domovoi and cannot be overridden."));
+        if let Some(r) = RESERVED
+            .iter()
+            .find(|r| a == **r || (r.starts_with("--") && a.starts_with(&format!("{r}="))))
+        {
+            return Err(format!(
+                "Pi launch argument '{r}' is controlled by Domovoi and cannot be overridden."
+            ));
         }
         if a == "--" {
             return Err("Pi launch arguments cannot include positional prompts.".into());
@@ -129,14 +197,20 @@ pub fn resolve_launch_args(line: &str) -> Result<Vec<String>, String> {
         }
         if a.starts_with("--") {
             // An extension flag may take one value that follows it.
-            let takes_value = args.get(i + 1).is_some_and(|n| !n.starts_with('-') && !n.starts_with('@'));
+            let takes_value = args
+                .get(i + 1)
+                .is_some_and(|n| !n.starts_with('-') && !n.starts_with('@'));
             i += if takes_value { 2 } else { 1 };
             continue;
         }
         if a.starts_with('-') {
-            return Err(format!("Pi launch argument '{a}' is not supported by Domovoi."));
+            return Err(format!(
+                "Pi launch argument '{a}' is not supported by Domovoi."
+            ));
         }
-        return Err(format!("Pi launch arguments cannot include positional prompt '{a}'."));
+        return Err(format!(
+            "Pi launch arguments cannot include positional prompt '{a}'."
+        ));
     }
     if provider && !model {
         return Err("Pi launch argument '--provider' requires '--model'.".into());
@@ -155,9 +229,17 @@ pub fn user_launch_args() -> Result<Vec<String>, String> {
 /// npm prefix (`<prefix>/bin/node`, beside `<prefix>/lib/node_modules`) goes first.
 pub fn command(exe: &Path) -> tokio::process::Command {
     let mut cmd = crate::process::command(exe);
-    if let Some(bin) = exe.ancestors().skip(1).take(8).map(|a| a.join("bin")).find(|b| b.join("node").is_file()) {
+    if let Some(bin) = exe
+        .ancestors()
+        .skip(1)
+        .take(8)
+        .map(|a| a.join("bin"))
+        .find(|b| b.join("node").is_file())
+    {
         let path = std::env::var_os("PATH").unwrap_or_default();
-        if let Ok(joined) = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path))) {
+        if let Ok(joined) =
+            std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path)))
+        {
             cmd.env("PATH", joined);
         }
     }
@@ -203,7 +285,9 @@ impl Launch {
         }
         if let Some(e) = &self.extension
             && !self.no_extensions
-            && !self.user_args.windows(2).any(|w| matches!(w[0].as_str(), "--extension" | "-e") && Path::new(&w[1]) == e.as_path())
+            && !self.user_args.windows(2).any(|w| {
+                matches!(w[0].as_str(), "--extension" | "-e") && Path::new(&w[1]) == e.as_path()
+            })
         {
             a.extend(["--extension".to_owned(), e.to_string_lossy().into_owned()]);
         }
@@ -246,8 +330,16 @@ pub fn take_records(buf: &mut Vec<u8>, dropping: &mut bool) -> (Vec<Value>, Vec<
 /// pi provider names and model ids may both contain `/`, so a slug is split
 /// through the `{provider, id}` pairs pi reported when it can be.
 pub fn resolve_model_slug(slug: &str, reported: &[Value]) -> Option<(String, String)> {
-    if let Some(m) = reported.iter().find(|m| m["provider"].as_str().zip(m["id"].as_str()).is_some_and(|(p, id)| format!("{p}/{id}") == slug)) {
-        return Some((m["provider"].as_str()?.to_owned(), m["id"].as_str()?.to_owned()));
+    if let Some(m) = reported.iter().find(|m| {
+        m["provider"]
+            .as_str()
+            .zip(m["id"].as_str())
+            .is_some_and(|(p, id)| format!("{p}/{id}") == slug)
+    }) {
+        return Some((
+            m["provider"].as_str()?.to_owned(),
+            m["id"].as_str()?.to_owned(),
+        ));
     }
     let (provider, id) = slug.split_once('/')?;
     (!provider.is_empty() && !id.is_empty()).then(|| (provider.to_owned(), id.to_owned()))
@@ -286,16 +378,32 @@ impl From<RpcError> for String {
 
 /// Environment for a pi process: what the bundled extension reads, and
 /// nothing of the same names inherited from Domovoi's own environment.
-pub fn environment(runtime_mode: &str, mcp: Option<(String, String)>) -> Vec<(String, Option<String>)> {
-    let mut env: Vec<(String, Option<String>)> =
-        std::env::vars().map(|(k, _)| k).filter(|k| k.starts_with("DOMOVOI_PI_") || k.starts_with("DOMOVOI_MCP_")).map(|k| (k, None)).collect();
-    let mode = if runtime_mode == "auto" { "approval-required" } else { runtime_mode };
+pub fn environment(
+    runtime_mode: &str,
+    mcp: Option<(String, String)>,
+) -> Vec<(String, Option<String>)> {
+    let mut env: Vec<(String, Option<String>)> = std::env::vars()
+        .map(|(k, _)| k)
+        .filter(|k| k.starts_with("DOMOVOI_PI_") || k.starts_with("DOMOVOI_MCP_"))
+        .map(|k| (k, None))
+        .collect();
+    let mode = if runtime_mode == "auto" {
+        "approval-required"
+    } else {
+        runtime_mode
+    };
     env.push((RUNTIME_MODE_ENV.into(), Some(mode.into())));
     if let Some((url, token)) = mcp {
         env.push((MCP_URL_ENV.into(), Some(url)));
-        env.push((MCP_TOKEN_ENV.into(), Some(token.strip_prefix("Bearer ").unwrap_or(&token).to_owned())));
+        env.push((
+            MCP_TOKEN_ENV.into(),
+            Some(token.strip_prefix("Bearer ").unwrap_or(&token).to_owned()),
+        ));
         // What the tools are for, for the extension to add to pi's system prompt.
-        env.push(("DOMOVOI_MCP_INSTRUCTIONS".into(), Some(crate::agent_instructions::system_prompt())));
+        env.push((
+            "DOMOVOI_MCP_INSTRUCTIONS".into(),
+            Some(crate::agent_instructions::system_prompt()),
+        ));
     }
     env
 }
@@ -325,7 +433,11 @@ impl PiRpc {
         log: impl Fn(&str, &Value) + Send + Sync + 'static,
     ) -> std::io::Result<(Arc<Self>, mpsc::UnboundedReceiver<PiEvent>)> {
         let mut cmd = command(exe);
-        cmd.args(launch.args()).current_dir(cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        cmd.args(launch.args())
+            .current_dir(cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
         for (k, v) in env {
             match v {
                 Some(v) => cmd.env(k, v),
@@ -341,10 +453,22 @@ impl PiRpc {
         let mut child = crate::process::spawn_agent(&mut cmd)?;
         let stdin = child.stdin.take().expect("piped stdin");
         let mut stdout = child.stdout.take().expect("piped stdout");
-        #[expect(clippy::disallowed_methods, reason = "the reader also delivers the answers a turn waits for: made to wait for room here, it could never read the answer that frees the turn")]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the reader also delivers the answers a turn waits for: made to wait for room here, it could never read the answer that frees the turn"
+        )]
         let (tx, rx) = mpsc::unbounded_channel();
         let tree = crate::process::Tree::isolated(child.id());
-        let rpc = Arc::new(PiRpc { reader: Default::default(), stdin: Mutex::new(Some(stdin)), child: Mutex::new(child), tree, interruptible, pending: Mutex::default(), next: AtomicU64::new(1), exited: AtomicBool::new(false) });
+        let rpc = Arc::new(PiRpc {
+            reader: Default::default(),
+            stdin: Mutex::new(Some(stdin)),
+            child: Mutex::new(child),
+            tree,
+            interruptible,
+            pending: Mutex::default(),
+            next: AtomicU64::new(1),
+            exited: AtomicBool::new(false),
+        });
         let weak: Weak<PiRpc> = Arc::downgrade(&rpc);
         let log: Box<Log> = Box::new(log);
         let reader = tokio::spawn(async move {
@@ -362,8 +486,14 @@ impl PiRpc {
                 }
                 for record in records {
                     log("incoming", &record);
-                    let waiter = match (record["type"].as_str(), record["id"].as_str(), weak.upgrade()) {
-                        (Some("response"), Some(id), Some(rpc)) => rpc.pending.lock().await.remove(id),
+                    let waiter = match (
+                        record["type"].as_str(),
+                        record["id"].as_str(),
+                        weak.upgrade(),
+                    ) {
+                        (Some("response"), Some(id), Some(rpc)) => {
+                            rpc.pending.lock().await.remove(id)
+                        }
                         _ => None,
                     };
                     match waiter {
@@ -382,7 +512,11 @@ impl PiRpc {
                     // Requests still waiting will never be answered.
                     rpc.pending.lock().await.clear();
                     let mut child = rpc.child.lock().await;
-                    tokio::time::timeout(Duration::from_millis(250), child.wait()).await.ok().and_then(Result::ok).and_then(|s| s.code())
+                    tokio::time::timeout(Duration::from_millis(250), child.wait())
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .and_then(|s| s.code())
                 }
                 None => None,
             };
@@ -401,9 +535,15 @@ impl PiRpc {
         let mut line = serde_json::to_vec(record).expect("serializable");
         line.push(b'\n');
         let mut s = self.stdin.lock().await;
-        let s = s.as_mut().ok_or_else(|| RpcError::Gone("Pi is closed.".into()))?;
-        s.write_all(&line).await.map_err(|e| RpcError::Gone(format!("Pi is not running ({e}).")))?;
-        s.flush().await.map_err(|e| RpcError::Gone(format!("Pi is not running ({e}).")))
+        let s = s
+            .as_mut()
+            .ok_or_else(|| RpcError::Gone("Pi is closed.".into()))?;
+        s.write_all(&line)
+            .await
+            .map_err(|e| RpcError::Gone(format!("Pi is not running ({e}).")))?;
+        s.flush()
+            .await
+            .map_err(|e| RpcError::Gone(format!("Pi is not running ({e}).")))
     }
 
     /// Sends a command and waits for its response; its `data` on success.
@@ -412,7 +552,12 @@ impl PiRpc {
         if response["success"] == true {
             Ok(response["data"].clone())
         } else {
-            Err(RpcError::Refused(response["error"].as_str().unwrap_or("Pi refused the request.").to_owned()))
+            Err(RpcError::Refused(
+                response["error"]
+                    .as_str()
+                    .unwrap_or("Pi refused the request.")
+                    .to_owned(),
+            ))
         }
     }
 
@@ -431,10 +576,15 @@ impl PiRpc {
         }
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(response)) => Ok(response),
-            Ok(Err(_)) => Err(RpcError::Gone(format!("Pi exited before answering `{name}`."))),
+            Ok(Err(_)) => Err(RpcError::Gone(format!(
+                "Pi exited before answering `{name}`."
+            ))),
             Err(_) => {
                 self.pending.lock().await.remove(&id);
-                Err(RpcError::Timeout(format!("Pi did not answer `{name}` within {}s.", timeout.as_secs())))
+                Err(RpcError::Timeout(format!(
+                    "Pi did not answer `{name}` within {}s.",
+                    timeout.as_secs()
+                )))
             }
         }
     }
@@ -445,7 +595,10 @@ impl PiRpc {
         self.terminate_child().await;
         drop(self.stdin.lock().await.take());
         let reader = crate::util::locked(&self.reader).take();
-        if let Some(reader) = reader { reader.abort(); let _ = reader.await; }
+        if let Some(reader) = reader {
+            reader.abort();
+            let _ = reader.await;
+        }
         self.pending.lock().await.clear();
         self.exited.store(true, Ordering::SeqCst);
     }
@@ -459,7 +612,10 @@ impl PiRpc {
         if let Some(pid) = child.id() {
             // SAFETY: signalling the process group of a child this server started (`process_group(0)`).
             unsafe { libc::killpg(pid as i32, libc::SIGTERM) };
-            if tokio::time::timeout(TERMINATION_GRACE, child.wait()).await.is_ok() {
+            if tokio::time::timeout(TERMINATION_GRACE, child.wait())
+                .await
+                .is_ok()
+            {
                 return;
             }
             if child.try_wait().ok().flatten().is_none() {
@@ -472,7 +628,9 @@ impl PiRpc {
         if self.interruptible
             && let Some(pid) = child.id()
             && crate::process::interrupt(pid)
-            && tokio::time::timeout(TERMINATION_GRACE, child.wait()).await.is_ok()
+            && tokio::time::timeout(TERMINATION_GRACE, child.wait())
+                .await
+                .is_ok()
         {
             self.tree.kill();
             return;
@@ -490,12 +648,17 @@ mod tests {
     #[test]
     fn records_split_on_lf_only() {
         let (mut buf, mut dropping) = (Vec::new(), false);
-        buf.extend_from_slice("{\"a\":1}\r\n{\"t\":\"line\u{2028}sep\"}\nnot json\n\n{\"b\":".as_bytes());
+        buf.extend_from_slice(
+            "{\"a\":1}\r\n{\"t\":\"line\u{2028}sep\"}\nnot json\n\n{\"b\":".as_bytes(),
+        );
         let (r, d) = take_records(&mut buf, &mut dropping);
         assert_eq!(r, vec![json!({"a": 1}), json!({"t": "line\u{2028}sep"})]);
         assert!(d.is_empty());
         buf.extend_from_slice(b"2}\n");
-        assert_eq!(take_records(&mut buf, &mut dropping).0, vec![json!({"b": 2})]);
+        assert_eq!(
+            take_records(&mut buf, &mut dropping).0,
+            vec![json!({"b": 2})]
+        );
         assert!(buf.is_empty());
     }
 
@@ -513,37 +676,117 @@ mod tests {
     #[test]
     fn launch_args_are_checked() {
         assert_eq!(resolve_launch_args("").unwrap(), Vec::<String>::new());
-        assert_eq!(resolve_launch_args("--provider=anthropic --model 'claude x' -nc --my-flag v").unwrap(), ["--provider", "anthropic", "--model", "claude x", "-nc", "--my-flag", "v"]);
-        assert!(resolve_launch_args("--session=/x").unwrap_err().contains("'--session'"));
+        assert_eq!(
+            resolve_launch_args("--provider=anthropic --model 'claude x' -nc --my-flag v").unwrap(),
+            [
+                "--provider",
+                "anthropic",
+                "--model",
+                "claude x",
+                "-nc",
+                "--my-flag",
+                "v"
+            ]
+        );
+        assert!(
+            resolve_launch_args("--session=/x")
+                .unwrap_err()
+                .contains("'--session'")
+        );
         assert!(resolve_launch_args("-c").unwrap_err().contains("'-c'"));
-        assert!(resolve_launch_args("--provider openai").unwrap_err().contains("requires '--model'"));
-        assert!(resolve_launch_args("--model").unwrap_err().contains("requires a value"));
-        assert!(resolve_launch_args("hello").unwrap_err().contains("positional prompt 'hello'"));
-        assert!(resolve_launch_args("-- hi").unwrap_err().contains("positional"));
-        assert!(resolve_launch_args("-q").unwrap_err().contains("not supported"));
+        assert!(
+            resolve_launch_args("--provider openai")
+                .unwrap_err()
+                .contains("requires '--model'")
+        );
+        assert!(
+            resolve_launch_args("--model")
+                .unwrap_err()
+                .contains("requires a value")
+        );
+        assert!(
+            resolve_launch_args("hello")
+                .unwrap_err()
+                .contains("positional prompt 'hello'")
+        );
+        assert!(
+            resolve_launch_args("-- hi")
+                .unwrap_err()
+                .contains("positional")
+        );
+        assert!(
+            resolve_launch_args("-q")
+                .unwrap_err()
+                .contains("not supported")
+        );
     }
 
     #[test]
     fn launch_puts_disabling_flags_after_the_users() {
-        let l = Launch { ephemeral: true, short_lived: true, no_tools: true, user_args: vec!["--tools".into(), "bash".into()], extension: Some("/c/ext.ts".into()), ..Launch::default() };
-        assert_eq!(l.args(), ["--mode", "rpc", "--no-session", "--tools", "bash", "--offline", "--no-tools", "--extension", "/c/ext.ts"]);
-        let f = Launch { fork: Some("/s/a.jsonl".into()), no_extensions: true, extension: Some("/c/ext.ts".into()), ..Launch::default() };
-        assert_eq!(f.args(), ["--mode", "rpc", "--fork", "/s/a.jsonl", "--no-extensions"]);
+        let l = Launch {
+            ephemeral: true,
+            short_lived: true,
+            no_tools: true,
+            user_args: vec!["--tools".into(), "bash".into()],
+            extension: Some("/c/ext.ts".into()),
+            ..Launch::default()
+        };
+        assert_eq!(
+            l.args(),
+            [
+                "--mode",
+                "rpc",
+                "--no-session",
+                "--tools",
+                "bash",
+                "--offline",
+                "--no-tools",
+                "--extension",
+                "/c/ext.ts"
+            ]
+        );
+        let f = Launch {
+            fork: Some("/s/a.jsonl".into()),
+            no_extensions: true,
+            extension: Some("/c/ext.ts".into()),
+            ..Launch::default()
+        };
+        assert_eq!(
+            f.args(),
+            ["--mode", "rpc", "--fork", "/s/a.jsonl", "--no-extensions"]
+        );
     }
 
     #[test]
     fn slugs_resolve_through_reported_models() {
-        let reported = [json!({ "provider": "openrouter/x", "id": "a/b" }), json!({ "provider": "anthropic", "id": "claude" })];
-        assert_eq!(resolve_model_slug("openrouter/x/a/b", &reported), Some(("openrouter/x".into(), "a/b".into())));
-        assert_eq!(resolve_model_slug("ollama/qwen:4b", &reported), Some(("ollama".into(), "qwen:4b".into())));
+        let reported = [
+            json!({ "provider": "openrouter/x", "id": "a/b" }),
+            json!({ "provider": "anthropic", "id": "claude" }),
+        ];
+        assert_eq!(
+            resolve_model_slug("openrouter/x/a/b", &reported),
+            Some(("openrouter/x".into(), "a/b".into()))
+        );
+        assert_eq!(
+            resolve_model_slug("ollama/qwen:4b", &reported),
+            Some(("ollama".into(), "qwen:4b".into()))
+        );
         assert_eq!(resolve_model_slug("nope", &reported), None);
         assert_eq!(resolve_model_slug("/x", &reported), None);
     }
 
     #[test]
     fn the_environment_names_what_the_extension_reads() {
-        let env = environment("auto", Some(("http://127.0.0.1:1/mcp".into(), "Bearer t0k".into())));
-        let get = |k: &str| env.iter().rev().find(|(n, _)| n == k).and_then(|(_, v)| v.clone());
+        let env = environment(
+            "auto",
+            Some(("http://127.0.0.1:1/mcp".into(), "Bearer t0k".into())),
+        );
+        let get = |k: &str| {
+            env.iter()
+                .rev()
+                .find(|(n, _)| n == k)
+                .and_then(|(_, v)| v.clone())
+        };
         assert_eq!(get(RUNTIME_MODE_ENV).as_deref(), Some("approval-required"));
         assert_eq!(get(MCP_TOKEN_ENV).as_deref(), Some("t0k"));
         assert_eq!(get(MCP_URL_ENV).as_deref(), Some("http://127.0.0.1:1/mcp"));
@@ -551,14 +794,25 @@ mod tests {
 
     #[test]
     fn pi_runs_with_the_node_of_its_npm_prefix() {
-        let prefix = std::env::temp_dir().join(format!("domovoi-pi-prefix-{}", crate::util::new_uuid()));
-        let cli = prefix.join("lib/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js");
+        let prefix =
+            std::env::temp_dir().join(format!("domovoi-pi-prefix-{}", crate::util::new_uuid()));
+        let cli =
+            prefix.join("lib/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js");
         std::fs::create_dir_all(cli.parent().unwrap()).unwrap();
         std::fs::create_dir_all(prefix.join("bin")).unwrap();
         std::fs::write(prefix.join("bin/node"), "").unwrap();
         let cmd = command(&cli);
-        let path = cmd.as_std().get_envs().find(|(k, _)| *k == "PATH").and_then(|(_, v)| v).map(|v| v.to_string_lossy().into_owned()).unwrap();
-        assert!(path.starts_with(&prefix.join("bin").to_string_lossy().into_owned()), "{path}");
+        let path = cmd
+            .as_std()
+            .get_envs()
+            .find(|(k, _)| *k == "PATH")
+            .and_then(|(_, v)| v)
+            .map(|v| v.to_string_lossy().into_owned())
+            .unwrap();
+        assert!(
+            path.starts_with(&prefix.join("bin").to_string_lossy().into_owned()),
+            "{path}"
+        );
         let _ = std::fs::remove_dir_all(prefix);
     }
 
@@ -581,10 +835,27 @@ mod tests {
             std::fs::write(&cmd, "@python \"%~dp0pi\" %*\r\n").unwrap();
             cmd
         };
-        let (rpc, mut events) = PiRpc::spawn(&exe, &Launch::default(), dir.to_str().unwrap(), &[], |_, _| {}).unwrap();
-        assert_eq!(rpc.request(json!({ "type": "get_state" }), DEFAULT_TIMEOUT).await.unwrap(), json!({ "echo": "get_state" }));
-        assert_eq!(rpc.request(json!({ "type": "bad" }), DEFAULT_TIMEOUT).await, Err(RpcError::Refused("no such command".into())));
-        assert!(matches!(events.recv().await, Some(PiEvent::Record(r)) if r["type"] == "agent_start"));
+        let (rpc, mut events) = PiRpc::spawn(
+            &exe,
+            &Launch::default(),
+            dir.to_str().unwrap(),
+            &[],
+            |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(
+            rpc.request(json!({ "type": "get_state" }), DEFAULT_TIMEOUT)
+                .await
+                .unwrap(),
+            json!({ "echo": "get_state" })
+        );
+        assert_eq!(
+            rpc.request(json!({ "type": "bad" }), DEFAULT_TIMEOUT).await,
+            Err(RpcError::Refused("no such command".into()))
+        );
+        assert!(
+            matches!(events.recv().await, Some(PiEvent::Record(r)) if r["type"] == "agent_start")
+        );
         let _ = rpc.send(&json!({ "type": "abort" })).await;
         loop {
             match events.recv().await {
@@ -596,7 +867,11 @@ mod tests {
                 None => panic!("no exit"),
             }
         }
-        assert!(matches!(rpc.request(json!({ "type": "get_state" }), DEFAULT_TIMEOUT).await, Err(RpcError::Gone(_))));
+        assert!(matches!(
+            rpc.request(json!({ "type": "get_state" }), DEFAULT_TIMEOUT)
+                .await,
+            Err(RpcError::Gone(_))
+        ));
         rpc.terminate().await;
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -605,7 +880,12 @@ mod tests {
 impl Drop for PiRpc {
     fn drop(&mut self) {
         if let Ok(mut child) = self.child.try_lock()
-            && child.try_wait().ok().flatten().is_none() { self.tree.kill(); }
-        if let Some(reader) = crate::util::locked(&self.reader).take() { reader.abort(); }
+            && child.try_wait().ok().flatten().is_none()
+        {
+            self.tree.kill();
+        }
+        if let Some(reader) = crate::util::locked(&self.reader).take() {
+            reader.abort();
+        }
     }
 }

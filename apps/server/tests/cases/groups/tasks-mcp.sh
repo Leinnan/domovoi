@@ -1,10 +1,21 @@
-# The stand-in for the Claude CLI: keeps the MCP configuration it is started with, then fails at once.
+# The stand-in for Claude's adapter: keeps the MCP servers its session is opened with, then ends.
 mkdir -p "$DIR/out" "$DIR/mcp-out"
 cat > "$DIR/bin/claude" <<'EOF'
-#!/bin/bash
-here="$(cd "$(dirname "$0")/.." && pwd)"
-for a in "$@"; do case "$a" in --mcp-config=*) printf '%s\n' "${a#--mcp-config=}" >> "$here/out/mcp-config.jsonl";; esac; done
-exit 1
+#!/usr/bin/python3
+import json, os, sys
+here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+def answer(id, result): print(json.dumps({"jsonrpc": "2.0", "id": id, "result": result}), flush=True)
+if sys.argv[1:] and sys.argv[1] in ("--version", "--cli"): sys.exit(1)
+for line in sys.stdin:
+    m = json.loads(line)
+    if m.get("method") == "initialize":
+        answer(m["id"], {"protocolVersion": 1, "agentCapabilities": {"auth": {"status": {}}, "loadSession": True, "mcpCapabilities": {"http": True}, "sessionCapabilities": {"resume": {}}}, "authMethods": []})
+    elif m.get("method") == "auth/status":
+        answer(m["id"], {"state": "authenticated", "accounts": [{"label": "Anthropic API key", "active": True, "_meta": {"claudeCode": {"kind": "api_key"}}}]})
+    elif m.get("method") == "session/new":
+        given = {s["name"]: {"url": s.get("url"), "headers": {h["name"]: h["value"] for h in s.get("headers", [])}} for s in m["params"]["mcpServers"]}
+        with open(here + "/out/mcp-config.jsonl", "a") as f: f.write(json.dumps({"mcpServers": given}) + "\n")
+        sys.exit(1)
 EOF
 chmod +x "$DIR/bin/claude"
 # mcp <name> <body> [token=none|token=bad] [save=VAR:/json/pointer] [wait=seconds]

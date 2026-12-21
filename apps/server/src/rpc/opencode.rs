@@ -14,15 +14,20 @@ struct Failure {
 }
 
 fn failed(cause: impl std::fmt::Display) -> Failure {
-    Failure { message: cause.to_string() }
+    Failure {
+        message: cause.to_string(),
+    }
 }
 
 async fn server(ctx: &ConnCtx) -> Result<(&'static Arc<Host>, Arc<OpenCodeServer>), Failure> {
-    let switches = crate::provider_switch::Switches::from_settings(&*ctx.state.settings.read().await);
+    let switches =
+        crate::provider_switch::Switches::from_settings(&*ctx.state.settings.read().await);
     if let Some(message) = switches.of("opencode").message("OpenCode") {
         return Err(failed(message));
     }
-    let host = HOST.get().ok_or_else(|| failed("OpenCode is unavailable."))?;
+    let host = HOST
+        .get()
+        .ok_or_else(|| failed("OpenCode is unavailable."))?;
     let server = host.opencode().await.map_err(failed)?;
     Ok((host, server))
 }
@@ -34,7 +39,10 @@ struct WorkspaceInput {
     thread_id: Option<String>,
 }
 
-async fn agents(ctx: Arc<ConnCtx>, input: WorkspaceInput) -> Result<Vec<ProviderOptionChoice>, Failure> {
+async fn agents(
+    ctx: Arc<ConnCtx>,
+    input: WorkspaceInput,
+) -> Result<Vec<ProviderOptionChoice>, Failure> {
     let project = ctx
         .state
         .store
@@ -49,7 +57,9 @@ async fn agents(ctx: Arc<ConnCtx>, input: WorkspaceInput) -> Result<Vec<Provider
                 .store
                 .app_thread(&id)
                 .map_err(failed)?
-                .filter(|thread| thread.project_id.as_str() == input.project_id && thread.deleted_at.is_none())
+                .filter(|thread| {
+                    thread.project_id.as_str() == input.project_id && thread.deleted_at.is_none()
+                })
                 .ok_or_else(|| failed("Unknown thread in this project."))?;
             host.thread_cwd(thread.id.as_str()).map_err(failed)?
         }
@@ -69,7 +79,9 @@ async fn context(ctx: Arc<ConnCtx>, input: ThreadInput) -> Result<OpenCodeContex
     let thread = store
         .app_thread(&input.thread_id)
         .map_err(failed)?
-        .filter(|thread| thread.deleted_at.is_none() && thread.provider_instance_id.as_str() == "opencode")
+        .filter(|thread| {
+            thread.deleted_at.is_none() && thread.provider_instance_id.as_str() == "opencode"
+        })
         .ok_or_else(|| failed("This thread has no OpenCode session."))?;
     let provider = thread
         .active_provider_thread_id
@@ -86,8 +98,12 @@ async fn context(ctx: Arc<ConnCtx>, input: ThreadInput) -> Result<OpenCodeContex
     let (_, server) = server(&ctx).await?;
     let mut context = server.context_inspection(&native).await.map_err(failed)?;
     if let Some(Some(usage)) = provider.context_usage {
-        context.used_tokens = context.used_tokens.or(u64::try_from(usage.used_tokens).ok());
-        context.max_tokens = context.max_tokens.or(usage.max_tokens.and_then(|value| u64::try_from(value).ok()));
+        context.used_tokens = context
+            .used_tokens
+            .or(u64::try_from(usage.used_tokens).ok());
+        context.max_tokens = context
+            .max_tokens
+            .or(usage.max_tokens.and_then(|value| u64::try_from(value).ok()));
     }
     Ok(context)
 }

@@ -45,6 +45,7 @@ more, before believing a change in it.
 | `frames.*` | A recorded session's frames: decoding the client's, encoding and decoding the server's, as JSON and as MessagePack, and what zstd adds; the session's bytes in each encoding | `crates/domovoi-rpc/benches/frames.rs` |
 | `thread.typed_*` | The thread read model at 100/1000/5000 items: its shell, applying one event, one streamed token, decoding an event | `crates/domovoi-model/benches/thread.rs` |
 | `view.*` | The client core at 100/500/2000 items: a cold render, a warm `view()`, one streamed token, a socket frame through `update`, opening a thread from its snapshot frame | `apps/domovoi-core/benches/view.rs` |
+| `mem.core.*` | Live and peak heap bytes for 100/500/2000-row opens, a streamed reply, reconnect with resume, and ten thread switches | `apps/domovoi-core/benches/core_memory.rs` |
 | `store.*`, `turn.*`, `command.*`, `launch.*`, `shell.*` | The server's store and turn code on a file-backed database: appending, flushing a streamed reply through `Turn`, command latency by thread size, resuming behind other threads' events, shell snapshots, bytes allocated by streamed deltas | `apps/server/src/perf_tests.rs` |
 | `thread.snapshot.*` | A thread's snapshot at 100/1000/5000 items: time to build and to encode, and its bytes on the wire | `perf_tests.rs` |
 | `turn.reply_20k.*` | A 20,000-character reply streamed through `Turn` over ten seconds: bytes sent to one subscriber, events, what the reply leaves in the database | `perf_tests.rs` |
@@ -353,18 +354,56 @@ The adapter is a process of its own beside each Claude Code: about 0.15 s
 more to start a session, and about 105 MB more for every thread whose Claude
 is running.
 
+### Client transcript memory
+
+Run `cargo bench -p domovoi_core --bench core_memory`, or compare saved
+builds with `tools/perf.py pairs <before> <after> --only memory`. The
+allocator counts requested heap bytes in the Rust process. The snapshot
+frame is prepared before the open measurement. Live deltas and peaks are
+relative to that starting point. The owner figures count bytes freed when
+each owner is dropped, in order, so shared allocations are counted once.
+
+Before and after the cache changes, measured on the same Mac with
+`cargo test -p domovoi_core --no-default-features --bench core_memory`:
+
+| Measurement | Before | After |
+|---|---:|---:|
+| Retained after opening 2,000 rows, above start | 31.6 MiB | 12.1 MiB |
+| Peak opening 2,000 rows, above start | 41.6 MiB | 16.2 MiB |
+| Peak streaming about 20,000 characters, above start | 2.15 MiB | 1.06 MiB |
+| Peak reconnect with resume, above start | 2.18 MiB | 0.88 MiB |
+| Recent-thread cache after ten switches, mobile | 79.5 MiB | 4.3 MiB |
+| Recent-thread cache after ten switches, desktop | 79.5 MiB | 10.8 MiB |
+
+Most of what a built row keeps is its parsed markdown and, for a row that is
+open, its diff lines. A diff line's kind is an enum and its text one shared
+allocation, rather than two strings. A folded file change now keeps its counts
+and no lines: on the 2,000-row fixture, whose turns each change a 150-line
+file, the row cache fell from 25.5 MB to 11.7 MB and opening a thread from
+26.6 MB to 12.7 MB.
+
+The recent-thread cache retains the records and their resume cursor. It
+measures the current serialized projection for its budget and rebuilds
+transcript rows on reopen. Mobile retains up to four projections within
+8 MiB. Desktop retains up to 24 within 48 MiB. Those budgets measure
+serialized records. The allocator figures above measure heap use.
+The mobile main transcript also uses windowed subscriptions when its server
+supports them. Load earlier history to see artifacts from those rows.
+
+The benchmark covers the Rust core, including delta encoding. Native view
+objects, decoded images, and device RSS still need device profiles.
+
 ### What is left on the table
 
 Measured, and not yet acted on:
 
 - Conversation messages are kept beside the turn items that show them:
   35 MB of the real home's 250 MB of records, sent in every snapshot.
-- The largest threads are images held as base64 inside records. They do not
-  pack, and they are read whole to open a thread.
-- The client core still reads a frame into a JSON tree before its records
-  (`view.socket_snapshot.2000`: 83 ms for 2.17 MB). Decoding records
-  straight from the frame's text needs the model's hand-written decoders
-  replaced by derived ones.
+- Older recordings can contain inline base64 images. Current tool image
+  records use asset descriptors, and clients release legacy inline bytes
+  after decoding those descriptors.
+- Thread snapshots decode their typed projections from JSON slices. Some
+  event records, shell streams and unary replies still use JSON trees.
 - The Apple and Android apps open their socket with a ticket request and a
   WebSocket through the tunnel, and acknowledge every chunk.
 
@@ -431,12 +470,20 @@ with thread length multiplied by subscribers (the store table above).
 
 | Items | bytes per render | cold render | one streamed token |
 |---|---|---|---|
-| 100 | 0.29 MB | 3.5 ms | 0.63 ms |
-| 500 | 1.46 MB | 17.9 ms | 3.9 ms |
-| 2000 | 5.83 MB | 84.2 ms | 28.6 ms |
+| 100 | 0.15 MB | 0.59 ms | 0.08 ms |
+| 500 | 0.74 MB | 2.96 ms | 0.39 ms |
+| 2000 | 2.97 MB | 12.5 ms | 1.80 ms |
 
-At 2000 items, one token already exceeds a 16 ms frame on this machine, before
-the shell decodes 5.8 MB on its main thread.
+Most of a long thread's rows are steps no one has opened. A file change's
+diff is now built for a row that is open (a running one, or one the reader
+opened); a folded row keeps only its path, its change and its counts, which
+costs a hash per line instead of the diff table's cell for every pair of
+lines. That took the cold render at 2000 items from 58.7 ms to 12.5 ms, the
+first token of a thread from 2.80 ms to 1.80 ms, the bytes of a full render
+from 5.83 MB to 2.97 MB, and the retained rows by half (see the memory table
+below). A row's badge and its group summary keep their counts either way, and
+opening the row asks the core for it (an `ExpandItem`, which the shells send
+when a file change's row opens).
 
 **Lints** (`cargo clippy --workspace --all-targets -- -W clippy::pedantic
 -W clippy::await_holding_lock -W clippy::unwrap_used -W clippy::redundant_clone`):
@@ -1059,3 +1106,79 @@ Mac and iPhone apps build on the new core; `DomovoiSmoke` passes against the
 server on a copy of a real home (longest main-thread stall 1.2 ms); the
 Android unit tests pass.
 
+
+### M9: one diff parser, a shared artifact walk, typed client strings (`3635acd` → this tree)
+
+The comparison is `3635acd` against this tree on the development machine, one
+run each of the benches in release mode (deps reused between the two), with
+the machine otherwise busy. The two builds are the same code except for this
+change, so the bytes and counts are exact and the timings are directional
+only (one run, not the three-pair alternation `just perf-pairs` uses).
+
+Folded diffs now count old/new text without a cell per pair of lines: after
+trimming the common prefix and suffix, disjoint sides and one side wholly
+inside the other are answered from a line multiset, and only a moved block or
+a partial rewrite falls back to the rolling LCS row. The first run of this
+change counted every folded old/new edit with the table and made a 2,000-row
+cold render 4x slower (50.2 ms against 12.9); the fast paths above put it back
+at the old table's cost. The shared `domovoi_model::artifacts` walk is the
+same one the server's gallery page uses; on the recorded thread its ids and
+version counts equal the transcript panel's.
+
+| Core (2,000-row thread, one run) | `3635acd` | Now | Change |
+|---|---|---|---|
+| `mem.core.open.2000.live` | 18,554,295 B | 18,441,807 B | −112,488 B (−0.6%) |
+| `mem.core.open.2000.peak_above_start` | 16,979,484 B | 16,866,984 B | −112,500 B |
+| `mem.core.open.2000.item_cache` | 11,655,007 B | 11,575,474 B | −79,533 B |
+| `mem.core.open.2000.sent` (view frames kept) | 865,057 B | 832,053 B | −33,004 B (−3.8%) |
+| `mem.core.stream_20k.live` | 18,658,042 B | 18,545,521 B | −112,521 B |
+| `mem.core.reconnect.live` | 18,659,017 B | 18,546,496 B | −112,521 B |
+| `mem.core.switch_10.mobile.live` | 17,697,952 B | 17,669,833 B | −28,119 B |
+| `mem.core.switch_10.desktop.live` | 24,468,583 B | 24,440,463 B | −28,120 B |
+
+Row kinds, file change kinds, and panel tabs became closed enums. JSON retains
+their original string spellings. The measurements above preceded the native
+bridge correction. The generated Swift and Kotlin bindings read four-byte
+enum indices in bincode. A fresh measurement is needed for the corrected
+bridge's wire size and native memory use.
+
+
+| Core view (2,000 items, median of 100) | `3635acd` | Now |
+|---|---|---|
+| `cold_render` | 12.96 ms | 12.94 ms |
+| `thread_open_cached` | 15.21 ms | 14.77 ms |
+| `thread_open_snapshot` | 39.77 ms | 39.39 ms |
+| `socket_snapshot` | 39.77 ms | 39.39 ms |
+| `warm_view_only` | 938.8 µs | 942.7 µs |
+| `socket_token` | 9.06 µs | 8.83 µs |
+
+The native mobile gallery and its memory are not measured here: the gallery
+pulls metadata pages instead of transcript rows, and its heap has to be
+profiled in the iOS and Android apps against the same `3635acd` build.
+
+### Terminal reattach, and the protocol items left out (`acf1930` → this tree)
+
+A client that comes back to a terminal names the session and the last event it
+drew (`resume`), and the server sends only what followed. It keeps the last
+256 KB of output for that. A replaced session, a resize in between, or more
+output than is kept sends the whole terminal, as does a server that predates
+`resume`.
+
+| Reattach to a terminal with 512 KB of history | Before | Now |
+|---|---|---|
+| JSON, nothing missed | 549,033 B | 114 B |
+| As a packed frame | about 100 KB | 114 B |
+
+One run in debug: these are byte counts, which do not depend on the machine's load.
+
+Three more of upstream's wire changes were weighed on the recorded
+`subscribeServerConfig` sample (three providers) and left out:
+
+| Item | What is sent today | Why it stays |
+|---|---|---|
+| Provider updates without the lists a client holds | 15,478 B of JSON, 1,693 B deflated; 1,627 B and 623 B without the lists | Saves about 1 KB deflated, on an event that follows a probe or a changed setting, not a turn |
+| Sparse settings | 3,168 B of JSON, 1,253 B deflated | Sent when a setting is saved |
+| Batched acks | One small frame for each chunk | Chunks already carry every value that was ready |
+
+A server with many more providers or models sends larger updates; that was not
+measured.

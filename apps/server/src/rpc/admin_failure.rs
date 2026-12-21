@@ -16,7 +16,9 @@ pub struct Cause {
 
 impl Cause {
     pub fn of(message: impl Into<String>) -> Self {
-        Cause { message: message.into() }
+        Cause {
+            message: message.into(),
+        }
     }
 }
 
@@ -169,7 +171,10 @@ pub enum Failure {
 
     #[error("{message}")]
     #[serde(rename = "AcpRegistryOperationError")]
-    AcpRegistry { reason: AcpRegistryReason, message: String },
+    AcpRegistry {
+        reason: AcpRegistryReason,
+        message: String,
+    },
 
     /// The one failure t3code has no tagged error for: its telemetry stream
     /// cannot fail this way. Written as the message alone.
@@ -181,19 +186,24 @@ pub enum Failure {
 impl Failure {
     /// No tab `tab_id` is open in the thread.
     pub fn no_session(thread_id: &str, tab_id: &str) -> Self {
-        Failure::PreviewSessionLookup { thread_id: thread_id.to_owned(), tab_id: tab_id.to_owned() }
+        Failure::PreviewSessionLookup {
+            thread_id: thread_id.to_owned(),
+            tab_id: tab_id.to_owned(),
+        }
     }
 
     /// The local server was not stopped, with what the system said when there is something.
     pub fn not_stopped(reason: StopLocalServerReason, cause: Option<String>) -> Self {
-        Failure::StopLocalServer { reason, cause: cause.map(Cause::of) }
+        Failure::StopLocalServer {
+            reason,
+            cause: cause.map(Cause::of),
+        }
     }
 
     /// The text generator's model list could not be had.
     pub fn text_generator(detail: &'static str) -> Self {
         Failure::TextGenerator { detail }
     }
-
 }
 
 #[cfg(test)]
@@ -203,60 +213,139 @@ mod tests {
 
     #[test]
     fn failures_are_written_as_tagged_errors() {
-        assert_eq!(json!(Failure::no_session("t1", "tab_1")), json!({ "_tag": "PreviewSessionLookupError", "threadId": "t1", "tabId": "tab_1" }));
-        let cause = UrlCause { name: "PreviewUrlNormalizationError", message: "Invalid".into() };
         assert_eq!(
-            json!(Failure::PreviewInvalidUrl { input_length: 3, reason: InvalidUrlReason::Empty, protocol: None, cause: cause.clone() }),
+            json!(Failure::no_session("t1", "tab_1")),
+            json!({ "_tag": "PreviewSessionLookupError", "threadId": "t1", "tabId": "tab_1" })
+        );
+        let cause = UrlCause {
+            name: "PreviewUrlNormalizationError",
+            message: "Invalid".into(),
+        };
+        assert_eq!(
+            json!(Failure::PreviewInvalidUrl {
+                input_length: 3,
+                reason: InvalidUrlReason::Empty,
+                protocol: None,
+                cause: cause.clone()
+            }),
             json!({ "_tag": "PreviewInvalidUrlError", "inputLength": 3, "reason": "empty", "cause": { "name": "PreviewUrlNormalizationError", "message": "Invalid" } })
         );
-        for (reason, spelled) in [(InvalidUrlReason::Parse, "parse"), (InvalidUrlReason::UnsupportedProtocol, "unsupported-protocol"), (InvalidUrlReason::Empty, "empty")] {
+        for (reason, spelled) in [
+            (InvalidUrlReason::Parse, "parse"),
+            (
+                InvalidUrlReason::UnsupportedProtocol,
+                "unsupported-protocol",
+            ),
+            (InvalidUrlReason::Empty, "empty"),
+        ] {
             assert_eq!(reason.as_str(), spelled);
             assert_eq!(
-                json!(Failure::PreviewInvalidUrl { input_length: 9, reason, protocol: Some("file:".into()), cause: cause.clone() }),
+                json!(Failure::PreviewInvalidUrl {
+                    input_length: 9,
+                    reason,
+                    protocol: Some("file:".into()),
+                    cause: cause.clone()
+                }),
                 json!({ "_tag": "PreviewInvalidUrlError", "inputLength": 9, "reason": spelled, "protocol": "file:",
                     "cause": { "name": "PreviewUrlNormalizationError", "message": "Invalid" } })
             );
         }
-        assert_eq!(json!(Failure::PreviewControlRequired { tab_id: "tab_1".into() }), json!({ "_tag": "PreviewControlRequiredError", "tabId": "tab_1" }));
+        assert_eq!(
+            json!(Failure::PreviewControlRequired {
+                tab_id: "tab_1".into()
+            }),
+            json!({ "_tag": "PreviewControlRequiredError", "tabId": "tab_1" })
+        );
 
         let reasons = [
-            (StopLocalServerReason::NotFound, "not-found"), (StopLocalServerReason::SharedGroup, "shared-group"),
-            (StopLocalServerReason::Unsupported, "unsupported"), (StopLocalServerReason::SignalFailed, "signal-failed"),
+            (StopLocalServerReason::NotFound, "not-found"),
+            (StopLocalServerReason::SharedGroup, "shared-group"),
+            (StopLocalServerReason::Unsupported, "unsupported"),
+            (StopLocalServerReason::SignalFailed, "signal-failed"),
         ];
         for (reason, spelled) in reasons {
-            assert_eq!(json!(Failure::not_stopped(reason, None)), json!({ "_tag": "PreviewStopLocalServerError", "reason": spelled }));
+            assert_eq!(
+                json!(Failure::not_stopped(reason, None)),
+                json!({ "_tag": "PreviewStopLocalServerError", "reason": spelled })
+            );
         }
         assert_eq!(
-            json!(Failure::not_stopped(StopLocalServerReason::SignalFailed, Some("ps failed".into()))),
+            json!(Failure::not_stopped(
+                StopLocalServerReason::SignalFailed,
+                Some("ps failed".into())
+            )),
             json!({ "_tag": "PreviewStopLocalServerError", "reason": "signal-failed", "cause": { "message": "ps failed" } })
         );
 
         assert_eq!(
-            json!(Failure::PeerLink { reason: PeerLinkReason::Disabled, message: "Off.".into(), answered_as: None }),
+            json!(Failure::PeerLink {
+                reason: PeerLinkReason::Disabled,
+                message: "Off.".into(),
+                answered_as: None
+            }),
             json!({ "_tag": "PeerLinkError", "reason": "disabled", "message": "Off." })
         );
         assert_eq!(
-            json!([PeerLinkReason::NotAT3Environment, PeerLinkReason::OwnEnvironment, PeerLinkReason::PairingRejected, PeerLinkReason::UnknownLink]),
-            json!(["not_a_t3_environment", "self", "pairing_rejected", "unknown_link"])
+            json!([
+                PeerLinkReason::NotAT3Environment,
+                PeerLinkReason::OwnEnvironment,
+                PeerLinkReason::PairingRejected,
+                PeerLinkReason::UnknownLink
+            ]),
+            json!([
+                "not_a_t3_environment",
+                "self",
+                "pairing_rejected",
+                "unknown_link"
+            ])
         );
         assert_eq!(
-            json!(Failure::PeerLink { reason: PeerLinkReason::Unreachable, message: "m".into(), answered_as: Some("Other".into()) }),
+            json!(Failure::PeerLink {
+                reason: PeerLinkReason::Unreachable,
+                message: "m".into(),
+                answered_as: Some("Other".into())
+            }),
             json!({ "_tag": "PeerLinkError", "reason": "unreachable", "message": "m", "answeredAs": "Other" })
         );
         let reasons = [
-            (SecretRequestReason::LoadFailed, "load_failed"), (SecretRequestReason::NotFound, "not_found"),
-            (SecretRequestReason::AlreadyAnswered, "already_answered"), (SecretRequestReason::AgentStopped, "agent_stopped"),
-            (SecretRequestReason::RecordFailed, "record_failed"), (SecretRequestReason::StoreFailed, "store_failed"),
+            (SecretRequestReason::LoadFailed, "load_failed"),
+            (SecretRequestReason::NotFound, "not_found"),
+            (SecretRequestReason::AlreadyAnswered, "already_answered"),
+            (SecretRequestReason::AgentStopped, "agent_stopped"),
+            (SecretRequestReason::RecordFailed, "record_failed"),
+            (SecretRequestReason::StoreFailed, "store_failed"),
         ];
         for (reason, spelled) in reasons {
-            assert_eq!(json!(Failure::SecretRequest { reason, cause: None }), json!({ "_tag": "SecretRequestError", "reason": spelled }));
+            assert_eq!(
+                json!(Failure::SecretRequest {
+                    reason,
+                    cause: None
+                }),
+                json!({ "_tag": "SecretRequestError", "reason": spelled })
+            );
         }
         assert_eq!(
-            json!(Failure::SecretRequest { reason: SecretRequestReason::StoreFailed, cause: Some(Cause::of("no store")) }),
+            json!(Failure::SecretRequest {
+                reason: SecretRequestReason::StoreFailed,
+                cause: Some(Cause::of("no store"))
+            }),
             json!({ "_tag": "SecretRequestError", "reason": "store_failed", "cause": { "message": "no store" } })
         );
-        assert_eq!(json!(Failure::DatabaseReclaim { reason: "database is locked".into() }), json!({ "_tag": "DatabaseReclaimError", "reason": "database is locked" }));
-        assert_eq!(json!(Failure::text_generator("Not configured.")), json!({ "_tag": "TextGeneratorError", "detail": "Not configured." }));
-        assert_eq!(json!(Failure::TelemetryUnavailable { message: "No telemetry." }), json!({ "message": "No telemetry." }));
+        assert_eq!(
+            json!(Failure::DatabaseReclaim {
+                reason: "database is locked".into()
+            }),
+            json!({ "_tag": "DatabaseReclaimError", "reason": "database is locked" })
+        );
+        assert_eq!(
+            json!(Failure::text_generator("Not configured.")),
+            json!({ "_tag": "TextGeneratorError", "detail": "Not configured." })
+        );
+        assert_eq!(
+            json!(Failure::TelemetryUnavailable {
+                message: "No telemetry."
+            }),
+            json!({ "message": "No telemetry." })
+        );
     }
 }

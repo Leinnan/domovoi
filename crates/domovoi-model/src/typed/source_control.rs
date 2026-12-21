@@ -10,7 +10,8 @@ use super::ids::ProjectId;
 use super::list::ForwardList;
 use super::macros::string_enum;
 use super::pull_request::{
-    PullRequestActor, PullRequestChecksState, PullRequestMergeability, PullRequestReviewDecision, PullRequestState,
+    PullRequestActor, PullRequestChecksState, PullRequestMergeability, PullRequestReviewDecision,
+    PullRequestState,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Number;
@@ -72,7 +73,11 @@ string_enum! {
 pub struct PullRequestLabel {
     pub name: String,
     pub color: Option<String>,
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub description: Option<Option<String>>,
 }
 
@@ -211,15 +216,27 @@ pub struct PullRequestSummary {
     pub is_draft: Option<bool>,
     pub head_branch: String,
     pub base_branch: String,
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub closed_at: Option<Option<String>>,
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub merged_at: Option<Option<String>>,
     pub updated_at: Timestamp,
     /// When the server read the pull request, in milliseconds since the epoch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_at: Option<Number>,
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub author: Option<Option<PullRequestActor>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub additions: Option<u64>,
@@ -227,14 +244,26 @@ pub struct PullRequestSummary {
     pub deletions: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changed_files: Option<u64>,
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub review_decision: Option<Option<PullRequestReviewDecision>>,
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub checks_state: Option<Option<PullRequestChecksState>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mergeability: Option<PullRequestMergeability>,
     /// `null` when the host says the pull request is in no stack; absent when the read did not ask.
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub stack: Option<Option<PullRequestStackMembership>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head_sha: Option<String>,
@@ -491,9 +520,16 @@ pub struct PullRequestReviewGuide {
 #[serde(tag = "_tag")]
 pub enum PullRequestGuideRun {
     #[serde(rename_all = "camelCase")]
-    Running { head_sha: String, started_at: Timestamp },
+    Running {
+        head_sha: String,
+        started_at: Timestamp,
+    },
     #[serde(rename_all = "camelCase")]
-    Failed { head_sha: String, failed_at: Timestamp, detail: String },
+    Failed {
+        head_sha: String,
+        failed_at: Timestamp,
+        detail: String,
+    },
 }
 
 /// The result of `pullRequests.reviewGuide` and `pullRequests.generateReviewGuide`.

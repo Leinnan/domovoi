@@ -78,7 +78,7 @@ class UnifiedPushService : PushService() {
 
         /**
          * The server's message (`push_web.rs`): `{ environmentId, threadId, title,
-         * body, requestId?, question? }`. `requestId` is an approval to allow or
+         * body, level, requestId?, question? }`. `requestId` is an approval to allow or
          * decline; `question` (`{ requestId, id, text }`) one to answer by typing.
          */
         fun parse(text: String): Pushed? = runCatching {
@@ -91,12 +91,14 @@ class UnifiedPushService : PushService() {
                 threadId = thread,
                 environmentId = json.optString("environmentId"),
                 requestId = json.optString("requestId").ifEmpty { null },
+                // A server from before levels: what waits on the user is urgent.
+                level = json.optString("level").ifEmpty { if (json.optString("body").startsWith("Needs ")) "time-sensitive" else "active" },
             )
             val asked = json.optJSONObject("question")?.let { q ->
                 val request = q.optString("requestId")
                 val id = q.optString("id")
                 if (request.isEmpty() || id.isEmpty()) return@let null
-                request to QuestionView(id = id, header = "", question = q.optString("text"), multiSelect = false, allowCustomAnswer = true, required = true, options = emptyList())
+                request to QuestionView(id = id, header = "", question = q.optString("text"), multiSelect = false, allowCustomAnswer = true, required = true, options = emptyList(), link = "")
             }
             Pushed(note, asked)
         }.getOrNull()

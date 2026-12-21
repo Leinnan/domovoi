@@ -1,7 +1,9 @@
 //! The client side: loopback TCP connections piped into iroh bi-streams.
 
 use crate::frames::{FrameReader, FrameWriter};
-use crate::{ALPN, EndpointTicket, Error, Network, PathKind, RPC_ALPN, SecretKey, bind, current_path};
+use crate::{
+    ALPN, EndpointTicket, Error, Network, PathKind, RPC_ALPN, SecretKey, bind, current_path,
+};
 use iroh::endpoint::Connection;
 use iroh::{Endpoint, EndpointAddr};
 use serde::Serialize;
@@ -70,18 +72,37 @@ struct Shared {
 impl Bridge {
     /// Binds `127.0.0.1:port` (0 picks a free port), dials the server once so
     /// a bad ticket fails here, then forwards every accepted connection.
-    pub async fn start(secret: SecretKey, network: Network, ticket: EndpointTicket, port: u16) -> Result<Self, Error> {
+    pub async fn start(
+        secret: SecretKey,
+        network: Network,
+        ticket: EndpointTicket,
+        port: u16,
+    ) -> Result<Self, Error> {
         let endpoint = bind(secret, &network, Vec::new()).await?;
         Self::listen(endpoint, ticket, port, true).await
     }
 
-    pub async fn start_on(endpoint: &ClientEndpoint, ticket: EndpointTicket, port: u16) -> Result<Self, Error> {
+    pub async fn start_on(
+        endpoint: &ClientEndpoint,
+        ticket: EndpointTicket,
+        port: u16,
+    ) -> Result<Self, Error> {
         Self::listen(endpoint.0.clone(), ticket, port, false).await
     }
 
-    async fn listen(endpoint: Endpoint, ticket: EndpointTicket, port: u16, owns_endpoint: bool) -> Result<Self, Error> {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await.map_err(|e| Error::msg("binding the loopback port", e))?;
-        let port = listener.local_addr().map_err(|e| Error::msg("reading the loopback port", e))?.port();
+    async fn listen(
+        endpoint: Endpoint,
+        ticket: EndpointTicket,
+        port: u16,
+        owns_endpoint: bool,
+    ) -> Result<Self, Error> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+            .await
+            .map_err(|e| Error::msg("binding the loopback port", e))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| Error::msg("reading the loopback port", e))?
+            .port();
         let shared = Arc::new(Shared {
             endpoint,
             remote: ticket.endpoint_addr().clone(),
@@ -94,12 +115,19 @@ impl Bridge {
             listening: std::sync::atomic::AtomicBool::new(true),
         });
         if let Err(e) = shared.connection(true).await {
-            if owns_endpoint { close(&shared.endpoint).await; }
+            if owns_endpoint {
+                close(&shared.endpoint).await;
+            }
             return Err(e);
         }
         let cancel = CancellationToken::new();
         tokio::spawn(accept_loop(listener, shared.clone(), cancel.clone()));
-        Ok(Self { shared, port, cancel, owns_endpoint })
+        Ok(Self {
+            shared,
+            port,
+            cancel,
+            owns_endpoint,
+        })
     }
 
     pub fn port(&self) -> u16 {
@@ -114,7 +142,10 @@ impl Bridge {
             path: path.map(|(kind, _)| kind),
             rtt_ms: path.map(|(_, rtt)| u64::try_from(rtt.as_millis()).unwrap_or(u64::MAX)),
             error: lock(&self.shared.error).clone(),
-            listening: self.shared.listening.load(std::sync::atomic::Ordering::Relaxed),
+            listening: self
+                .shared
+                .listening
+                .load(std::sync::atomic::Ordering::Relaxed),
         }
     }
 
@@ -130,18 +161,30 @@ impl Bridge {
     /// ones. Fails when the server does not serve RPC this way (an older
     /// one); the socket is then opened through the loopback port as before.
     pub async fn rpc(&self) -> Result<(FrameReader, FrameWriter), Error> {
-        let kept = lock(&self.shared.rpc_conn).clone().filter(|conn| conn.close_reason().is_none());
+        let kept = lock(&self.shared.rpc_conn)
+            .clone()
+            .filter(|conn| conn.close_reason().is_none());
         if let Some(conn) = kept
             && let Ok((send, recv)) = conn.open_bi().await
         {
             return Ok(crate::frames::halves(&conn, send, recv));
         }
-        let conn = match tokio::time::timeout(CONNECT_TIMEOUT, self.shared.endpoint.connect(self.shared.remote.clone(), RPC_ALPN)).await {
+        let conn = match tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            self.shared
+                .endpoint
+                .connect(self.shared.remote.clone(), RPC_ALPN),
+        )
+        .await
+        {
             Ok(Ok(conn)) => conn,
             Ok(Err(e)) => return Err(Error::msg("connecting to the server for RPC", e)),
             Err(_) => return Err(Error::msg("connecting to the server for RPC", "timed out")),
         };
-        let (send, recv) = conn.open_bi().await.map_err(|e| Error::msg("opening the RPC stream", e))?;
+        let (send, recv) = conn
+            .open_bi()
+            .await
+            .map_err(|e| Error::msg("opening the RPC stream", e))?;
         *lock(&self.shared.rpc_conn) = Some(conn.clone());
         Ok(crate::frames::halves(&conn, send, recv))
     }
@@ -154,7 +197,9 @@ impl Bridge {
 
     pub async fn stop(self) {
         self.cancel.cancel();
-        if self.owns_endpoint { close(&self.shared.endpoint).await; }
+        if self.owns_endpoint {
+            close(&self.shared.endpoint).await;
+        }
     }
 }
 
@@ -165,7 +210,9 @@ impl Drop for Bridge {
             return;
         }
         self.cancel.cancel();
-        if self.owns_endpoint && let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        if self.owns_endpoint
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
             let endpoint = self.shared.endpoint.clone();
             runtime.spawn(async move { close(&endpoint).await });
         }
@@ -179,13 +226,18 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
 /// away nothing is acknowledged, and a start that replaces this bridge waits
 /// for the close.
 async fn close(endpoint: &Endpoint) {
-    if tokio::time::timeout(CLOSE_TIMEOUT, endpoint.close()).await.is_err() {
+    if tokio::time::timeout(CLOSE_TIMEOUT, endpoint.close())
+        .await
+        .is_err()
+    {
         tracing::debug!("bridge: closing the endpoint timed out");
     }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 impl Shared {
@@ -204,10 +256,17 @@ impl Shared {
             && let Some((until, _)) = *lock(&self.backoff)
             && std::time::Instant::now() < until
         {
-            let last = lock(&self.error).clone().unwrap_or_else(|| "connecting to the server: failed".into());
+            let last = lock(&self.error)
+                .clone()
+                .unwrap_or_else(|| "connecting to the server: failed".into());
             return Err(Error(last));
         }
-        let dialed = match tokio::time::timeout(CONNECT_TIMEOUT, self.endpoint.connect(self.remote.clone(), ALPN)).await {
+        let dialed = match tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            self.endpoint.connect(self.remote.clone(), ALPN),
+        )
+        .await
+        {
             Ok(Ok(conn)) => Ok(conn),
             Ok(Err(e)) => Err(Error::msg("connecting to the server", e)),
             Err(_) => Err(Error::msg("connecting to the server", "timed out")),
@@ -217,8 +276,13 @@ impl Shared {
             let mut backoff = lock(&self.backoff);
             *backoff = match (&dialed, *backoff) {
                 (Ok(_), _) => None,
-                (Err(_), Some((_, wait))) => Some((std::time::Instant::now() + wait, (wait * 2).min(BACKOFF_CAP))),
-                (Err(_), None) => Some((std::time::Instant::now() + BACKOFF_START, BACKOFF_START * 2)),
+                (Err(_), Some((_, wait))) => Some((
+                    std::time::Instant::now() + wait,
+                    (wait * 2).min(BACKOFF_CAP),
+                )),
+                (Err(_), None) => {
+                    Some((std::time::Instant::now() + BACKOFF_START, BACKOFF_START * 2))
+                }
             };
         }
         let conn = dialed?;
@@ -227,7 +291,9 @@ impl Shared {
     }
 
     fn live(&self) -> Option<Connection> {
-        lock(&self.conn).clone().filter(|c| c.close_reason().is_none())
+        lock(&self.conn)
+            .clone()
+            .filter(|c| c.close_reason().is_none())
     }
 }
 
@@ -283,10 +349,17 @@ async fn pipe(shared: &Shared, mut tcp: TcpStream) -> Result<(), Error> {
         // The connection died between checks: dial once more.
         Err(_) => {
             lock(&shared.conn).take();
-            shared.connection(false).await?.open_bi().await.map_err(|e| Error::msg("opening a stream", e))?
+            shared
+                .connection(false)
+                .await?
+                .open_bi()
+                .await
+                .map_err(|e| Error::msg("opening a stream", e))?
         }
     };
     let mut quic = tokio::io::join(recv, send);
-    tokio::io::copy_bidirectional(&mut tcp, &mut quic).await.map_err(|e| Error::msg("forwarding", e))?;
+    tokio::io::copy_bidirectional(&mut tcp, &mut quic)
+        .await
+        .map_err(|e| Error::msg("forwarding", e))?;
     Ok(())
 }

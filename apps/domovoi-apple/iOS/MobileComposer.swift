@@ -9,6 +9,7 @@ import UniformTypeIdentifiers
 /// mentions, and one button that is Send or Stop as the turn needs.
 struct MobileComposer: View {
     @ObservedObject var core: Core
+    @Environment(\.openThread) private var openThread
     /// Puts the cursor in the field when it appears (a new thread).
     var autofocus = false
     @State private var text = ""
@@ -43,7 +44,17 @@ struct MobileComposer: View {
         VStack(alignment: .leading, spacing: Space.s) {
             ProviderNotice(core: core)
                 .padding(.horizontal, Space.xs)
-            if let mention = composer.mention, !mention.suggestions.isEmpty {
+            if let delegates = core.view.thread?.delegates, !delegates.isEmpty {
+                DelegatesStrip(
+                    delegates: delegates,
+                    send: { core.update($0) },
+                    open: { id in
+                        if let openThread { openThread(id) } else { core.update(.selectThread(threadId: id)) }
+                    }
+                )
+                    .padding(.horizontal, Space.s)
+            }
+            if let mention = composer.mention, !mention.items.isEmpty {
                 mentions(mention)
             } else if !composer.skills.isEmpty {
                 commandChips(composer.skills, sigil: "$") { core.update(.pickSkill(name: $0)) }
@@ -149,9 +160,33 @@ struct MobileComposer: View {
 
     // MARK: Panel
 
+    @ViewBuilder
+    private var promptSuggestion: some View {
+        if let suggestion = composer.promptSuggestion, text.isEmpty, composer.mention == nil,
+           composer.skills.isEmpty, composer.slashCommands.isEmpty {
+            HStack(spacing: Space.xs) {
+                Button("Use suggestion") { core.update(.acceptPromptSuggestion) }
+                    .buttonStyle(.plain)
+                    .font(TypeRole.meta.weight(.semibold))
+                Text(suggestion)
+                    .font(TypeRole.meta)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                Spacer(minLength: 0)
+                Button { core.update(.dismissPromptSuggestion) } label: {
+                    Image(systemName: "xmark")
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Dismiss prompt suggestion")
+            }
+            .accessibilityElement(children: .contain)
+        }
+    }
+
     private var panel: some View {
         VStack(alignment: .leading, spacing: Space.s) {
             if !composer.attachments.isEmpty { attachments }
+            promptSuggestion
             HStack(alignment: .bottom, spacing: Space.xs) {
                 TextField(dictation.listening ? "Listening…" : (planning ? "Describe what to plan…" : composer.placeholder), text: $text, selection: $selection, axis: .vertical)
                     .lineLimit(1...8)
@@ -219,6 +254,30 @@ struct MobileComposer: View {
         .buttonStyle(.plain)
         .accessibilityLabel(dictation.listening ? "Stop Dictation" : "Dictate")
         .onDisappear { dictation.stop() }
+        .onAppear {
+            if DictationLaunchTrigger.pending {
+                DictationLaunchTrigger.pending = false
+                if !dictation.listening {
+                    dictationBase = text
+                    dictation.toggle { transcript in
+                        let base = dictationBase
+                        let gap = base.isEmpty || base.hasSuffix(" ") || base.hasSuffix("\n") ? "" : " "
+                        text = base + gap + transcript
+                    }
+                }
+            }
+        }
+        .onReceive(DictationLaunchTrigger.start) { _ in
+            DictationLaunchTrigger.pending = false
+            if !dictation.listening {
+                dictationBase = text
+                dictation.toggle { transcript in
+                    let base = dictationBase
+                    let gap = base.isEmpty || base.hasSuffix(" ") || base.hasSuffix("\n") ? "" : " "
+                    text = base + gap + transcript
+                }
+            }
+        }
     }
 
     private var addMenu: some View {
@@ -361,12 +420,19 @@ struct MobileComposer: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 GlassEffectContainer(spacing: Space.s) {
                     HStack(spacing: Space.s) {
-                        ForEach(Array(mention.suggestions.enumerated()), id: \.offset) { index, entry in
-                            Button { core.update(.pickMention(path: entry.path)) } label: {
-                                Label(entry.name, systemImage: entry.directory ? "folder" : "doc")
-                                    .font(.caption)
-                                    .padding(.horizontal, Space.m)
-                                    .padding(.vertical, Space.s)
+                        ForEach(Array(mention.items.enumerated()), id: \.offset) { index, item in
+                            Button { core.update(.pickMention(id: item.id)) } label: {
+                                VStack(alignment: .leading, spacing: 0) {
+                                    Label(item.label, systemImage: item.symbol)
+                                    if item.kind != "file", item.kind != "directory", !item.detail.isEmpty {
+                                        Text(item.detail).foregroundStyle(.secondary).lineLimit(1)
+                                    }
+                                }
+                                .font(.caption)
+                                .padding(.horizontal, Space.m)
+                                .padding(.vertical, Space.s)
+                                .accessibilityElement(children: .ignore)
+                                .accessibilityLabel(item.spokenLabel)
                             }
                             .buttonStyle(.plain)
                             .glassChip(selected: keyboard && index == Int(mention.highlighted))
@@ -388,17 +454,26 @@ struct MobileComposer: View {
     /// earlier messages. Other keys type.
     private func composerKey(_ press: KeyPress) -> KeyPress.Result {
         guard press.modifiers.isEmpty else { return .ignored }
-        if let mention = composer.mention, !mention.suggestions.isEmpty {
+        if let mention = composer.mention, !mention.items.isEmpty {
             switch press.key {
             case .upArrow: core.update(.moveMention(delta: -1))
             case .downArrow: core.update(.moveMention(delta: 1))
             case .return, .tab:
                 // The text as typed first: the pick replaces its `@` word.
                 syncDraft()
-                core.update(.pickMention(path: ""))
+                core.update(.pickMention(id: ""))
             case .escape: core.update(.dismissMention)
             default: return .ignored
             }
+            return .handled
+        }
+        if press.key == .escape, text.isEmpty, composer.promptSuggestion != nil,
+           composer.skills.isEmpty, composer.slashCommands.isEmpty {
+            core.update(.dismissPromptSuggestion)
+            return .handled
+        }
+        if press.key == .tab, text.isEmpty, composer.promptSuggestion != nil {
+            core.update(.acceptPromptSuggestion)
             return .handled
         }
         if press.key == .return || press.key == .tab {

@@ -1,7 +1,9 @@
+use domovoi_model::typed::{
+    ModelSelection, ProjectIcon, ProjectScript, RepositoryIdentity, ThreadShell,
+};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::sync::Arc;
-use domovoi_model::typed::{ModelSelection, ProjectIcon, ProjectScript, RepositoryIdentity, ThreadShell};
 
 pub const SHELL_SCHEMA_VERSION: u32 = 2;
 
@@ -35,15 +37,28 @@ pub struct ProjectShell {
 }
 
 /// A stored field as its record, or none when what is stored does not fit it.
-#[expect(clippy::disallowed_types, reason = "a stored field is held as JSON only long enough to try it as its record")]
-fn fitting<'de, D: Deserializer<'de>, T: DeserializeOwned>(stored: D) -> Result<Option<T>, D::Error> {
+#[expect(
+    clippy::disallowed_types,
+    reason = "a stored field is held as JSON only long enough to try it as its record"
+)]
+fn fitting<'de, D: Deserializer<'de>, T: DeserializeOwned>(
+    stored: D,
+) -> Result<Option<T>, D::Error> {
     Ok(T::deserialize(serde_json::Value::deserialize(stored)?).ok())
 }
 
 /// The stored entries that fit their record.
-#[expect(clippy::disallowed_types, reason = "a stored entry is held as JSON only long enough to try it as its record")]
-fn each_fitting<'de, D: Deserializer<'de>, T: DeserializeOwned>(stored: D) -> Result<Vec<T>, D::Error> {
-    Ok(Vec::<serde_json::Value>::deserialize(stored)?.into_iter().filter_map(|entry| T::deserialize(entry).ok()).collect())
+#[expect(
+    clippy::disallowed_types,
+    reason = "a stored entry is held as JSON only long enough to try it as its record"
+)]
+fn each_fitting<'de, D: Deserializer<'de>, T: DeserializeOwned>(
+    stored: D,
+) -> Result<Vec<T>, D::Error> {
+    Ok(Vec::<serde_json::Value>::deserialize(stored)?
+        .into_iter()
+        .filter_map(|entry| T::deserialize(entry).ok())
+        .collect())
 }
 
 /// The `projects.mutate` success value (`OrchestrationProject`): the shell
@@ -114,11 +129,17 @@ pub enum ShellStreamItem {
     Snapshot {
         /// Boxed: the other items are small and many.
         snapshot: Box<ShellSnapshot>,
-        #[serde(rename = "resolvedRepositoryIdentityRoots", skip_serializing_if = "Option::is_none")]
+        #[serde(
+            rename = "resolvedRepositoryIdentityRoots",
+            skip_serializing_if = "Option::is_none"
+        )]
         resolved_repository_identity_roots: Option<Vec<String>>,
     },
     #[serde(rename = "project.updated")]
-    ProjectUpdated { sequence: u64, project: Box<ProjectShell> },
+    ProjectUpdated {
+        sequence: u64,
+        project: Box<ProjectShell>,
+    },
     #[serde(rename = "project.removed")]
     ProjectRemoved {
         sequence: u64,
@@ -126,7 +147,11 @@ pub enum ShellStreamItem {
         project_id: String,
     },
     #[serde(rename = "thread.updated")]
-    ThreadUpdated { sequence: u64, location: String, thread: Arc<ThreadShell> },
+    ThreadUpdated {
+        sequence: u64,
+        location: String,
+        thread: Arc<ThreadShell>,
+    },
     #[serde(rename = "thread.removed")]
     ThreadRemoved {
         sequence: u64,

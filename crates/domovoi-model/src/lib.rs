@@ -13,8 +13,14 @@
 //! The crate root holds the two things that are not records:
 //! [`ProviderDriver`], the provider runtimes Domovoi drives, and [`enc`].
 
-#![allow(clippy::disallowed_types, clippy::disallowed_macros, reason = "this crate is where JSON becomes records: its decoders read JSON values, and a field the schema leaves open holds one")]
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_macros,
+    reason = "this crate is where JSON becomes records: its decoders read JSON values, and a field the schema leaves open holds one"
+)]
 
+pub mod artifacts;
+pub mod mentions;
 pub mod typed;
 
 /// The version of what the server and its clients send each other. It goes
@@ -86,17 +92,31 @@ impl ProviderDriver {
     /// Codex `turn/steer`, Pi's `prompt` with `streamingBehavior: steer`,
     /// Grok's `_x.ai/interject`, Kiro's `_session/steer`).
     pub const fn can_steer(self) -> bool {
-        matches!(self, Self::Codex | Self::ClaudeAgent | Self::Pi | Self::Grok | Self::Kiro)
+        matches!(
+            self,
+            Self::Codex | Self::ClaudeAgent | Self::Pi | Self::Grok | Self::Kiro
+        )
     }
 
     /// It runs over the Agent Client Protocol (one agent process per thread).
     pub const fn is_acp(self) -> bool {
-        matches!(self, Self::AcpRegistry | Self::Antigravity | Self::Grok | Self::Kiro | Self::Fx)
+        matches!(
+            self,
+            Self::AcpRegistry | Self::Antigravity | Self::Grok | Self::Kiro | Self::Fx
+        )
     }
 
     /// It can fork its own conversation (rather than be handed one as text).
     pub const fn can_native_fork(self) -> bool {
-        matches!(self, Self::Codex | Self::ClaudeAgent | Self::Pi | Self::OpenCode)
+        matches!(
+            self,
+            Self::Codex | Self::ClaudeAgent | Self::Pi | Self::OpenCode
+        )
+    }
+
+    /// Its native subagents can be stopped one by one without stopping the turn.
+    pub const fn can_close_subagents(self) -> bool {
+        matches!(self, Self::ClaudeAgent | Self::OpenCode)
     }
 }
 

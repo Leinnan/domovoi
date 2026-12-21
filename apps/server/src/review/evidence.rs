@@ -62,7 +62,9 @@ pub fn parse_diff_hunks(diff_text: &str) -> HashMap<String, FileHunks> {
         if !in_hunk {
             continue;
         }
-        let Some(path) = current_path.as_ref() else { continue };
+        let Some(path) = current_path.as_ref() else {
+            continue;
+        };
         let entry = map.entry(path.clone()).or_default();
         if line.starts_with('+') && !line.starts_with("+++") {
             entry.new_lines.insert(new_line);
@@ -93,9 +95,21 @@ fn parse_hunk_header(line: &str) -> Option<(usize, usize)> {
 }
 
 /// Checks whether `(start..=end)` overlaps at least one real hunk line in `hunks` (used by `review_guides.rs` too).
-pub fn validate_hunk_range(hunks: &HashMap<String, FileHunks>, path: &str, side: &str, start: u64, end: u64) -> bool {
-    let Some(file) = hunks.get(path) else { return false };
-    let set = if side == "old" { &file.old_lines } else { &file.new_lines };
+pub fn validate_hunk_range(
+    hunks: &HashMap<String, FileHunks>,
+    path: &str,
+    side: &str,
+    start: u64,
+    end: u64,
+) -> bool {
+    let Some(file) = hunks.get(path) else {
+        return false;
+    };
+    let set = if side == "old" {
+        &file.old_lines
+    } else {
+        &file.new_lines
+    };
     (start as usize..=end as usize).any(|l| set.contains(&l))
 }
 
@@ -187,13 +201,27 @@ pub struct ValidationError {
     pub message: String,
 }
 
-fn read_snapshot_file(snapshot_dir: &Path, rel: &str, side: &str) -> Result<String, ValidationError> {
-    let clean = safe_rel_path(rel).map_err(|e| ValidationError { repairable: false, message: e })?;
-    let order = if side == "old" { ["BASE", "CHANGED", "RELATED", "CONVENTIONS"] } else { ["CHANGED", "RELATED", "CONVENTIONS", "BASE"] };
+fn read_snapshot_file(
+    snapshot_dir: &Path,
+    rel: &str,
+    side: &str,
+) -> Result<String, ValidationError> {
+    let clean = safe_rel_path(rel).map_err(|e| ValidationError {
+        repairable: false,
+        message: e,
+    })?;
+    let order = if side == "old" {
+        ["BASE", "CHANGED", "RELATED", "CONVENTIONS"]
+    } else {
+        ["CHANGED", "RELATED", "CONVENTIONS", "BASE"]
+    };
     for bucket in order {
         let p = snapshot_dir.join(bucket).join(clean);
         if p.is_file() {
-            return fs::read_to_string(&p).map_err(|e| ValidationError { repairable: false, message: e.to_string() });
+            return fs::read_to_string(&p).map_err(|e| ValidationError {
+                repairable: false,
+                message: e.to_string(),
+            });
         }
     }
     Err(ValidationError {
@@ -202,7 +230,12 @@ fn read_snapshot_file(snapshot_dir: &Path, rel: &str, side: &str) -> Result<Stri
     })
 }
 
-fn verify_refs(refs: &[PrReviewEvidenceRef], snapshot_dir: &Path, side: &str, required: bool) -> Result<Vec<PrReviewEvidenceRef>, ValidationError> {
+fn verify_refs(
+    refs: &[PrReviewEvidenceRef],
+    snapshot_dir: &Path,
+    side: &str,
+    required: bool,
+) -> Result<Vec<PrReviewEvidenceRef>, ValidationError> {
     if required && refs.is_empty() {
         return Err(ValidationError {
             repairable: false,
@@ -253,7 +286,10 @@ pub fn validate_report(
 
     for f in &report.findings {
         if f.title.trim().is_empty() || f.detail.trim().is_empty() {
-            return Err(ValidationError { repairable: false, message: "Finding is missing title or detail.".into() });
+            return Err(ValidationError {
+                repairable: false,
+                message: "Finding is missing title or detail.".into(),
+            });
         }
         let side = normalize_side(&f.side);
         let ev = verify_refs(&f.evidence, snapshot_dir, side, true)?;
@@ -262,18 +298,30 @@ pub fn validate_report(
         // Anchor inline finding line to a real changed hunk line (allow rebinding from primary evidence if same file).
         let file_hunks = hunks.get(&f.path).ok_or_else(|| ValidationError {
             repairable: true,
-            message: format!("Finding `{}` references `{}` which has no changed diff hunks.", f.title, f.path),
+            message: format!(
+                "Finding `{}` references `{}` which has no changed diff hunks.",
+                f.title, f.path
+            ),
         })?;
-        let valid_lines = if side == "old" { &file_hunks.old_lines } else { &file_hunks.new_lines };
+        let valid_lines = if side == "old" {
+            &file_hunks.old_lines
+        } else {
+            &file_hunks.new_lines
+        };
         let anchor_line = if valid_lines.contains(&(f.line as usize)) {
             f.line
-        } else if let Some(ev_same) = ev.iter().find(|r| r.path == f.path && valid_lines.contains(&(r.line as usize))) {
+        } else if let Some(ev_same) = ev
+            .iter()
+            .find(|r| r.path == f.path && valid_lines.contains(&(r.line as usize)))
+        {
             ev_same.line
         } else {
             // Try nearest valid hunk line within ±QUOTE_LINE_SLACK.
             let mut rebound = None;
             for d in 1..=QUOTE_LINE_SLACK {
-                let up = (f.line as usize).checked_sub(d).filter(|l| valid_lines.contains(l));
+                let up = (f.line as usize)
+                    .checked_sub(d)
+                    .filter(|l| valid_lines.contains(l));
                 let dn = Some(f.line as usize + d).filter(|l| valid_lines.contains(l));
                 match (up, dn) {
                     (Some(l), None) | (None, Some(l)) => {
@@ -356,7 +404,10 @@ pub fn validate_report(
         });
     }
 
-    Ok(ValidatedReport { summary: sanitize_markdown(report.summary.trim()), findings: out })
+    Ok(ValidatedReport {
+        summary: sanitize_markdown(report.summary.trim()),
+        findings: out,
+    })
 }
 
 #[cfg(test)]
@@ -367,7 +418,11 @@ mod tests {
     fn rebinds_quote_within_slack_rejects_ties_and_anchors_to_diff_hunks() {
         let dir = std::env::temp_dir().join(format!("domovoi-ev-{}", crate::util::new_uuid()));
         fs::create_dir_all(dir.join("CHANGED")).unwrap();
-        fs::write(dir.join("CHANGED/a.rs"), "line1\nlet x = unwrap();\nline3\nlet dup = 1;\nmid\nlet dup = 1;\n").unwrap();
+        fs::write(
+            dir.join("CHANGED/a.rs"),
+            "line1\nlet x = unwrap();\nline3\nlet dup = 1;\nmid\nlet dup = 1;\n",
+        )
+        .unwrap();
         let diff = "--- a/a.rs\n+++ b/a.rs\n@@ -1,2 +1,3 @@\n line1\n+let x = unwrap();\n line3\n";
         let hunks = parse_diff_hunks(diff);
         assert!(hunks["a.rs"].new_lines.contains(&2));
@@ -384,7 +439,11 @@ mod tests {
                 path: "a.rs".into(),
                 line: 4, // off by 2, rebounds via evidence to line 2!
                 side: "new".into(),
-                evidence: vec![PrReviewEvidenceRef { path: "a.rs".into(), line: 4, quote: "unwrap()".into() }],
+                evidence: vec![PrReviewEvidenceRef {
+                    path: "a.rs".into(),
+                    line: 4,
+                    quote: "unwrap()".into(),
+                }],
                 counter_evidence: vec![],
             }],
             suggestions: vec![],
@@ -414,7 +473,11 @@ mod tests {
             }],
             ..Default::default()
         };
-        assert!(!validate_report("r1", "primary", &bad, &dir, &hunks).unwrap_err().repairable);
+        assert!(
+            !validate_report("r1", "primary", &bad, &dir, &hunks)
+                .unwrap_err()
+                .repairable
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

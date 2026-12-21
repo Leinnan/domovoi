@@ -1,5 +1,10 @@
 # Windows hardening plan
 
+> Written for the WinUI and Iced apps. Both were removed on 2026-12-14, and
+> Domovoi Raven is the only Windows app. What is said here of the server, the
+> launcher and the shared host still holds. The items about the two apps are kept
+> as a record; none of them has been checked again on Raven.
+
 What is left after the first Windows pass (`docs/windows.md`): what this
 machine's testing turned up, what was never tested, and what a release
 depends on. It is ordered by risk. Each item says why it matters, what to

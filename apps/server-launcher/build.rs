@@ -13,11 +13,16 @@ fn main() {
     }
     // Kept in Git LFS: a checkout without `git lfs pull` holds a pointer file.
     if !std::fs::read(ICON).is_ok_and(|bytes| bytes.starts_with(&[0, 0, 1, 0])) {
-        println!("cargo:warning={ICON} is not an icon (run `git lfs pull`); the launcher gets no icon");
+        println!(
+            "cargo:warning={ICON} is not an icon (run `git lfs pull`); the launcher gets no icon"
+        );
         return;
     }
     let mut resource = winresource::WindowsResource::new();
-    resource.set_icon(ICON).set("FileDescription", "Domovoi Server").set("ProductName", "Domovoi");
+    resource
+        .set_icon(ICON)
+        .set("FileDescription", "Domovoi Server")
+        .set("ProductName", "Domovoi");
     resource.set_manifest_file(MANIFEST);
     if let Err(e) = resource.compile() {
         println!("cargo:warning=the launcher gets no icon: the resource compiler failed ({e})");

@@ -162,6 +162,38 @@ struct SessionUsageDetails: View {
                     Link(limits.externalLabel.isEmpty ? "Usage on the web" : limits.externalLabel, destination: url).font(.callout)
                 }
             }
+            if let balance = usage.balance {
+                if usage.context != nil || usage.limits != nil { Divider() }
+                HStack(alignment: .firstTextBaseline) {
+                    Label("\(balance.provider) Balance", systemImage: "creditcard").font(.headline)
+                    Spacer()
+                    if !balance.checked.isEmpty {
+                        Text(balance.checked == "now" ? "Checked now" : "Checked \(balance.checked) ago")
+                            .font(TypeRole.meta)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                if balance.observed, !balance.amounts.isEmpty {
+                    ForEach(Array(balance.amounts.enumerated()), id: \.offset) { _, amount in
+                        Text("\(amount.currency) \(amount.total)")
+                            .font(.title3.weight(.semibold).monospacedDigit())
+                    }
+                } else if balance.observed {
+                    Text("No balance reported.").font(.callout).foregroundStyle(.secondary)
+                } else if balance.issue.isEmpty {
+                    Text(balance.refreshing ? "Checking balance…" : "Not checked yet.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                if balance.observed && !balance.usable {
+                    Label("\(balance.provider) says this account cannot currently make requests.", systemImage: "exclamationmark.triangle")
+                        .font(TypeRole.meta)
+                        .foregroundStyle(Tint.danger)
+                }
+                if !balance.issue.isEmpty {
+                    Text(balance.issue).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+            }
             if let showAll {
                 Divider()
                 Button(action: showAll) {
@@ -259,6 +291,182 @@ struct ProviderLimitsSection: View {
                 }
             }
         }
+    }
+}
+
+/// Provider account money, reported by the provider. Kept apart from the
+/// span's token cost: it includes spending this server cannot see. A model
+/// service's balance names its service (`serviceId`), a provider's its
+/// instance.
+struct AccountBalancesSection: View {
+    let balances: [ProviderBalanceView]
+    let refresh: (ProviderBalanceView) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Space.l) {
+            ForEach(balances, id: \.serviceId) { provider in
+                VStack(alignment: .leading, spacing: Space.s) {
+                    HStack(alignment: .firstTextBaseline, spacing: Space.s) {
+                        Text(provider.provider).font(TypeRole.sectionHeader)
+                        if !provider.checked.isEmpty {
+                            Text(provider.checked == "now" ? "Checked now" : "Checked \(provider.checked) ago")
+                                .font(TypeRole.meta)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button { refresh(provider) } label: {
+                            if provider.refreshing {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Text("Refresh")
+                            }
+                        }
+                        .font(TypeRole.meta)
+                        .buttonStyle(.borderless)
+                        .disabled(provider.refreshing)
+                        .accessibilityLabel("Refresh \(provider.provider) balance")
+                    }
+                    if provider.observed, !provider.amounts.isEmpty {
+                        ForEach(Array(provider.amounts.enumerated()), id: \.offset) { _, amount in
+                            VStack(alignment: .leading, spacing: Space.xxs) {
+                                Text("\(amount.currency) \(amount.total)")
+                                    .font(.title3.weight(.semibold).monospacedDigit())
+                                let parts = [
+                                    amount.granted.isEmpty ? "" : "\(amount.granted) granted",
+                                    amount.toppedUp.isEmpty ? "" : "\(amount.toppedUp) topped up",
+                                ].filter { !$0.isEmpty }
+                                if !parts.isEmpty {
+                                    Text(parts.joined(separator: " · "))
+                                        .font(TypeRole.metaSmall)
+                                        .monospacedDigit()
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .accessibilityElement(children: .combine)
+                        }
+                    } else if provider.observed {
+                        Text("No balance reported.").font(TypeRole.meta).foregroundStyle(.secondary)
+                    } else if provider.issue.isEmpty {
+                        Text(provider.refreshing ? "Checking balance…" : "Not checked yet.")
+                            .font(TypeRole.meta)
+                            .foregroundStyle(.secondary)
+                    }
+                    if provider.observed && !provider.usable {
+                        Label("DeepSeek says this account cannot currently make requests.", systemImage: "exclamationmark.triangle")
+                            .font(TypeRole.meta)
+                            .foregroundStyle(Tint.caution)
+                    }
+                    if !provider.issue.isEmpty {
+                        Text(provider.issue)
+                            .font(TypeRole.meta)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A coding plan's reported quota use. These are account percentages, not
+/// local token totals or money, so bars use the plain accent and never alert
+/// thresholds.
+struct AccountUsageSection: View {
+    let usages: [ProviderPlanUsageView]
+    let refresh: (ProviderPlanUsageView) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Space.l) {
+            ForEach(usages, id: \.serviceId) { usage in
+                VStack(alignment: .leading, spacing: Space.s) {
+                    HStack(alignment: .firstTextBaseline, spacing: Space.s) {
+                        Text(usage.provider).font(TypeRole.sectionHeader)
+                        if !usage.plan.isEmpty {
+                            Text("Plan: \(usage.plan)")
+                                .font(TypeRole.meta)
+                                .foregroundStyle(.secondary)
+                        }
+                        if !usage.checked.isEmpty {
+                            Text(usage.checked == "now" ? "Checked now" : "Checked \(usage.checked) ago")
+                                .font(TypeRole.meta)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button { refresh(usage) } label: {
+                            if usage.refreshing {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Text("Refresh")
+                            }
+                        }
+                        .font(TypeRole.meta)
+                        .buttonStyle(.borderless)
+                        .disabled(usage.refreshing)
+                        .accessibilityLabel("Refresh \(usage.provider) plan usage")
+                    }
+                    if usage.observed {
+                        if usage.windows.isEmpty {
+                            Text("No GLM Coding Plan usage was reported for this key.")
+                                .font(TypeRole.meta)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        } else {
+                            ForEach(usage.windows, id: \.label) { window in
+                                planUsageMeter(
+                                    label: window.label,
+                                    percent: window.percent,
+                                    barPercent: window.barPercent,
+                                    resets: window.resets
+                                )
+                            }
+                        }
+                        if let allowance = usage.mcpTools {
+                            planUsageMeter(
+                                label: allowance.label,
+                                percent: allowance.percent,
+                                barPercent: allowance.barPercent,
+                                resets: ""
+                            )
+                        }
+                    } else if usage.issue.isEmpty {
+                        Text(usage.refreshing ? "Checking plan usage…" : "Not checked yet.")
+                            .font(TypeRole.meta)
+                            .foregroundStyle(.secondary)
+                    }
+                    if !usage.issue.isEmpty {
+                        Label(usage.issue, systemImage: "exclamationmark.triangle")
+                            .font(TypeRole.meta)
+                            .foregroundStyle(Tint.caution)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func planUsageMeter(label: String, percent: String, barPercent: UInt32, resets: String) -> some View {
+        VStack(alignment: .leading, spacing: Space.xs) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(label).font(.callout.weight(.medium))
+                Spacer()
+                Text(percent).font(.callout.monospacedDigit()).foregroundStyle(.secondary)
+            }
+            PercentBar(percent: barPercent, tint: .accentColor)
+            if !resets.isEmpty {
+                Text(resets == "now" ? "Resets now" : "Resets \(resets)")
+                    .font(TypeRole.meta)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(label)
+        .accessibilityValue(
+            [
+                "\(percent) used",
+                resets.isEmpty ? "" : (resets == "now" ? "resets now" : "resets \(resets)"),
+            ].filter { !$0.isEmpty }.joined(separator: ", ")
+        )
     }
 }
 
@@ -597,4 +805,14 @@ struct UsageTokenMix: View {
             }
         }
     }
+}
+
+extension ProviderBalanceView {
+    /// The event that reads this balance again.
+    var refreshEvent: Event { .refreshServiceBalance(id: serviceId) }
+}
+
+extension ProviderPlanUsageView {
+    /// The event that reads this coding-plan usage again.
+    var refreshEvent: Event { .refreshServiceUsage(id: serviceId) }
 }

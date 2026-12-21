@@ -5,10 +5,10 @@
 use crate::auth::{AuthError, Grant, session_id};
 use crate::remote::{Phase, RemoteError};
 use crate::state::{AppState, SharedState};
-use rusqlite::params;
-use std::time::Duration;
 use crate::time_fmt::{iso_from_millis, now_millis};
 use domovoi_model::typed::{RemoteAccessStatus, RemoteDevice, RemotePairingLink, RemotePushStatus};
+use rusqlite::params;
+use std::time::Duration;
 use tokio::sync::watch;
 
 /// The label the command-line tools pair with; their short-lived sessions
@@ -30,7 +30,13 @@ pub struct ServerStatus {
     pub push_devices: usize,
 }
 
-#[cfg_attr(not(feature = "tray"), expect(dead_code, reason = "the status bar icon (the `tray` feature) is what uses it"))]
+#[cfg_attr(
+    not(feature = "tray"),
+    expect(
+        dead_code,
+        reason = "the status bar icon (the `tray` feature) is what uses it"
+    )
+)]
 impl ServerStatus {
     pub fn remote_devices(&self) -> usize {
         self.devices.iter().filter(|d| d.remote).count()
@@ -41,13 +47,24 @@ impl ServerStatus {
         let devices = self.remote_devices();
         let counts = match devices {
             0 => "no devices paired".to_owned(),
-            n => format!("{n} device{}, {} connected", if n == 1 { "" } else { "s" }, self.devices.iter().filter(|d| d.remote && d.connected).count()),
+            n => format!(
+                "{n} device{}, {} connected",
+                if n == 1 { "" } else { "s" },
+                self.devices
+                    .iter()
+                    .filter(|d| d.remote && d.connected)
+                    .count()
+            ),
         };
         match &self.phase {
             Phase::Off => "Remote access off".into(),
             Phase::Starting => "Remote access starting…".into(),
-            Phase::Online { lan_only: true, .. } => format!("Remote access on (local network) · {counts}"),
-            Phase::Online { relay: None, .. } => format!("Remote access on (no relay yet) · {counts}"),
+            Phase::Online { lan_only: true, .. } => {
+                format!("Remote access on (local network) · {counts}")
+            }
+            Phase::Online { relay: None, .. } => {
+                format!("Remote access on (no relay yet) · {counts}")
+            }
             Phase::Online { .. } => format!("Remote access on · {counts}"),
             Phase::Failed(_) => "Remote access failed to start".into(),
         }
@@ -56,7 +73,12 @@ impl ServerStatus {
 
 /// Paired sessions, oldest first.
 pub fn devices(state: &AppState) -> Vec<Device> {
-    devices_in(&state.store.db(), |hash| (state.connections.is_live(hash), state.connections.last_seen(hash)))
+    devices_in(&state.store.db(), |hash| {
+        (
+            state.connections.is_live(hash),
+            state.connections.last_seen(hash),
+        )
+    })
 }
 
 /// As [`devices`], straight from a database; `live` says whether a session
@@ -148,17 +170,25 @@ pub fn spawn_maintenance(state: SharedState) {
 /// How long a deleted thread's history is kept, and command receipts (which
 /// only answer a client retrying the same command).
 const DELETED_THREAD_RETENTION_DAYS: i64 = 30;
-const RECEIPT_RETENTION_DAYS: i64 = 7;
+pub(crate) const RECEIPT_RETENTION_DAYS: i64 = 7;
 
 pub fn sweep(state: &AppState) {
     let now = crate::time_fmt::now_millis();
     let ago = |days: i64| crate::time_fmt::iso_from_millis(now - days * 86_400_000);
-    match state.store.prune(&ago(DELETED_THREAD_RETENTION_DAYS), &ago(RECEIPT_RETENTION_DAYS)) {
+    match state.store.prune(
+        &ago(DELETED_THREAD_RETENTION_DAYS),
+        &ago(RECEIPT_RETENTION_DAYS),
+    ) {
         Ok((0, 0, 0)) => {}
-        Ok((events, entities, receipts)) => tracing::info!(events, entities, receipts, "pruned the event log"),
+        Ok((events, entities, receipts)) => {
+            tracing::info!(events, entities, receipts, "pruned the event log")
+        }
         Err(e) => tracing::warn!("event log pruning failed: {e}"),
     }
-    match state.store.trim_event_log(crate::orchestration::events::EVENT_LOG_KEEPS) {
+    match state
+        .store
+        .trim_event_log(crate::orchestration::events::EVENT_LOG_KEEPS)
+    {
         Ok(0) => {}
         Ok(events) => tracing::debug!(events, "trimmed the event log"),
         Err(e) => tracing::warn!("event log trimming failed: {e}"),
@@ -189,12 +219,27 @@ pub fn sweep(state: &AppState) {
 /// `/api/domovoi/remote` and `domovoi-server remote status`. `detail` (the local
 /// owner) adds the last start error and device ids.
 pub fn remote_status(state: &AppState, detail: bool) -> RemoteAccessStatus {
-    let push = RemotePushStatus { configured: state.push_configured, devices: crate::push::device_count(&state.store.db()) as u64 };
+    let push = RemotePushStatus {
+        configured: state.push_configured,
+        devices: crate::push::device_count(&state.store.db()) as u64,
+    };
     state.remote.status(detail, push, devices(state))
 }
 
-pub async fn set_remote(state: &SharedState, enabled: bool, relays: Option<Vec<String>>) -> Result<(), RemoteError> {
-    let result = state.remote.configure(enabled, relays, crate::http::router(state.clone()), crate::http::remote_rpc(state.clone())).await;
+pub async fn set_remote(
+    state: &SharedState,
+    enabled: bool,
+    relays: Option<Vec<String>>,
+) -> Result<(), RemoteError> {
+    let result = state
+        .remote
+        .configure(
+            enabled,
+            relays,
+            crate::http::router(state.clone()),
+            crate::http::remote_rpc(state.clone()),
+        )
+        .await;
     state.pulse.notify_one();
     result
 }
@@ -203,7 +248,11 @@ pub async fn set_remote(state: &SharedState, enabled: bool, relays: Option<Vec<S
 pub type PairingLink = RemotePairingLink;
 
 /// A one-time code granting `grant`, as a `domovoi://connect` link.
-pub async fn pairing_link(state: &AppState, ttl: Duration, grant: &Grant) -> Result<PairingLink, AuthError> {
+pub async fn pairing_link(
+    state: &AppState,
+    ttl: Duration,
+    grant: &Grant,
+) -> Result<PairingLink, AuthError> {
     let ttl = ttl.min(crate::auth::MAX_PAIRING_TTL);
     let code = state.auth.issue_pairing_code_with(ttl, grant)?;
     let ticket = state.remote.ticket().await;
@@ -255,14 +304,26 @@ pub fn forget(state: &AppState, hashes: &[String]) {
 
 /// The in-process handle the status bar icon drives the server with.
 #[derive(Clone)]
-#[cfg_attr(not(feature = "tray"), expect(dead_code, reason = "the status bar icon (the `tray` feature) is what uses it"))]
+#[cfg_attr(
+    not(feature = "tray"),
+    expect(
+        dead_code,
+        reason = "the status bar icon (the `tray` feature) is what uses it"
+    )
+)]
 pub struct Control {
     state: SharedState,
     /// What "Launch at Login" would run.
     login_entry: Option<crate::autostart::Entry>,
 }
 
-#[cfg_attr(not(feature = "tray"), expect(dead_code, reason = "the status bar icon (the `tray` feature) is what uses it"))]
+#[cfg_attr(
+    not(feature = "tray"),
+    expect(
+        dead_code,
+        reason = "the status bar icon (the `tray` feature) is what uses it"
+    )
+)]
 impl Control {
     pub fn new(state: SharedState, login_entry: Option<crate::autostart::Entry>) -> Self {
         Control { state, login_entry }
@@ -286,16 +347,22 @@ impl Control {
     }
 
     pub async fn set_remote(&self, enabled: bool) -> Result<(), String> {
-        set_remote(&self.state, enabled, None).await.map_err(|e| e.to_string())
+        set_remote(&self.state, enabled, None)
+            .await
+            .map_err(|e| e.to_string())
     }
 
     /// A full-access link, valid ten minutes: the icon belongs to the owner.
     pub async fn pairing_link(&self) -> Result<PairingLink, String> {
-        pairing_link(&self.state, Duration::from_secs(600), &Grant::full()).await.map_err(|e| e.to_string())
+        pairing_link(&self.state, Duration::from_secs(600), &Grant::full())
+            .await
+            .map_err(|e| e.to_string())
     }
 
     pub fn revoke(&self, id: &str) -> Result<bool, String> {
-        revoke(&self.state, id, false).map(|r| matches!(r, Revoked::Done)).map_err(|e| e.to_string())
+        revoke(&self.state, id, false)
+            .map(|r| matches!(r, Revoked::Done))
+            .map_err(|e| e.to_string())
     }
 
     pub fn logs_dir(&self) -> std::path::PathBuf {

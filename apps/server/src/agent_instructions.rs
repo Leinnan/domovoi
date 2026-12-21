@@ -7,6 +7,8 @@
 //! `additionalContext` entries, Pi through its extension's system prompt,
 //! OpenCode as the session's `t3-code` instruction entry.
 
+use domovoi_model::typed::{HostPressure, HostPressureLevel};
+
 /// The sections, in order.
 pub const SECTIONS: [&str; 3] = [
     "## Domovoi orchestration
@@ -16,7 +18,8 @@ Ordinary coding tasks need none of Domovoi's tools.
 - Subagents: use your native tool when the child uses your provider, a model it offers and no settings beyond yours (Claude `Agent`/`Task` in the foreground; Codex `spawn_agent`, then wait). Use `delegate_task` for another provider's model, settings the user asked for, a separate checkout (`isolation:\"worktree\"`), or a child that works in the background.
 - Call `orchestrator_capabilities` once, before the first `delegate_task` to another provider or model. Settings go in `target.options`. A provider or model that isn't available: say so. Never switch unasked.
 - Don't poll a running delegate (`task_status` loops, `sleep`, watchers): a message reaches this thread when it finishes, and `delegate_task` with `mode:\"wait\"` waits for it. Stop one you replace or no longer need with `task_cancel`.
-- As a subagent or delegated child, do the work yourself. Start no subagents unless your task says to.",
+- As a subagent or delegated child, do the work yourself. Start no subagents unless your task says to.
+- Mentions in a user message are picks, not prose. `model:<instance>/<model>` (with `@<service>` for a model service) is a model the user chose for part of the work: give each such part to it with `delegate_task`, `target` from the token (`providerInstanceId`, `model`, `modelService`), even on your own provider and model; that is the user asking to switch. Brief each child on what the others own and on whose work it checks, and combine their results yourself. `thread:<id>`: pass it to `thread_read` as `threadId` before using that thread's work. `machine:<id>`: run that part on that linked machine with `delegate_task`, `target.environmentId` set to the id (its models: `orchestrator_capabilities` with `environmentId`).",
     "## Domovoi threads, worktrees, schedules, secrets and artifacts
 
 - `thread_launch` and `create_threads` make new top-level threads, only when the user asks for a new thread. \"Subagent\", \"delegate\" and \"parallel\" never mean one. Without `workspaceStrategy` a new thread works in the project's folder, not your worktree.
@@ -39,17 +42,43 @@ pub const MCP_SUMMARY: &str = "Tools of the Domovoi server you run in: read, mes
 
 /// All of it as one text, for providers that take a system prompt.
 pub fn system_prompt() -> String {
-    SECTIONS.join("\n\n")
+    let mut sections: Vec<String> = SECTIONS.map(str::to_owned).into();
+    sections.extend(machine_note(&crate::host_pressure::latest()));
+    sections.join("\n\n")
+}
+
+/// What an agent is told while the machine it works on is running out of
+/// something; nothing otherwise.
+pub fn machine_note(pressure: &HostPressure) -> Option<String> {
+    let short: Vec<&str> = [(pressure.memory, "memory"), (pressure.disk, "disk space")]
+        .into_iter()
+        .filter(|(level, _)| *level == HostPressureLevel::Severe)
+        .map(|(_, what)| what)
+        .collect();
+    (!short.is_empty()).then(|| {
+        format!(
+            "This machine is very low on {}. Avoid starting heavy or parallel work (big builds, several subagents) unless the task needs it, and say so if the shortage gets in the way. Delete nothing to free space without asking.",
+            short.join(" and ")
+        )
+    })
 }
 
 /// Use the provider's native question mechanism on interactive turns.
 pub fn question_guidance(tool: &str, mode: Option<&str>) -> String {
     let when = match mode {
-        Some("plan") => "Ask about unresolved preferences or tradeoffs that materially change the plan.",
-        Some(_) => "Ask when an unresolved decision materially changes the outcome or blocks safe progress.",
-        None => "In Plan mode, ask about unresolved preferences or tradeoffs that materially change the plan. In other modes, ask when an unresolved decision materially changes the outcome or blocks safe progress.",
+        Some("plan") => {
+            "Ask about unresolved preferences or tradeoffs that materially change the plan."
+        }
+        Some(_) => {
+            "Ask when an unresolved decision materially changes the outcome or blocks safe progress."
+        }
+        None => {
+            "In Plan mode, ask about unresolved preferences or tradeoffs that materially change the plan. In other modes, ask when an unresolved decision materially changes the outcome or blocks safe progress."
+        }
     };
-    format!("Inspect the available context first. {when} Use the `{tool}` tool for these questions. Ask only what will change the work and include a recommended choice when useful. Proceed on clear requests and routine or readily inferable decisions. If the question tool is unavailable, ask in chat and wait for the reply.")
+    format!(
+        "Inspect the available context first. {when} Use the `{tool}` tool for these questions. Ask only what will change the work and include a recommended choice when useful. Proceed on clear requests and routine or readily inferable decisions. If the question tool is unavailable, ask in chat and wait for the reply."
+    )
 }
 
 #[cfg(test)]
@@ -57,15 +86,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_agent_hears_of_a_shortage_only_while_there_is_one() {
+        let mut pressure = HostPressure {
+            memory: HostPressureLevel::Elevated,
+            ..HostPressure::default()
+        };
+        assert_eq!(machine_note(&pressure), None);
+        pressure.disk = HostPressureLevel::Severe;
+        assert!(machine_note(&pressure).is_some_and(|note| note.contains("low on disk space.")));
+    }
+
+    #[test]
     fn sections_fit_codex_and_name_only_tools_the_server_has() {
-        let tools: Vec<String> = crate::mcp::tools().iter().filter_map(|t| t["name"].as_str().map(str::to_owned)).collect();
+        let tools: Vec<String> = crate::mcp::tools()
+            .iter()
+            .filter_map(|t| t["name"].as_str().map(str::to_owned))
+            .collect();
         for section in SECTIONS {
             assert!(section.len() < 4_000, "{} bytes", section.len());
             // Every `snake_case` name in backticks that looks like a tool is one.
             for name in section.split('`').skip(1).step_by(2) {
-                let looks_like_tool = name.contains('_') && name.chars().all(|c| c.is_ascii_lowercase() || c == '_') && !["spawn_agent"].contains(&name);
+                let looks_like_tool = name.contains('_')
+                    && name.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+                    && !["spawn_agent"].contains(&name);
                 if looks_like_tool {
-                    assert!(tools.iter().any(|t| t == name), "the instructions name {name}, which no tool is");
+                    assert!(
+                        tools.iter().any(|t| t == name),
+                        "the instructions name {name}, which no tool is"
+                    );
                 }
             }
         }

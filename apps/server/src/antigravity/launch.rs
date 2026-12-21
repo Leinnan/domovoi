@@ -6,7 +6,11 @@
 //! where it is taken out of the protocol, or on stderr through `BROWSER`).
 //! A thread's session can't sign in: the link means "sign in first".
 
-#![expect(clippy::disallowed_types, clippy::disallowed_macros, reason = "Antigravity's ACP messages, read as its agent sends them")]
+#![expect(
+    clippy::disallowed_types,
+    clippy::disallowed_macros,
+    reason = "Antigravity's ACP messages, read as its agent sends them"
+)]
 
 use super::{AuthMethod, Config, Executable, Profile};
 use crate::jsonrpc::{Incoming, RpcClient, RpcError, SpawnOptions};
@@ -63,7 +67,9 @@ fn watch_link_file(file: PathBuf, slot: std::sync::Weak<AuthUrl>) {
             if slot.get().is_some() {
                 return;
             }
-            let Ok(text) = std::fs::read_to_string(&file) else { continue };
+            let Ok(text) = std::fs::read_to_string(&file) else {
+                continue;
+            };
             if let Some(url) = text.lines().find_map(super::acp::auth_url_in) {
                 slot.found(url);
                 return;
@@ -81,6 +87,8 @@ pub struct Launch {
     pub config: Config,
     pub exe: Executable,
     pub profile: Profile,
+    /// When the agent process was spawned (used to detect MCP config readiness).
+    pub spawned_at: std::time::SystemTime,
     /// This launch's own temp folder, removed when it is killed or dropped.
     pub temp: TempDir,
     /// Held while it runs from Domovoi's install (which then stays).
@@ -105,15 +113,32 @@ impl SignIn {
     }
 }
 
-/// Whether an agent's error answer means "sign in first" (ACP's -32000).
+/// Whether an agent's error answer means "sign in first" (ACP's -32000 or
+/// native CLI's -32603 "No browser is available here").
 pub fn sign_in_required(e: &RpcError) -> bool {
-    matches!(e, RpcError::Remote(v) if v["code"] == -32000)
+    matches!(
+        e,
+        RpcError::Remote(v)
+            if v["code"] == -32000
+                || (v["code"] == -32603
+                    && v["message"]
+                        .as_str()
+                        .is_some_and(|m| m.starts_with("No browser is available here")))
+    )
 }
 
 /// Readable text of an agent's error answer, with Google's account errors explained.
 pub fn explain(e: &RpcError) -> String {
     let text = match e {
-        RpcError::Remote(v) => [v["message"].as_str(), v["data"]["details"].as_str(), v["data"].as_str()].into_iter().flatten().collect::<Vec<_>>().join(": "),
+        RpcError::Remote(v) => [
+            v["message"].as_str(),
+            v["data"]["details"].as_str(),
+            v["data"].as_str(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(": "),
         other => other.to_string(),
     };
     if text.contains("SUBSCRIPTION_REQUIRED") {
@@ -123,11 +148,17 @@ pub fn explain(e: &RpcError) -> String {
 }
 
 /// Instances whose temp folder was swept since the server started.
-static SWEPT: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+static SWEPT: std::sync::Mutex<std::collections::BTreeSet<String>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
 
 /// Starts instance `instance`'s agent in `cwd` and sends `initialize`. `env`
 /// is added (the thread id); `log` sees every message.
-pub async fn start(instance: &str, cwd: &str, env: Vec<(String, String)>, log: impl Fn(&str, &Value) + Send + Sync + 'static) -> Result<Launch, String> {
+pub async fn start(
+    instance: &str,
+    cwd: &str,
+    env: Vec<(String, String)>,
+    log: impl Fn(&str, &Value) + Send + Sync + 'static,
+) -> Result<Launch, String> {
     let config = super::config(instance);
     if let Some(issue) = config.issue() {
         return Err(issue);
@@ -140,23 +171,40 @@ pub async fn start(instance: &str, cwd: &str, env: Vec<(String, String)>, log: i
     }
     let temp = TempDir(super::launch_temp(&profile)?);
     let browser = super::browser_command()?;
-    let mut vars = super::environment(&profile, &config, temp.path(), &browser);
-    for v in crate::providers::instance(instance).and_then(|c| c.environment).unwrap_or_default() {
-        if let Some(value) = v.value {
+    let mut vars = Vec::new();
+    // Instance custom env goes first so isolation vars below always win and
+    // REMOVED_ENV keys can never leak in through settings.
+    for v in crate::providers::instance(instance)
+        .and_then(|c| c.environment)
+        .unwrap_or_default()
+    {
+        if let Some(value) = v.value
+            && !super::REMOVED_ENV.iter().any(|r| r.eq_ignore_ascii_case(&v.name))
+        {
             vars.push((v.name, value));
         }
     }
+    vars.extend(super::environment(&profile, &config, temp.path(), &browser));
     vars.extend(env);
     // The native CLI opens its sign-in link with `open` / `xdg-open`: ours come first.
     #[cfg(unix)]
     {
         let shims = super::write_open_shims(temp.path())?;
-        let rest = vars.iter().rev().find(|(k, _)| k == "PATH").map(|(_, v)| v.clone()).or_else(|| std::env::var("PATH").ok()).unwrap_or_default();
+        let rest = vars
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "PATH")
+            .map(|(_, v)| v.clone())
+            .or_else(|| std::env::var("PATH").ok())
+            .unwrap_or_default();
         vars.retain(|(k, _)| k != "PATH");
         vars.push(("PATH".into(), format!("{}:{rest}", shims.to_string_lossy())));
     }
     let auth_url = Arc::new(AuthUrl::default());
-    watch_link_file(super::signin_link_file(temp.path()), Arc::downgrade(&auth_url));
+    watch_link_file(
+        super::signin_link_file(temp.path()),
+        Arc::downgrade(&auth_url),
+    );
     let (on_stdout, on_stderr) = (auth_url.clone(), auth_url.clone());
     let options = SpawnOptions {
         env: vars,
@@ -182,9 +230,29 @@ pub async fn start(instance: &str, cwd: &str, env: Vec<(String, String)>, log: i
     let program = exe.path.to_string_lossy().into_owned();
     let spawned = RpcClient::spawn_opts(&program, &args, Some(cwd), options, log);
     let (rpc, events) = spawned.map_err(|e| format!("Could not start Antigravity: {e}"))?;
+    let spawned_at = std::time::SystemTime::now();
     let lease = super::install::acquire(&exe.path);
-    let launch = |init| Launch { rpc: rpc.clone(), events, init, config: config.clone(), exe: exe.clone(), profile: profile.clone(), temp, lease, auth_url };
-    match tokio::time::timeout(AUTHENTICATE_TIMEOUT, rpc.request("initialize", super::acp::initialize_params(exe.version.as_deref()))).await {
+    let launch = |init| Launch {
+        rpc: rpc.clone(),
+        events,
+        init,
+        config: config.clone(),
+        exe: exe.clone(),
+        profile: profile.clone(),
+        spawned_at,
+        temp,
+        lease,
+        auth_url,
+    };
+    match tokio::time::timeout(
+        AUTHENTICATE_TIMEOUT,
+        rpc.request(
+            "initialize",
+            super::acp::initialize_params(exe.version.as_deref()),
+        ),
+    )
+    .await
+    {
         Ok(Ok(init)) => Ok(launch(init)),
         Ok(Err(e)) => {
             let l = launch(Value::Null);
@@ -207,7 +275,9 @@ impl Launch {
     /// `authenticate` with the instance's method, sent at every launch. A
     /// sign-in link in the meantime means the account must sign in first.
     pub async fn authenticate(&self) -> Result<Value, SignIn> {
-        let request = self.rpc.request("authenticate", json!({ "methodId": self.method().id() }));
+        let request = self
+            .rpc
+            .request("authenticate", json!({ "methodId": self.method().id() }));
         tokio::select! {
             answer = tokio::time::timeout(AUTHENTICATE_TIMEOUT, request) => match answer {
                 Ok(Ok(v)) => Ok(v),
@@ -221,7 +291,13 @@ impl Launch {
 
     /// `session/new` or `session/resume` parameters: the folder, Domovoi's
     /// tools, the attachments folder, and `_meta` when there is any.
-    pub fn session_params(&self, cwd: &str, mcp_servers: Value, attachments: &Path, meta: Option<Value>) -> Value {
+    pub fn session_params(
+        &self,
+        cwd: &str,
+        mcp_servers: Value,
+        attachments: &Path,
+        meta: Option<Value>,
+    ) -> Value {
         let mut p = json!({ "cwd": cwd, "mcpServers": mcp_servers, "additionalDirectories": [attachments.to_string_lossy()] });
         if let Some(meta) = meta {
             p["_meta"] = meta;
@@ -235,6 +311,46 @@ impl Launch {
     }
 }
 
+/// `agy` loads `config/mcp_config.json` servers asynchronously after session
+/// start, rewriting `antigravity-acp/mcp/<name>/` once ready. Wait up to 5s
+/// before the first prompt so those tools aren't missed on turn 1.
+pub async fn wait_for_profile_mcp_servers(profile_home: &Path, spawned_at: std::time::SystemTime) {
+    let config_path = profile_home.join("config").join("mcp_config.json");
+    let Ok(raw) = std::fs::read_to_string(&config_path) else {
+        return;
+    };
+    if raw.trim().is_empty() {
+        return;
+    }
+    let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
+        return;
+    };
+    let Some(servers) = parsed["mcpServers"].as_object() else {
+        return;
+    };
+    let names: Vec<String> = servers
+        .iter()
+        .filter(|(_, v)| v["disabled"] != true)
+        .map(|(k, _)| k.clone())
+        .collect();
+    if names.is_empty() {
+        return;
+    }
+    let mcp_dir = profile_home.join("antigravity-acp").join("mcp");
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let all_ready = names.iter().all(|name| {
+            std::fs::metadata(mcp_dir.join(name))
+                .and_then(|m| m.modified())
+                .is_ok_and(|mtime| mtime >= spawned_at)
+        });
+        if all_ready || tokio::time::Instant::now() >= deadline {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
 /// A launch's temp folder (the agent unpacks itself there): removed when
 /// the launch ends, or else at the instance's next start.
 pub struct TempDir(PathBuf);
@@ -245,7 +361,11 @@ impl TempDir {
     }
 
     pub fn remove(&self) {
-        if self.0.file_name().is_some_and(|n| n.to_string_lossy().starts_with("run-")) {
+        if self
+            .0
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with("run-"))
+        {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }

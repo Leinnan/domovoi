@@ -50,11 +50,33 @@ struct AgentActivityAttributes: ActivityAttributes {
         var summary: String?
         /// Why it failed.
         var error: String?
+        /// Mutable thread title override (so renames update live).
+        var title: String?
+        /// Approval/request kind chip: `command` | `file` | `tool` | `secret` | `question`.
+        var approvalKind: String?
+        /// Total tool/command/file/search steps executed in this run.
+        var stepCount: Int?
+        /// Distinct files touched by edits in this run.
+        var filesChanged: Int?
+        /// Active subagents / swarm workers in this run.
+        var activeSubagents: Int?
+        /// True when a finished turn left an actionable proposed plan.
+        var planReady: Bool?
+        /// Provider rate-limit reset time (Unix ms), when paused on a usage limit.
+        var limitResetAtMs: Double?
+        /// Confirmed feedback shown after an inline intent button finishes.
+        var actionFeedback: String?
 
         var startedAt: Date { Date(timeIntervalSince1970: startedAtMs / 1000) }
         var endedAt: Date? { endedAtMs.map { Date(timeIntervalSince1970: $0 / 1000) } }
+        var limitResetAt: Date? {
+            guard let ms = limitResetAtMs else { return nil }
+            let date = Date(timeIntervalSince1970: ms / 1000)
+            return date > .now ? date : nil
+        }
         var isLive: Bool { status == "working" || status == "approval" }
         var isQuestion: Bool { status == "approval" && request == "question" }
+        var isSecret: Bool { status == "approval" && request == "secret" }
         /// The approval can be answered with Allow and Decline.
         var canAnswerHere: Bool { status == "approval" && (request == nil || request == "approval") }
         /// A question's answers, when it can be answered here by picking one.

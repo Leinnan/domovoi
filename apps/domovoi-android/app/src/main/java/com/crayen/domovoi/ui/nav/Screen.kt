@@ -8,6 +8,8 @@ sealed interface Screen {
     data object Diff : Screen
     data object Artifacts : Screen
     data object Terminal : Screen
+    /** The server's Terminals workspace: every terminal it keeps. */
+    data object HostTerminals : Screen
     /** The open side chat (`ViewModel.side_chat`), beside its thread. */
     data object SideChat : Screen
     data object Files : Screen
@@ -23,9 +25,13 @@ sealed interface Screen {
     data object Settings : Screen
     data class ServerHub(val environmentId: String) : Screen
     data object ServerSettings : Screen
+    /** What this device is notified of. */
+    data object Notifications : Screen
     data object ServerProjects : Screen
     data object ArchivedThreads : Screen
     data object Providers : Screen
+    data object Models : Screen
+    data object AgentTools : Screen
     data object ScheduledTasks : Screen
     data object Maintenance : Screen
     data object Access : Screen
@@ -51,6 +57,7 @@ fun Screen.encode(): String = when (this) {
     Screen.Diff -> "diff"
     Screen.Artifacts -> "artifacts"
     Screen.Terminal -> "terminal"
+    Screen.HostTerminals -> "host-terminals"
     Screen.SideChat -> "side-chat"
     Screen.Files -> "files"
     Screen.Git -> "git"
@@ -65,9 +72,12 @@ fun Screen.encode(): String = when (this) {
     Screen.Settings -> "settings"
     is Screen.ServerHub -> "server-hub:$environmentId"
     Screen.ServerSettings -> "server-settings"
+    Screen.Notifications -> "notifications"
     Screen.ServerProjects -> "server-projects"
     Screen.ArchivedThreads -> "archived-threads"
     Screen.Providers -> "providers"
+    Screen.Models -> "models"
+    Screen.AgentTools -> "agent-tools"
     Screen.ScheduledTasks -> "scheduled-tasks"
     Screen.Maintenance -> "maintenance"
     Screen.Access -> "access"
@@ -75,10 +85,11 @@ fun Screen.encode(): String = when (this) {
 
 /** The screens that carry nothing, by their saved name. */
 private val plainScreens: Map<String, Screen> = listOf(
-    Screen.Threads, Screen.NewThread, Screen.Diff, Screen.Artifacts, Screen.Terminal, Screen.SideChat, Screen.Files,
+    Screen.Threads, Screen.NewThread, Screen.Diff, Screen.Artifacts, Screen.Terminal, Screen.HostTerminals, Screen.SideChat, Screen.Files,
     Screen.Git, Screen.ImportSessions, Screen.BrowseFolders, Screen.AddServer, Screen.Integrations, Screen.Issues,
     Screen.PullRequests, Screen.Usage, Screen.Settings, Screen.ServerSettings, Screen.ServerProjects,
-    Screen.ArchivedThreads, Screen.Providers, Screen.ScheduledTasks, Screen.Maintenance, Screen.Access,
+    Screen.ArchivedThreads, Screen.Providers, Screen.Models, Screen.AgentTools, Screen.ScheduledTasks, Screen.Maintenance, Screen.Access,
+    Screen.Notifications,
 ).associateBy { it.encode() }
 
 /** The screen `text` names, or null for one this build doesn't know. */
@@ -100,7 +111,7 @@ fun decodeScreen(text: String): Screen? {
  * brought back by a new process, whose core starts without that state.
  */
 private fun Screen.needsLiveCore(): Boolean = when (this) {
-    Screen.NewThread, Screen.Diff, Screen.Artifacts, Screen.Terminal, Screen.SideChat, Screen.Files, Screen.Git,
+    Screen.NewThread, Screen.Diff, Screen.Artifacts, Screen.Terminal, Screen.HostTerminals, Screen.SideChat, Screen.Files, Screen.Git,
     Screen.BrowseFolders, Screen.ImportSessions, is Screen.RelatedPullRequest -> true
     else -> false
 }

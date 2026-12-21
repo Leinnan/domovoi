@@ -15,9 +15,11 @@ use super::{IssuePage, ListQuery, Served, TrackerError, TrackerIssue, TrackerRea
 use crate::gh::lenient::{Fields, Loose, Rows, rows, trimmed};
 use crate::gh::{self, GhError, GhReason, Var};
 use domovoi_model::typed::{
-    IssueActor, IssueAssigneeCandidate, IssueCandidates, IssueCapabilities, IssueComment, IssueCommentsPage, IssueCreateResult, IssueEvent, IssueEventKind,
-    IssueInvolvement, IssueLabel, IssueLabelCandidate, IssueLinkedPullRequest, IssueListState, IssueReaction, IssueReactionContent, IssueState,
-    IssueStateCategory, IssueSummary, IssueTemplate, IssueTemplateList, IssueViewerPermissions, PullRequestState,
+    IssueActor, IssueAssigneeCandidate, IssueCandidates, IssueCapabilities, IssueComment,
+    IssueCommentsPage, IssueCreateResult, IssueEvent, IssueEventKind, IssueInvolvement, IssueLabel,
+    IssueLabelCandidate, IssueLinkedPullRequest, IssueListState, IssueReaction,
+    IssueReactionContent, IssueState, IssueStateCategory, IssueSummary, IssueTemplate,
+    IssueTemplateList, IssueViewerPermissions, PullRequestState,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -93,7 +95,11 @@ struct PageInfo {
 }
 
 #[derive(Deserialize)]
-#[serde(default, rename_all = "camelCase", bound(deserialize = "T: Deserialize<'de> + Default"))]
+#[serde(
+    default,
+    rename_all = "camelCase",
+    bound(deserialize = "T: Deserialize<'de> + Default")
+)]
 struct Conn<T> {
     total_count: Loose<u64>,
     page_info: Fields<PageInfo>,
@@ -102,7 +108,11 @@ struct Conn<T> {
 
 impl<T> Default for Conn<T> {
     fn default() -> Self {
-        Conn { total_count: Loose(None), page_info: Fields(PageInfo::default()), nodes: Loose(None) }
+        Conn {
+            total_count: Loose(None),
+            page_info: Fields(PageInfo::default()),
+            nodes: Loose(None),
+        }
     }
 }
 
@@ -317,7 +327,12 @@ fn text(value: &Loose<String>) -> String {
 }
 
 fn actor(raw: &GhActor) -> Option<IssueActor> {
-    Some(IssueActor { is_bot: None, login: trimmed(&raw.login)?, name: trimmed(&raw.name), avatar_url: trimmed(&raw.avatar_url) })
+    Some(IssueActor {
+        is_bot: None,
+        login: trimmed(&raw.login)?,
+        name: trimmed(&raw.name),
+        avatar_url: trimmed(&raw.avatar_url),
+    })
 }
 
 fn actors(raw: &Rows<GhActor>) -> Vec<IssueActor> {
@@ -325,11 +340,23 @@ fn actors(raw: &Rows<GhActor>) -> Vec<IssueActor> {
 }
 
 fn labels(raw: &Rows<GhLabel>) -> Vec<IssueLabel> {
-    rows(raw).filter_map(|l| Some(IssueLabel { name: trimmed(&l.name)?, color: trimmed(&l.color), description: None })).collect()
+    rows(raw)
+        .filter_map(|l| {
+            Some(IssueLabel {
+                name: trimmed(&l.name)?,
+                color: trimmed(&l.color),
+                description: None,
+            })
+        })
+        .collect()
 }
 
 fn state_named(category: IssueStateCategory, name: &str, reason: Option<&str>) -> IssueState {
-    IssueState { category, name: name.to_owned(), close_reason: reason.map(str::to_owned) }
+    IssueState {
+        category,
+        name: name.to_owned(),
+        close_reason: reason.map(str::to_owned),
+    }
 }
 
 /// What an issue can be moved to: open, or closed for a reason GitHub records (`ISSUE_STATES`).
@@ -337,7 +364,11 @@ pub fn issue_states() -> Vec<IssueState> {
     vec![
         state_named(IssueStateCategory::Open, "Open", None),
         state_named(IssueStateCategory::Closed, "Completed", Some("completed")),
-        state_named(IssueStateCategory::Closed, "Not planned", Some("not-planned")),
+        state_named(
+            IssueStateCategory::Closed,
+            "Not planned",
+            Some("not-planned"),
+        ),
         state_named(IssueStateCategory::Closed, "Duplicate", Some("duplicate")),
     ]
 }
@@ -348,9 +379,17 @@ fn issue_state(state: Option<&str>, reason: Option<&str>) -> IssueState {
         return state_named(IssueStateCategory::Open, "Open", None);
     }
     match reason.map(|r| r.trim().to_uppercase()).as_deref() {
-        Some("COMPLETED") => state_named(IssueStateCategory::Closed, "Completed", Some("completed")),
-        Some("NOT_PLANNED") => state_named(IssueStateCategory::Closed, "Not planned", Some("not-planned")),
-        Some("DUPLICATE") => state_named(IssueStateCategory::Closed, "Duplicate", Some("duplicate")),
+        Some("COMPLETED") => {
+            state_named(IssueStateCategory::Closed, "Completed", Some("completed"))
+        }
+        Some("NOT_PLANNED") => state_named(
+            IssueStateCategory::Closed,
+            "Not planned",
+            Some("not-planned"),
+        ),
+        Some("DUPLICATE") => {
+            state_named(IssueStateCategory::Closed, "Duplicate", Some("duplicate"))
+        }
         _ => state_named(IssueStateCategory::Closed, "Closed", None),
     }
 }
@@ -389,7 +428,10 @@ const REACTION_NAMES: [(&str, IssueReactionContent); 8] = [
 ];
 
 fn github_reaction(content: &IssueReactionContent) -> Option<&'static str> {
-    REACTION_NAMES.iter().find(|(_, c)| c == content).map(|(g, _)| *g)
+    REACTION_NAMES
+        .iter()
+        .find(|(_, c)| c == content)
+        .map(|(g, _)| *g)
 }
 
 /// `toReactions`: the viewer is in the count, not among the actors.
@@ -398,13 +440,27 @@ fn reactions(groups: &Rows<GhReactionGroup>, viewer: Option<&str>) -> Vec<IssueR
         .filter_map(|group| {
             let name = trimmed(&group.content)?.to_uppercase();
             let content = REACTION_NAMES.iter().find(|(g, _)| *g == name)?.1.clone();
-            let logins: Vec<String> = rows(&group.reactors.nodes).filter_map(|n| trimmed(&n.login)).collect();
-            let count = group.reactors.total_count.unwrap_or(0).max(logins.len() as u64);
+            let logins: Vec<String> = rows(&group.reactors.nodes)
+                .filter_map(|n| trimmed(&n.login))
+                .collect();
+            let count = group
+                .reactors
+                .total_count
+                .unwrap_or(0)
+                .max(logins.len() as u64);
             if count == 0 {
                 return None;
             }
-            let actors = logins.into_iter().filter(|login| viewer.is_none_or(|v| !login.eq_ignore_ascii_case(v))).collect();
-            Some(IssueReaction { content, count, actors, viewer_has_reacted: group.viewer_has_reacted.0 == Some(true) })
+            let actors = logins
+                .into_iter()
+                .filter(|login| viewer.is_none_or(|v| !login.eq_ignore_ascii_case(v)))
+                .collect();
+            Some(IssueReaction {
+                content,
+                count,
+                actors,
+                viewer_has_reacted: group.viewer_has_reacted.0 == Some(true),
+            })
         })
         .collect()
 }
@@ -425,7 +481,11 @@ fn comments(raw: &Conn<GhComment>, viewer: Option<&str>) -> Vec<IssueComment> {
 }
 
 fn previous_cursor(page: &PageInfo) -> Option<String> {
-    if page.has_previous_page.0 == Some(true) { trimmed(&page.start_cursor) } else { None }
+    if page.has_previous_page.0 == Some(true) {
+        trimmed(&page.start_cursor)
+    } else {
+        None
+    }
 }
 
 fn pull_request_state(state: Option<&str>) -> PullRequestState {
@@ -461,7 +521,12 @@ fn event_fields(item: &GhTimelineItem) -> Option<(IssueEventKind, Option<String>
         "CrossReferencedEvent" => {
             let repository = trimmed(&item.source.repository.name_with_owner);
             let number = item.source.number.0.unwrap_or(0);
-            (IssueEventKind::Referenced, repository.filter(|_| number > 0).map(|r| format!("{r}#{number}")))
+            (
+                IssueEventKind::Referenced,
+                repository
+                    .filter(|_| number > 0)
+                    .map(|r| format!("{r}#{number}")),
+            )
         }
         _ => return None,
     })
@@ -469,10 +534,20 @@ fn event_fields(item: &GhTimelineItem) -> Option<(IssueEventKind, Option<String>
 
 /// `toViewerPermissions`: triage may close an issue it may not edit.
 fn viewer_permissions(permission: Option<&str>, issue: &GhIssue) -> IssueViewerPermissions {
-    let can_triage = matches!(permission.map(|p| p.trim().to_uppercase()).as_deref(), Some("ADMIN" | "MAINTAIN" | "WRITE" | "TRIAGE"));
-    let closed = issue.state.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("CLOSED"));
+    let can_triage = matches!(
+        permission.map(|p| p.trim().to_uppercase()).as_deref(),
+        Some("ADMIN" | "MAINTAIN" | "WRITE" | "TRIAGE")
+    );
+    let closed = issue
+        .state
+        .as_deref()
+        .is_some_and(|s| s.eq_ignore_ascii_case("CLOSED"));
     IssueViewerPermissions {
-        set_state: if closed { issue.viewer_can_reopen.0 == Some(true) } else { issue.viewer_can_close.0 == Some(true) },
+        set_state: if closed {
+            issue.viewer_can_reopen.0 == Some(true)
+        } else {
+            issue.viewer_can_close.0 == Some(true)
+        },
         comment: true,
         edit: issue.viewer_can_update.0 != Some(false),
         labels: can_triage,
@@ -487,12 +562,17 @@ fn detail(answer: &GhIssueAnswer, target: &Served) -> Option<TrackerIssue> {
     let mut links: Vec<(String, IssueLinkedPullRequest)> = vec![];
     for node in rows(&issue.closed_by_pull_requests_references.nodes) {
         if let Some(link) = linked_pull_request(node, true) {
-            links.push((format!("{}#{}", link.repository.to_lowercase(), link.number), link));
+            links.push((
+                format!("{}#{}", link.repository.to_lowercase(), link.number),
+                link,
+            ));
         }
     }
     let mut events = vec![];
     for item in rows(&issue.timeline_items.nodes) {
-        if item.typename.as_deref() == Some("CrossReferencedEvent") && item.source.typename.as_deref() == Some("PullRequest") {
+        if item.typename.as_deref() == Some("CrossReferencedEvent")
+            && item.source.typename.as_deref() == Some("PullRequest")
+        {
             if let Some(link) = linked_pull_request(&item.source, false) {
                 let key = format!("{}#{}", link.repository.to_lowercase(), link.number);
                 if !links.iter().any(|(k, _)| *k == key) {
@@ -500,13 +580,28 @@ fn detail(answer: &GhIssueAnswer, target: &Served) -> Option<TrackerIssue> {
                 }
             }
         }
-        let (Some((kind, detail)), Some(id), Some(created_at)) = (event_fields(item), trimmed(&item.id), trimmed(&item.created_at)) else { continue };
-        events.push(IssueEvent { id, kind, actor: actor(&item.actor), created_at: created_at.as_str().into(), detail });
+        let (Some((kind, detail)), Some(id), Some(created_at)) = (
+            event_fields(item),
+            trimmed(&item.id),
+            trimmed(&item.created_at),
+        ) else {
+            continue;
+        };
+        events.push(IssueEvent {
+            id,
+            kind,
+            actor: actor(&item.actor),
+            created_at: created_at.as_str().into(),
+            detail,
+        });
     }
     Some(TrackerIssue {
         summary,
         body: text(&issue.body),
-        viewer_permissions: viewer_permissions(answer.repository.viewer_permission.as_deref(), issue),
+        viewer_permissions: viewer_permissions(
+            answer.repository.viewer_permission.as_deref(),
+            issue,
+        ),
         states: issue_states(),
         reactions: Some(reactions(&issue.reaction_groups, viewer.as_deref())),
         comments: comments(&issue.comments, viewer.as_deref()),
@@ -534,7 +629,9 @@ fn reason_of(error: &GhError) -> TrackerReason {
 fn failure_detail(reason: TrackerReason) -> &'static str {
     match reason {
         TrackerReason::MissingTool => "GitHub CLI is not installed.",
-        TrackerReason::Unauthenticated => "GitHub authentication is unavailable. Sign in and retry.",
+        TrackerReason::Unauthenticated => {
+            "GitHub authentication is unavailable. Sign in and retry."
+        }
         TrackerReason::RateLimited => "GitHub API rate limit exceeded.",
         TrackerReason::NotFound => "GitHub could not find the requested issue.",
         TrackerReason::Failed => "The GitHub issue request failed.",
@@ -553,7 +650,12 @@ fn invalid(operation: &str, detail: impl Into<String>) -> TrackerError {
 }
 
 fn not_found(operation: &str) -> TrackerError {
-    TrackerError::new(KIND, operation, TrackerReason::NotFound, failure_detail(TrackerReason::NotFound))
+    TrackerError::new(
+        KIND,
+        operation,
+        TrackerReason::NotFound,
+        failure_detail(TrackerReason::NotFound),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -563,11 +665,29 @@ fn not_found(operation: &str) -> TrackerError {
 /// `owner/name` of a scope GitHub can address.
 fn repository<'a>(scope: &'a str, operation: &str) -> Result<(&'a str, &'a str), TrackerError> {
     let scope = scope.trim();
-    let refuse = || invalid(operation, "A repository was named that GitHub cannot address.");
+    let refuse = || {
+        invalid(
+            operation,
+            "A repository was named that GitHub cannot address.",
+        )
+    };
     let (owner, name) = scope.split_once('/').ok_or_else(refuse)?;
-    let owner_ok = owner.chars().next().is_some_and(|c| c.is_ascii_alphanumeric()) && owner.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
-    let name_ok = !name.is_empty() && name != "." && name != ".." && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'));
-    if owner_ok && name_ok { Ok((owner, name)) } else { Err(refuse()) }
+    let owner_ok = owner
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric())
+        && owner.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    let name_ok = !name.is_empty()
+        && name != "."
+        && name != ".."
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'));
+    if owner_ok && name_ok {
+        Ok((owner, name))
+    } else {
+        Err(refuse())
+    }
 }
 
 /// The issue number a key names: a positive 32-bit integer written plainly.
@@ -594,33 +714,74 @@ impl IssueAt<'_> {
 fn issue_at<'a>(scope: &'a str, key: &str, operation: &str) -> Result<IssueAt<'a>, TrackerError> {
     let (owner, name) = repository(scope, operation)?;
     let number = issue_number(key).ok_or_else(|| not_found(operation))?;
-    Ok(IssueAt { owner, name, number })
+    Ok(IssueAt {
+        owner,
+        name,
+        number,
+    })
 }
 
-async fn graphql<T: serde::de::DeserializeOwned + Default>(target: &Served, operation: &str, query: &str, vars: &[(&str, Var<'_>)]) -> Result<T, TrackerError> {
-    gh::graphql(Some(&target.workspace_root), &target.host, query, vars).await.map_err(|e| {
-        // `gh` read nothing it could hand over: GitHub's answer was not one.
-        if e.reason == GhReason::Failed && e.detail == UNREADABLE {
-            invalid(operation, format!("GitHub returned an unreadable {operation} response."))
-        } else {
-            fail(operation)(e)
-        }
-    })
+async fn graphql<T: serde::de::DeserializeOwned + Default>(
+    target: &Served,
+    operation: &str,
+    query: &str,
+    vars: &[(&str, Var<'_>)],
+) -> Result<T, TrackerError> {
+    gh::graphql(Some(&target.workspace_root), &target.host, query, vars)
+        .await
+        .map_err(|e| {
+            // `gh` read nothing it could hand over: GitHub's answer was not one.
+            if e.reason == GhReason::Failed && e.detail == UNREADABLE {
+                invalid(
+                    operation,
+                    format!("GitHub returned an unreadable {operation} response."),
+                )
+            } else {
+                fail(operation)(e)
+            }
+        })
 }
 
 /// What `gh::run_json` says of an answer that is not JSON.
 const UNREADABLE: &str = "The GitHub CLI answered with unreadable JSON.";
 
-async fn rest<B: Serialize>(target: &Served, operation: &str, method: &str, path: &str, body: &B) -> Result<String, TrackerError> {
-    let payload = serde_json::to_string(body).map_err(|_| invalid(operation, "The request could not be written."))?;
-    gh::run(Some(&target.workspace_root), &target.host, &["api", "-X", method, path, "--input", "-"], Some(&payload)).await.map_err(fail(operation))
+async fn rest<B: Serialize>(
+    target: &Served,
+    operation: &str,
+    method: &str,
+    path: &str,
+    body: &B,
+) -> Result<String, TrackerError> {
+    let payload = serde_json::to_string(body)
+        .map_err(|_| invalid(operation, "The request could not be written."))?;
+    gh::run(
+        Some(&target.workspace_root),
+        &target.host,
+        &["api", "-X", method, path, "--input", "-"],
+        Some(&payload),
+    )
+    .await
+    .map_err(fail(operation))
 }
 
 /// REST issue endpoints take pull requests as well: resolve an Issue before writing.
-async fn verified_issue<'a>(target: &'a Served, key: &str, operation: &str) -> Result<(IssueAt<'a>, GhIssue), TrackerError> {
+async fn verified_issue<'a>(
+    target: &'a Served,
+    key: &str,
+    operation: &str,
+) -> Result<(IssueAt<'a>, GhIssue), TrackerError> {
     let at = issue_at(&target.scope, key, operation)?;
-    let answer: GhIssueAnswer =
-        graphql(target, operation, NODE_ID_QUERY, &[("owner", Var::Text(at.owner)), ("name", Var::Text(at.name)), ("number", Var::number(at.number))]).await?;
+    let answer: GhIssueAnswer = graphql(
+        target,
+        operation,
+        NODE_ID_QUERY,
+        &[
+            ("owner", Var::Text(at.owner)),
+            ("name", Var::Text(at.name)),
+            ("number", Var::number(at.number)),
+        ],
+    )
+    .await?;
     let found = answer.repository.0.issue.0;
     if trimmed(&found.id).is_none() {
         return Err(not_found(operation));
@@ -634,7 +795,10 @@ async fn verified_issue<'a>(target: &'a Served, key: &str, operation: &str) -> R
 
 /// The signed-in account, which involvement filtering compares against.
 pub async fn viewer(target: &Served) -> Result<String, TrackerError> {
-    gh::identity(Some(&target.workspace_root), &target.host).await.map(|(_, login)| login).map_err(fail("getViewer"))
+    gh::identity(Some(&target.workspace_root), &target.host)
+        .await
+        .map(|(_, login)| login)
+        .map_err(fail("getViewer"))
 }
 
 /// Quoted, so no character in it can start a qualifier of its own.
@@ -659,16 +823,30 @@ pub fn search_terms(scope: &str, q: &ListQuery, viewer: Option<&str>) -> String 
     if let (Some(qualifier), Some(viewer)) = (qualifier, viewer) {
         terms.push(format!("{qualifier}:{viewer}"));
     }
-    terms.extend(q.labels.iter().map(|label| format!("label:{}", quoted(label))));
+    terms.extend(
+        q.labels
+            .iter()
+            .map(|label| format!("label:{}", quoted(label))),
+    );
     if let Some(assignee) = &q.assignee {
         terms.push(format!("assignee:{}", quoted(assignee)));
     }
     terms.push(format!("sort:{}-desc", q.sort.as_str()));
-    terms.extend(q.query.as_deref().unwrap_or_default().split_whitespace().map(quoted));
+    terms.extend(
+        q.query
+            .as_deref()
+            .unwrap_or_default()
+            .split_whitespace()
+            .map(quoted),
+    );
     terms.join(" ")
 }
 
-pub async fn list_issues(target: &Served, q: &ListQuery, viewer: Option<&str>) -> Result<IssuePage, TrackerError> {
+pub async fn list_issues(
+    target: &Served,
+    q: &ListQuery,
+    viewer: Option<&str>,
+) -> Result<IssuePage, TrackerError> {
     repository(&target.scope, "listIssues")?;
     let search = search_terms(&target.scope, q, viewer);
     let rows_wanted = q.limit.clamp(1, 100);
@@ -676,27 +854,62 @@ pub async fn list_issues(target: &Served, q: &ListQuery, viewer: Option<&str>) -
         Some(c) => Var::Text(c),
         None => Var::null(),
     };
-    let answer: GhSearch = graphql(target, "listIssues", &search_query(), &[("q", Var::Text(&search)), ("cursor", cursor), ("rows", Var::number(rows_wanted))]).await?;
+    let answer: GhSearch = graphql(
+        target,
+        "listIssues",
+        &search_query(),
+        &[
+            ("q", Var::Text(&search)),
+            ("cursor", cursor),
+            ("rows", Var::number(rows_wanted)),
+        ],
+    )
+    .await?;
     let page = &answer.search;
-    let items = rows(&page.nodes).filter(|n| n.typename.as_deref().is_none_or(|t| t == "Issue")).filter_map(|n| summary(n, target)).collect();
-    let next_cursor = if page.page_info.has_next_page.0 == Some(true) { trimmed(&page.page_info.end_cursor) } else { None };
+    let items = rows(&page.nodes)
+        .filter(|n| n.typename.as_deref().is_none_or(|t| t == "Issue"))
+        .filter_map(|n| summary(n, target))
+        .collect();
+    let next_cursor = if page.page_info.has_next_page.0 == Some(true) {
+        trimmed(&page.page_info.end_cursor)
+    } else {
+        None
+    };
     Ok(IssuePage { items, next_cursor })
 }
 
 pub async fn get_issue(target: &Served, key: &str) -> Result<TrackerIssue, TrackerError> {
     let at = issue_at(&target.scope, key, "getIssue")?;
-    let answer: GhIssueAnswer =
-        graphql(target, "getIssue", &detail_query(), &[("owner", Var::Text(at.owner)), ("name", Var::Text(at.name)), ("number", Var::number(at.number))]).await?;
+    let answer: GhIssueAnswer = graphql(
+        target,
+        "getIssue",
+        &detail_query(),
+        &[
+            ("owner", Var::Text(at.owner)),
+            ("name", Var::Text(at.name)),
+            ("number", Var::number(at.number)),
+        ],
+    )
+    .await?;
     detail(&answer, target).ok_or_else(|| not_found("getIssue"))
 }
 
-pub async fn get_comments(target: &Served, key: &str, cursor: &str) -> Result<IssueCommentsPage, TrackerError> {
+pub async fn get_comments(
+    target: &Served,
+    key: &str,
+    cursor: &str,
+) -> Result<IssueCommentsPage, TrackerError> {
     let at = issue_at(&target.scope, key, "getComments")?;
     let answer: GhIssueAnswer = graphql(
         target,
         "getComments",
         &comments_query(),
-        &[("owner", Var::Text(at.owner)), ("name", Var::Text(at.name)), ("number", Var::number(at.number)), ("cursor", Var::Text(cursor))],
+        &[
+            ("owner", Var::Text(at.owner)),
+            ("name", Var::Text(at.name)),
+            ("number", Var::number(at.number)),
+            ("cursor", Var::Text(cursor)),
+        ],
     )
     .await?;
     let issue = &answer.repository.issue;
@@ -705,7 +918,10 @@ pub async fn get_comments(target: &Served, key: &str, cursor: &str) -> Result<Is
         return Err(not_found("getComments"));
     }
     let viewer = trimmed(&answer.viewer.login);
-    Ok(IssueCommentsPage { comments: comments(&issue.comments, viewer.as_deref()), next_cursor: previous_cursor(&issue.comments.page_info) })
+    Ok(IssueCommentsPage {
+        comments: comments(&issue.comments, viewer.as_deref()),
+        next_cursor: previous_cursor(&issue.comments.page_info),
+    })
 }
 
 #[derive(Serialize)]
@@ -716,13 +932,38 @@ struct CreateBody<'a> {
     assignees: &'a [String],
 }
 
-pub async fn create(target: &Served, title: &str, body: &str, labels: &[String], assignees: &[String]) -> Result<IssueCreateResult, TrackerError> {
+pub async fn create(
+    target: &Served,
+    title: &str,
+    body: &str,
+    labels: &[String],
+    assignees: &[String],
+) -> Result<IssueCreateResult, TrackerError> {
     let (owner, name) = repository(&target.scope, "create")?;
-    let out = rest(target, "create", "POST", &format!("repos/{owner}/{name}/issues"), &CreateBody { title, body, labels, assignees }).await?;
+    let out = rest(
+        target,
+        "create",
+        "POST",
+        &format!("repos/{owner}/{name}/issues"),
+        &CreateBody {
+            title,
+            body,
+            labels,
+            assignees,
+        },
+    )
+    .await?;
     let created: Fields<GhRestIssue> = serde_json::from_str(&out).unwrap_or_default();
     match (created.number.0, trimmed(&created.html_url)) {
-        (Some(number), Some(url)) => Ok(IssueCreateResult { key: number.to_string(), display_key: format!("#{number}"), url }),
-        _ => Err(invalid("create", "GitHub returned an unreadable create response.")),
+        (Some(number), Some(url)) => Ok(IssueCreateResult {
+            key: number.to_string(),
+            display_key: format!("#{number}"),
+            url,
+        }),
+        _ => Err(invalid(
+            "create",
+            "GitHub returned an unreadable create response.",
+        )),
     }
 }
 
@@ -733,7 +974,15 @@ struct CommentBody<'a> {
 
 pub async fn comment(target: &Served, key: &str, body: &str) -> Result<(), TrackerError> {
     let (at, _) = verified_issue(target, key, "comment").await?;
-    rest(target, "comment", "POST", &format!("{}/comments", at.path()), &CommentBody { body }).await.map(|_| ())
+    rest(
+        target,
+        "comment",
+        "POST",
+        &format!("{}/comments", at.path()),
+        &CommentBody { body },
+    )
+    .await
+    .map(|_| ())
 }
 
 #[derive(Serialize)]
@@ -755,16 +1004,51 @@ fn same_names(wanted: &[String], applied: &[String]) -> bool {
     wanted == applied
 }
 
-pub async fn update(target: &Served, key: &str, title: Option<&str>, body: Option<&str>, labels: Option<&[String]>, assignees: Option<&[String]>) -> Result<(), TrackerError> {
+pub async fn update(
+    target: &Served,
+    key: &str,
+    title: Option<&str>,
+    body: Option<&str>,
+    labels: Option<&[String]>,
+    assignees: Option<&[String]>,
+) -> Result<(), TrackerError> {
     let (at, _) = verified_issue(target, key, "update").await?;
-    let out = rest(target, "update", "PATCH", &at.path(), &UpdateBody { title, body, labels, assignees }).await?;
+    let out = rest(
+        target,
+        "update",
+        "PATCH",
+        &at.path(),
+        &UpdateBody {
+            title,
+            body,
+            labels,
+            assignees,
+        },
+    )
+    .await?;
     // Without triage access GitHub drops labels and assignees and still answers with success.
     let applied: Fields<GhRestIssue> = serde_json::from_str(&out).unwrap_or_default();
-    let (Some(applied_labels), Some(applied_assignees)) = (applied.labels.as_ref(), applied.assignees.as_ref()) else { return Ok(()) };
-    let applied_labels: Vec<String> = applied_labels.iter().map(|l| l.name().trim().to_lowercase()).collect();
-    let applied_assignees: Vec<String> = applied_assignees.iter().filter_map(|a| trimmed(&a.login)).map(|l| l.to_lowercase()).collect();
-    if labels.is_some_and(|l| !same_names(l, &applied_labels)) || assignees.is_some_and(|a| !same_names(a, &applied_assignees)) {
-        return Err(invalid("update", "GitHub did not apply the labels or assignees. Changing them needs triage access to the repository."));
+    let (Some(applied_labels), Some(applied_assignees)) =
+        (applied.labels.as_ref(), applied.assignees.as_ref())
+    else {
+        return Ok(());
+    };
+    let applied_labels: Vec<String> = applied_labels
+        .iter()
+        .map(|l| l.name().trim().to_lowercase())
+        .collect();
+    let applied_assignees: Vec<String> = applied_assignees
+        .iter()
+        .filter_map(|a| trimmed(&a.login))
+        .map(|l| l.to_lowercase())
+        .collect();
+    if labels.is_some_and(|l| !same_names(l, &applied_labels))
+        || assignees.is_some_and(|a| !same_names(a, &applied_assignees))
+    {
+        return Err(invalid(
+            "update",
+            "GitHub did not apply the labels or assignees. Changing them needs triage access to the repository.",
+        ));
     }
     Ok(())
 }
@@ -778,19 +1062,57 @@ struct StateBody<'a> {
 
 pub async fn set_state(target: &Served, key: &str, state: &str) -> Result<(), TrackerError> {
     let (at, found) = verified_issue(target, key, "setState").await?;
-    let wanted = issue_states().into_iter().find(|s| s.name == state).ok_or_else(|| invalid("setState", format!("A GitHub issue has no \"{state}\" state.")))?;
+    let wanted = issue_states()
+        .into_iter()
+        .find(|s| s.name == state)
+        .ok_or_else(|| {
+            invalid(
+                "setState",
+                format!("A GitHub issue has no \"{state}\" state."),
+            )
+        })?;
     let reason = wanted.close_reason.as_deref().map(|r| r.replace('-', "_"));
     // GitHub ignores `state_reason` unless the state changes, and would answer with success.
-    let closed = found.state.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("CLOSED"));
+    let closed = found
+        .state
+        .as_deref()
+        .is_some_and(|s| s.eq_ignore_ascii_case("CLOSED"));
     if let Some(reason) = &reason {
-        if closed && found.state_reason.as_deref().map(str::to_lowercase).as_deref() != Some(reason.as_str()) {
-            return Err(invalid("setState", "GitHub cannot change why a closed issue was closed. Reopen it, then close it again."));
+        if closed
+            && found
+                .state_reason
+                .as_deref()
+                .map(str::to_lowercase)
+                .as_deref()
+                != Some(reason.as_str())
+        {
+            return Err(invalid(
+                "setState",
+                "GitHub cannot change why a closed issue was closed. Reopen it, then close it again.",
+            ));
         }
     }
-    rest(target, "setState", "PATCH", &at.path(), &StateBody { state: wanted.category.as_str(), state_reason: reason }).await.map(|_| ())
+    rest(
+        target,
+        "setState",
+        "PATCH",
+        &at.path(),
+        &StateBody {
+            state: wanted.category.as_str(),
+            state_reason: reason,
+        },
+    )
+    .await
+    .map(|_| ())
 }
 
-pub async fn set_reaction(target: &Served, key: &str, subject_id: Option<&str>, content: &IssueReactionContent, reacted: bool) -> Result<(), TrackerError> {
+pub async fn set_reaction(
+    target: &Served,
+    key: &str,
+    subject_id: Option<&str>,
+    content: &IssueReactionContent,
+    reacted: bool,
+) -> Result<(), TrackerError> {
     let subject = match subject_id {
         None => {
             let (_, found) = verified_issue(target, key, "setReaction").await?;
@@ -803,20 +1125,45 @@ pub async fn set_reaction(target: &Served, key: &str, subject_id: Option<&str>, 
                 target,
                 "setReaction",
                 COMMENT_SCOPE_QUERY,
-                &[("owner", Var::Text(at.owner)), ("name", Var::Text(at.name)), ("number", Var::number(at.number)), ("commentId", Var::Text(comment_id))],
+                &[
+                    ("owner", Var::Text(at.owner)),
+                    ("name", Var::Text(at.name)),
+                    ("number", Var::number(at.number)),
+                    ("commentId", Var::Text(comment_id)),
+                ],
             )
             .await?;
             let expected = trimmed(&answer.repository.issue.id);
             let actual = trimmed(&answer.node.issue.id);
-            if expected.is_none() || answer.node.typename.as_deref() != Some("IssueComment") || actual != expected {
-                return Err(invalid("setReaction", "The comment does not belong to the selected issue."));
+            if expected.is_none()
+                || answer.node.typename.as_deref() != Some("IssueComment")
+                || actual != expected
+            {
+                return Err(invalid(
+                    "setReaction",
+                    "The comment does not belong to the selected issue.",
+                ));
             }
             comment_id.to_owned()
         }
     };
-    let name = github_reaction(content).ok_or_else(|| invalid("setReaction", "GitHub has no such reaction."))?;
-    let mutation = if reacted { ADD_REACTION } else { REMOVE_REACTION };
-    let _: Fields<GhViewer> = graphql(target, "setReaction", mutation, &[("subjectId", Var::Text(&subject)), ("content", Var::Text(name))]).await?;
+    let name = github_reaction(content)
+        .ok_or_else(|| invalid("setReaction", "GitHub has no such reaction."))?;
+    let mutation = if reacted {
+        ADD_REACTION
+    } else {
+        REMOVE_REACTION
+    };
+    let _: Fields<GhViewer> = graphql(
+        target,
+        "setReaction",
+        mutation,
+        &[
+            ("subjectId", Var::Text(&subject)),
+            ("content", Var::Text(name)),
+        ],
+    )
+    .await?;
     Ok(())
 }
 
@@ -825,7 +1172,14 @@ pub fn blank_issues_enabled(config: &str) -> bool {
     for line in config.lines() {
         let line = line.split('#').next().unwrap_or_default().trim();
         if let Some(value) = line.strip_prefix("blank_issues_enabled:") {
-            return !matches!(value.trim().trim_matches(['"', '\'']).to_lowercase().as_str(), "false" | "no" | "off");
+            return !matches!(
+                value
+                    .trim()
+                    .trim_matches(['"', '\''])
+                    .to_lowercase()
+                    .as_str(),
+                "false" | "no" | "off"
+            );
         }
     }
     true
@@ -833,7 +1187,13 @@ pub fn blank_issues_enabled(config: &str) -> bool {
 
 pub async fn list_templates(target: &Served) -> Result<IssueTemplateList, TrackerError> {
     let (owner, name) = repository(&target.scope, "listTemplates")?;
-    let answer: GhIssueAnswer = graphql(target, "listTemplates", TEMPLATES_QUERY, &[("owner", Var::Text(owner)), ("name", Var::Text(name))]).await?;
+    let answer: GhIssueAnswer = graphql(
+        target,
+        "listTemplates",
+        TEMPLATES_QUERY,
+        &[("owner", Var::Text(owner)), ("name", Var::Text(name))],
+    )
+    .await?;
     let repo = &answer.repository;
     let mut templates: Vec<IssueTemplate> = rows(&repo.issue_templates)
         .filter_map(|t| {
@@ -844,8 +1204,12 @@ pub async fn list_templates(target: &Served) -> Result<IssueTemplateList, Tracke
                 about: text(&t.about),
                 title: text(&t.title),
                 body: text(&t.body),
-                labels: rows(&t.labels.nodes).filter_map(|n| trimmed(&n.name)).collect(),
-                assignees: rows(&t.assignees.nodes).filter_map(|n| trimmed(&n.login)).collect(),
+                labels: rows(&t.labels.nodes)
+                    .filter_map(|n| trimmed(&n.name))
+                    .collect(),
+                assignees: rows(&t.assignees.nodes)
+                    .filter_map(|n| trimmed(&n.login))
+                    .collect(),
             })
         })
         .filter(|t| !t.name.trim().is_empty())
@@ -854,34 +1218,65 @@ pub async fn list_templates(target: &Served) -> Result<IssueTemplateList, Tracke
     let mut blank = true;
     if repo.template_directory.typename.as_deref() == Some("Tree") {
         for entry in rows(&repo.template_directory.entries) {
-            let Some(file) = trimmed(&entry.name) else { continue };
+            let Some(file) = trimmed(&entry.name) else {
+                continue;
+            };
             let lower = file.to_lowercase();
             if lower != "config.yml" && lower != "config.yaml" {
                 continue;
             }
             let blob = &entry.object;
-            if blob.typename.as_deref() != Some("Blob") || blob.is_truncated.0 == Some(true) || blob.text.is_none() {
-                return Err(invalid("listTemplates", "GitHub returned incomplete issue template contents."));
+            if blob.typename.as_deref() != Some("Blob")
+                || blob.is_truncated.0 == Some(true)
+                || blob.text.is_none()
+            {
+                return Err(invalid(
+                    "listTemplates",
+                    "GitHub returned incomplete issue template contents.",
+                ));
             }
             blank = blank_issues_enabled(blob.text.as_deref().unwrap_or_default());
         }
     }
-    Ok(IssueTemplateList { templates, external_templates: None, blank_issues_enabled: blank })
+    Ok(IssueTemplateList {
+        templates,
+        external_templates: None,
+        blank_issues_enabled: blank,
+    })
 }
 
 pub async fn list_candidates(target: &Served) -> Result<IssueCandidates, TrackerError> {
     let (owner, name) = repository(&target.scope, "listCandidates")?;
-    let answer: GhIssueAnswer = graphql(target, "listCandidates", CANDIDATES_QUERY, &[("owner", Var::Text(owner)), ("name", Var::Text(name))]).await?;
+    let answer: GhIssueAnswer = graphql(
+        target,
+        "listCandidates",
+        CANDIDATES_QUERY,
+        &[("owner", Var::Text(owner)), ("name", Var::Text(name))],
+    )
+    .await?;
     let repo = &answer.repository;
     if repo.labels.nodes.is_none() && repo.assignable_users.nodes.is_none() {
         return Err(not_found("listCandidates"));
     }
     Ok(IssueCandidates {
         labels: rows(&repo.labels.nodes)
-            .filter_map(|l| Some(IssueLabelCandidate { name: trimmed(&l.name)?, color: trimmed(&l.color), description: l.description.0.clone() }))
+            .filter_map(|l| {
+                Some(IssueLabelCandidate {
+                    name: trimmed(&l.name)?,
+                    color: trimmed(&l.color),
+                    description: l.description.0.clone(),
+                })
+            })
             .collect(),
-        assignees: actors(&repo.assignable_users.nodes).into_iter().map(|actor| IssueAssigneeCandidate { id: actor.login.clone(), actor }).collect(),
-        truncated: repo.labels.page_info.has_next_page.0 == Some(true) || repo.assignable_users.page_info.has_next_page.0 == Some(true),
+        assignees: actors(&repo.assignable_users.nodes)
+            .into_iter()
+            .map(|actor| IssueAssigneeCandidate {
+                id: actor.login.clone(),
+                actor,
+            })
+            .collect(),
+        truncated: repo.labels.page_info.has_next_page.0 == Some(true)
+            || repo.assignable_users.page_info.has_next_page.0 == Some(true),
     })
 }
 
@@ -893,7 +1288,9 @@ pub async fn list_candidates(target: &Served) -> Result<IssueCandidates, Tracker
 /// tenant, or a name with a `github` label.
 pub fn is_github_host(hostname: &str) -> bool {
     let host = hostname.to_lowercase();
-    host == "github.com" || host.ends_with(".ghe.com") || host.split('.').any(|label| label == "github")
+    host == "github.com"
+        || host.ends_with(".ghe.com")
+        || host.split('.').any(|label| label == "github")
 }
 
 /// `/<owner>/<repo>/issues/<n>` of a URL (`parseIssuePath`): host, scope and
@@ -907,12 +1304,25 @@ pub fn parse_issue_url(url: &url::Url, known: bool) -> Option<(String, String, S
         return None;
     }
     let mut parts = url.path().trim_start_matches('/').split('/');
-    let (owner, repo, issues, number) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
-    if owner.is_empty() || repo.is_empty() || issues != "issues" || number.is_empty() || !number.chars().all(|c| c.is_ascii_digit()) {
+    let (owner, repo, issues, number) =
+        (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    if owner.is_empty()
+        || repo.is_empty()
+        || issues != "issues"
+        || number.is_empty()
+        || !number.chars().all(|c| c.is_ascii_digit())
+    {
         return None;
     }
-    let number: u64 = number.parse().ok().filter(|n: &u64| *n > 0 && *n <= 9_007_199_254_740_991)?;
-    Some((host, format!("{owner}/{repo}").to_lowercase(), number.to_string()))
+    let number: u64 = number
+        .parse()
+        .ok()
+        .filter(|n: &u64| *n > 0 && *n <= 9_007_199_254_740_991)?;
+    Some((
+        host,
+        format!("{owner}/{repo}").to_lowercase(),
+        number.to_string(),
+    ))
 }
 
 #[cfg(test)]
@@ -935,7 +1345,10 @@ mod tests {
 
     #[test]
     fn the_search_quotes_what_it_is_given() {
-        assert_eq!(search_terms("o/r", &query(), None), "is:issue repo:o/r is:open sort:updated-desc");
+        assert_eq!(
+            search_terms("o/r", &query(), None),
+            "is:issue repo:o/r is:open sort:updated-desc"
+        );
         let q = ListQuery {
             state: IssueListState::All,
             involvement: IssueInvolvement::Mentioned,
@@ -966,20 +1379,40 @@ mod tests {
     #[test]
     fn issue_urls_are_read_as_upstream_reads_them() {
         let read = |u: &str, known| parse_issue_url(&url::Url::parse(u).unwrap(), known);
-        assert_eq!(read("https://github.com/Acme/Calc/issues/7#issuecomment-1", false), Some(("github.com".into(), "acme/calc".into(), "7".into())));
+        assert_eq!(
+            read(
+                "https://github.com/Acme/Calc/issues/7#issuecomment-1",
+                false
+            ),
+            Some(("github.com".into(), "acme/calc".into(), "7".into()))
+        );
         assert_eq!(read("https://github.com/acme/calc/pull/7", false), None);
-        assert_eq!(read("https://git.example.com/acme/calc/issues/7", false), None);
-        assert_eq!(read("https://git.example.com/acme/calc/issues/7", true).map(|r| r.0), Some("git.example.com".into()));
-        assert_eq!(read("https://github.example.com/a/b/issues/3", false).map(|r| r.2), Some("3".into()));
+        assert_eq!(
+            read("https://git.example.com/acme/calc/issues/7", false),
+            None
+        );
+        assert_eq!(
+            read("https://git.example.com/acme/calc/issues/7", true).map(|r| r.0),
+            Some("git.example.com".into())
+        );
+        assert_eq!(
+            read("https://github.example.com/a/b/issues/3", false).map(|r| r.2),
+            Some("3".into())
+        );
         assert_eq!(read("https://github.com/a/b/issues/0", false), None);
     }
 
     #[test]
     fn states_and_config() {
-        assert_eq!(issue_state(Some("CLOSED"), Some("NOT_PLANNED")).name, "Not planned");
+        assert_eq!(
+            issue_state(Some("CLOSED"), Some("NOT_PLANNED")).name,
+            "Not planned"
+        );
         assert_eq!(issue_state(Some("CLOSED"), None).name, "Closed");
         assert_eq!(issue_state(Some("OPEN"), Some("REOPENED")).name, "Open");
-        assert!(!blank_issues_enabled("blank_issues_enabled: false # no\ncontact_links: []"));
+        assert!(!blank_issues_enabled(
+            "blank_issues_enabled: false # no\ncontact_links: []"
+        ));
         assert!(blank_issues_enabled("contact_links: []"));
         assert!(blank_issues_enabled("blank_issues_enabled: true"));
     }

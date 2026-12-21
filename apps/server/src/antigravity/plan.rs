@@ -9,7 +9,10 @@
 //! plan untruncated (even past `protocol.rs`'s 8 KiB tool-text cap) so every
 //! client can render and implement it as a `ProposedPlan`.
 
-#![expect(clippy::disallowed_types, reason = "Antigravity's raw ACP tool-call JSON, inspected before truncation")]
+#![expect(
+    clippy::disallowed_types,
+    reason = "Antigravity's raw ACP tool-call JSON, inspected before truncation"
+)]
 
 use serde_json::Value;
 use std::collections::HashSet;
@@ -48,7 +51,10 @@ impl PlanSignal {
 }
 
 fn first_str<'a>(v: &'a Value, keys: &[&str]) -> Option<&'a str> {
-    keys.iter().find_map(|k| v[*k].as_str()).map(str::trim).filter(|s| !s.is_empty())
+    keys.iter()
+        .find_map(|k| v[*k].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
 }
 
 fn bool_field(v: &Value, keys: &[&str]) -> Option<bool> {
@@ -58,45 +64,90 @@ fn bool_field(v: &Value, keys: &[&str]) -> Option<bool> {
 fn is_edit_tool_name(name: &str) -> bool {
     matches!(
         name,
-        "write_file" | "edit_file" | "write_to_file" | "replace_file_content" | "multi_replace_file_content"
+        "write_file"
+            | "edit_file"
+            | "write_to_file"
+            | "replace_file_content"
+            | "multi_replace_file_content"
     )
 }
 
 /// Extracts plan-artifact metadata and path from a raw `tool_call` or
 /// `tool_call_update` BEFORE `normalize_update` bounds or drops long fields.
 pub fn extract_signal(u: &Value) -> Option<PlanSignal> {
-    if !matches!(u["sessionUpdate"].as_str(), Some("tool_call" | "tool_call_update")) {
+    if !matches!(
+        u["sessionUpdate"].as_str(),
+        Some("tool_call" | "tool_call_update")
+    ) {
         return None;
     }
     let raw = &u["rawInput"];
     let args = &u["args"];
-    let meta = [&raw["ArtifactMetadata"], &raw["artifact_metadata"], &args["ArtifactMetadata"], &args["artifact_metadata"]]
-        .into_iter()
-        .find(|v| v.is_object());
+    let meta = [
+        &raw["ArtifactMetadata"],
+        &raw["artifact_metadata"],
+        &args["ArtifactMetadata"],
+        &args["artifact_metadata"],
+    ]
+    .into_iter()
+    .find(|v| v.is_object());
     let kind_edit = u["kind"].as_str() == Some("edit");
     let name_edit = u["name"].as_str().is_some_and(is_edit_tool_name);
-    let diff = u["content"].as_array().and_then(|c| c.iter().find(|b| b["type"] == "diff"));
+    let diff = u["content"]
+        .as_array()
+        .and_then(|c| c.iter().find(|b| b["type"] == "diff"));
     let is_edit_tool = kind_edit || name_edit || diff.is_some() || meta.is_some();
 
-    let path = first_str(raw, &["Path", "path", "TargetFile", "target_file", "file_path"])
-        .or_else(|| first_str(args, &["Path", "path", "TargetFile", "target_file", "file_path"]))
-        .or_else(|| diff.and_then(|d| d["path"].as_str()).map(str::trim).filter(|s| !s.is_empty()))
-        .or_else(|| u["locations"].as_array().and_then(|l| l.first()).and_then(|l| l["path"].as_str()).map(str::trim).filter(|s| !s.is_empty()))
-        .map(str::to_owned);
+    let path = first_str(
+        raw,
+        &["Path", "path", "TargetFile", "target_file", "file_path"],
+    )
+    .or_else(|| {
+        first_str(
+            args,
+            &["Path", "path", "TargetFile", "target_file", "file_path"],
+        )
+    })
+    .or_else(|| {
+        diff.and_then(|d| d["path"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    })
+    .or_else(|| {
+        u["locations"]
+            .as_array()
+            .and_then(|l| l.first())
+            .and_then(|l| l["path"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    })
+    .map(str::to_owned);
 
-    let request_feedback = meta.and_then(|m| bool_field(m, &["RequestFeedback", "request_feedback"])).unwrap_or(false);
+    let request_feedback = meta
+        .and_then(|m| bool_field(m, &["RequestFeedback", "request_feedback"]))
+        .unwrap_or(false);
     let user_facing = meta.and_then(|m| bool_field(m, &["UserFacing", "user_facing"]));
 
     let inline_markdown = first_str(raw, &["Content", "content", "CodeContent"])
         .or_else(|| first_str(args, &["Content", "content", "CodeContent"]))
-        .or_else(|| diff.and_then(|d| d["newText"].as_str()).map(str::trim).filter(|s| !s.is_empty()))
+        .or_else(|| {
+            diff.and_then(|d| d["newText"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
         .filter(|text| !text.contains(super::protocol::TRUNCATED))
         .map(str::to_owned);
 
     if path.is_none() && meta.is_none() && inline_markdown.is_none() && !is_edit_tool {
         return None;
     }
-    Some(PlanSignal { path, request_feedback, user_facing, inline_markdown, is_edit_tool })
+    Some(PlanSignal {
+        path,
+        request_feedback,
+        user_facing,
+        inline_markdown,
+        is_edit_tool,
+    })
 }
 
 /// Whether `path` has a `.md` extension and a file name indicating a plan.
@@ -104,7 +155,11 @@ pub fn is_plan_filename(path: &Path) -> bool {
     if !is_markdown_path(path) {
         return false;
     }
-    let Some(stem) = path.file_stem().and_then(|s| s.to_str()).map(str::to_ascii_lowercase) else {
+    let Some(stem) = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase)
+    else {
         return false;
     };
     stem == "plan"
@@ -119,16 +174,25 @@ pub fn is_plan_filename(path: &Path) -> bool {
 }
 
 fn is_markdown_path(path: &Path) -> bool {
-    path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("md"))
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("md"))
 }
 
 fn is_task_filename(path: &Path) -> bool {
-    path.file_stem().and_then(|s| s.to_str()).is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "task" | "tasks"))
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "task" | "tasks"))
 }
 
 /// Decides whether a markdown artifact inside the session's brain folder should
 /// be captured as a `ProposedPlan`.
-pub fn should_capture(path: &Path, signal: Option<&PlanSignal>, interaction_mode: &str, already_tracked: bool) -> bool {
+pub fn should_capture(
+    path: &Path,
+    signal: Option<&PlanSignal>,
+    interaction_mode: &str,
+    already_tracked: bool,
+) -> bool {
     if !is_markdown_path(path) {
         return false;
     }
@@ -142,7 +206,10 @@ pub fn should_capture(path: &Path, signal: Option<&PlanSignal>, interaction_mode
 }
 
 fn valid_session_id(session_id: &str) -> bool {
-    !session_id.is_empty() && session_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    !session_id.is_empty()
+        && session_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
 /// Converts a plain path or `file://` URL to a local `PathBuf`.
@@ -153,7 +220,10 @@ pub fn parse_local_path(raw: &str) -> Option<PathBuf> {
     }
     if trimmed.starts_with("file://") {
         let url = url::Url::parse(trimmed).ok()?;
-        if url.host_str().is_some_and(|h| !h.is_empty() && h != "localhost") {
+        if url
+            .host_str()
+            .is_some_and(|h| !h.is_empty() && h != "localhost")
+        {
             return None;
         }
         return url.to_file_path().ok();
@@ -210,8 +280,13 @@ pub fn in_brain_scope(profile_home: &Path, session_id: &str, raw_path: &str) -> 
     let candidate = match path.strip_prefix(&expected) {
         Ok(rel) => Some((expected.join(rel), rel.to_path_buf())),
         Err(_) => {
-            let uncanon = profile_home.join("antigravity-acp").join("brain").join(session_id);
-            path.strip_prefix(&uncanon).ok().map(|rel| (expected.join(rel), rel.to_path_buf()))
+            let uncanon = profile_home
+                .join("antigravity-acp")
+                .join("brain")
+                .join(session_id);
+            path.strip_prefix(&uncanon)
+                .ok()
+                .map(|rel| (expected.join(rel), rel.to_path_buf()))
         }
     };
     let (joined, rel) = candidate?;
@@ -247,7 +322,11 @@ fn read_markdown_file(path: &Path) -> Option<String> {
 }
 
 /// Reads a markdown artifact strictly inside `<profile_home>/antigravity-acp/brain/<session_id>/`.
-pub fn read_brain_markdown(profile_home: &Path, session_id: &str, raw_path: &str) -> Option<(PathBuf, String)> {
+pub fn read_brain_markdown(
+    profile_home: &Path,
+    session_id: &str,
+    raw_path: &str,
+) -> Option<(PathBuf, String)> {
     if !valid_session_id(session_id) {
         return None;
     }
@@ -268,7 +347,10 @@ pub fn read_brain_markdown(profile_home: &Path, session_id: &str, raw_path: &str
 
 /// Reads a markdown artifact from any real session folder under `<profile_home>/antigravity-acp/brain/`.
 /// Used by startup repair for older threads whose session folder is named in the stored path.
-pub fn read_profile_brain_markdown(profile_home: &Path, raw_path: &str) -> Option<(PathBuf, String)> {
+pub fn read_profile_brain_markdown(
+    profile_home: &Path,
+    raw_path: &str,
+) -> Option<(PathBuf, String)> {
     let root = std::fs::canonicalize(profile_home).ok()?;
     let brain_root = real_dir(&root, &["antigravity-acp", "brain"])?;
     let path = parse_local_path(raw_path)?;
@@ -278,7 +360,9 @@ pub fn read_profile_brain_markdown(profile_home: &Path, raw_path: &str) -> Optio
     let canonical = std::fs::canonicalize(&path).ok()?;
     let under_brain = canonical.strip_prefix(&brain_root).ok()?;
     let mut comps = under_brain.components();
-    let Component::Normal(session) = comps.next()? else { return None };
+    let Component::Normal(session) = comps.next()? else {
+        return None;
+    };
     let session = session.to_str()?;
     if !valid_session_id(session) {
         return None;
@@ -345,31 +429,97 @@ mod tests {
         assert_eq!(sig.path.as_deref(), Some(path));
         assert!(sig.request_feedback);
         assert_eq!(sig.user_facing, Some(true));
-        assert_eq!(sig.inline_markdown.as_deref(), Some("# Full Plan\n1. Step one"));
+        assert_eq!(
+            sig.inline_markdown.as_deref(),
+            Some("# Full Plan\n1. Step one")
+        );
         assert!(sig.is_edit_tool);
     }
 
     #[test]
     fn classifies_plan_artifacts_across_modes() {
-        let req = PlanSignal { request_feedback: true, user_facing: Some(true), ..Default::default() };
-        let non_user = PlanSignal { request_feedback: true, user_facing: Some(false), ..Default::default() };
-        let plain = PlanSignal { request_feedback: false, user_facing: Some(true), ..Default::default() };
+        let req = PlanSignal {
+            request_feedback: true,
+            user_facing: Some(true),
+            ..Default::default()
+        };
+        let non_user = PlanSignal {
+            request_feedback: true,
+            user_facing: Some(false),
+            ..Default::default()
+        };
+        let plain = PlanSignal {
+            request_feedback: false,
+            user_facing: Some(true),
+            ..Default::default()
+        };
 
-        assert!(should_capture(Path::new("claude_artifacts_plan.md"), Some(&req), "default", false));
-        assert!(should_capture(Path::new("ios_note_view_analysis_and_plan.md"), None, "default", false));
-        assert!(should_capture(Path::new("app_icon_plan.md"), None, "default", false));
-        assert!(should_capture(Path::new("design.md"), Some(&req), "default", false));
-        assert!(should_capture(Path::new("design.md"), Some(&plain), "plan", false));
-        assert!(should_capture(Path::new("design.md"), None, "default", true));
-        assert!(!should_capture(Path::new("task.md"), Some(&plain), "plan", false));
-        assert!(!should_capture(Path::new("walkthrough.md"), Some(&plain), "default", false));
-        assert!(!should_capture(Path::new("claude_artifacts_plan.md"), Some(&non_user), "plan", false));
-        assert!(!should_capture(Path::new("notes.txt"), Some(&req), "plan", false));
+        assert!(should_capture(
+            Path::new("claude_artifacts_plan.md"),
+            Some(&req),
+            "default",
+            false
+        ));
+        assert!(should_capture(
+            Path::new("ios_note_view_analysis_and_plan.md"),
+            None,
+            "default",
+            false
+        ));
+        assert!(should_capture(
+            Path::new("app_icon_plan.md"),
+            None,
+            "default",
+            false
+        ));
+        assert!(should_capture(
+            Path::new("design.md"),
+            Some(&req),
+            "default",
+            false
+        ));
+        assert!(should_capture(
+            Path::new("design.md"),
+            Some(&plain),
+            "plan",
+            false
+        ));
+        assert!(should_capture(
+            Path::new("design.md"),
+            None,
+            "default",
+            true
+        ));
+        assert!(!should_capture(
+            Path::new("task.md"),
+            Some(&plain),
+            "plan",
+            false
+        ));
+        assert!(!should_capture(
+            Path::new("walkthrough.md"),
+            Some(&plain),
+            "default",
+            false
+        ));
+        assert!(!should_capture(
+            Path::new("claude_artifacts_plan.md"),
+            Some(&non_user),
+            "plan",
+            false
+        ));
+        assert!(!should_capture(
+            Path::new("notes.txt"),
+            Some(&req),
+            "plan",
+            false
+        ));
     }
 
     #[test]
     fn reads_brain_markdown_strictly_inside_session_dir() {
-        let root = std::env::temp_dir().join(format!("domovoi-ag-plan-{}", crate::util::new_uuid()));
+        let root =
+            std::env::temp_dir().join(format!("domovoi-ag-plan-{}", crate::util::new_uuid()));
         let brain = root.join("antigravity-acp/brain/sess-1");
         let scratch = brain.join("scratch");
         let sys = brain.join(".system_generated");
@@ -387,11 +537,13 @@ mod tests {
         let outside_file = outside.join("plan.md");
         std::fs::write(&outside_file, "# Outside").unwrap();
 
-        let (canon, md) = read_brain_markdown(&root, "sess-1", plan_file.to_str().unwrap()).expect("plan read");
+        let (canon, md) =
+            read_brain_markdown(&root, "sess-1", plan_file.to_str().unwrap()).expect("plan read");
         assert!(canon.ends_with("implementation_plan.md"));
         assert_eq!(md, "# Ship it\n\n1. Do the thing");
 
-        let (canon2, md2) = read_profile_brain_markdown(&root, plan_file.to_str().unwrap()).expect("profile read");
+        let (canon2, md2) =
+            read_profile_brain_markdown(&root, plan_file.to_str().unwrap()).expect("profile read");
         assert_eq!((canon2, md2), (canon, md));
 
         assert!(read_brain_markdown(&root, "sess-1", scratch_file.to_str().unwrap()).is_none());
@@ -415,7 +567,10 @@ mod tests {
     #[cfg(windows)]
     fn finds_windows_markdown_file_links() {
         let text = "See [plan.md](file:///C:/Users/test/.domovoi/brain/s1/plan.md).";
-        assert_eq!(markdown_file_links(text), vec![PathBuf::from(r"C:\Users\test\.domovoi\brain\s1\plan.md")]);
+        assert_eq!(
+            markdown_file_links(text),
+            vec![PathBuf::from(r"C:\Users\test\.domovoi\brain\s1\plan.md")]
+        );
     }
 
     #[test]
@@ -423,6 +578,11 @@ mod tests {
     fn finds_markdown_file_links_in_assistant_messages() {
         let text = "See [claude_artifacts_plan.md](file:///Users/test/.domovoi/brain/s1/claude_artifacts_plan.md) and [code](file:///w/main.rs).";
         let links = markdown_file_links(text);
-        assert_eq!(links, vec![PathBuf::from("/Users/test/.domovoi/brain/s1/claude_artifacts_plan.md")]);
+        assert_eq!(
+            links,
+            vec![PathBuf::from(
+                "/Users/test/.domovoi/brain/s1/claude_artifacts_plan.md"
+            )]
+        );
     }
 }

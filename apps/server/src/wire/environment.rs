@@ -1,7 +1,8 @@
-use serde::{Deserialize, Serialize};
 use domovoi_model::typed::{
-    EnvironmentMachineKind, ExecutionEnvironmentCapabilities, ExecutionEnvironmentDescriptor, ExecutionEnvironmentPlatform,
+    EnvironmentMachineKind, ExecutionEnvironmentCapabilities, ExecutionEnvironmentDescriptor,
+    ExecutionEnvironmentPlatform,
 };
+use serde::{Deserialize, Serialize};
 
 /// Which server this is and what it can do (served at [`ROUTE`]).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -35,7 +36,11 @@ impl Platform {
             "x86_64" => "x64",
             other => other,
         };
-        Platform { os: os.into(), arch: arch.into(), machine: "laptop".into() }
+        Platform {
+            os: os.into(),
+            arch: arch.into(),
+            machine: "laptop".into(),
+        }
     }
 }
 
@@ -49,7 +54,9 @@ impl From<&EnvironmentDescriptor> for ExecutionEnvironmentDescriptor {
             platform: ExecutionEnvironmentPlatform {
                 os: environment.platform.os.as_str().into(),
                 arch: environment.platform.arch.as_str().into(),
-                machine: Some(EnvironmentMachineKind::from(environment.platform.machine.as_str())),
+                machine: Some(EnvironmentMachineKind::from(
+                    environment.platform.machine.as_str(),
+                )),
             },
             server_version: environment.server_version.clone(),
             orchestration_protocol_version: Some(environment.orchestration_protocol_version.into()),
@@ -96,14 +103,27 @@ mod tests {
         let environment = EnvironmentDescriptor {
             environment_id: "env-1".into(),
             label: "Mac".into(),
-            platform: Platform { os: "freebsd".into(), arch: "riscv64".into(), machine: "laptop".into() },
+            platform: Platform {
+                os: "freebsd".into(),
+                arch: "riscv64".into(),
+                machine: "laptop".into(),
+            },
             server_version: SERVER_VERSION.into(),
             orchestration_protocol_version: ORCHESTRATION_PROTOCOL_VERSION,
             database_migration: DATABASE_MIGRATION,
             capabilities: crate::defaults::capabilities(),
         };
-        assert_eq!(serde_json::json!(ExecutionEnvironmentDescriptor::from(&environment)), serde_json::json!(environment));
-        let current = EnvironmentDescriptor { platform: Platform::current(), ..environment };
-        assert_eq!(serde_json::json!(ExecutionEnvironmentDescriptor::from(&current)), serde_json::json!(current));
+        assert_eq!(
+            serde_json::json!(ExecutionEnvironmentDescriptor::from(&environment)),
+            serde_json::json!(environment)
+        );
+        let current = EnvironmentDescriptor {
+            platform: Platform::current(),
+            ..environment
+        };
+        assert_eq!(
+            serde_json::json!(ExecutionEnvironmentDescriptor::from(&current)),
+            serde_json::json!(current)
+        );
     }
 }

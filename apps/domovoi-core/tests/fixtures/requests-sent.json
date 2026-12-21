@@ -22,6 +22,7 @@
       {
         "payload": {
           "environmentThemes": false,
+          "hostPressure": true,
           "lastUsedModelSelections": true,
           "usageLimitSources": false
         },
@@ -32,6 +33,10 @@
           "requestCompletionMarker": true
         },
         "rpc": "orchestration.subscribeShell"
+      },
+      {
+        "payload": {},
+        "rpc": "domovoi.terminals.host.catalog"
       },
       {
         "payload": {},
@@ -70,6 +75,12 @@
           "threadId": "t0"
         },
         "rpc": "orchestration.subscribeThread"
+      },
+      {
+        "payload": {
+          "threadId": "t0"
+        },
+        "rpc": "artifacts.presence"
       }
     ]
   },
@@ -91,6 +102,19 @@
           "type": "message.dispatch"
         },
         "rpc": "orchestration.dispatchCommand"
+      }
+    ]
+  },
+  {
+    "step": "subscribeServerConfig sent",
+    "sent": [
+      {
+        "payload": {},
+        "rpc": "modelServices.list"
+      },
+      {
+        "payload": {},
+        "rpc": "modelServices.presets"
       }
     ]
   },
@@ -137,6 +161,12 @@
           "threadId": "t1"
         },
         "rpc": "orchestration.subscribeThread"
+      },
+      {
+        "payload": {
+          "threadId": "t1"
+        },
+        "rpc": "artifacts.presence"
       },
       {
         "rpc": "Interrupt"
@@ -1205,7 +1235,9 @@
         "payload": {
           "action": "commit_push",
           "actionId": "made-53",
-          "commitMessage": "Fix it",
+          "commitDescription": "- why",
+          "commitMessage": "Fix it\n\n- why",
+          "commitSubject": "Fix it",
           "cwd": "/w",
           "threadId": "t1"
         },
@@ -1268,16 +1300,6 @@
     "sent": [
       {
         "payload": {
-          "cols": 100,
-          "cwd": "/w",
-          "rows": 24,
-          "terminalId": "term-3",
-          "threadId": "t2"
-        },
-        "rpc": "terminal.attach"
-      },
-      {
-        "payload": {
           "commandId": "made-55",
           "opened": true,
           "threadId": "t2",
@@ -1292,6 +1314,12 @@
           "threadId": "t2"
         },
         "rpc": "orchestration.subscribeThread"
+      },
+      {
+        "payload": {
+          "threadId": "t2"
+        },
+        "rpc": "artifacts.presence"
       },
       {
         "rpc": "Interrupt"
@@ -1335,9 +1363,6 @@
       {
         "payload": {},
         "rpc": "orchestration.getArchivedShellSnapshot"
-      },
-      {
-        "rpc": "Interrupt"
       },
       {
         "rpc": "Interrupt"
@@ -1413,6 +1438,10 @@
           "query": "sr"
         },
         "rpc": "projects.searchEntries"
+      },
+      {
+        "payload": {},
+        "rpc": "peerLinks.list"
       }
     ]
   },
@@ -1471,6 +1500,12 @@
           "threadId": "made-63"
         },
         "rpc": "orchestration.subscribeThread"
+      },
+      {
+        "payload": {
+          "threadId": "made-63"
+        },
+        "rpc": "artifacts.presence"
       }
     ]
   },
@@ -1489,7 +1524,9 @@
         "payload": {
           "action": "commit",
           "actionId": "made-65",
+          "commitDescription": "",
           "commitMessage": "Fix it",
+          "commitSubject": "Fix it",
           "cwd": "/w"
         },
         "rpc": "git.runStackedAction"
@@ -1552,6 +1589,12 @@
           "threadId": "made-68"
         },
         "rpc": "orchestration.subscribeThread"
+      },
+      {
+        "payload": {
+          "threadId": "made-68"
+        },
+        "rpc": "artifacts.presence"
       }
     ]
   },
@@ -1640,6 +1683,12 @@
           "threadId": "made-72"
         },
         "rpc": "orchestration.subscribeThread"
+      },
+      {
+        "payload": {
+          "threadId": "made-72"
+        },
+        "rpc": "artifacts.presence"
       }
     ]
   },
@@ -2265,6 +2314,12 @@
           "threadId": "made-76"
         },
         "rpc": "orchestration.subscribeThread"
+      },
+      {
+        "payload": {
+          "threadId": "made-76"
+        },
+        "rpc": "artifacts.presence"
       }
     ]
   },
@@ -2344,6 +2399,130 @@
     ]
   },
   {
+    "step": "move the thread to another folder",
+    "sent": [
+      {
+        "payload": {
+          "target": {
+            "path": "/w/other",
+            "type": "directory"
+          },
+          "threadId": "made-76"
+        },
+        "rpc": "threads.moveWorkspace"
+      }
+    ]
+  },
+  {
+    "step": "open the tools settings",
+    "sent": [
+      {
+        "payload": {},
+        "rpc": "tools.list"
+      },
+      {
+        "payload": {},
+        "rpc": "tools.settings"
+      }
+    ]
+  },
+  {
+    "step": "save an MCP server",
+    "sent": [
+      {
+        "payload": {
+          "name": "files",
+          "server": {
+            "enabled": true,
+            "transport": {
+              "args": [
+                "-y",
+                "files server"
+              ],
+              "command": "npx",
+              "env": [
+                {
+                  "name": "LEVEL",
+                  "sensitive": false,
+                  "value": "low"
+                },
+                {
+                  "name": "KEY",
+                  "sensitive": true,
+                  "value": "s3cret-typed"
+                }
+              ],
+              "type": "stdio"
+            }
+          }
+        },
+        "rpc": "tools.saveServer"
+      }
+    ]
+  },
+  {
+    "step": "switch a server off",
+    "sent": [
+      {
+        "payload": {
+          "name": "files",
+          "server": {
+            "enabled": false
+          }
+        },
+        "rpc": "tools.saveServer"
+      }
+    ]
+  },
+  {
+    "step": "remove a server",
+    "sent": [
+      {
+        "payload": {
+          "name": "files"
+        },
+        "rpc": "tools.removeServer"
+      }
+    ]
+  },
+  {
+    "step": "switch a skill off",
+    "sent": [
+      {
+        "payload": {
+          "enabled": false,
+          "name": "deploy"
+        },
+        "rpc": "tools.setSkill"
+      }
+    ]
+  },
+  {
+    "step": "list the agents' own servers",
+    "sent": [
+      {
+        "payload": {},
+        "rpc": "tools.agentMcpServers"
+      }
+    ]
+  },
+  {
+    "step": "switch a server off for the thread",
+    "sent": [
+      {
+        "payload": {
+          "commandId": "made-83",
+          "enabled": false,
+          "kind": "mcp-server",
+          "name": "files",
+          "threadId": "made-76",
+          "type": "thread.tool-overrides.set"
+        },
+        "rpc": "orchestration.dispatchCommand"
+      }
+    ]
+  },
+  {
     "step": "look for sessions to import",
     "sent": [
       {
@@ -2357,10 +2536,10 @@
     "sent": [
       {
         "payload": {
-          "commandId": "made-83",
+          "commandId": "made-84",
           "createWorkspaceRootIfMissing": false,
           "defaultModelSelection": null,
-          "projectId": "made-84",
+          "projectId": "made-85",
           "title": "calc",
           "type": "project.create",
           "workspaceRoot": "/w/calc"
@@ -2375,7 +2554,7 @@
       {
         "payload": {
           "expectedWorkspaceRoot": "/w/calc",
-          "projectId": "made-84"
+          "projectId": "made-85"
         },
         "rpc": "agentSessions.import"
       }
@@ -2700,6 +2879,46 @@
     ]
   },
   {
+    "step": "go on in Claude Code",
+    "sent": [
+      {
+        "payload": {
+          "threadId": "made-76"
+        },
+        "rpc": "domovoi.claude.continueInTerminal"
+      }
+    ]
+  },
+  {
+    "step": "sign Claude in to the Console",
+    "sent": [
+      {
+        "payload": {
+          "instanceId": "claudeAgent",
+          "method": "console"
+        },
+        "rpc": "provider.auth.start"
+      },
+      {
+        "payload": {
+          "instanceId": "claudeAgent"
+        },
+        "rpc": "provider.auth.subscribe"
+      }
+    ]
+  },
+  {
+    "step": "sign Claude out",
+    "sent": [
+      {
+        "payload": {
+          "instanceId": "claudeAgent"
+        },
+        "rpc": "provider.auth.logout"
+      }
+    ]
+  },
+  {
     "step": "install a provider's runtime",
     "sent": [
       {
@@ -2785,6 +3004,38 @@
               "enabled": false
             },
             "instanceId": "ag-work",
+            "operation": "upsert"
+          }
+        },
+        "rpc": "server.updateSettings"
+      }
+    ]
+  },
+  {
+    "step": "add a Claude account in a folder of its own",
+    "sent": [
+      {
+        "payload": {
+          "fresh": true
+        },
+        "rpc": "server.refreshProviders"
+      },
+      {
+        "payload": {
+          "patch": {},
+          "providerInstanceMutation": {
+            "instance": {
+              "displayName": "Claude (work)",
+              "driver": "claudeAgent",
+              "enabled": true,
+              "environment": [
+                {
+                  "name": "CLAUDE_CONFIG_DIR",
+                  "value": "~/.claude-2"
+                }
+              ]
+            },
+            "instanceId": "claudeAgent-2",
             "operation": "upsert"
           }
         },
@@ -2894,6 +3145,10 @@
           "untilDay": "2026-11-18"
         },
         "rpc": "server.getUsageSummary"
+      },
+      {
+        "payload": {},
+        "rpc": "modelServices.list"
       }
     ]
   },
@@ -3075,7 +3330,7 @@
     "sent": [
       {
         "payload": {
-          "commandId": "made-85",
+          "commandId": "made-86",
           "runtimeMode": "full-access",
           "threadId": "t1",
           "type": "thread.runtime-mode.set"
@@ -3144,7 +3399,7 @@
     "sent": [
       {
         "payload": {
-          "commandId": "made-86",
+          "commandId": "made-87",
           "threadId": "t1",
           "type": "thread.stop"
         },
@@ -3211,23 +3466,31 @@
       },
       {
         "payload": {
-          "cols": 100,
-          "cwd": "/w",
-          "rows": 24,
-          "terminalId": "term-4",
-          "threadId": "t1"
-        },
-        "rpc": "terminal.attach"
-      },
-      {
-        "payload": {
-          "commandId": "made-87",
+          "commandId": "made-88",
           "opened": true,
           "threadId": "t1",
           "type": "thread.visit",
           "visitedAt": "2026-11-18T11:06:40.000Z"
         },
         "rpc": "orchestration.dispatchCommand"
+      },
+      {
+        "payload": {
+          "resource": {
+            "_tag": "attachment",
+            "attachmentId": "t1-abc",
+            "disposition": "inline",
+            "fileName": "shot.png",
+            "mimeType": "image/png"
+          }
+        },
+        "rpc": "assets.createUrl"
+      },
+      {
+        "payload": {
+          "threadId": "t1"
+        },
+        "rpc": "artifacts.presence"
       },
       {
         "rpc": "Interrupt"
@@ -3291,17 +3554,7 @@
       },
       {
         "payload": {
-          "cols": 100,
-          "cwd": "/w",
-          "rows": 24,
-          "terminalId": "term-5",
-          "threadId": "t1"
-        },
-        "rpc": "terminal.attach"
-      },
-      {
-        "payload": {
-          "commandId": "made-88",
+          "commandId": "made-89",
           "settledAt": "2026-11-18T11:06:40.000Z",
           "threadId": "t1",
           "type": "thread.settle"
@@ -3326,10 +3579,15 @@
       {
         "payload": {
           "environmentThemes": false,
+          "hostPressure": true,
           "lastUsedModelSelections": true,
           "usageLimitSources": false
         },
         "rpc": "subscribeServerConfig"
+      },
+      {
+        "payload": {},
+        "rpc": "domovoi.terminals.host.catalog"
       },
       {
         "payload": {},
@@ -3382,9 +3640,6 @@
     "sent": [
       {
         "rpc": "Interrupt"
-      },
-      {
-        "rpc": "Interrupt"
       }
     ]
   },
@@ -3393,12 +3648,12 @@
     "sent": [
       {
         "payload": {
-          "commandId": "made-89",
+          "commandId": "made-90",
           "creationSource": "web",
           "generateTitle": true,
           "initialMessage": {
             "attachments": [],
-            "messageId": "made-90",
+            "messageId": "made-91",
             "text": ""
           },
           "interactionMode": "plan",
@@ -3418,7 +3673,7 @@
           },
           "projectId": "p1",
           "runtimeMode": "full-access",
-          "threadId": "made-91",
+          "threadId": "made-92",
           "title": "New thread",
           "workspaceStrategy": {
             "baseRef": "main",
@@ -3434,9 +3689,9 @@
     "sent": [
       {
         "payload": {
-          "commandId": "made-92",
+          "commandId": "made-93",
           "opened": true,
-          "threadId": "made-91",
+          "threadId": "made-92",
           "type": "thread.visit",
           "visitedAt": "2026-11-18T11:06:40.000Z"
         },
@@ -3445,9 +3700,15 @@
       {
         "payload": {
           "requestCompletionMarker": true,
-          "threadId": "made-91"
+          "threadId": "made-92"
         },
         "rpc": "orchestration.subscribeThread"
+      },
+      {
+        "payload": {
+          "threadId": "made-92"
+        },
+        "rpc": "artifacts.presence"
       }
     ]
   },

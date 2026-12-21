@@ -29,7 +29,9 @@ impl MachineHandoff {
     pub fn locked(&self) -> bool {
         matches!(
             self.phase,
-            MachineHandoffPhase::Preparing | MachineHandoffPhase::Transferring | MachineHandoffPhase::Departed
+            MachineHandoffPhase::Preparing
+                | MachineHandoffPhase::Transferring
+                | MachineHandoffPhase::Departed
         )
     }
 }

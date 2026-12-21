@@ -4,9 +4,9 @@
 //! - `DOMOVOI_STORE=memory`: in-memory only.
 //! - `cache:*` keys: atomic JSON files in the platform cache directory so large
 //!   offline thread caches never hit the OS keyring.
-//! - macOS Iced releases keep one encryption key in the Keychain and the
+//! - macOS Iced releases and Raven keep one encryption key in the Keychain and the
 //!   saved values in an authenticated, encrypted file.
-//! - Other releases use the OS keyring with a file fallback. Debug builds
+//! - Other releases use the OS keyring with a file fallback. Other debug builds
 //!   and `DOMOVOI_STORE=file` use a private JSON file under the platform
 //!   config directory (`DOMOVOI_DATA` overrides the directory).
 //!
@@ -49,22 +49,25 @@ pub struct SecureStore {
 
 impl SecureStore {
     pub fn from_env(identity: Identity) -> Self {
-        let memory_only = cfg!(test) || std::env::var("DOMOVOI_STORE").ok().as_deref() == Some("memory");
+        let memory_only =
+            cfg!(test) || std::env::var("DOMOVOI_STORE").ok().as_deref() == Some("memory");
         let data_dir = default_data_dir(identity);
         let cache_dir = default_cache_dir(identity, &data_dir);
+        let explicit_file = std::env::var("DOMOVOI_STORE").ok().as_deref() == Some("file");
         let backend = if memory_only {
             Backend::Memory
-        } else if cfg!(debug_assertions) || std::env::var("DOMOVOI_STORE").ok().as_deref() == Some("file") {
+        } else if cfg!(debug_assertions) || explicit_file {
             Backend::File
         } else {
             Backend::KeyringWithFileFallback
         };
         #[cfg(target_os = "macos")]
-        let backend = if backend == Backend::KeyringWithFileFallback && identity.dir_name == Identity::ICED.dir_name {
-            Backend::Encrypted
-        } else {
-            backend
-        };
+        let backend =
+            if !memory_only && !explicit_file && identity.dir_name == Identity::RAVEN.dir_name {
+                Backend::Encrypted
+            } else {
+                backend
+            };
         Self {
             backend,
             keyring_service: identity.keyring_service,
@@ -106,12 +109,15 @@ impl SecureStore {
         }
     }
 
-    /// Open the macOS Iced release store before starting the core. This may
+    /// Open the macOS encrypted store before starting the core. This may
     /// block for system authorization. File and memory stores need no setup.
     #[cfg(target_os = "macos")]
     pub fn prepare(&self) -> Result<(), StoreOpenError> {
         if self.backend == Backend::Encrypted {
-            let _guard = self.file_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _guard = self
+                .file_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if self.encrypted.get().is_none() {
                 let store = macos::EncryptedStore::open(&self.data_dir, self.keyring_service)?;
                 let _ = self.encrypted.set(store);
@@ -122,7 +128,12 @@ impl SecureStore {
 
     pub fn load(&self, key: &str) -> Option<String> {
         if self.backend == Backend::Memory {
-            return self.memory.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(key).cloned();
+            return self
+                .memory
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(key)
+                .cloned();
         }
         if let Some(path) = self.cache_file(key) {
             return std::fs::read_to_string(path).ok();
@@ -132,24 +143,31 @@ impl SecureStore {
             return self.encrypted.get()?.load(key);
         }
         if self.backend == Backend::KeyringWithFileFallback
-            && let Ok(entry) = keyring::Entry::new(self.keyring_service, key) {
-                match entry.get_password() {
-                    Ok(value) => return Some(value),
-                    Err(keyring::Error::NoEntry) => {
-                        // Fall through to file store in case a value was written before migration.
-                    }
-                    Err(err) => {
-                        tracing::debug!(%key, %err, "keyring read failed, falling back to file store");
-                    }
+            && let Ok(entry) = keyring::Entry::new(self.keyring_service, key)
+        {
+            match entry.get_password() {
+                Ok(value) => return Some(value),
+                Err(keyring::Error::NoEntry) => {
+                    // Fall through to file store in case a value was written before migration.
+                }
+                Err(err) => {
+                    tracing::debug!(%key, %err, "keyring read failed, falling back to file store");
                 }
             }
-        let _guard = self.file_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        let _guard = self
+            .file_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.read_file().ok().and_then(|map| map.get(key).cloned())
     }
 
     pub fn save(&self, key: &str, value: &str) -> bool {
         if self.backend == Backend::Memory {
-            self.memory.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key.to_owned(), value.to_owned());
+            self.memory
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(key.to_owned(), value.to_owned());
             return true;
         }
         if let Some(path) = self.cache_file(key) {
@@ -157,14 +175,21 @@ impl SecureStore {
         }
         #[cfg(target_os = "macos")]
         if self.backend == Backend::Encrypted {
-            return self.encrypted.get().is_some_and(|store| store.save(key, value));
+            return self
+                .encrypted
+                .get()
+                .is_some_and(|store| store.save(key, value));
         }
         if self.backend == Backend::KeyringWithFileFallback
             && let Ok(entry) = keyring::Entry::new(self.keyring_service, key)
-                && entry.set_password(value).is_ok() {
-                    return true;
-                }
-        let _guard = self.file_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            && entry.set_password(value).is_ok()
+        {
+            return true;
+        }
+        let _guard = self
+            .file_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Ok(mut map) = self.read_file() else {
             tracing::warn!("store file could not be read; refusing to overwrite");
             return false;
@@ -175,7 +200,10 @@ impl SecureStore {
 
     pub fn delete(&self, key: &str) -> bool {
         if self.backend == Backend::Memory {
-            self.memory.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(key);
+            self.memory
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(key);
             return true;
         }
         if let Some(path) = self.cache_file(key) {
@@ -187,10 +215,14 @@ impl SecureStore {
             return self.encrypted.get().is_some_and(|store| store.delete(key));
         }
         if self.backend == Backend::KeyringWithFileFallback
-            && let Ok(entry) = keyring::Entry::new(self.keyring_service, key) {
-                let _ = entry.delete_credential();
-            }
-        let _guard = self.file_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            && let Ok(entry) = keyring::Entry::new(self.keyring_service, key)
+        {
+            let _ = entry.delete_credential();
+        }
+        let _guard = self
+            .file_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Ok(mut map) = self.read_file() else {
             return false;
         };
@@ -204,7 +236,11 @@ impl SecureStore {
     pub fn device_key(&self) -> Result<SecretKey, String> {
         #[cfg(target_os = "macos")]
         if self.backend == Backend::Encrypted {
-            return self.encrypted.get().ok_or("secure storage has not opened")?.device_key();
+            return self
+                .encrypted
+                .get()
+                .ok_or("secure storage has not opened")?
+                .device_key();
         }
         if let Some(existing) = self.load(DEVICE_KEY_NAME) {
             return parse_secret_key(&existing);
@@ -229,7 +265,16 @@ impl SecureStore {
 
     fn cache_file(&self, key: &str) -> Option<PathBuf> {
         let rest = key.strip_prefix("cache:")?;
-        let sanitized: String = rest.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
+        let sanitized: String = rest
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
         Some(self.cache_dir.join(format!("cache_{sanitized}.json")))
     }
 
@@ -259,14 +304,18 @@ pub fn default_data_dir(identity: Identity) -> PathBuf {
     if let Some(dir) = std::env::var_os("DOMOVOI_DATA") {
         return PathBuf::from(dir);
     }
-    dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join(identity.dir_name)
+    dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(identity.dir_name)
 }
 
 fn default_cache_dir(identity: Identity, data_dir: &Path) -> PathBuf {
     if std::env::var_os("DOMOVOI_DATA").is_some() {
         return data_dir.join("cache");
     }
-    dirs::cache_dir().unwrap_or_else(|| data_dir.to_path_buf()).join(identity.dir_name)
+    dirs::cache_dir()
+        .unwrap_or_else(|| data_dir.to_path_buf())
+        .join(identity.dir_name)
 }
 
 fn write_atomic(path: &Path, bytes: &[u8], secret: bool) -> bool {
@@ -307,7 +356,10 @@ fn write_atomic(path: &Path, bytes: &[u8], secret: bool) -> bool {
 }
 
 fn now_nanos() -> u128 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
 }
 
 pub fn parse_secret_key(s: &str) -> Result<SecretKey, String> {
@@ -317,7 +369,8 @@ pub fn parse_secret_key(s: &str) -> Result<SecretKey, String> {
     }
     let mut bytes = [0u8; 32];
     for (i, byte) in bytes.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).map_err(|_| "the device key must be hex".to_owned())?;
+        *byte = u8::from_str_radix(&s[2 * i..2 * i + 2], 16)
+            .map_err(|_| "the device key must be hex".to_owned())?;
     }
     Ok(SecretKey::from_bytes(&bytes))
 }

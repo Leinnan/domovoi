@@ -63,6 +63,7 @@ struct ContentView: View {
         }
         .onChange(of: connection.activeEnvironmentId) { _, _ in
             ThreadHistory.shared.reset()
+            ProjectIconStore.shared.reset()
         }
     }
 }
@@ -79,7 +80,7 @@ struct MainView: View {
     /// much room. A sidebar the user hid stays hidden.
     @State private var sidebarHiddenNeeding: CGFloat?
 
-    private var showsPanel: Bool { !["issues", "pull-requests", "usage"].contains(core.view.route) }
+    private var showsPanel: Bool { !Core.pageRoutes.contains(core.view.route) }
     private var panelShown: Bool { core.view.panelOpen && showsPanel }
 
     var body: some View {
@@ -97,7 +98,7 @@ struct MainView: View {
             // the sidebar instead.
             DetailView(core: core)
                 // The panel belongs to a thread (its diff, terminal, files):
-                // not shown over Pull Requests or Usage.
+                // not shown over Pull Requests, Usage or Terminals.
                 .inspector(isPresented: Binding(
                     get: { panelShown },
                     set: { open in if open != core.view.panelOpen { core.update(.togglePanel) } }
@@ -130,7 +131,7 @@ struct MainView: View {
             // the latest ask wins, and the panel makes way.
             guard visibility != .detailOnly, sidebarHiddenNeeding != nil else { return }
             sidebarHiddenNeeding = nil
-            if panelShown { core.update(.togglePanel) }
+            if panelShown { core.update(.closePanel) }
         }
         .toolbar {
             ToolbarItem(placement: .navigation) {
@@ -277,6 +278,11 @@ private struct WindowMetricsReader: NSViewRepresentable {
     }
 }
 
+extension Core {
+    /// The pages of a whole server: no thread's side panel or composer.
+    static let pageRoutes: Set<String> = ["issues", "pull-requests", "usage", "host-terminals"]
+}
+
 struct DetailView: View {
     @ObservedObject var core: Core
 
@@ -296,6 +302,8 @@ struct DetailView: View {
                 PullRequestBrowser(core: core)
             case "usage":
                 UsagePage(core: core)
+            case "host-terminals":
+                HostTerminalsPage(core: core)
             default:
                 NewThreadView(core: core)
             }

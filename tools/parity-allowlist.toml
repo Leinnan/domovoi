@@ -1,29 +1,37 @@
 # Core events and view-model fields a client does not use on purpose
 # (`tools/parity.py`, `just parity`). Each entry names the clients that leave
-# it out (`macos`, `ios`, `android`, `desktop`, `windows`, or `*` for all) and
+# it out (`macos`, `ios`, `android`, `desktop`, or `*` for all) and
 # why.
 # Anything a client lacks that is not listed here is a gap the check reports.
 
 # ---- events ----
 
 [events.ActivityToken]
-missing = ["macos", "android", "desktop", "windows"]
+missing = ["macos", "android", "desktop"]
 reason = "Live Activities exist only on iOS."
 
 [events.ActivityStartToken]
-missing = ["macos", "android", "desktop", "windows"]
+missing = ["macos", "android", "desktop"]
+reason = "Live Activities exist only on iOS."
+
+[events.FleetActivityToken]
+missing = ["macos", "android", "desktop"]
+reason = "Live Activities exist only on iOS."
+
+[events.FleetStartToken]
+missing = ["macos", "android", "desktop"]
 reason = "Live Activities exist only on iOS."
 
 [events.StopThread]
-missing = ["android", "desktop", "windows"]
+missing = ["android", "desktop"]
 reason = "Stop from a Live Activity; other clients stop the thread on screen (Interrupt), and Android's turn card has no Stop."
 
 [events.PushToken]
-missing = ["macos", "android", "desktop", "windows"]
+missing = ["macos", "android", "desktop"]
 reason = "APNs device tokens: only the iPhone app registers for APNs pushes (Android uses PushEndpoint)."
 
 [events.PushEndpoint]
-missing = ["macos", "ios", "desktop", "windows"]
+missing = ["macos", "ios", "desktop"]
 reason = "UnifiedPush (Web Push) endpoints come from an Android distributor; Apple devices use APNs (PushToken), and desktop apps notify while running."
 
 [events.CreateScheduled]
@@ -34,21 +42,41 @@ reason = "Superseded by SaveScheduled (the full editor); kept for the core's rep
 missing = ["ios", "android"]
 reason = "Phones and tablets open the diff, files and terminal as their own screens, not a side panel."
 
+[events.ClosePanel]
+missing = ["android", "desktop"]
+reason = "Used by iOS when dismissing transient panel sheets and by macOS for idempotent panel close; Android resets panel state on mobile thread switches, and Raven uses TogglePanel."
+
 [events.ShowRoute]
 missing = ["ios", "android"]
 reason = "Mobile navigation is a shell-owned stack (Screen.usage, Screen.PullRequests), not the core's route."
+
+[events.SyncPushPreferences]
+missing = ["macos", "android", "desktop"]
+reason = "The iPhone keeps its preferences where its notification extension and Focus filter read them; the core keeps and syncs the others'."
+
+[events.SetNotificationPreference]
+missing = ["ios"]
+reason = "The iPhone has its own notification preferences (SyncPushPreferences)."
+
+[events.MuteThread]
+missing = ["ios"]
+reason = "The iPhone has its own notification preferences (SyncPushPreferences)."
 
 [events.RemoveKeybinding]
 missing = ["ios", "android"]
 reason = "Keyboard shortcuts are edited on the desktop clients only."
 
+[events.RespondFromNotification]
+missing = ["*"]
+reason = "The apps send BackgroundAction, which reports how it ended; the core sends this itself when it has to queue the answer."
+
 [events.RespondToThread]
-missing = ["desktop", "windows"]
-reason = "Approving from outside the app (Live Activity, widget, ongoing notification) is a mobile surface."
+missing = ["*"]
+reason = "The apps send BackgroundAction, which reports how it ended; the core sends this itself when it has to queue the answer."
 
 [events.AnswerFromNotification]
-missing = ["desktop", "windows"]
-reason = "Desktop notifications take no typed reply (freedesktop, Windows), and the core's local notice carries no question id; see notify.rs."
+missing = ["*"]
+reason = "The apps send BackgroundAction, which reports how it ended; the core sends this itself when it has to queue the answer."
 
 [events.ConnectLocalServer]
 missing = ["ios", "android"]
@@ -60,6 +88,30 @@ reason = "Signing in to the server on the same machine with no pairing code: a p
 missing = ["ios", "android"]
 reason = "The server on the same machine is offered by the desktop clients only; the core never looks for one on the mobile surface."
 
+[fields."SettingsView.notifications"]
+missing = ["ios"]
+reason = "The iPhone has its own notification preferences (SyncPushPreferences)."
+
+[fields."NotificationSettingsView.paused_until_ms"]
+missing = ["ios"]
+reason = "The iPhone has its own notification preferences (SyncPushPreferences)."
+
+[fields."NotificationSettingsView.kinds"]
+missing = ["ios"]
+reason = "The iPhone has its own notification preferences (SyncPushPreferences)."
+
+[fields."NotificationSettingsView.modes"]
+missing = ["ios"]
+reason = "The iPhone has its own notification preferences (SyncPushPreferences)."
+
+[fields."NotificationSettingsView.min_turn_secs"]
+missing = ["ios"]
+reason = "The iPhone has its own notification preferences (SyncPushPreferences)."
+
+[fields."NotificationSettingsView.min_turn_choices"]
+missing = ["ios"]
+reason = "The iPhone has its own notification preferences (SyncPushPreferences)."
+
 [fields."SettingsView.keybindings"]
 missing = ["ios", "android"]
 reason = "Keyboard shortcuts are edited on the desktop clients only."
@@ -69,15 +121,15 @@ missing = ["ios", "android"]
 reason = "Keyboard shortcuts are edited on the desktop clients only."
 
 [fields."ComposerView.is_new_thread"]
-missing = ["ios", "desktop", "windows"]
-reason = "These clients show the new-thread composer from the route (`new-thread`) instead."
+missing = ["ios"]
+reason = "iOS shows the new-thread composer from the route (`new-thread`) instead."
 
 [fields."EnvironmentView.server_id"]
-missing = ["macos", "desktop", "windows"]
+missing = ["macos", "desktop"]
 reason = "Matches pushes and notification actions to a saved server; only iOS and Android act on those outside the app."
 
 [fields."RemoteAccessView.push_configured"]
-missing = ["macos", "android", "desktop", "windows"]
+missing = ["macos", "android", "desktop"]
 reason = "Whether the server has an APNs key: only iOS registers for pushes."
 
 [fields."ThreadPageView.checkpoints"]
@@ -101,65 +153,59 @@ missing = ["*"]
 reason = "The core words what delivery means into SecretRequestView.hint, which every client shows; the raw value is for tests and future clients."
 
 [fields."ComposerView.issue_handoff"]
-missing = ["macos", "desktop", "windows"]
+missing = ["macos", "desktop"]
 reason = "Phones navigate to a separate new-thread screen on issue handoff. Desktop shells already render the core route."
-
-[events.LoadOlderIssueComments]
-missing = ["windows"]
-reason = "WinUI is outside the Project Work rollout."
-
-[events.SearchIssues]
-missing = ["windows"]
-reason = "WinUI is outside the Project Work rollout."
-
-[fields."IssuesView.issue_query"]
-missing = ["windows"]
-reason = "WinUI is outside the Project Work rollout."
-
-[fields."IssuesView.issue_selected"]
-missing = ["windows"]
-reason = "WinUI is outside the Project Work rollout."
-
-[fields."IssuesView.issue_detail_loading"]
-missing = ["windows"]
-reason = "WinUI is outside the Project Work rollout."
-
-[fields."IssuesView.issue_detail_error"]
-missing = ["windows"]
-reason = "WinUI is outside the Project Work rollout."
-
-[fields."IssueRowView.issue_state"]
-missing = ["windows"]
-reason = "WinUI is outside the Project Work rollout."
-
-[fields."IssueRowView.issue_assignees"]
-missing = ["windows"]
-reason = "WinUI is outside the Project Work rollout."
 
 [fields."IssueDetailView.issue_body"]
 missing = ["macos", "ios", "android", "desktop"]
-reason = "Kept for the legacy WinUI issue detail view. Other clients use the structured issue detail."
+reason = "A plain-text form from before the structured issue detail, which every client uses."
 
 [fields."IssueDetailView.issue_comments"]
 missing = ["macos", "ios", "android", "desktop"]
-reason = "Kept for the legacy WinUI issue detail view. Other clients use the structured issue detail."
+reason = "A plain-text form from before the structured issue detail, which every client uses."
 
 [fields."IssueDetailView.closing_pull_request_url"]
 missing = ["macos", "ios", "android", "desktop"]
-reason = "Kept for the legacy WinUI issue detail view. Other clients use the structured issue detail."
+reason = "A plain-text form from before the structured issue detail, which every client uses."
 
-[fields."IssueDetailView.related"]
-missing = ["windows"]
-reason = "WinUI is outside the Project Work rollout."
+# ---- Raven (`desktop`): what its shell does in another way ----
 
-[fields."IssueDetailView.older_comments"]
-missing = ["windows"]
-reason = "WinUI is outside the Project Work rollout."
+[events.SelectFilesMode]
+missing = ["desktop"]
+reason = "Raven's Changes and Files are two panes, opened by their panel tabs (`diff`, `files`), not two modes of one."
 
-[fields."IssueDetailView.loading_comments"]
-missing = ["windows"]
-reason = "WinUI is outside the Project Work rollout."
+[events.ShowNotice]
+missing = ["desktop"]
+reason = "Raven says what its own shell did (a picture copied, a file dropped) in its notice line, without a round trip through the core's toast."
 
-[fields."IssueDetailView.comments_error"]
-missing = ["windows"]
-reason = "WinUI is outside the Project Work rollout."
+[events.SelectThreadForPresentation]
+missing = ["desktop"]
+reason = "Lets a split view lay the transcript out before its open Artifacts pane refreshes. Raven shows one pane at a time, and asks for the gallery when its Artifacts pane is open."
+
+[events.ThreadTranscriptPresented]
+missing = ["desktop"]
+reason = "The end of SelectThreadForPresentation, which Raven does not need."
+
+[events.SetCompanion]
+missing = ["desktop"]
+reason = "The companion (a drawn character) is made for the Apple and Android apps' animation; Raven does not draw it."
+
+[events.ResetCompanion]
+missing = ["desktop"]
+reason = "Raven does not draw the companion."
+
+[fields."ConnectionView.companion"]
+missing = ["desktop"]
+reason = "Raven does not draw the companion."
+
+[fields."EnvironmentView.companion"]
+missing = ["desktop"]
+reason = "Raven does not draw the companion."
+
+[fields."ActivityView.beat"]
+missing = ["desktop"]
+reason = "A reaction for the companion, which Raven does not draw."
+
+[fields."ActivityView.beat_seq"]
+missing = ["desktop"]
+reason = "A reaction for the companion, which Raven does not draw."

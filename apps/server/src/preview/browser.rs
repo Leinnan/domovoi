@@ -31,13 +31,23 @@
 //! changes without a navigation are seen at the next status read; profile
 //! reports are the last client's, not a union per connected client.
 
-#![expect(clippy::disallowed_types, clippy::disallowed_macros, reason = "the DevTools protocol and the agent tools' inputs and results are JSON")]
+#![expect(
+    clippy::disallowed_types,
+    clippy::disallowed_macros,
+    reason = "the DevTools protocol and the agent tools' inputs and results are JSON"
+)]
 
 use super::cdp::{Cdp, CdpError, Event, Session};
 use super::chrome::{self, LaunchError};
-use super::host::{Ack, AttachError, AttachInput, BrowserProfile, HtmlShot, OpError, Output, ProfilesReport, Request};
+use super::host::{
+    Ack, AttachError, AttachInput, BrowserProfile, HtmlShot, OpError, Output, ProfilesReport,
+    Request,
+};
 use super::page::{self, LocatorError, Target};
-use crate::rpc::preview::{Change, ColorScheme, NavStatus, ReportStatusInput, ResizeInput, Runtime, Snapshot, Viewport, manager, normalize_preview_url};
+use crate::rpc::preview::{
+    Change, ColorScheme, NavStatus, ReportStatusInput, ResizeInput, Runtime, Snapshot, Viewport,
+    manager, normalize_preview_url,
+};
 use crate::state::SharedState;
 use crate::util::locked;
 use base64::Engine;
@@ -221,7 +231,9 @@ impl Tab {
 
 fn cdp_failed(e: CdpError) -> OpError {
     match e {
-        CdpError::Timeout(m) => OpError::timeout(format!("The browser did not answer {m} in time.")),
+        CdpError::Timeout(m) => {
+            OpError::timeout(format!("The browser did not answer {m} in time."))
+        }
         CdpError::Closed => OpError::control("closed"),
         other => OpError::execution(other.to_string()),
     }
@@ -275,10 +287,14 @@ static SERVICE: OnceLock<Arc<ServerBrowser>> = OnceLock::new();
 pub fn service(state: &SharedState) -> Arc<ServerBrowser> {
     SERVICE
         .get_or_init(|| {
-            let saved = std::fs::read_to_string(profiles_path(state)).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).and_then(|v| {
-                let profiles: Vec<BrowserProfile> = serde_json::from_value(v["profiles"].clone()).ok()?;
-                Some(resolve_profiles(profiles, v["defaultProfileId"].as_str()?))
-            });
+            let saved = std::fs::read_to_string(profiles_path(state))
+                .ok()
+                .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                .and_then(|v| {
+                    let profiles: Vec<BrowserProfile> =
+                        serde_json::from_value(v["profiles"].clone()).ok()?;
+                    Some(resolve_profiles(profiles, v["defaultProfileId"].as_str()?))
+                });
             let browser = Arc::new(ServerBrowser {
                 state: state.clone(),
                 chromes: Default::default(),
@@ -315,22 +331,46 @@ pub fn service(state: &SharedState) -> Arc<ServerBrowser> {
 }
 
 fn profiles_path(state: &SharedState) -> std::path::PathBuf {
-    state.paths.userdata.join("server-browser").join("reported-profiles.json")
+    state
+        .paths
+        .userdata
+        .join("server-browser")
+        .join("reported-profiles.json")
 }
 
-const BUILT_IN_PROFILES: [(&str, &str, &str); 2] = [("default", "Default", "persistent"), ("incognito", "Incognito", "incognito")];
+const BUILT_IN_PROFILES: [(&str, &str, &str); 2] = [
+    ("default", "Default", "persistent"),
+    ("incognito", "Incognito", "incognito"),
+];
 
 /// `resolveBrowserProfiles`: the built-in ones first, then the reported ones (as persistent).
 fn resolve_profiles(reported: Vec<BrowserProfile>, default_id: &str) -> Reported {
-    let mut profiles: Vec<BrowserProfile> = BUILT_IN_PROFILES.iter().map(|(id, name, kind)| BrowserProfile { id: (*id).into(), name: (*name).into(), kind: (*kind).into() }).collect();
+    let mut profiles: Vec<BrowserProfile> = BUILT_IN_PROFILES
+        .iter()
+        .map(|(id, name, kind)| BrowserProfile {
+            id: (*id).into(),
+            name: (*name).into(),
+            kind: (*kind).into(),
+        })
+        .collect();
     for p in reported {
         if profiles.iter().any(|q| q.id == p.id) {
             continue;
         }
-        profiles.push(BrowserProfile { kind: "persistent".into(), ..p });
+        profiles.push(BrowserProfile {
+            kind: "persistent".into(),
+            ..p
+        });
     }
-    let default_profile_id = if profiles.iter().any(|p| p.id == default_id) { default_id.to_owned() } else { "default".into() };
-    Reported { profiles, default_profile_id }
+    let default_profile_id = if profiles.iter().any(|p| p.id == default_id) {
+        default_id.to_owned()
+    } else {
+        "default".into()
+    };
+    Reported {
+        profiles,
+        default_profile_id,
+    }
 }
 
 fn number(v: &serde_json::Number) -> f64 {
@@ -341,7 +381,9 @@ fn number(v: &serde_json::Number) -> f64 {
 fn fixed_size(setting: &Viewport) -> Option<(u32, u32)> {
     match setting {
         Viewport::Fill => None,
-        Viewport::Freeform { width, height } | Viewport::Preset { width, height, .. } => Some((number(width).round() as u32, number(height).round() as u32)),
+        Viewport::Freeform { width, height } | Viewport::Preset { width, height, .. } => {
+            Some((number(width).round() as u32, number(height).round() as u32))
+        }
     }
 }
 
@@ -368,7 +410,10 @@ fn push_bounded<T>(list: &mut VecDeque<T>, item: T, limit: usize) {
 fn remote_text(v: &Value) -> String {
     match &v["value"] {
         Value::String(s) => s.clone(),
-        Value::Null => v["description"].as_str().map(str::to_owned).unwrap_or_else(|| v["type"].as_str().unwrap_or_default().to_owned()),
+        Value::Null => v["description"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| v["type"].as_str().unwrap_or_default().to_owned()),
         other => other.to_string(),
     }
 }
@@ -382,17 +427,39 @@ impl ServerBrowser {
 
     async fn chrome_for(self: &Arc<Self>, profile: &str) -> Result<Arc<Chrome>, LaunchError> {
         let mut chromes = self.chromes.lock().await;
-        if let Some(c) = chromes.get(profile).filter(|c| !c.cdp.closed.is_cancelled()) {
+        if let Some(c) = chromes
+            .get(profile)
+            .filter(|c| !c.cdp.closed.is_cancelled())
+        {
             return Ok(c.clone());
         }
         let exe = chrome::executable(&self.state.paths.home)?;
         let dir = chrome::profile_dir(&self.state.paths.userdata, profile);
         let process = chrome::launch(&exe, &dir, false).await?;
-        let cdp = Cdp::connect(process.port, &process.path).await.map_err(|e| LaunchError::Failed(e.to_string()))?;
+        let cdp = Cdp::connect(process.port, &process.path)
+            .await
+            .map_err(|e| LaunchError::Failed(e.to_string()))?;
         let mut browser_events = cdp.subscribe("");
-        let _ = cdp.call(None, "Target.setDiscoverTargets", json!({ "discover": true })).await;
-        let _ = cdp.call(None, "Browser.setDownloadBehavior", json!({ "behavior": "deny" })).await;
-        let c = Arc::new(Chrome { profile: profile.to_owned(), cdp: cdp.clone(), idle_since: Mutex::new(Some(Instant::now())), _process: process });
+        let _ = cdp
+            .call(
+                None,
+                "Target.setDiscoverTargets",
+                json!({ "discover": true }),
+            )
+            .await;
+        let _ = cdp
+            .call(
+                None,
+                "Browser.setDownloadBehavior",
+                json!({ "behavior": "deny" }),
+            )
+            .await;
+        let c = Arc::new(Chrome {
+            profile: profile.to_owned(),
+            cdp: cdp.clone(),
+            idle_since: Mutex::new(Some(Instant::now())),
+            _process: process,
+        });
         chromes.insert(profile.to_owned(), c.clone());
         let me = self.clone();
         let watched = c.clone();
@@ -415,12 +482,19 @@ impl ServerBrowser {
                 }
             }
             // The browser went away: its tabs close with it.
-            let gone: Vec<Arc<Tab>> = locked(&me.tabs).values().filter(|t| Arc::ptr_eq(&t.chrome, &watched)).cloned().collect();
+            let gone: Vec<Arc<Tab>> = locked(&me.tabs)
+                .values()
+                .filter(|t| Arc::ptr_eq(&t.chrome, &watched))
+                .cloned()
+                .collect();
             for tab in gone {
                 me.drop_tab(&tab, true).await;
             }
             let mut chromes = me.chromes.lock().await;
-            if chromes.get(&watched.profile).is_some_and(|c| Arc::ptr_eq(c, &watched)) {
+            if chromes
+                .get(&watched.profile)
+                .is_some_and(|c| Arc::ptr_eq(c, &watched))
+            {
                 chromes.remove(&watched.profile);
             }
         });
@@ -428,7 +502,9 @@ impl ServerBrowser {
     }
 
     fn reported(&self) -> Reported {
-        locked(&self.profiles).clone().unwrap_or_else(|| resolve_profiles(vec![], "default"))
+        locked(&self.profiles)
+            .clone()
+            .unwrap_or_else(|| resolve_profiles(vec![], "default"))
     }
 
     pub fn report_profiles(&self, report: ProfilesReport) {
@@ -443,7 +519,10 @@ impl ServerBrowser {
             let _ = std::fs::create_dir_all(dir);
         }
         let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, saved.to_string()).and_then(|()| std::fs::rename(&tmp, &path)).is_err() {
+        if std::fs::write(&tmp, saved.to_string())
+            .and_then(|()| std::fs::rename(&tmp, &path))
+            .is_err()
+        {
             tracing::warn!("could not save the reported browser profiles");
         }
     }
@@ -454,7 +533,11 @@ impl ServerBrowser {
         }
         let chrome = self.chromes.lock().await.remove(profile_id);
         if let Some(chrome) = chrome {
-            let tabs: Vec<Arc<Tab>> = locked(&self.tabs).values().filter(|t| Arc::ptr_eq(&t.chrome, &chrome)).cloned().collect();
+            let tabs: Vec<Arc<Tab>> = locked(&self.tabs)
+                .values()
+                .filter(|t| Arc::ptr_eq(&t.chrome, &chrome))
+                .cloned()
+                .collect();
             for tab in tabs {
                 self.drop_tab(&tab, true).await;
             }
@@ -469,11 +552,21 @@ impl ServerBrowser {
     }
 
     /// The tab, starting it when the manager lists it as a server tab.
-    async fn find_tab(self: &Arc<Self>, thread_id: &str, tab_id: &str) -> Result<Option<Arc<Tab>>, LaunchError> {
-        if let Some(tab) = locked(&self.tabs).get(&(thread_id.to_owned(), tab_id.to_owned())).cloned() {
+    async fn find_tab(
+        self: &Arc<Self>,
+        thread_id: &str,
+        tab_id: &str,
+    ) -> Result<Option<Arc<Tab>>, LaunchError> {
+        if let Some(tab) = locked(&self.tabs)
+            .get(&(thread_id.to_owned(), tab_id.to_owned()))
+            .cloned()
+        {
             return Ok(Some(tab));
         }
-        match manager().snapshot(thread_id, tab_id).filter(|s| s.runtime == Some(Runtime::Server)) {
+        match manager()
+            .snapshot(thread_id, tab_id)
+            .filter(|s| s.runtime == Some(Runtime::Server))
+        {
             Some(snapshot) => self.ensure_tab(&snapshot).await.map(Some),
             None => Ok(None),
         }
@@ -487,7 +580,9 @@ impl ServerBrowser {
                 return Ok(tab);
             }
             if manager().snapshot(&key.0, &key.1).is_none() {
-                return Err(LaunchError::Failed("the tab closed while it started".into()));
+                return Err(LaunchError::Failed(
+                    "the tab closed while it started".into(),
+                ));
             }
             let tab = self.create_tab(snapshot).await?;
             locked(&self.tabs).insert(key.clone(), tab.clone());
@@ -504,11 +599,24 @@ impl ServerBrowser {
 
     async fn create_tab(self: &Arc<Self>, snapshot: &Snapshot) -> Result<Arc<Tab>, LaunchError> {
         let failed = |e: CdpError| LaunchError::Failed(e.to_string());
-        let profile = snapshot.profile_id.clone().unwrap_or_else(|| self.reported().default_profile_id);
+        let profile = snapshot
+            .profile_id
+            .clone()
+            .unwrap_or_else(|| self.reported().default_profile_id);
         let incognito = profile == "incognito";
-        let chrome = self.chrome_for(if incognito { "default" } else { &profile }).await?;
+        let chrome = self
+            .chrome_for(if incognito { "default" } else { &profile })
+            .await?;
         let context_id = if incognito {
-            let made = chrome.cdp.call(None, "Target.createBrowserContext", json!({ "disposeOnDetach": false })).await.map_err(failed)?;
+            let made = chrome
+                .cdp
+                .call(
+                    None,
+                    "Target.createBrowserContext",
+                    json!({ "disposeOnDetach": false }),
+                )
+                .await
+                .map_err(failed)?;
             made["browserContextId"].as_str().map(str::to_owned)
         } else {
             None
@@ -517,21 +625,46 @@ impl ServerBrowser {
         if let Some(ctx) = &context_id {
             params["browserContextId"] = json!(ctx);
         }
-        let target = chrome.cdp.call(None, "Target.createTarget", params).await.map_err(failed)?;
+        let target = chrome
+            .cdp
+            .call(None, "Target.createTarget", params)
+            .await
+            .map_err(failed)?;
         let target_id = target["targetId"].as_str().unwrap_or_default().to_owned();
         let (session, events) = chrome.cdp.attach(&target_id).await.map_err(failed)?;
-        for method in ["Page.enable", "Runtime.enable", "Network.enable", "Log.enable"] {
+        for method in [
+            "Page.enable",
+            "Runtime.enable",
+            "Network.enable",
+            "Log.enable",
+        ] {
             session.call(method, json!({})).await.map_err(failed)?;
         }
-        let _ = session.call("Emulation.setFocusEmulationEnabled", json!({ "enabled": true })).await;
-        let tree = session.call("Page.getFrameTree", json!({})).await.map_err(failed)?;
-        let zoom = snapshot.zoom_factor.as_ref().map(number).filter(|z| *z > 0.0).unwrap_or(1.0);
+        let _ = session
+            .call(
+                "Emulation.setFocusEmulationEnabled",
+                json!({ "enabled": true }),
+            )
+            .await;
+        let tree = session
+            .call("Page.getFrameTree", json!({}))
+            .await
+            .map_err(failed)?;
+        let zoom = snapshot
+            .zoom_factor
+            .as_ref()
+            .map(number)
+            .filter(|z| *z > 0.0)
+            .unwrap_or(1.0);
         let st = TabState {
             url: "about:blank".into(),
             title: String::new(),
             loading: false,
             load_error: None,
-            main_frame: tree["frameTree"]["frame"]["id"].as_str().unwrap_or_default().to_owned(),
+            main_frame: tree["frameTree"]["frame"]["id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
             main_request: None,
             pending_url: None,
             loads: 0,
@@ -569,7 +702,8 @@ impl ServerBrowser {
             created: Instant::now(),
         });
         self.apply_size(&tab).await;
-        self.apply_color(&tab, &color_value(&snapshot.color_scheme)).await;
+        self.apply_color(&tab, &color_value(&snapshot.color_scheme))
+            .await;
         tokio::spawn(self.clone().run_events(tab.clone(), events));
         Ok(tab)
     }
@@ -590,28 +724,67 @@ impl ServerBrowser {
         if !removed {
             return;
         }
-        let _ = tab.chrome.cdp.call(None, "Target.closeTarget", json!({ "targetId": tab.target_id })).await;
+        let _ = tab
+            .chrome
+            .cdp
+            .call(
+                None,
+                "Target.closeTarget",
+                json!({ "targetId": tab.target_id }),
+            )
+            .await;
         if let Some(ctx) = &tab.context_id {
-            let _ = tab.chrome.cdp.call(None, "Target.disposeBrowserContext", json!({ "browserContextId": ctx })).await;
+            let _ = tab
+                .chrome
+                .cdp
+                .call(
+                    None,
+                    "Target.disposeBrowserContext",
+                    json!({ "browserContextId": ctx }),
+                )
+                .await;
         }
-        if !locked(&self.tabs).values().any(|t| Arc::ptr_eq(&t.chrome, &tab.chrome)) {
+        if !locked(&self.tabs)
+            .values()
+            .any(|t| Arc::ptr_eq(&t.chrome, &tab.chrome))
+        {
             *locked(&tab.chrome.idle_since) = Some(Instant::now());
         }
         if close_session {
-            manager().close(self.epoch(), crate::rpc::preview::CloseInput { thread_id: tab.thread_id.clone(), tab_id: Some(tab.tab_id.clone()) });
+            manager().close(
+                self.epoch(),
+                crate::rpc::preview::CloseInput {
+                    thread_id: tab.thread_id.clone(),
+                    tab_id: Some(tab.tab_id.clone()),
+                },
+            );
         }
     }
 
     /// Closes idle agent tabs and idle browsers.
     async fn sweep(self: &Arc<Self>) {
-        let idle: Vec<Arc<Tab>> = locked(&self.tabs).values().filter(|t| t.st().agent.is_some() && !t.visible() && t.st().used_at.elapsed() > AGENT_TAB_IDLE).cloned().collect();
+        let idle: Vec<Arc<Tab>> = locked(&self.tabs)
+            .values()
+            .filter(|t| {
+                t.st().agent.is_some() && !t.visible() && t.st().used_at.elapsed() > AGENT_TAB_IDLE
+            })
+            .cloned()
+            .collect();
         for tab in idle {
             self.drop_tab(&tab, true).await;
         }
         let idle: Vec<Arc<Chrome>> = {
             let mut chromes = self.chromes.lock().await;
-            let idle = chromes.values().filter(|c| locked(&c.idle_since).is_some_and(|since| since.elapsed() >= BROWSER_IDLE)).cloned().collect();
-            chromes.retain(|_, c| locked(&c.idle_since).is_none_or(|since| since.elapsed() < BROWSER_IDLE));
+            let idle = chromes
+                .values()
+                .filter(|c| {
+                    locked(&c.idle_since).is_some_and(|since| since.elapsed() >= BROWSER_IDLE)
+                })
+                .cloned()
+                .collect();
+            chromes.retain(|_, c| {
+                locked(&c.idle_since).is_none_or(|since| since.elapsed() < BROWSER_IDLE)
+            });
             idle
         };
         // Its watcher holds it until the browser is gone.
@@ -634,7 +807,10 @@ impl ServerBrowser {
     /// Follows the manager.
     async fn mirror(self: Arc<Self>, event: crate::rpc::preview::Event) {
         match event.change {
-            Change::Opened { snapshot } if snapshot.runtime == Some(Runtime::Server) && snapshot.automation_owner.is_none() => {
+            Change::Opened { snapshot }
+                if snapshot.runtime == Some(Runtime::Server)
+                    && snapshot.automation_owner.is_none() =>
+            {
                 tokio::spawn(async move {
                     if let Err(e) = self.ensure_tab(&snapshot).await {
                         tracing::warn!("server preview tab failed to start: {e}");
@@ -642,13 +818,20 @@ impl ServerBrowser {
                 });
             }
             Change::Closed => {
-                let tab = locked(&self.tabs).get(&(event.thread_id.clone(), event.tab_id.clone())).cloned();
+                let tab = locked(&self.tabs)
+                    .get(&(event.thread_id.clone(), event.tab_id.clone()))
+                    .cloned();
                 if let Some(tab) = tab {
                     self.drop_tab(&tab, false).await;
                 }
             }
             Change::Resized { snapshot, request } => {
-                let Some(tab) = locked(&self.tabs).get(&(event.thread_id.clone(), event.tab_id.clone())).cloned() else { return };
+                let Some(tab) = locked(&self.tabs)
+                    .get(&(event.thread_id.clone(), event.tab_id.clone()))
+                    .cloned()
+                else {
+                    return;
+                };
                 // Applied behind the tab's running action, without holding up other tabs' events.
                 tokio::spawn(async move { self.apply_resized(&tab, &snapshot, request).await });
             }
@@ -658,9 +841,19 @@ impl ServerBrowser {
 
     /// A resize or adjustment the manager announced: viewport, zoom, colour
     /// scheme, then any clearing and hard reload.
-    async fn apply_resized(&self, tab: &Tab, snapshot: &Snapshot, request: Option<crate::rpc::preview::ReloadRequest>) {
+    async fn apply_resized(
+        &self,
+        tab: &Tab,
+        snapshot: &Snapshot,
+        request: Option<crate::rpc::preview::ReloadRequest>,
+    ) {
         let _queue = tab.queue.lock().await;
-        let zoom = snapshot.zoom_factor.as_ref().map(number).filter(|z| *z > 0.0).unwrap_or(1.0);
+        let zoom = snapshot
+            .zoom_factor
+            .as_ref()
+            .map(number)
+            .filter(|z| *z > 0.0)
+            .unwrap_or(1.0);
         let changed = {
             let mut st = tab.st();
             let changed = st.setting != snapshot.viewport || (st.zoom - zoom).abs() > f64::EPSILON;
@@ -671,19 +864,29 @@ impl ServerBrowser {
         if changed {
             self.apply_size(tab).await;
         }
-        self.apply_color(tab, &color_value(&snapshot.color_scheme)).await;
+        self.apply_color(tab, &color_value(&snapshot.color_scheme))
+            .await;
         let Some(request) = request else { return };
         match request.clear {
             Some(crate::rpc::preview::Clear::Cookies) => {
-                let _ = tab.session.call("Network.clearBrowserCookies", json!({})).await;
+                let _ = tab
+                    .session
+                    .call("Network.clearBrowserCookies", json!({}))
+                    .await;
             }
             Some(crate::rpc::preview::Clear::Cache) => {
-                let _ = tab.session.call("Network.clearBrowserCache", json!({})).await;
+                let _ = tab
+                    .session
+                    .call("Network.clearBrowserCache", json!({}))
+                    .await;
             }
             _ => {}
         }
         if request.hard_reload == Some(true) {
-            let _ = tab.session.call("Page.reload", json!({ "ignoreCache": true })).await;
+            let _ = tab
+                .session
+                .call("Page.reload", json!({ "ignoreCache": true }))
+                .await;
         }
     }
 
@@ -711,7 +914,8 @@ impl ServerBrowser {
                 let main_document = {
                     let mut st = tab.st();
                     push_bounded(&mut st.network, (id.clone(), entry), DIAGNOSTIC_LIMIT);
-                    let main = p["type"] == "Document" && p["frameId"].as_str() == Some(st.main_frame.as_str());
+                    let main = p["type"] == "Document"
+                        && p["frameId"].as_str() == Some(st.main_frame.as_str());
                     if main {
                         st.main_request = Some(id);
                         st.pending_url = Some(url.clone());
@@ -722,7 +926,14 @@ impl ServerBrowser {
                     main
                 };
                 if main_document {
-                    self.report(tab, NavStatus::Loading { url: clip_url(&url), title: String::new() }).await;
+                    self.report(
+                        tab,
+                        NavStatus::Loading {
+                            url: clip_url(&url),
+                            title: String::new(),
+                        },
+                    )
+                    .await;
                 }
             }
             "Network.responseReceived" => {
@@ -743,8 +954,13 @@ impl ServerBrowser {
                     }
                     if st.main_request.as_deref() == Some(id) && p["canceled"] != true {
                         let (description, code) = page::net_error(&error_text);
-                        let url = clip_url(&st.pending_url.clone().unwrap_or_else(|| st.url.clone()));
-                        st.load_error = Some(LoadError { url: url.clone(), code, description: description.clone() });
+                        let url =
+                            clip_url(&st.pending_url.clone().unwrap_or_else(|| st.url.clone()));
+                        st.load_error = Some(LoadError {
+                            url: url.clone(),
+                            code,
+                            description: description.clone(),
+                        });
                         st.loading = false;
                         Some((url, code, description))
                     } else {
@@ -755,16 +971,31 @@ impl ServerBrowser {
                     }
                 };
                 if let Some((url, code, description)) = failed_main {
-                    self.report(tab, NavStatus::LoadFailed { url, title: String::new(), code: code.into(), description, download: None }).await;
+                    self.report(
+                        tab,
+                        NavStatus::LoadFailed {
+                            url,
+                            title: String::new(),
+                            code: code.into(),
+                            description,
+                            download: None,
+                        },
+                    )
+                    .await;
                 }
             }
             "Page.frameNavigated" => {
                 let frame = &p["frame"];
                 let restored = {
                     let mut st = tab.st();
-                    let main = frame["parentId"].is_null() && frame["id"].as_str() == Some(st.main_frame.as_str());
+                    let main = frame["parentId"].is_null()
+                        && frame["id"].as_str() == Some(st.main_frame.as_str());
                     if main {
-                        st.url = frame["unreachableUrl"].as_str().or(frame["url"].as_str()).unwrap_or_default().to_owned();
+                        st.url = frame["unreachableUrl"]
+                            .as_str()
+                            .or(frame["url"].as_str())
+                            .unwrap_or_default()
+                            .to_owned();
                         st.refs.clear();
                     }
                     main && p["type"] == "BackForwardCacheRestore"
@@ -802,8 +1033,18 @@ impl ServerBrowser {
             "Page.javascriptDialogOpening" => {
                 tab.st().dialog = Some(Dialog {
                     kind: p["type"].as_str().unwrap_or("alert").to_owned(),
-                    message: p["message"].as_str().unwrap_or_default().chars().take(4000).collect(),
-                    default_value: p["defaultPrompt"].as_str().unwrap_or_default().chars().take(4000).collect(),
+                    message: p["message"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .chars()
+                        .take(4000)
+                        .collect(),
+                    default_value: p["defaultPrompt"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .chars()
+                        .take(4000)
+                        .collect(),
                 });
                 tab.dialog_opened.notify_waiters();
                 self.broadcast_control(tab);
@@ -824,13 +1065,28 @@ impl ServerBrowser {
                     "debug" => "debug",
                     _ => "log",
                 };
-                let text = p["args"].as_array().map(|a| a.iter().map(remote_text).collect::<Vec<_>>().join(" ")).unwrap_or_default();
-                push_bounded(&mut tab.st().console, json!({ "level": level, "text": text, "timestamp": now() }), DIAGNOSTIC_LIMIT);
+                let text = p["args"]
+                    .as_array()
+                    .map(|a| a.iter().map(remote_text).collect::<Vec<_>>().join(" "))
+                    .unwrap_or_default();
+                push_bounded(
+                    &mut tab.st().console,
+                    json!({ "level": level, "text": text, "timestamp": now() }),
+                    DIAGNOSTIC_LIMIT,
+                );
             }
             "Runtime.exceptionThrown" => {
                 let d = &p["exceptionDetails"];
-                let text = d["exception"]["description"].as_str().or(d["text"].as_str()).unwrap_or_default().to_owned();
-                push_bounded(&mut tab.st().console, json!({ "level": "error", "text": text, "timestamp": now(), "source": "pageerror" }), DIAGNOSTIC_LIMIT);
+                let text = d["exception"]["description"]
+                    .as_str()
+                    .or(d["text"].as_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                push_bounded(
+                    &mut tab.st().console,
+                    json!({ "level": "error", "text": text, "timestamp": now(), "source": "pageerror" }),
+                    DIAGNOSTIC_LIMIT,
+                );
             }
             "Log.entryAdded" => {
                 let e = &p["entry"];
@@ -840,17 +1096,35 @@ impl ServerBrowser {
                 }
                 .to_owned();
                 let text = page::without_data_payload(e["text"].as_str().unwrap_or_default());
-                push_bounded(&mut tab.st().console, json!({ "level": level, "text": text, "timestamp": now(), "source": e["source"] }), DIAGNOSTIC_LIMIT);
+                push_bounded(
+                    &mut tab.st().console,
+                    json!({ "level": level, "text": text, "timestamp": now(), "source": e["source"] }),
+                    DIAGNOSTIC_LIMIT,
+                );
             }
             "Inspector.targetCrashed" => {
                 let url = {
                     let mut st = tab.st();
                     let url = clip_url(&st.url);
-                    st.load_error = Some(LoadError { url: url.clone(), code: -2, description: "Page crashed".into() });
+                    st.load_error = Some(LoadError {
+                        url: url.clone(),
+                        code: -2,
+                        description: "Page crashed".into(),
+                    });
                     st.loading = false;
                     url
                 };
-                self.report(tab, NavStatus::LoadFailed { url, title: String::new(), code: (-2).into(), description: "Page crashed".into(), download: None }).await;
+                self.report(
+                    tab,
+                    NavStatus::LoadFailed {
+                        url,
+                        title: String::new(),
+                        code: (-2).into(),
+                        description: "Page crashed".into(),
+                        download: None,
+                    },
+                )
+                .await;
             }
             _ => {}
         }
@@ -858,11 +1132,17 @@ impl ServerBrowser {
 
     /// The page's history: whether it can go back and forward, and the current entry's title.
     async fn history(&self, tab: &Tab) -> (bool, bool, Option<String>) {
-        match tab.session.call("Page.getNavigationHistory", json!({})).await {
+        match tab
+            .session
+            .call("Page.getNavigationHistory", json!({}))
+            .await
+        {
             Ok(h) => {
                 let index = h["currentIndex"].as_i64().unwrap_or(0);
                 let count = h["entries"].as_array().map_or(0, Vec::len) as i64;
-                let title = h["entries"][index as usize]["title"].as_str().map(|t| t.chars().take(TITLE_LIMIT).collect());
+                let title = h["entries"][index as usize]["title"]
+                    .as_str()
+                    .map(|t| t.chars().take(TITLE_LIMIT).collect());
                 (index > 0, index < count - 1, title)
             }
             Err(_) => (false, false, None),
@@ -873,7 +1153,10 @@ impl ServerBrowser {
     async fn report_loaded(&self, tab: &Arc<Tab>) {
         let url = {
             let st = tab.st();
-            if st.load_error.is_some() || st.url == "about:blank" || st.url.starts_with("chrome-error://") {
+            if st.load_error.is_some()
+                || st.url == "about:blank"
+                || st.url.starts_with("chrome-error://")
+            {
                 return;
             }
             st.url.clone()
@@ -881,13 +1164,26 @@ impl ServerBrowser {
         let (_, _, title) = self.history(tab).await;
         let title = title.unwrap_or_default();
         tab.st().title = title.clone();
-        self.report(tab, NavStatus::Success { url: clip_url(&url), title }).await;
+        self.report(
+            tab,
+            NavStatus::Success {
+                url: clip_url(&url),
+                title,
+            },
+        )
+        .await;
     }
 
     /// Reports the tab's status to the manager, once per change.
     async fn report(&self, tab: &Tab, nav_status: NavStatus) {
         let (can_go_back, can_go_forward, _) = self.history(tab).await;
-        let input = ReportStatusInput { thread_id: tab.thread_id.clone(), tab_id: tab.tab_id.clone(), nav_status, can_go_back, can_go_forward };
+        let input = ReportStatusInput {
+            thread_id: tab.thread_id.clone(),
+            tab_id: tab.tab_id.clone(),
+            nav_status,
+            can_go_back,
+            can_go_forward,
+        };
         let key = json!([input.nav_status, can_go_back, can_go_forward]).to_string();
         {
             let mut st = tab.st();
@@ -906,18 +1202,40 @@ impl ServerBrowser {
             let shown = clip_url(url);
             {
                 let mut st = tab.st();
-                st.load_error = Some(LoadError { url: shown.clone(), code, description: description.clone() });
+                st.load_error = Some(LoadError {
+                    url: shown.clone(),
+                    code,
+                    description: description.clone(),
+                });
                 st.loading = false;
             }
             tab.bump();
-            self.report(tab, NavStatus::LoadFailed { url: shown, title: String::new(), code: code.into(), description: description.clone(), download: None }).await;
-            return Err(OpError::execution(format!("Navigation to {} failed: {description}", diagnostic_url(url))));
+            self.report(
+                tab,
+                NavStatus::LoadFailed {
+                    url: shown,
+                    title: String::new(),
+                    code: code.into(),
+                    description: description.clone(),
+                    download: None,
+                },
+            )
+            .await;
+            return Err(OpError::execution(format!(
+                "Navigation to {} failed: {description}",
+                diagnostic_url(url)
+            )));
         }
         Ok(())
     }
 
     /// Waits until `done` holds of the tab's state, or `limit` passes (`false`).
-    async fn wait_state(&self, tab: &Tab, limit: Duration, done: impl Fn(&TabState) -> bool) -> bool {
+    async fn wait_state(
+        &self,
+        tab: &Tab,
+        limit: Duration,
+        done: impl Fn(&TabState) -> bool,
+    ) -> bool {
         let mut changes = tab.changed.subscribe();
         let deadline = tokio::time::Instant::now() + limit;
         loop {
@@ -933,7 +1251,13 @@ impl ServerBrowser {
     }
 
     /// Navigates and waits for `readiness` (a page whose load stalls is reported loading, not failed).
-    async fn navigate(&self, tab: &Arc<Tab>, url: &str, readiness: &str, timeout: Duration) -> Result<(), OpError> {
+    async fn navigate(
+        &self,
+        tab: &Arc<Tab>,
+        url: &str,
+        readiness: &str,
+        timeout: Duration,
+    ) -> Result<(), OpError> {
         let (loads, dom) = {
             let st = tab.st();
             (st.loads, st.dom_loads)
@@ -941,7 +1265,15 @@ impl ServerBrowser {
         self.start_navigation(tab, url).await?;
         if readiness != "none" {
             let dom_only = readiness == "domContentLoaded";
-            self.wait_state(tab, timeout, |st| st.load_error.is_some() || if dom_only { st.dom_loads > dom } else { st.loads > loads }).await;
+            self.wait_state(tab, timeout, |st| {
+                st.load_error.is_some()
+                    || if dom_only {
+                        st.dom_loads > dom
+                    } else {
+                        st.loads > loads
+                    }
+            })
+            .await;
         }
         self.assert_loaded(tab)
     }
@@ -949,7 +1281,11 @@ impl ServerBrowser {
     /// `assertNavigationSucceeded`.
     fn assert_loaded(&self, tab: &Tab) -> Result<(), OpError> {
         match tab.st().load_error.clone() {
-            Some(e) => Err(OpError::execution(format!("Navigation to {} failed: {}", diagnostic_url(&e.url), e.description))),
+            Some(e) => Err(OpError::execution(format!(
+                "Navigation to {} failed: {}",
+                diagnostic_url(&e.url),
+                e.description
+            ))),
             None => Ok(()),
         }
     }
@@ -961,13 +1297,21 @@ impl ServerBrowser {
         if let Some(size) = fixed_size(&tab.st().setting) {
             return size;
         }
-        locked(&tab.viewers).iter().filter_map(|v| *locked(&v.requested)).max_by_key(|r| r.2).map(|(w, h, _)| (w, h)).unwrap_or(UNATTACHED_FILL)
+        locked(&tab.viewers)
+            .iter()
+            .filter_map(|v| *locked(&v.requested))
+            .max_by_key(|r| r.2)
+            .map(|(w, h, _)| (w, h))
+            .unwrap_or(UNATTACHED_FILL)
     }
 
     async fn apply_size(&self, tab: &Tab) {
         let (w, h) = self.css_size(tab);
         let zoom = tab.st().zoom;
-        let layout = (((w as f64) / zoom).round().max(1.0) as u32, ((h as f64) / zoom).round().max(1.0) as u32);
+        let layout = (
+            ((w as f64) / zoom).round().max(1.0) as u32,
+            ((h as f64) / zoom).round().max(1.0) as u32,
+        );
         let _ = tab
             .session
             .call("Emulation.setDeviceMetricsOverride", json!({ "width": layout.0, "height": layout.1, "deviceScaleFactor": RENDER_SCALE * zoom, "mobile": false }))
@@ -984,12 +1328,20 @@ impl ServerBrowser {
         }
         tab.st().color_scheme = scheme.to_owned();
         let value = if scheme == "system" { "" } else { scheme };
-        let _ = tab.session.call("Emulation.setEmulatedMedia", json!({ "features": [{ "name": "prefers-color-scheme", "value": value }] })).await;
+        let _ = tab
+            .session
+            .call(
+                "Emulation.setEmulatedMedia",
+                json!({ "features": [{ "name": "prefers-color-scheme", "value": value }] }),
+            )
+            .await;
     }
 
     fn dialog_status(st: &TabState) -> Value {
         match &st.dialog {
-            Some(d) => json!({ "type": d.kind, "message": d.message, "defaultValue": d.default_value }),
+            Some(d) => {
+                json!({ "type": d.kind, "message": d.message, "defaultValue": d.default_value })
+            }
             None => Value::Null,
         }
     }
@@ -997,7 +1349,12 @@ impl ServerBrowser {
     fn broadcast_control(&self, tab: &Tab) {
         let (controller, agent, generation, dialog) = {
             let st = tab.st();
-            (st.controller.clone(), st.agent.is_some(), st.generation, Self::dialog_status(&st))
+            (
+                st.controller.clone(),
+                st.agent.is_some(),
+                st.generation,
+                Self::dialog_status(&st),
+            )
         };
         for v in locked(&tab.viewers).iter() {
             let who = match &controller {
@@ -1034,13 +1391,20 @@ impl ServerBrowser {
     }
 
     fn thread_tabs(&self, thread_id: &str) -> Vec<Arc<Tab>> {
-        let mut tabs: Vec<Arc<Tab>> = locked(&self.tabs).values().filter(|t| t.thread_id == thread_id).cloned().collect();
+        let mut tabs: Vec<Arc<Tab>> = locked(&self.tabs)
+            .values()
+            .filter(|t| t.thread_id == thread_id)
+            .cloned()
+            .collect();
         tabs.sort_by_key(|t| t.created);
         tabs
     }
 
     fn owned_tabs(&self, thread_id: &str, agent: &str) -> Vec<Arc<Tab>> {
-        self.thread_tabs(thread_id).into_iter().filter(|t| t.st().agent.as_deref() == Some(agent)).collect()
+        self.thread_tabs(thread_id)
+            .into_iter()
+            .filter(|t| t.st().agent.as_deref() == Some(agent))
+            .collect()
     }
 
     /// `latestThreadTab`: the agent's newest tab, else the thread's most visible, most recently used one.
@@ -1055,7 +1419,10 @@ impl ServerBrowser {
 
     fn profile_status(&self) -> Value {
         let reported = locked(&self.profiles).clone();
-        let profiles = reported.as_ref().map(|r| r.profiles.clone()).unwrap_or_else(|| self.reported().profiles);
+        let profiles = reported
+            .as_ref()
+            .map(|r| r.profiles.clone())
+            .unwrap_or_else(|| self.reported().profiles);
         let mut out = json!({
             "profiles": profiles.iter().map(|p| if p.kind == "incognito" { json!({ "id": p.id, "name": p.name, "incognito": true }) } else { json!({ "id": p.id, "name": p.name }) }).collect::<Vec<_>>(),
         });
@@ -1072,7 +1439,11 @@ impl ServerBrowser {
             merge(&mut s, self.profile_status());
             return s;
         };
-        let (_, _, title) = if tab.st().dialog.is_none() { self.history(tab).await } else { (false, false, None) };
+        let (_, _, title) = if tab.st().dialog.is_none() {
+            self.history(tab).await
+        } else {
+            (false, false, None)
+        };
         if let Some(title) = &title {
             let changed = tab.st().title != *title;
             if changed {
@@ -1118,16 +1489,28 @@ impl ServerBrowser {
 
     fn resolve_open_profile(&self, requested: Option<&str>) -> Result<Option<String>, OpError> {
         let reported = locked(&self.profiles).clone();
-        let Some(requested) = requested else { return Ok(reported.map(|r| r.default_profile_id)) };
-        let profiles = reported.map(|r| r.profiles).unwrap_or_else(|| self.reported().profiles);
+        let Some(requested) = requested else {
+            return Ok(reported.map(|r| r.default_profile_id));
+        };
+        let profiles = reported
+            .map(|r| r.profiles)
+            .unwrap_or_else(|| self.reported().profiles);
         let wanted = requested.to_lowercase();
-        match profiles.iter().find(|p| p.id == requested).or_else(|| profiles.iter().find(|p| p.name.to_lowercase() == wanted)) {
+        match profiles
+            .iter()
+            .find(|p| p.id == requested)
+            .or_else(|| profiles.iter().find(|p| p.name.to_lowercase() == wanted))
+        {
             Some(p) => Ok(Some(p.id.clone())),
             None => Err(OpError::new(
                 "PreviewAutomationUnknownProfileError",
                 format!(
                     "No browser profile is named \"{requested}\". Use one of: {}.",
-                    profiles.iter().map(|p| format!("{} (id {})", p.name, p.id)).collect::<Vec<_>>().join(", ")
+                    profiles
+                        .iter()
+                        .map(|p| format!("{} (id {})", p.name, p.id))
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 ),
             )),
         }
@@ -1137,24 +1520,36 @@ impl ServerBrowser {
     pub async fn invoke(self: &Arc<Self>, request: Request) -> Result<Value, OpError> {
         let deadline = tokio::time::Instant::now() + request.timeout;
         let ms = request.timeout.as_millis();
-        let result = match tokio::time::timeout_at(deadline, self.run_operation(&request, deadline)).await {
-            Ok(r) => r,
-            Err(_) => Err(OpError::timeout(format!("Preview automation {} timed out after {ms}ms.", request.operation))),
-        };
+        let result =
+            match tokio::time::timeout_at(deadline, self.run_operation(&request, deadline)).await {
+                Ok(r) => r,
+                Err(_) => Err(OpError::timeout(format!(
+                    "Preview automation {} timed out after {ms}ms.",
+                    request.operation
+                ))),
+            };
         for tab in self.thread_tabs(&request.thread_id) {
-            if tab.st().agent.as_deref() == Some(request.agent.as_str()) || request.tab_id.as_deref() == Some(tab.tab_id.as_str()) {
+            if tab.st().agent.as_deref() == Some(request.agent.as_str())
+                || request.tab_id.as_deref() == Some(tab.tab_id.as_str())
+            {
                 tab.st().used_at = Instant::now();
             }
         }
         result
     }
 
-    async fn run_operation(self: &Arc<Self>, req: &Request, deadline: tokio::time::Instant) -> Result<Value, OpError> {
+    async fn run_operation(
+        self: &Arc<Self>,
+        req: &Request,
+        deadline: tokio::time::Instant,
+    ) -> Result<Value, OpError> {
         let explicit = req.tab_id.is_some();
         match req.operation {
             "status" => {
                 let tab = match &req.tab_id {
-                    Some(id) => locked(&self.tabs).get(&(req.thread_id.clone(), id.clone())).cloned(),
+                    Some(id) => locked(&self.tabs)
+                        .get(&(req.thread_id.clone(), id.clone()))
+                        .cloned(),
                     None => self.latest_tab(&req.thread_id, &req.agent),
                 };
                 return Ok(self.status(tab.as_ref(), &req.agent).await);
@@ -1167,15 +1562,24 @@ impl ServerBrowser {
         }
         let tab = match &req.tab_id {
             None => self.latest_tab(&req.thread_id, &req.agent),
-            Some(id) => self.find_tab(&req.thread_id, id).await.map_err(|e| OpError::unavailable(&e))?,
+            Some(id) => self
+                .find_tab(&req.thread_id, id)
+                .await
+                .map_err(|e| OpError::unavailable(&e))?,
         };
         let Some(tab) = tab else {
-            return Err(OpError::new("PreviewAutomationTabNotFoundError", "No server preview tab is open for this thread. Call preview_open first."));
+            return Err(OpError::new(
+                "PreviewAutomationTabNotFoundError",
+                "No server preview tab is open for this thread. Call preview_open first.",
+            ));
         };
         let read = READ_OPERATIONS.contains(&req.operation);
         let (agent_may_act, controller) = {
             let st = tab.st();
-            (st.agent.is_none() || st.agent.as_deref() == Some(req.agent.as_str()), st.controller.is_some())
+            (
+                st.agent.is_none() || st.agent.as_deref() == Some(req.agent.as_str()),
+                st.controller.is_some(),
+            )
         };
         if !read && !agent_may_act {
             return Err(OpError::control("agentMismatch"));
@@ -1188,7 +1592,13 @@ impl ServerBrowser {
                 if controller {
                     return Err(OpError::control("humanControl"));
                 }
-                manager().close(self.epoch(), crate::rpc::preview::CloseInput { thread_id: tab.thread_id.clone(), tab_id: Some(tab.tab_id.clone()) });
+                manager().close(
+                    self.epoch(),
+                    crate::rpc::preview::CloseInput {
+                        thread_id: tab.thread_id.clone(),
+                        tab_id: Some(tab.tab_id.clone()),
+                    },
+                );
                 self.drop_tab(&tab, false).await;
                 return Ok(json!({}));
             }
@@ -1196,7 +1606,12 @@ impl ServerBrowser {
                 if controller {
                     return Err(OpError::control("humanControl"));
                 }
-                self.resolve_dialog(&tab, req.input["accept"] == true, req.input["promptText"].as_str()).await?;
+                self.resolve_dialog(
+                    &tab,
+                    req.input["accept"] == true,
+                    req.input["promptText"].as_str(),
+                )
+                .await?;
                 return Ok(self.status(Some(&tab), &req.agent).await);
             }
             _ => {}
@@ -1231,32 +1646,57 @@ impl ServerBrowser {
         self.execute(&tab, req, deadline).await
     }
 
-    async fn open(self: &Arc<Self>, req: &Request, deadline: tokio::time::Instant) -> Result<Value, OpError> {
+    async fn open(
+        self: &Arc<Self>,
+        req: &Request,
+        deadline: tokio::time::Instant,
+    ) -> Result<Value, OpError> {
         let input = &req.input;
         let url = match input["url"].as_str() {
-            Some(raw) => Some(normalize_preview_url(raw).map_err(|e| OpError::new("PreviewAutomationExecutionError", crate::rpc::admin_failure::Failure::from(e).to_string()))?),
+            Some(raw) => Some(normalize_preview_url(raw).map_err(|e| {
+                OpError::new(
+                    "PreviewAutomationExecutionError",
+                    crate::rpc::admin_failure::Failure::from(e).to_string(),
+                )
+            })?),
             None => None,
         };
         let reuse = input["reuseExistingTab"] != false;
         let explicit = req.tab_id.is_some();
         let owned = self.owned_tabs(&req.thread_id, &req.agent);
         if reuse && !explicit && owned.len() > 1 {
-            return Err(OpError::new("PreviewAutomationControlInterruptedError", "Multiple tabs are open. Pass tabId or reuseExistingTab=false."));
+            return Err(OpError::new(
+                "PreviewAutomationControlInterruptedError",
+                "Multiple tabs are open. Pass tabId or reuseExistingTab=false.",
+            ));
         }
         let found = match (&req.tab_id, reuse) {
-            (Some(id), true) => self.find_tab(&req.thread_id, id).await.map_err(|e| OpError::unavailable(&e))?,
+            (Some(id), true) => self
+                .find_tab(&req.thread_id, id)
+                .await
+                .map_err(|e| OpError::unavailable(&e))?,
             (None, true) => owned.last().cloned(),
             _ => None,
         };
         if reuse && explicit && found.is_none() {
-            let desktop = req.tab_id.as_ref().and_then(|id| manager().snapshot(&req.thread_id, id)).is_some_and(|s| s.runtime != Some(Runtime::Server));
+            let desktop = req
+                .tab_id
+                .as_ref()
+                .and_then(|id| manager().snapshot(&req.thread_id, id))
+                .is_some_and(|s| s.runtime != Some(Runtime::Server));
             return Err(if desktop {
-                OpError::execution("This tab belongs to the desktop runtime. This environment's server browser cannot control desktop tabs. Omit tabId to open a server tab instead.")
+                OpError::execution(
+                    "This tab belongs to the desktop runtime. This environment's server browser cannot control desktop tabs. Omit tabId to open a server tab instead.",
+                )
             } else {
-                OpError::new("PreviewAutomationTabNotFoundError", "The requested server preview tab does not exist.")
+                OpError::new(
+                    "PreviewAutomationTabNotFoundError",
+                    "The requested server preview tab does not exist.",
+                )
             });
         }
-        let nav_timeout = NAVIGATION_TIMEOUT.min(deadline.saturating_duration_since(tokio::time::Instant::now()));
+        let nav_timeout =
+            NAVIGATION_TIMEOUT.min(deadline.saturating_duration_since(tokio::time::Instant::now()));
         let tab = match found {
             Some(tab) => {
                 let refused = {
@@ -1287,11 +1727,19 @@ impl ServerBrowser {
                 if tabs >= SERVER_TAB_LIMIT || owned.len() >= AGENT_TAB_LIMIT {
                     return Err(OpError::new(
                         "PreviewAutomationControlInterruptedError",
-                        format!("Too many server browser tabs are open ({AGENT_TAB_LIMIT} per agent session, {SERVER_TAB_LIMIT} per server). Close one with preview_close or reuse one from preview_status tabs."),
+                        format!(
+                            "Too many server browser tabs are open ({AGENT_TAB_LIMIT} per agent session, {SERVER_TAB_LIMIT} per server). Close one with preview_close or reuse one from preview_status tabs."
+                        ),
                     ));
                 }
                 // The browser must be running before the tab is announced, so a missing one fails the call, not a tab.
-                self.chrome_for(if profile_id.as_deref() == Some("incognito") { "default" } else { profile_id.as_deref().unwrap_or("default") }).await.map_err(|e| OpError::unavailable(&e))?;
+                self.chrome_for(if profile_id.as_deref() == Some("incognito") {
+                    "default"
+                } else {
+                    profile_id.as_deref().unwrap_or("default")
+                })
+                .await
+                .map_err(|e| OpError::unavailable(&e))?;
                 let open = crate::rpc::preview::OpenInput {
                     thread_id: req.thread_id.clone(),
                     url: None,
@@ -1302,18 +1750,32 @@ impl ServerBrowser {
                     zoom_factor: None,
                     reveal: Some(false),
                 };
-                let snapshot = manager().open(self.epoch(), open, Some(req.agent.clone())).map_err(|e| OpError::execution(e.to_string()))?;
+                let snapshot = manager()
+                    .open(self.epoch(), open, Some(req.agent.clone()))
+                    .map_err(|e| OpError::execution(e.to_string()))?;
                 let tab = match self.ensure_tab(&snapshot).await {
                     Ok(tab) => tab,
                     Err(e) => {
-                        manager().close(self.epoch(), crate::rpc::preview::CloseInput { thread_id: snapshot.thread_id, tab_id: Some(snapshot.tab_id) });
+                        manager().close(
+                            self.epoch(),
+                            crate::rpc::preview::CloseInput {
+                                thread_id: snapshot.thread_id,
+                                tab_id: Some(snapshot.tab_id),
+                            },
+                        );
                         return Err(OpError::unavailable(&e));
                     }
                 };
                 if let Some(url) = &url {
                     // A failed open leaves no tab behind to block later reuse.
                     if let Err(e) = self.navigate(&tab, url, "load", nav_timeout).await {
-                        manager().close(self.epoch(), crate::rpc::preview::CloseInput { thread_id: tab.thread_id.clone(), tab_id: Some(tab.tab_id.clone()) });
+                        manager().close(
+                            self.epoch(),
+                            crate::rpc::preview::CloseInput {
+                                thread_id: tab.thread_id.clone(),
+                                tab_id: Some(tab.tab_id.clone()),
+                            },
+                        );
                         self.drop_tab(&tab, false).await;
                         return Err(e);
                     }
@@ -1323,7 +1785,12 @@ impl ServerBrowser {
         };
         let reveal = input["open"].as_bool().or(input["show"].as_bool());
         if reveal != Some(false) {
-            let _ = manager().request_reveal(self.epoch(), &tab.thread_id, &tab.tab_id, reveal == Some(true));
+            let _ = manager().request_reveal(
+                self.epoch(),
+                &tab.thread_id,
+                &tab.tab_id,
+                reveal == Some(true),
+            );
             if reveal == Some(true) && !tab.visible() {
                 let attached = tab.viewer_attached.notified();
                 let _ = tokio::time::timeout(REVEAL_VIEWER_WAIT, attached).await;
@@ -1332,7 +1799,12 @@ impl ServerBrowser {
         Ok(self.status(Some(&tab), &req.agent).await)
     }
 
-    async fn resolve_dialog(&self, tab: &Arc<Tab>, accept: bool, prompt: Option<&str>) -> Result<(), OpError> {
+    async fn resolve_dialog(
+        &self,
+        tab: &Arc<Tab>,
+        accept: bool,
+        prompt: Option<&str>,
+    ) -> Result<(), OpError> {
         if tab.st().dialog.is_none() {
             return Err(OpError::execution("No dialog is pending."));
         }
@@ -1352,14 +1824,22 @@ impl ServerBrowser {
 
     fn record_start(&self, tab: &Tab, action: &str) -> String {
         let id = crate::util::new_uuid();
-        push_bounded(&mut tab.st().actions, json!({ "id": id, "action": action, "status": "running", "startedAt": now() }), ACTION_LIMIT);
+        push_bounded(
+            &mut tab.st().actions,
+            json!({ "id": id, "action": action, "status": "running", "startedAt": now() }),
+            ACTION_LIMIT,
+        );
         id
     }
 
     fn record_end(&self, tab: &Tab, id: &str, outcome: &Result<Value, OpError>) {
         let mut st = tab.st();
         if let Some(event) = st.actions.iter_mut().find(|e| e["id"] == id) {
-            event["status"] = json!(if outcome.is_ok() { "succeeded" } else { "failed" });
+            event["status"] = json!(if outcome.is_ok() {
+                "succeeded"
+            } else {
+                "failed"
+            });
             event["completedAt"] = json!(now());
             if let Err(e) = outcome {
                 event["error"] = json!(e.message.lines().next().unwrap_or_default());
@@ -1367,9 +1847,17 @@ impl ServerBrowser {
         }
     }
 
-    async fn execute(self: &Arc<Self>, tab: &Arc<Tab>, req: &Request, deadline: tokio::time::Instant) -> Result<Value, OpError> {
+    async fn execute(
+        self: &Arc<Self>,
+        tab: &Arc<Tab>,
+        req: &Request,
+        deadline: tokio::time::Instant,
+    ) -> Result<Value, OpError> {
         let input = &req.input;
-        let recorded = ["navigate", "click", "hover", "select", "drag", "upload", "type", "press", "scroll"].contains(&req.operation);
+        let recorded = [
+            "navigate", "click", "hover", "select", "drag", "upload", "type", "press", "scroll",
+        ]
+        .contains(&req.operation);
         let id = recorded.then(|| self.record_start(tab, req.operation));
         let outcome = self.execute_unrecorded(tab, req, input, deadline).await;
         if let Some(id) = id {
@@ -1378,9 +1866,21 @@ impl ServerBrowser {
         outcome
     }
 
-    async fn execute_unrecorded(self: &Arc<Self>, tab: &Arc<Tab>, req: &Request, input: &Value, deadline: tokio::time::Instant) -> Result<Value, OpError> {
+    async fn execute_unrecorded(
+        self: &Arc<Self>,
+        tab: &Arc<Tab>,
+        req: &Request,
+        input: &Value,
+        deadline: tokio::time::Instant,
+    ) -> Result<Value, OpError> {
         let remaining = || deadline.saturating_duration_since(tokio::time::Instant::now());
-        let timeout = |input: &Value| input["timeoutMs"].as_u64().map(Duration::from_millis).unwrap_or(Duration::from_millis(DEFAULT_TIMEOUT_MS)).min(remaining());
+        let timeout = |input: &Value| {
+            input["timeoutMs"]
+                .as_u64()
+                .map(Duration::from_millis)
+                .unwrap_or(Duration::from_millis(DEFAULT_TIMEOUT_MS))
+                .min(remaining())
+        };
         match req.operation {
             "navigate" => {
                 let url = navigation_url(input)?;
@@ -1391,26 +1891,50 @@ impl ServerBrowser {
             "resize" => {
                 let setting = resize_setting(input)?;
                 manager()
-                    .resize(self.epoch(), ResizeInput { thread_id: tab.thread_id.clone(), tab_id: tab.tab_id.clone(), viewport: setting.clone() })
+                    .resize(
+                        self.epoch(),
+                        ResizeInput {
+                            thread_id: tab.thread_id.clone(),
+                            tab_id: tab.tab_id.clone(),
+                            viewport: setting.clone(),
+                        },
+                    )
                     .map_err(|e| OpError::execution(e.to_string()))?;
                 tab.st().setting = setting.clone();
                 self.apply_size(tab).await;
                 let layout = tab.st().layout;
-                Ok(json!({ "tabId": tab.tab_id, "setting": setting, "viewport": { "width": layout.0, "height": layout.1 } }))
+                Ok(
+                    json!({ "tabId": tab.tab_id, "setting": setting, "viewport": { "width": layout.0, "height": layout.1 } }),
+                )
             }
             "setColorScheme" => {
                 let scheme = input["colorScheme"].as_str().unwrap_or("system").to_owned();
-                let parsed: ColorScheme = serde_json::from_value(json!(scheme)).unwrap_or(ColorScheme::System);
+                let parsed: ColorScheme =
+                    serde_json::from_value(json!(scheme)).unwrap_or(ColorScheme::System);
                 manager()
                     .adjust(
                         self.epoch(),
-                        crate::rpc::preview::AdjustInput { thread_id: tab.thread_id.clone(), tab_id: tab.tab_id.clone(), color_scheme: Some(parsed), zoom_factor: None, hard_reload: None, clear: None },
+                        crate::rpc::preview::AdjustInput {
+                            thread_id: tab.thread_id.clone(),
+                            tab_id: tab.tab_id.clone(),
+                            color_scheme: Some(parsed),
+                            zoom_factor: None,
+                            hard_reload: None,
+                            clear: None,
+                        },
                     )
                     .map_err(|e| OpError::execution(e.to_string()))?;
                 self.apply_color(tab, &scheme).await;
                 Ok(json!({ "tabId": tab.tab_id, "colorScheme": scheme }))
             }
-            "snapshot" => self.snapshot(tab, input["fullScreenshot"] == true, input["pixelsRequired"] != false).await,
+            "snapshot" => {
+                self.snapshot(
+                    tab,
+                    input["fullScreenshot"] == true,
+                    input["pixelsRequired"] != false,
+                )
+                .await
+            }
             "click" => {
                 let point = self.pointer_target(tab, input, timeout(input)).await?;
                 let button = input["button"].as_str().unwrap_or("left").to_owned();
@@ -1420,30 +1944,71 @@ impl ServerBrowser {
             }
             "hover" => {
                 let point = self.pointer_target(tab, input, timeout(input)).await?;
-                self.mouse(&tab.session, "mouseMoved", point, "none", 0, 0).await?;
+                self.mouse(&tab.session, "mouseMoved", point, "none", 0, 0)
+                    .await?;
                 Ok(Value::Null)
             }
             "select" => {
-                let target = self.target_of(tab, input, "select")?.ok_or_else(|| OpError::execution("Provide exactly one of selector or locator."))?;
-                let done = self.wait_element(tab, &target, page::SELECT, &json!({ "values": input["values"] }), timeout(input), "select").await?;
+                let target = self.target_of(tab, input, "select")?.ok_or_else(|| {
+                    OpError::execution("Provide exactly one of selector or locator.")
+                })?;
+                let done = self
+                    .wait_element(
+                        tab,
+                        &target,
+                        page::SELECT,
+                        &json!({ "values": input["values"] }),
+                        timeout(input),
+                        "select",
+                    )
+                    .await?;
                 if done["notSelect"] == true {
-                    return Err(OpError::execution("The target is not a native <select>. For a custom dropdown, click it open, then click the option."));
+                    return Err(OpError::execution(
+                        "The target is not a native <select>. For a custom dropdown, click it open, then click the option.",
+                    ));
                 }
                 Ok(json!({ "selected": done["selected"] }))
             }
             "drag" => {
-                let source = page::parse_locator(input["source"].as_str().unwrap_or_default(), &tab.st().refs).map_err(|e| locator_error(e, "drag", "locator"))?;
-                let target = page::parse_locator(input["target"].as_str().unwrap_or_default(), &tab.st().refs).map_err(|e| locator_error(e, "drag", "locator"))?;
+                let source = page::parse_locator(
+                    input["source"].as_str().unwrap_or_default(),
+                    &tab.st().refs,
+                )
+                .map_err(|e| locator_error(e, "drag", "locator"))?;
+                let target = page::parse_locator(
+                    input["target"].as_str().unwrap_or_default(),
+                    &tab.st().refs,
+                )
+                .map_err(|e| locator_error(e, "drag", "locator"))?;
                 let limit = timeout(input);
-                let from = point_of(&self.wait_element(tab, &source, page::POINT, &Value::Null, limit, "drag").await?);
-                let to = point_of(&self.wait_element(tab, &target, page::POINT, &Value::Null, limit, "drag").await?);
-                self.mouse(&tab.session, "mouseMoved", from, "none", 0, 0).await?;
-                self.mouse(&tab.session, "mousePressed", from, "left", 1, 1).await?;
+                let from = point_of(
+                    &self
+                        .wait_element(tab, &source, page::POINT, &Value::Null, limit, "drag")
+                        .await?,
+                );
+                let to = point_of(
+                    &self
+                        .wait_element(tab, &target, page::POINT, &Value::Null, limit, "drag")
+                        .await?,
+                );
+                self.mouse(&tab.session, "mouseMoved", from, "none", 0, 0)
+                    .await?;
+                self.mouse(&tab.session, "mousePressed", from, "left", 1, 1)
+                    .await?;
                 for step in 1..=5 {
                     let f = step as f64 / 5.0;
-                    self.mouse(&tab.session, "mouseMoved", (from.0 + (to.0 - from.0) * f, from.1 + (to.1 - from.1) * f), "left", 0, 1).await?;
+                    self.mouse(
+                        &tab.session,
+                        "mouseMoved",
+                        (from.0 + (to.0 - from.0) * f, from.1 + (to.1 - from.1) * f),
+                        "left",
+                        0,
+                        1,
+                    )
+                    .await?;
                 }
-                self.mouse(&tab.session, "mouseReleased", to, "left", 1, 0).await?;
+                self.mouse(&tab.session, "mouseReleased", to, "left", 1, 0)
+                    .await?;
                 Ok(Value::Null)
             }
             "upload" => self.upload(tab, input, timeout(input)).await,
@@ -1452,24 +2017,55 @@ impl ServerBrowser {
                 let text = input["text"].as_str().unwrap_or_default();
                 let clear = input["clear"] == true;
                 let focused = match &target {
-                    Some(target) => self.wait_element(tab, target, page::FOCUS_TEXT, &json!({ "clear": clear }), timeout(input), "type").await?,
-                    None => self.eval(tab, &page::element_script(page::FOCUS_TEXT, &Value::Null, &json!({ "clear": clear }))).await?,
+                    Some(target) => {
+                        self.wait_element(
+                            tab,
+                            target,
+                            page::FOCUS_TEXT,
+                            &json!({ "clear": clear }),
+                            timeout(input),
+                            "type",
+                        )
+                        .await?
+                    }
+                    None => {
+                        self.eval(
+                            tab,
+                            &page::element_script(
+                                page::FOCUS_TEXT,
+                                &Value::Null,
+                                &json!({ "clear": clear }),
+                            ),
+                        )
+                        .await?
+                    }
                 };
                 if focused["editable"] != true {
-                    return Err(OpError::new("PreviewAutomationTargetNotEditableError", "The target is not an enabled text field, so no text was typed."));
+                    return Err(OpError::new(
+                        "PreviewAutomationTargetNotEditableError",
+                        "The target is not an enabled text field, so no text was typed.",
+                    ));
                 }
                 if text.is_empty() {
                     if clear {
                         self.key(&tab.session, "Delete", 0).await?;
                     }
                 } else {
-                    tab.call("Input.insertText", json!({ "text": text })).await?;
+                    tab.call("Input.insertText", json!({ "text": text }))
+                        .await?;
                 }
                 Ok(Value::Null)
             }
             "press" => {
                 let raw = input["key"].as_str().unwrap_or_default();
-                let mut modifiers: Vec<String> = input["modifiers"].as_array().map(|m| m.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()).unwrap_or_default();
+                let mut modifiers: Vec<String> = input["modifiers"]
+                    .as_array()
+                    .map(|m| {
+                        m.iter()
+                            .filter_map(|v| v.as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 let key = match raw.rsplit_once('+') {
                     Some((mods, key)) if !key.is_empty() && raw.len() > 1 => {
                         modifiers.extend(mods.split('+').map(str::to_owned));
@@ -1477,7 +2073,8 @@ impl ServerBrowser {
                     }
                     _ => raw,
                 };
-                self.key(&tab.session, key, page::modifier_bits(&modifiers)).await?;
+                self.key(&tab.session, key, page::modifier_bits(&modifiers))
+                    .await?;
                 Ok(Value::Null)
             }
             "scroll" => {
@@ -1485,45 +2082,92 @@ impl ServerBrowser {
                 let arg = json!({ "dx": input["deltaX"].as_f64().unwrap_or(0.0), "dy": input["deltaY"].as_f64().unwrap_or(0.0) });
                 match &target {
                     Some(target) => {
-                        self.wait_element(tab, target, page::SCROLL, &arg, timeout(input), "scroll").await?;
+                        self.wait_element(
+                            tab,
+                            target,
+                            page::SCROLL,
+                            &arg,
+                            timeout(input),
+                            "scroll",
+                        )
+                        .await?;
                     }
                     None => {
-                        self.eval(tab, &page::element_script(page::SCROLL, &Value::Null, &arg)).await?;
+                        self.eval(tab, &page::element_script(page::SCROLL, &Value::Null, &arg))
+                            .await?;
                     }
                 }
                 Ok(Value::Null)
             }
             "evaluate" => self.evaluate(tab, input, remaining()).await,
             "waitFor" => self.wait_for(tab, input, timeout(input)).await,
-            "recordingStart" | "recordingStop" => Err(OpError::new("PreviewAutomationUnsupportedClientError", "This server's browser does not record. Take snapshots instead.")),
-            other => Err(OpError::new("PreviewAutomationUnsupportedClientError", format!("Preview automation client server-browser does not support {other}."))),
+            "recordingStart" | "recordingStop" => Err(OpError::new(
+                "PreviewAutomationUnsupportedClientError",
+                "This server's browser does not record. Take snapshots instead.",
+            )),
+            other => Err(OpError::new(
+                "PreviewAutomationUnsupportedClientError",
+                format!("Preview automation client server-browser does not support {other}."),
+            )),
         }
     }
 
     /// The target a pointer action's `locator`, `selector` or `x`/`y` names, scrolled into view.
-    async fn pointer_target(&self, tab: &Arc<Tab>, input: &Value, limit: Duration) -> Result<(f64, f64), OpError> {
+    async fn pointer_target(
+        &self,
+        tab: &Arc<Tab>,
+        input: &Value,
+        limit: Duration,
+    ) -> Result<(f64, f64), OpError> {
         if let (Some(x), Some(y)) = (input["x"].as_f64(), input["y"].as_f64()) {
             return Ok((x, y));
         }
-        let target = self.target_of(tab, input, "click")?.ok_or_else(|| OpError::execution("Provide exactly one target."))?;
-        Ok(point_of(&self.wait_element(tab, &target, page::POINT, &Value::Null, limit, "click").await?))
+        let target = self
+            .target_of(tab, input, "click")?
+            .ok_or_else(|| OpError::execution("Provide exactly one target."))?;
+        Ok(point_of(
+            &self
+                .wait_element(tab, &target, page::POINT, &Value::Null, limit, "click")
+                .await?,
+        ))
     }
 
-    fn target_of(&self, tab: &Tab, input: &Value, operation: &str) -> Result<Option<Target>, OpError> {
+    fn target_of(
+        &self,
+        tab: &Tab,
+        input: &Value,
+        operation: &str,
+    ) -> Result<Option<Target>, OpError> {
         if let Some(locator) = input["locator"].as_str() {
-            return page::parse_locator(locator, &tab.st().refs).map(Some).map_err(|e| locator_error(e, operation, "locator"));
+            return page::parse_locator(locator, &tab.st().refs)
+                .map(Some)
+                .map_err(|e| locator_error(e, operation, "locator"));
         }
-        Ok(input["selector"].as_str().map(|css| Target::Css(css.to_owned())))
+        Ok(input["selector"]
+            .as_str()
+            .map(|css| Target::Css(css.to_owned())))
     }
 
     /// Runs an element script until it finds its element (Playwright's auto-wait), up to `limit`.
-    async fn wait_element(&self, tab: &Tab, target: &Target, body: &str, arg: &Value, limit: Duration, operation: &str) -> Result<Value, OpError> {
+    async fn wait_element(
+        &self,
+        tab: &Tab,
+        target: &Target,
+        body: &str,
+        arg: &Value,
+        limit: Duration,
+        operation: &str,
+    ) -> Result<Value, OpError> {
         let deadline = tokio::time::Instant::now() + limit;
         let script = page::element_script(body, &target.spec(), arg);
         loop {
             let answer = self.eval(tab, &script).await?;
             if answer["invalid"] == true {
-                let kind = if matches!(target, Target::Css(_)) { "selector" } else { "locator" };
+                let kind = if matches!(target, Target::Css(_)) {
+                    "selector"
+                } else {
+                    "locator"
+                };
                 return Err(locator_error(LocatorError::Invalid, operation, kind));
             }
             if answer["found"] != false {
@@ -1541,14 +2185,33 @@ impl ServerBrowser {
 
     /// Evaluates `expression` in the page, by value.
     async fn eval(&self, tab: &Tab, expression: &str) -> Result<Value, OpError> {
-        let r = tab.call("Runtime.evaluate", json!({ "expression": expression, "returnByValue": true, "awaitPromise": true })).await?;
+        let r = tab
+            .call(
+                "Runtime.evaluate",
+                json!({ "expression": expression, "returnByValue": true, "awaitPromise": true }),
+            )
+            .await?;
         if let Some(e) = r.get("exceptionDetails") {
-            return Err(OpError::execution(e["exception"]["description"].as_str().or(e["text"].as_str()).unwrap_or("The page script failed.").to_owned()));
+            return Err(OpError::execution(
+                e["exception"]["description"]
+                    .as_str()
+                    .or(e["text"].as_str())
+                    .unwrap_or("The page script failed.")
+                    .to_owned(),
+            ));
         }
         Ok(r["result"]["value"].clone())
     }
 
-    async fn mouse(&self, session: &Session, kind: &str, (x, y): (f64, f64), button: &str, clicks: u64, buttons: u64) -> Result<(), OpError> {
+    async fn mouse(
+        &self,
+        session: &Session,
+        kind: &str,
+        (x, y): (f64, f64),
+        button: &str,
+        clicks: u64,
+        buttons: u64,
+    ) -> Result<(), OpError> {
         session
             .call("Input.dispatchMouseEvent", json!({ "type": kind, "x": x, "y": y, "button": button, "buttons": buttons, "clickCount": clicks }))
             .await
@@ -1557,7 +2220,14 @@ impl ServerBrowser {
     }
 
     /// A click; it returns once a dialog the click opened shows, not when the dialog closes.
-    async fn click(&self, tab: &Tab, session: &Session, point: (f64, f64), button: &str, count: u64) -> Result<(), OpError> {
+    async fn click(
+        &self,
+        tab: &Tab,
+        session: &Session,
+        point: (f64, f64),
+        button: &str,
+        count: u64,
+    ) -> Result<(), OpError> {
         let bit = match button {
             "right" => 2,
             "middle" => 4,
@@ -1566,10 +2236,13 @@ impl ServerBrowser {
         let dialog = tab.dialog_opened.notified();
         tokio::pin!(dialog);
         let clicks = async {
-            self.mouse(session, "mouseMoved", point, "none", 0, 0).await?;
+            self.mouse(session, "mouseMoved", point, "none", 0, 0)
+                .await?;
             for n in 1..=count {
-                self.mouse(session, "mousePressed", point, button, n, bit).await?;
-                self.mouse(session, "mouseReleased", point, button, n, 0).await?;
+                self.mouse(session, "mousePressed", point, button, n, bit)
+                    .await?;
+                self.mouse(session, "mouseReleased", point, button, n, 0)
+                    .await?;
             }
             Ok::<_, OpError>(())
         };
@@ -1586,7 +2259,10 @@ impl ServerBrowser {
             down["text"] = json!(text);
             down["unmodifiedText"] = json!(text);
         }
-        session.call("Input.dispatchKeyEvent", down).await.map_err(cdp_failed)?;
+        session
+            .call("Input.dispatchKeyEvent", down)
+            .await
+            .map_err(cdp_failed)?;
         session
             .call("Input.dispatchKeyEvent", json!({ "type": "keyUp", "key": key, "code": code, "windowsVirtualKeyCode": vk, "modifiers": modifiers }))
             .await
@@ -1596,21 +2272,42 @@ impl ServerBrowser {
 
     async fn upload(&self, tab: &Tab, input: &Value, limit: Duration) -> Result<Value, OpError> {
         let Some(target) = self.target_of(tab, input, "upload")? else {
-            return Err(OpError::execution("No file picker is open on this page. Pass a locator for an <input type=file>."));
+            return Err(OpError::execution(
+                "No file picker is open on this page. Pass a locator for an <input type=file>.",
+            ));
         };
-        let paths: Vec<String> = input["paths"].as_array().map(|p| p.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()).unwrap_or_default();
+        let paths: Vec<String> = input["paths"]
+            .as_array()
+            .map(|p| {
+                p.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
         for path in &paths {
             let p = std::path::Path::new(path);
             if !p.is_absolute() || !p.is_file() {
-                return Err(OpError::execution(format!("{path} is not an absolute path to a file.")));
+                return Err(OpError::execution(format!(
+                    "{path} is not an absolute path to a file."
+                )));
             }
         }
-        self.wait_element(tab, &target, page::EXISTS, &Value::Null, limit, "upload").await?;
+        self.wait_element(tab, &target, page::EXISTS, &Value::Null, limit, "upload")
+            .await?;
         let r = tab.call("Runtime.evaluate", json!({ "expression": page::element_script(page::ELEMENT, &target.spec(), &Value::Null), "returnByValue": false })).await?;
-        let Some(object) = r["result"]["objectId"].as_str().filter(|_| r["result"]["subtype"] == "node") else {
-            return Err(OpError::execution("The target is not an <input type=file>."));
+        let Some(object) = r["result"]["objectId"]
+            .as_str()
+            .filter(|_| r["result"]["subtype"] == "node")
+        else {
+            return Err(OpError::execution(
+                "The target is not an <input type=file>.",
+            ));
         };
-        tab.call("DOM.setFileInputFiles", json!({ "files": paths, "objectId": object })).await?;
+        tab.call(
+            "DOM.setFileInputFiles",
+            json!({ "files": paths, "objectId": object }),
+        )
+        .await?;
         Ok(json!({}))
     }
 
@@ -1621,7 +2318,9 @@ impl ServerBrowser {
         let run = async {
             let mut r = tab.call("Runtime.evaluate", params.clone()).await?;
             let e = &r["exceptionDetails"];
-            let unparsed = e["exception"]["className"] == "SyntaxError" && !e["scriptId"].is_null() && e["stackTrace"].is_null();
+            let unparsed = e["exception"]["className"] == "SyntaxError"
+                && !e["scriptId"].is_null()
+                && e["stackTrace"].is_null();
             if unparsed && expression.contains("await") {
                 let mut repl = params.clone();
                 repl["replMode"] = json!(true);
@@ -1632,12 +2331,24 @@ impl ServerBrowser {
         let r = match tokio::time::timeout(limit, run).await {
             Ok(r) => r?,
             Err(_) => {
-                let _ = tab.session.call("Runtime.terminateExecution", json!({})).await;
-                return Err(OpError::timeout(format!("Evaluation did not finish within {}ms and was stopped.", limit.as_millis())));
+                let _ = tab
+                    .session
+                    .call("Runtime.terminateExecution", json!({}))
+                    .await;
+                return Err(OpError::timeout(format!(
+                    "Evaluation did not finish within {}ms and was stopped.",
+                    limit.as_millis()
+                )));
             }
         };
         if let Some(e) = r.get("exceptionDetails") {
-            return Err(OpError::execution(e["exception"]["description"].as_str().or(e["text"].as_str()).unwrap_or("The expression failed.").to_owned()));
+            return Err(OpError::execution(
+                e["exception"]["description"]
+                    .as_str()
+                    .or(e["text"].as_str())
+                    .unwrap_or("The expression failed.")
+                    .to_owned(),
+            ));
         }
         let value = match r["result"].get("value") {
             Some(v) => v.clone(),
@@ -1645,7 +2356,10 @@ impl ServerBrowser {
         };
         let bytes = value.to_string().len();
         if bytes > MAX_EVALUATION_BYTES {
-            return Err(OpError::new("PreviewAutomationResultTooLargeError", format!("Evaluation result is {bytes} bytes; the limit is {MAX_EVALUATION_BYTES}.")));
+            return Err(OpError::new(
+                "PreviewAutomationResultTooLargeError",
+                format!("Evaluation result is {bytes} bytes; the limit is {MAX_EVALUATION_BYTES}."),
+            ));
         }
         Ok(value)
     }
@@ -1658,14 +2372,23 @@ impl ServerBrowser {
         loop {
             let mut all = true;
             if let Some(target) = &target {
-                let found = self.eval(tab, &page::element_script(page::EXISTS, &target.spec(), &Value::Null)).await.unwrap_or(Value::Null);
+                let found = self
+                    .eval(
+                        tab,
+                        &page::element_script(page::EXISTS, &target.spec(), &Value::Null),
+                    )
+                    .await
+                    .unwrap_or(Value::Null);
                 if found["invalid"] == true {
                     return Err(locator_error(LocatorError::Invalid, "waitFor", "locator"));
                 }
                 all &= found["found"] == true;
             }
             if let Some(text) = text.filter(|_| all) {
-                let expression = format!("((document.body && document.body.innerText) || \"\").includes({})", json!(text));
+                let expression = format!(
+                    "((document.body && document.body.innerText) || \"\").includes({})",
+                    json!(text)
+                );
                 all &= self.eval(tab, &expression).await.unwrap_or(Value::Null) == true;
             }
             if let Some(url) = url {
@@ -1675,7 +2398,10 @@ impl ServerBrowser {
                 return Ok(json!({}));
             }
             if tokio::time::Instant::now() + WAIT_POLL > deadline {
-                return Err(OpError::timeout(format!("Waited {}ms without every condition holding.", limit.as_millis())));
+                return Err(OpError::timeout(format!(
+                    "Waited {}ms without every condition holding.",
+                    limit.as_millis()
+                )));
             }
             tokio::time::sleep(WAIT_POLL).await;
         }
@@ -1684,9 +2410,17 @@ impl ServerBrowser {
     /// `snapshot` / `snapshotMetadata`: page state, elements (whose refs replace the last ones),
     /// diagnostics, and a PNG of the viewport (`full`: also the uncapped one).
     async fn snapshot(&self, tab: &Tab, full: bool, pixels: bool) -> Result<Value, OpError> {
-        let page_state = self.eval(tab, &page::snapshot_script(MAX_VISIBLE_TEXT, MAX_ELEMENTS)).await?;
-        let elements = page_state["interactiveElements"].as_array().cloned().unwrap_or_default();
-        let refs: Vec<String> = elements.iter().map(|e| e["selector"].as_str().unwrap_or_default().to_owned()).collect();
+        let page_state = self
+            .eval(tab, &page::snapshot_script(MAX_VISIBLE_TEXT, MAX_ELEMENTS))
+            .await?;
+        let elements = page_state["interactiveElements"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let refs: Vec<String> = elements
+            .iter()
+            .map(|e| e["selector"].as_str().unwrap_or_default().to_owned())
+            .collect();
         let tree = page::tree(&elements);
         let (url, title, loading, load_error, console, network, actions, layout, zoom) = {
             let mut st = tab.st();
@@ -1697,13 +2431,19 @@ impl ServerBrowser {
                 st.loading || page_state["loading"] == true,
                 st.load_error.clone(),
                 st.console.iter().cloned().collect::<Vec<_>>(),
-                st.network.iter().map(|(_, e)| e.clone()).collect::<Vec<_>>(),
+                st.network
+                    .iter()
+                    .map(|(_, e)| e.clone())
+                    .collect::<Vec<_>>(),
                 st.actions.iter().cloned().collect::<Vec<_>>(),
                 st.layout,
                 st.zoom,
             )
         };
-        let page_title = page_state["title"].as_str().map(|t| t.chars().take(TITLE_LIMIT).collect::<String>()).unwrap_or(title);
+        let page_title = page_state["title"]
+            .as_str()
+            .map(|t| t.chars().take(TITLE_LIMIT).collect::<String>())
+            .unwrap_or(title);
         let mut out = json!({
             "url": url.as_str().map(str::to_owned).or_else(|| page_state["url"].as_str().map(page::without_data_payload)).unwrap_or_default(),
             "title": page_title,
@@ -1716,11 +2456,15 @@ impl ServerBrowser {
             "actionTimeline": actions,
         });
         if let Some(e) = load_error {
-            out["loadError"] = json!({ "url": e.url, "code": e.code, "description": e.description });
+            out["loadError"] =
+                json!({ "url": e.url, "code": e.code, "description": e.description });
             out["url"] = json!(e.url);
         }
         let scale = RENDER_SCALE * zoom;
-        let device = ((layout.0 as f64 * scale).round() as u32, (layout.1 as f64 * scale).round() as u32);
+        let device = (
+            (layout.0 as f64 * scale).round() as u32,
+            (layout.1 as f64 * scale).round() as u32,
+        );
         if !pixels {
             let (w, h) = capped(device);
             out["screenshot"] = json!({ "width": w, "height": h });
@@ -1729,21 +2473,40 @@ impl ServerBrowser {
         // What fits is captured as JPEG at once; a larger one (or one to be
         // saved, which stays lossless) is captured as PNG and scaled here.
         if !full && capped(device) == device {
-            let shot = tab.call("Page.captureScreenshot", json!({ "format": "jpeg", "quality": SCREENSHOT_QUALITY })).await?;
+            let shot = tab
+                .call(
+                    "Page.captureScreenshot",
+                    json!({ "format": "jpeg", "quality": SCREENSHOT_QUALITY }),
+                )
+                .await?;
             let data = shot["data"].as_str().unwrap_or_default().to_owned();
-            let bytes = base64::engine::general_purpose::STANDARD.decode(&data).map_err(|e| OpError::execution(e.to_string()))?;
-            let size = imagesize::blob_size(&bytes).map(|s| (s.width as u32, s.height as u32)).unwrap_or(device);
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(&data)
+                .map_err(|e| OpError::execution(e.to_string()))?;
+            let size = imagesize::blob_size(&bytes)
+                .map(|s| (s.width as u32, s.height as u32))
+                .unwrap_or(device);
             if capped(size) == size {
                 out["screenshot"] = json!({ "mimeType": "image/jpeg", "data": data, "width": size.0, "height": size.1 });
                 return Ok(out);
             }
         }
-        let shot = tab.call("Page.captureScreenshot", json!({ "format": "png" })).await?;
+        let shot = tab
+            .call("Page.captureScreenshot", json!({ "format": "png" }))
+            .await?;
         let data = shot["data"].as_str().unwrap_or_default().to_owned();
-        let bytes = base64::engine::general_purpose::STANDARD.decode(&data).map_err(|e| OpError::execution(e.to_string()))?;
-        let size = imagesize::blob_size(&bytes).map(|s| (s.width as u32, s.height as u32)).unwrap_or(device);
-        let shrunk = tokio::task::spawn_blocking(move || shrink(&bytes)).await.ok().flatten();
-        let (agent, agent_size) = shrunk.ok_or_else(|| OpError::execution("the screenshot could not be encoded".to_owned()))?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(&data)
+            .map_err(|e| OpError::execution(e.to_string()))?;
+        let size = imagesize::blob_size(&bytes)
+            .map(|s| (s.width as u32, s.height as u32))
+            .unwrap_or(device);
+        let shrunk = tokio::task::spawn_blocking(move || shrink(&bytes))
+            .await
+            .ok()
+            .flatten();
+        let (agent, agent_size) = shrunk
+            .ok_or_else(|| OpError::execution("the screenshot could not be encoded".to_owned()))?;
         out["screenshot"] = json!({ "mimeType": "image/jpeg", "data": agent, "width": agent_size.0, "height": agent_size.1 });
         if full {
             out["fullScreenshot"] = json!({ "data": data, "width": size.0, "height": size.1 });
@@ -1760,9 +2523,17 @@ impl ServerBrowser {
             Ok(None) => return Err(AttachError::Gone),
             Err(e) => return Err(AttachError::Launch(e.to_string())),
         };
-        let (session, mut frames) = tab.chrome.cdp.attach(&tab.target_id).await.map_err(|e| AttachError::Launch(e.to_string()))?;
+        let (session, mut frames) = tab
+            .chrome
+            .cdp
+            .attach(&tab.target_id)
+            .await
+            .map_err(|e| AttachError::Launch(e.to_string()))?;
         let (out, output) = mpsc::channel(VIEWER_OUTPUT);
-        let id = format!("viewer-{}", self.sequence.fetch_add(1, Ordering::Relaxed) + 1);
+        let id = format!(
+            "viewer-{}",
+            self.sequence.fetch_add(1, Ordering::Relaxed) + 1
+        );
         let link = Arc::new(ViewerLink {
             id: id.clone(),
             can_operate: input.can_operate,
@@ -1829,13 +2600,26 @@ impl ServerBrowser {
                 }
             }
         });
-        Ok(Viewer { output, link, tab, browser: self.clone(), frames })
+        Ok(Viewer {
+            output,
+            link,
+            tab,
+            browser: self.clone(),
+            frames,
+        })
     }
 
     async fn release_input(&self, link: &ViewerLink) {
-        let keys: Vec<(String, String)> = locked(&link.pressed_keys).drain().map(|(_, k)| k).collect();
+        let keys: Vec<(String, String)> =
+            locked(&link.pressed_keys).drain().map(|(_, k)| k).collect();
         for (key, code) in keys {
-            let _ = link.session.call("Input.dispatchKeyEvent", json!({ "type": "keyUp", "key": key, "code": code })).await;
+            let _ = link
+                .session
+                .call(
+                    "Input.dispatchKeyEvent",
+                    json!({ "type": "keyUp", "key": key, "code": code }),
+                )
+                .await;
         }
         let buttons: Vec<(String, (f64, f64))> = locked(&link.pressed_buttons).drain().collect();
         for (button, (x, y)) in buttons {
@@ -1845,7 +2629,12 @@ impl ServerBrowser {
     }
 
     /// One message of a viewer (t3code's viewer `input` and `dispatchViewerInput`).
-    async fn viewer_input(self: &Arc<Self>, tab: &Arc<Tab>, link: &Arc<ViewerLink>, message: Value) {
+    async fn viewer_input(
+        self: &Arc<Self>,
+        tab: &Arc<Tab>,
+        link: &Arc<ViewerLink>,
+        message: Value,
+    ) {
         if !link.can_operate || !message.is_object() {
             return;
         }
@@ -1875,7 +2664,13 @@ impl ServerBrowser {
             }
             "dialog" => {
                 if tab.st().controller == me && message["accept"].is_boolean() {
-                    let _ = self.resolve_dialog(tab, message["accept"] == true, message["promptText"].as_str()).await;
+                    let _ = self
+                        .resolve_dialog(
+                            tab,
+                            message["accept"] == true,
+                            message["promptText"].as_str(),
+                        )
+                        .await;
                 }
                 return;
             }
@@ -1894,7 +2689,12 @@ impl ServerBrowser {
         }
     }
 
-    async fn dispatch_viewer_input(self: &Arc<Self>, tab: &Arc<Tab>, link: &Arc<ViewerLink>, m: &Value) -> Result<(), OpError> {
+    async fn dispatch_viewer_input(
+        self: &Arc<Self>,
+        tab: &Arc<Tab>,
+        link: &Arc<ViewerLink>,
+        m: &Value,
+    ) -> Result<(), OpError> {
         let num = |k: &str| m[k].as_f64().unwrap_or(0.0);
         let modifiers = m["modifiers"].as_i64().unwrap_or(0);
         let session = &link.session;
@@ -1905,8 +2705,15 @@ impl ServerBrowser {
                     Some("up") => "mouseReleased",
                     _ => "mouseMoved",
                 };
-                let button = m["button"].as_str().filter(|b| ["none", "left", "middle", "right"].contains(b)).unwrap_or("none").to_owned();
-                let clicks = m["clickCount"].as_i64().unwrap_or(if kind == "mouseMoved" { 0 } else { 1 });
+                let button = m["button"]
+                    .as_str()
+                    .filter(|b| ["none", "left", "middle", "right"].contains(b))
+                    .unwrap_or("none")
+                    .to_owned();
+                let clicks =
+                    m["clickCount"]
+                        .as_i64()
+                        .unwrap_or(if kind == "mouseMoved" { 0 } else { 1 });
                 let (x, y) = (num("x"), num("y"));
                 let event = json!({ "type": kind, "x": x, "y": y, "button": button, "buttons": m["buttons"].as_i64().unwrap_or(0), "clickCount": clicks, "modifiers": modifiers });
                 // A click that opens a dialog would hold the queue until the dialog closes.
@@ -1937,26 +2744,42 @@ impl ServerBrowser {
             "key" => {
                 let key = m["key"].as_str().unwrap_or_default().to_owned();
                 let code = m["code"].as_str().unwrap_or_default().to_owned();
-                let slot = if code.is_empty() { key.clone() } else { code.clone() };
+                let slot = if code.is_empty() {
+                    key.clone()
+                } else {
+                    code.clone()
+                };
                 if m["action"] == "up" {
                     session.call("Input.dispatchKeyEvent", json!({ "type": "keyUp", "key": key, "code": code, "modifiers": modifiers })).await.map_err(cdp_failed)?;
                     locked(&link.pressed_keys).remove(&slot);
                     return Ok(());
                 }
                 let text = m["text"].as_str().filter(|t| !t.is_empty());
-                let vk = m["keyCode"].as_i64().unwrap_or_else(|| if key.chars().count() == 1 { key.to_uppercase().chars().next().map_or(0, |c| c as i64) } else { 0 });
+                let vk = m["keyCode"].as_i64().unwrap_or_else(|| {
+                    if key.chars().count() == 1 {
+                        key.to_uppercase().chars().next().map_or(0, |c| c as i64)
+                    } else {
+                        0
+                    }
+                });
                 let mut event = json!({ "type": if text.is_some() { "keyDown" } else { "rawKeyDown" }, "key": key, "code": code, "modifiers": modifiers, "windowsVirtualKeyCode": vk });
                 if let Some(text) = text {
                     event["text"] = json!(text);
                     event["unmodifiedText"] = json!(text);
                 }
-                session.call("Input.dispatchKeyEvent", event).await.map_err(cdp_failed)?;
+                session
+                    .call("Input.dispatchKeyEvent", event)
+                    .await
+                    .map_err(cdp_failed)?;
                 locked(&link.pressed_keys).insert(slot, (key, code));
             }
             "text" => {
                 if let Some(text) = m["text"].as_str().filter(|t| !t.is_empty()) {
                     let text: String = text.chars().take(10_000).collect();
-                    session.call("Input.insertText", json!({ "text": text })).await.map_err(cdp_failed)?;
+                    session
+                        .call("Input.insertText", json!({ "text": text }))
+                        .await
+                        .map_err(cdp_failed)?;
                 }
             }
             "resize" => {
@@ -1972,24 +2795,41 @@ impl ServerBrowser {
                 }
             }
             "viewport" => {
-                let setting: Viewport = serde_json::from_value(m["setting"].clone()).map_err(|e| OpError::execution(e.to_string()))?;
+                let setting: Viewport = serde_json::from_value(m["setting"].clone())
+                    .map_err(|e| OpError::execution(e.to_string()))?;
                 manager()
-                    .resize(self.epoch(), ResizeInput { thread_id: tab.thread_id.clone(), tab_id: tab.tab_id.clone(), viewport: setting.clone() })
+                    .resize(
+                        self.epoch(),
+                        ResizeInput {
+                            thread_id: tab.thread_id.clone(),
+                            tab_id: tab.tab_id.clone(),
+                            viewport: setting.clone(),
+                        },
+                    )
                     .map_err(|e| OpError::execution(e.to_string()))?;
                 tab.st().setting = setting;
                 self.apply_size(tab).await;
             }
             "navigate" => {
                 if let Some(url) = m["url"].as_str() {
-                    let url = normalize_preview_url(url).map_err(|_| OpError::execution("invalid URL"))?;
+                    let url = normalize_preview_url(url)
+                        .map_err(|_| OpError::execution("invalid URL"))?;
                     let _ = self.start_navigation(tab, &url).await;
                 }
             }
             "history" => {
                 let h = tab.call("Page.getNavigationHistory", json!({})).await?;
-                let index = h["currentIndex"].as_i64().unwrap_or(0) + if num("delta") < 0.0 { -1 } else { 1 };
-                if let Some(entry) = h["entries"].as_array().and_then(|e| usize::try_from(index).ok().and_then(|i| e.get(i))) {
-                    tab.call("Page.navigateToHistoryEntry", json!({ "entryId": entry["id"] })).await?;
+                let index = h["currentIndex"].as_i64().unwrap_or(0)
+                    + if num("delta") < 0.0 { -1 } else { 1 };
+                if let Some(entry) = h["entries"]
+                    .as_array()
+                    .and_then(|e| usize::try_from(index).ok().and_then(|i| e.get(i)))
+                {
+                    tab.call(
+                        "Page.navigateToHistoryEntry",
+                        json!({ "entryId": entry["id"] }),
+                    )
+                    .await?;
                 }
             }
             "stopLoading" => {
@@ -1998,19 +2838,32 @@ impl ServerBrowser {
                 self.report_loaded(tab).await;
             }
             "reload" => {
-                let crashed = tab.st().load_error.as_ref().filter(|e| e.description == "Page crashed").map(|e| e.url.clone());
+                let crashed = tab
+                    .st()
+                    .load_error
+                    .as_ref()
+                    .filter(|e| e.description == "Page crashed")
+                    .map(|e| e.url.clone());
                 match crashed {
                     Some(url) => {
                         let _ = self.start_navigation(tab, &url).await;
                     }
                     None => {
-                        tab.call("Page.reload", json!({ "ignoreCache": m["ignoreCache"] == true })).await?;
+                        tab.call(
+                            "Page.reload",
+                            json!({ "ignoreCache": m["ignoreCache"] == true }),
+                        )
+                        .await?;
                     }
                 }
             }
             "probe" => {
                 let (x, y) = (num("x"), num("y"));
-                let editable = self.eval(tab, &format!("{EDITABLE_AT_POINT}({x}, {y})")).await.unwrap_or(Value::Null) == true;
+                let editable = self
+                    .eval(tab, &format!("{EDITABLE_AT_POINT}({x}, {y})"))
+                    .await
+                    .unwrap_or(Value::Null)
+                    == true;
                 link.text(json!({ "type": "probe", "x": x, "y": y, "editable": editable }));
             }
             _ => {}
@@ -2036,13 +2889,38 @@ impl ServerBrowser {
 
     /// t3code `captureHtmlScreenshot`: the page served at a private origin in a fresh
     /// context, measured, and captured up to 4,000 px tall.
-    pub async fn html_preview(self: &Arc<Self>, html: String, width: u32, dark: bool) -> Result<HtmlShot, String> {
-        let chrome = self.chrome_for("default").await.map_err(|e| e.to_string())?;
+    pub async fn html_preview(
+        self: &Arc<Self>,
+        html: String,
+        width: u32,
+        dark: bool,
+    ) -> Result<HtmlShot, String> {
+        let chrome = self
+            .chrome_for("default")
+            .await
+            .map_err(|e| e.to_string())?;
         let cdp = chrome.cdp.clone();
-        let ctx = cdp.call(None, "Target.createBrowserContext", json!({ "disposeOnDetach": false })).await.map_err(|e| e.to_string())?;
-        let ctx = ctx["browserContextId"].as_str().unwrap_or_default().to_owned();
-        let shot = tokio::time::timeout(HTML_TIMEOUT, capture_html(&cdp, &ctx, html, width, dark)).await;
-        let _ = cdp.call(None, "Target.disposeBrowserContext", json!({ "browserContextId": ctx })).await;
+        let ctx = cdp
+            .call(
+                None,
+                "Target.createBrowserContext",
+                json!({ "disposeOnDetach": false }),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        let ctx = ctx["browserContextId"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let shot =
+            tokio::time::timeout(HTML_TIMEOUT, capture_html(&cdp, &ctx, html, width, dark)).await;
+        let _ = cdp
+            .call(
+                None,
+                "Target.disposeBrowserContext",
+                json!({ "browserContextId": ctx }),
+            )
+            .await;
         match shot {
             Ok(r) => r,
             Err(_) => Err("the page did not finish loading within 20 seconds".into()),
@@ -2050,14 +2928,36 @@ impl ServerBrowser {
     }
 }
 
-async fn capture_html(cdp: &Arc<Cdp>, ctx: &str, html: String, width: u32, dark: bool) -> Result<HtmlShot, String> {
+async fn capture_html(
+    cdp: &Arc<Cdp>,
+    ctx: &str,
+    html: String,
+    width: u32,
+    dark: bool,
+) -> Result<HtmlShot, String> {
     let e = |e: CdpError| e.to_string();
-    let target = cdp.call(None, "Target.createTarget", json!({ "url": "about:blank", "browserContextId": ctx })).await.map_err(e)?;
-    let (session, mut events) = cdp.attach(target["targetId"].as_str().unwrap_or_default()).await.map_err(e)?;
+    let target = cdp
+        .call(
+            None,
+            "Target.createTarget",
+            json!({ "url": "about:blank", "browserContextId": ctx }),
+        )
+        .await
+        .map_err(e)?;
+    let (session, mut events) = cdp
+        .attach(target["targetId"].as_str().unwrap_or_default())
+        .await
+        .map_err(e)?;
     for method in ["Page.enable", "Runtime.enable", "Log.enable"] {
         session.call(method, json!({})).await.map_err(e)?;
     }
-    session.call("Fetch.enable", json!({ "patterns": [{ "urlPattern": "*" }] })).await.map_err(e)?;
+    session
+        .call(
+            "Fetch.enable",
+            json!({ "patterns": [{ "urlPattern": "*" }] }),
+        )
+        .await
+        .map_err(e)?;
     session
         .call("Emulation.setDeviceMetricsOverride", json!({ "width": width, "height": HTML_VIEWPORT_HEIGHT, "deviceScaleFactor": HTML_RENDER_SCALE, "mobile": false }))
         .await
@@ -2066,7 +2966,13 @@ async fn capture_html(cdp: &Arc<Cdp>, ctx: &str, html: String, width: u32, dark:
         .call("Emulation.setEmulatedMedia", json!({ "features": [{ "name": "prefers-color-scheme", "value": if dark { "dark" } else { "light" } }] }))
         .await
         .map_err(e)?;
-    let main_frame = session.call("Page.getFrameTree", json!({})).await.map_err(e)?["frameTree"]["frame"]["id"].as_str().unwrap_or_default().to_owned();
+    let main_frame = session
+        .call("Page.getFrameTree", json!({}))
+        .await
+        .map_err(e)?["frameTree"]["frame"]["id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
     let body = base64::engine::general_purpose::STANDARD.encode(html.as_bytes());
     let console: Arc<Mutex<(Vec<(String, String)>, usize)>> = Arc::default();
     let (loaded_tx, loaded_rx) = tokio::sync::oneshot::channel::<()>();
@@ -2078,7 +2984,13 @@ async fn capture_html(cdp: &Arc<Cdp>, ctx: &str, html: String, width: u32, dark:
                 let entry = match method.as_str() {
                     "Fetch.requestPaused" => {
                         let id = p["requestId"].clone();
-                        let url = p["request"]["url"].as_str().unwrap_or_default().split('#').next().unwrap_or_default().to_owned();
+                        let url = p["request"]["url"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .split('#')
+                            .next()
+                            .unwrap_or_default()
+                            .to_owned();
                         let answer = if url == HTML_PAGE_URL {
                             session
                                 .call("Fetch.fulfillRequest", json!({ "requestId": id, "responseCode": 200, "responseHeaders": [{ "name": "Content-Type", "value": "text/html; charset=utf-8" }], "body": body }))
@@ -2086,11 +2998,20 @@ async fn capture_html(cdp: &Arc<Cdp>, ctx: &str, html: String, width: u32, dark:
                         } else if url == HTML_FAVICON_URL {
                             // The browser asks for one; the page has none.
                             session.call("Fetch.fulfillRequest", json!({ "requestId": id, "responseCode": 204, "responseHeaders": [] })).await
-                        } else if p["resourceType"] == "Document" && p["frameId"].as_str() == Some(main_frame.as_str()) {
+                        } else if p["resourceType"] == "Document"
+                            && p["frameId"].as_str() == Some(main_frame.as_str())
+                        {
                             // The main frame stays on the page.
-                            session.call("Fetch.failRequest", json!({ "requestId": id, "errorReason": "AccessDenied" })).await
+                            session
+                                .call(
+                                    "Fetch.failRequest",
+                                    json!({ "requestId": id, "errorReason": "AccessDenied" }),
+                                )
+                                .await
                         } else {
-                            session.call("Fetch.continueRequest", json!({ "requestId": id })).await
+                            session
+                                .call("Fetch.continueRequest", json!({ "requestId": id }))
+                                .await
                         };
                         let _ = answer;
                         None
@@ -2109,18 +3030,41 @@ async fn capture_html(cdp: &Arc<Cdp>, ctx: &str, html: String, width: u32, dark:
                             "error" | "assert" => Some("error"),
                             _ => None,
                         };
-                        level.map(|l| (l.to_owned(), p["args"].as_array().map(|a| a.iter().map(remote_text).collect::<Vec<_>>().join(" ")).unwrap_or_default()))
+                        level.map(|l| {
+                            (
+                                l.to_owned(),
+                                p["args"]
+                                    .as_array()
+                                    .map(|a| {
+                                        a.iter().map(remote_text).collect::<Vec<_>>().join(" ")
+                                    })
+                                    .unwrap_or_default(),
+                            )
+                        })
                     }
                     "Runtime.exceptionThrown" => {
                         let d = &p["exceptionDetails"];
-                        Some(("error".to_owned(), d["exception"]["description"].as_str().or(d["text"].as_str()).unwrap_or_default().to_owned()))
+                        Some((
+                            "error".to_owned(),
+                            d["exception"]["description"]
+                                .as_str()
+                                .or(d["text"].as_str())
+                                .unwrap_or_default()
+                                .to_owned(),
+                        ))
                     }
                     "Log.entryAdded" => {
                         let entry = &p["entry"];
                         let level = entry["level"].as_str().unwrap_or_default();
                         (level == "error" || level == "warning").then(|| {
                             let text = entry["text"].as_str().unwrap_or_default();
-                            (level.to_owned(), match entry["url"].as_str() { Some(url) => format!("{text} {url}"), None => text.to_owned() })
+                            (
+                                level.to_owned(),
+                                match entry["url"].as_str() {
+                                    Some(url) => format!("{text} {url}"),
+                                    None => text.to_owned(),
+                                },
+                            )
                         })
                     }
                     _ => None,
@@ -2131,38 +3075,79 @@ async fn capture_html(cdp: &Arc<Cdp>, ctx: &str, html: String, width: u32, dark:
                         c.1 += 1;
                     } else {
                         let text = text.replace(HTML_PAGE_URL, "page.html");
-                        let clipped = if text.chars().count() > HTML_MAX_CONSOLE_CHARS { format!("{}…", text.chars().take(HTML_MAX_CONSOLE_CHARS).collect::<String>()) } else { text };
+                        let clipped = if text.chars().count() > HTML_MAX_CONSOLE_CHARS {
+                            format!(
+                                "{}…",
+                                text.chars()
+                                    .take(HTML_MAX_CONSOLE_CHARS)
+                                    .collect::<String>()
+                            )
+                        } else {
+                            text
+                        };
                         c.0.push((level, clipped));
                     }
                 }
             }
         })
     };
-    let nav = session.call("Page.navigate", json!({ "url": HTML_PAGE_URL })).await.map_err(e)?;
+    let nav = session
+        .call("Page.navigate", json!({ "url": HTML_PAGE_URL }))
+        .await
+        .map_err(e)?;
     if nav["errorText"].as_str().is_some_and(|t| !t.is_empty()) {
         pump.abort();
         return Err("the page could not be opened".into());
     }
     let _ = loaded_rx.await;
     let settle = "document.fonts.ready.then(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true)))))";
-    let _ = session.call("Runtime.evaluate", json!({ "expression": settle, "awaitPromise": true })).await;
+    let _ = session
+        .call(
+            "Runtime.evaluate",
+            json!({ "expression": settle, "awaitPromise": true }),
+        )
+        .await;
     let measure = "(() => { const root = document.documentElement; return root.scrollHeight > root.clientHeight ? root.scrollHeight : root.getBoundingClientRect().height; })()";
-    let measured = session.call("Runtime.evaluate", json!({ "expression": measure, "returnByValue": true })).await.map_err(e)?;
-    let content_height = measured["result"]["value"].as_f64().unwrap_or(0.0).ceil().max(0.0) as u64;
+    let measured = session
+        .call(
+            "Runtime.evaluate",
+            json!({ "expression": measure, "returnByValue": true }),
+        )
+        .await
+        .map_err(e)?;
+    let content_height = measured["result"]["value"]
+        .as_f64()
+        .unwrap_or(0.0)
+        .ceil()
+        .max(0.0) as u64;
     let captured_height = content_height.clamp(1, HTML_MAX_CAPTURE_HEIGHT);
     // Drawn at 2x, then scaled down when the long side would pass HTML_MAX_PIXELS.
-    let scale = (HTML_MAX_PIXELS / (f64::from(width).max(captured_height as f64) * HTML_RENDER_SCALE)).min(1.0);
-    let pixels = ((f64::from(width) * HTML_RENDER_SCALE * scale).round() as u32, (captured_height as f64 * HTML_RENDER_SCALE * scale).round() as u32);
+    let scale = (HTML_MAX_PIXELS
+        / (f64::from(width).max(captured_height as f64) * HTML_RENDER_SCALE))
+        .min(1.0);
+    let pixels = (
+        (f64::from(width) * HTML_RENDER_SCALE * scale).round() as u32,
+        (captured_height as f64 * HTML_RENDER_SCALE * scale).round() as u32,
+    );
     let clip = json!({ "x": 0, "y": 0, "width": width, "height": captured_height, "scale": scale });
     let shot = session
         .call("Page.captureScreenshot", json!({ "format": "jpeg", "quality": SCREENSHOT_QUALITY, "captureBeyondViewport": true, "clip": clip }))
         .await
         .map_err(e)?;
     pump.abort();
-    let _ = cdp.call(None, "Target.closeTarget", json!({ "targetId": target["targetId"] })).await;
+    let _ = cdp
+        .call(
+            None,
+            "Target.closeTarget",
+            json!({ "targetId": target["targetId"] }),
+        )
+        .await;
     let (mut messages, omitted) = locked(&console).clone();
     if omitted > 0 {
-        messages.push(("warning".into(), format!("{omitted} more console messages were omitted.")));
+        messages.push((
+            "warning".into(),
+            format!("{omitted} more console messages were omitted."),
+        ));
     }
     let image = shot["data"].as_str().unwrap_or_default().to_owned();
     let pixels = base64::engine::general_purpose::STANDARD
@@ -2170,13 +3155,21 @@ async fn capture_html(cdp: &Arc<Cdp>, ctx: &str, html: String, width: u32, dark:
         .ok()
         .and_then(|bytes| imagesize::blob_size(&bytes).ok())
         .map_or(pixels, |size| (size.width as u32, size.height as u32));
-    Ok(HtmlShot { image, pixels, content_height, captured_height, console: messages })
+    Ok(HtmlShot {
+        image,
+        pixels,
+        content_height,
+        captured_height,
+        console: messages,
+    })
 }
 
 impl Viewer {
     /// A message the viewer sent (anything but an `ack`).
     pub async fn input(&self, message: Value) {
-        self.browser.viewer_input(&self.tab, &self.link, message).await;
+        self.browser
+            .viewer_input(&self.tab, &self.link, message)
+            .await;
     }
 
     /// What the viewer is sent (taken once; later calls get a closed queue).
@@ -2220,11 +3213,18 @@ fn status_url(st: &TabState) -> Value {
     if let Some(e) = &st.load_error {
         return json!(e.url);
     }
-    if st.url == "about:blank" || st.url.is_empty() { Value::Null } else { json!(clip_url(&st.url)) }
+    if st.url == "about:blank" || st.url.is_empty() {
+        Value::Null
+    } else {
+        json!(clip_url(&st.url))
+    }
 }
 
 fn point_of(answer: &Value) -> (f64, f64) {
-    (answer["x"].as_f64().unwrap_or(0.0), answer["y"].as_f64().unwrap_or(0.0))
+    (
+        answer["x"].as_f64().unwrap_or(0.0),
+        answer["y"].as_f64().unwrap_or(0.0),
+    )
 }
 
 fn capped((w, h): (u32, u32)) -> (u32, u32) {
@@ -2233,7 +3233,10 @@ fn capped((w, h): (u32, u32)) -> (u32, u32) {
         (w, h)
     } else {
         let scale = f64::from(MAX_SCREENSHOT_EDGE) / f64::from(long);
-        (((f64::from(w) * scale).round() as u32).max(1), ((f64::from(h) * scale).round() as u32).max(1))
+        (
+            ((f64::from(w) * scale).round() as u32).max(1),
+            ((f64::from(h) * scale).round() as u32).max(1),
+        )
     }
 }
 
@@ -2241,11 +3244,18 @@ fn capped((w, h): (u32, u32)) -> (u32, u32) {
 fn shrink(png: &[u8]) -> Option<(String, (u32, u32))> {
     let image = image::load_from_memory_with_format(png, image::ImageFormat::Png).ok()?;
     let (w, h) = capped((image.width(), image.height()));
-    let small = if (image.width(), image.height()) == (w, h) { image } else { image.resize_exact(w, h, image::imageops::FilterType::Lanczos3) };
+    let small = if (image.width(), image.height()) == (w, h) {
+        image
+    } else {
+        image.resize_exact(w, h, image::imageops::FilterType::Lanczos3)
+    };
     let mut out = std::io::Cursor::new(Vec::new());
     let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, SCREENSHOT_QUALITY);
     small.to_rgb8().write_with_encoder(encoder).ok()?;
-    Some((base64::engine::general_purpose::STANDARD.encode(out.into_inner()), (w, h)))
+    Some((
+        base64::engine::general_purpose::STANDARD.encode(out.into_inner()),
+        (w, h),
+    ))
 }
 
 fn locator_error(e: LocatorError, operation: &str, kind: &str) -> OpError {
@@ -2260,25 +3270,42 @@ fn locator_error(e: LocatorError, operation: &str, kind: &str) -> OpError {
             } else {
                 "selector takes CSS; use locator for aria-ref=<ref>, role, or text targets."
             };
-            OpError::new("PreviewAutomationInvalidSelectorError", format!("Preview automation {operation} received an invalid {kind}. {guidance}"))
+            OpError::new(
+                "PreviewAutomationInvalidSelectorError",
+                format!("Preview automation {operation} received an invalid {kind}. {guidance}"),
+            )
         }
     }
 }
 
 /// `resolveNavigationUrl`: a URL, or a dev-server port of this machine.
 fn navigation_url(input: &Value) -> Result<String, OpError> {
-    let invalid = |e: crate::rpc::preview::InvalidUrl| OpError::execution(crate::rpc::admin_failure::Failure::from(e).to_string());
+    let invalid = |e: crate::rpc::preview::InvalidUrl| {
+        OpError::execution(crate::rpc::admin_failure::Failure::from(e).to_string())
+    };
     if let Some(url) = input["url"].as_str() {
         return normalize_preview_url(url).map_err(invalid);
     }
     let target = &input["target"];
     match target["kind"].as_str() {
-        Some("url") => normalize_preview_url(target["url"].as_str().unwrap_or_default()).map_err(invalid),
+        Some("url") => {
+            normalize_preview_url(target["url"].as_str().unwrap_or_default()).map_err(invalid)
+        }
         Some("environment-port") => {
-            let port = target["port"].as_u64().filter(|p| (1..65_536).contains(p)).ok_or_else(|| OpError::execution("Provide a port from 1 to 65535."))?;
+            let port = target["port"]
+                .as_u64()
+                .filter(|p| (1..65_536).contains(p))
+                .ok_or_else(|| OpError::execution("Provide a port from 1 to 65535."))?;
             let path = target["path"].as_str().unwrap_or("");
-            let path = if path.is_empty() || path.starts_with('/') { path.to_owned() } else { format!("/{path}") };
-            Ok(format!("{}://localhost:{port}{path}", target["protocol"].as_str().unwrap_or("http")))
+            let path = if path.is_empty() || path.starts_with('/') {
+                path.to_owned()
+            } else {
+                format!("/{path}")
+            };
+            Ok(format!(
+                "{}://localhost:{port}{path}",
+                target["protocol"].as_str().unwrap_or("http")
+            ))
         }
         _ => Err(OpError::execution("Provide exactly one of url or target.")),
     }
@@ -2291,23 +3318,42 @@ fn resize_setting(input: &Value) -> Result<Viewport, OpError> {
         Some("fill") => Ok(Viewport::Fill),
         Some("preset") => {
             let id = input["preset"].as_str().unwrap_or_default();
-            let (_, w, h) = PRESETS.iter().find(|(p, ..)| *p == id).ok_or_else(|| OpError::execution(format!("Unknown preview viewport preset: {id}")))?;
+            let (_, w, h) = PRESETS.iter().find(|(p, ..)| *p == id).ok_or_else(|| {
+                OpError::execution(format!("Unknown preview viewport preset: {id}"))
+            })?;
             let landscape = input["orientation"] == "landscape";
             let portrait = input["orientation"] == "portrait";
             let native_portrait = h >= w;
             let swap = (landscape && native_portrait) || (portrait && !native_portrait);
             let (w, h) = if swap { (*h, *w) } else { (*w, *h) };
-            Ok(Viewport::Preset { width: n(w), height: n(h), preset_id: id.to_owned() })
+            Ok(Viewport::Preset {
+                width: n(w),
+                height: n(h),
+                preset_id: id.to_owned(),
+            })
         }
         Some("freeform") => {
             let w = input["width"].as_u64().and_then(|v| u32::try_from(v).ok());
             let h = input["height"].as_u64().and_then(|v| u32::try_from(v).ok());
             match (w, h) {
-                (Some(w), Some(h)) if (240..=3840).contains(&w) && (240..=3840).contains(&h) && u64::from(w) * u64::from(h) <= 3840 * 2160 => Ok(Viewport::Freeform { width: n(w), height: n(h) }),
-                _ => Err(OpError::execution("Freeform mode requires width and height from 240 to 3840, at most 3840x2160 pixels in area.")),
+                (Some(w), Some(h))
+                    if (240..=3840).contains(&w)
+                        && (240..=3840).contains(&h)
+                        && u64::from(w) * u64::from(h) <= 3840 * 2160 =>
+                {
+                    Ok(Viewport::Freeform {
+                        width: n(w),
+                        height: n(h),
+                    })
+                }
+                _ => Err(OpError::execution(
+                    "Freeform mode requires width and height from 240 to 3840, at most 3840x2160 pixels in area.",
+                )),
             }
         }
-        _ => Err(OpError::execution("mode is one of fill, freeform or preset.")),
+        _ => Err(OpError::execution(
+            "mode is one of fill, freeform or preset.",
+        )),
     }
 }
 
@@ -2317,26 +3363,54 @@ mod tests {
 
     #[test]
     fn viewports_resolve() {
-        assert_eq!(resize_setting(&json!({ "mode": "fill" })).unwrap(), Viewport::Fill);
-        let preset = resize_setting(&json!({ "mode": "preset", "preset": "iphone-se", "orientation": "landscape" })).unwrap();
-        assert_eq!(json!(preset), json!({ "_tag": "preset", "width": 667, "height": 375, "presetId": "iphone-se" }));
-        let free = resize_setting(&json!({ "mode": "freeform", "width": 800, "height": 600 })).unwrap();
+        assert_eq!(
+            resize_setting(&json!({ "mode": "fill" })).unwrap(),
+            Viewport::Fill
+        );
+        let preset = resize_setting(
+            &json!({ "mode": "preset", "preset": "iphone-se", "orientation": "landscape" }),
+        )
+        .unwrap();
+        assert_eq!(
+            json!(preset),
+            json!({ "_tag": "preset", "width": 667, "height": 375, "presetId": "iphone-se" })
+        );
+        let free =
+            resize_setting(&json!({ "mode": "freeform", "width": 800, "height": 600 })).unwrap();
         assert_eq!(fixed_size(&free), Some((800, 600)));
-        assert!(resize_setting(&json!({ "mode": "freeform", "width": 100, "height": 600 })).is_err());
+        assert!(
+            resize_setting(&json!({ "mode": "freeform", "width": 100, "height": 600 })).is_err()
+        );
         assert!(resize_setting(&json!({ "mode": "preset", "preset": "nope" })).is_err());
-        assert_eq!(capped((2560, 1600)), (2048, 1280), "a 1280-wide viewport at 2x");
+        assert_eq!(
+            capped((2560, 1600)),
+            (2048, 1280),
+            "a 1280-wide viewport at 2x"
+        );
         assert_eq!(capped((1280, 800)), (1280, 800));
-        assert_eq!(capped((750, 3000)), (512, 2048), "the long side is capped, tall or wide");
+        assert_eq!(
+            capped((750, 3000)),
+            (512, 2048),
+            "the long side is capped, tall or wide"
+        );
     }
 
     #[test]
     fn a_large_screenshot_is_scaled_and_sent_as_jpeg() {
         use base64::Engine;
         let mut png = std::io::Cursor::new(Vec::new());
-        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(2560, 1600, image::Rgb([200, 30, 30]))).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            2560,
+            1600,
+            image::Rgb([200, 30, 30]),
+        ))
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
         let (data, size) = shrink(png.get_ref()).unwrap();
         assert_eq!(size, (2048, 1280));
-        let bytes = base64::engine::general_purpose::STANDARD.decode(data).unwrap();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .unwrap();
         assert!(bytes.starts_with(&[0xFF, 0xD8]), "JPEG");
         let read = imagesize::blob_size(&bytes).unwrap();
         assert_eq!((read.width, read.height), (2048, 1280));
@@ -2345,16 +3419,49 @@ mod tests {
     #[test]
     fn dev_server_targets_are_this_machine() {
         assert_eq!(navigation_url(&json!({ "target": { "kind": "environment-port", "port": 5173, "path": "settings?tab=1" } })).unwrap(), "http://localhost:5173/settings?tab=1");
-        assert_eq!(navigation_url(&json!({ "url": "localhost:3000" })).unwrap(), "http://localhost:3000/");
+        assert_eq!(
+            navigation_url(&json!({ "url": "localhost:3000" })).unwrap(),
+            "http://localhost:3000/"
+        );
         assert!(navigation_url(&json!({ "url": "file:///etc/passwd" })).is_err());
-        assert_eq!(diagnostic_url("http://u:p@a.test/x?q=1#f"), "http://a.test/x");
+        assert_eq!(
+            diagnostic_url("http://u:p@a.test/x?q=1#f"),
+            "http://a.test/x"
+        );
     }
 
     #[test]
     fn reported_profiles_keep_the_built_in_ones_first() {
-        let r = resolve_profiles(vec![BrowserProfile { id: "work".into(), name: "Work".into(), kind: "incognito".into() }, BrowserProfile { id: "default".into(), name: "Mine".into(), kind: "persistent".into() }], "work");
-        assert_eq!(r.profiles.iter().map(|p| (p.id.as_str(), p.kind.as_str())).collect::<Vec<_>>(), [("default", "persistent"), ("incognito", "incognito"), ("work", "persistent")]);
+        let r = resolve_profiles(
+            vec![
+                BrowserProfile {
+                    id: "work".into(),
+                    name: "Work".into(),
+                    kind: "incognito".into(),
+                },
+                BrowserProfile {
+                    id: "default".into(),
+                    name: "Mine".into(),
+                    kind: "persistent".into(),
+                },
+            ],
+            "work",
+        );
+        assert_eq!(
+            r.profiles
+                .iter()
+                .map(|p| (p.id.as_str(), p.kind.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("default", "persistent"),
+                ("incognito", "incognito"),
+                ("work", "persistent")
+            ]
+        );
         assert_eq!(r.default_profile_id, "work");
-        assert_eq!(resolve_profiles(vec![], "gone").default_profile_id, "default");
+        assert_eq!(
+            resolve_profiles(vec![], "gone").default_profile_id,
+            "default"
+        );
     }
 }

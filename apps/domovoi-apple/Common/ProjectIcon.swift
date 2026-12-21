@@ -48,20 +48,24 @@ struct ProjectIconTile: View, @preconcurrency Equatable {
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
+        // Observe `version` only when this tile actually displays a remote image URL.
+        let image: PlatformImage? = icon.imageUrl.flatMap { url in
+            _ = ProjectIconStore.shared.version
+            return ProjectIconStore.shared.cachedImage(for: url)
+        }
         Group {
-            if let address = icon.imageUrl, let url = URL(string: address) {
-                AsyncImage(url: url) { phase in
-                    if let image = phase.image { image.resizable().scaledToFit() }
-                    else { glyph }
-                }
+            if let image {
+                Image(platformImage: image).resizable().scaledToFit()
             } else {
                 glyph
             }
         }
         .frame(width: size, height: size)
         .clipShape(RoundedRectangle(cornerRadius: size * 0.25, style: .continuous))
-        .task(id: icon.loadKey) {
-            if icon.loadKey != nil { core?.update(.loadProjectIcon(projectId: icon.projectId)) }
+        .onAppear {
+            if icon.loadKey != nil || icon.imageUrl != nil {
+                ProjectIconStore.shared.ensureResolved(icon, core: core)
+            }
         }
         .accessibilityHidden(true)
     }
@@ -81,13 +85,21 @@ struct ProjectIconTile: View, @preconcurrency Equatable {
     static func == (lhs: Self, rhs: Self) -> Bool { lhs.icon == rhs.icon && lhs.size == rhs.size }
 }
 
-struct ThreadAvatar: View {
+struct ThreadAvatar: View, @MainActor Equatable {
     let icon: ProjectIconView
     let status: String
     var unread: Bool = false
     var selected: Bool = false
     let size: CGFloat
     let core: Core
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.icon == rhs.icon
+            && lhs.status == rhs.status
+            && lhs.unread == rhs.unread
+            && lhs.selected == rhs.selected
+            && lhs.size == rhs.size
+    }
 
     var body: some View {
         ProjectIconTile(icon: icon, size: size, core: core)

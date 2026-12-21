@@ -1,23 +1,26 @@
 //! domovoi-server: Rust execution server, wire-compatible with t3code's `apps/server`.
 
+// The Mac linker says of a debug server this size that a panic unwinds slower
+// than it could (its unwind table is over 16 MB). Release builds are far smaller.
+#![cfg_attr(debug_assertions, allow(linker_messages))]
+
 mod acp_cli;
 mod acp_registry;
 mod adapters;
 mod agent_instructions;
+mod agent_sessions;
+mod agent_sync;
+mod agent_tools;
 mod antigravity;
 mod artifacts;
 mod attachments;
-mod agent_sessions;
-mod agent_sync;
 mod auth;
 mod autostart;
 mod blobs;
 mod checkpoint;
 mod claude_acp;
-mod codex_account;
-mod claude_cli;
-mod claude_limits;
 mod cli;
+mod codex_account;
 #[cfg(test)]
 mod command_differential;
 mod config_failure;
@@ -30,12 +33,13 @@ mod diagrams;
 mod doctor;
 mod document_text;
 mod failover;
+mod file_images;
 mod folder_access;
 mod gh;
 mod glab;
+mod host_pressure;
 mod http;
 mod indexer;
-mod file_images;
 mod jsonrpc;
 mod keep_awake;
 mod keybindings;
@@ -43,47 +47,53 @@ mod lfs;
 mod lifecycle;
 mod local;
 mod logging;
+mod machine_handoff;
 mod managed;
 mod mcp;
+mod model_services;
+mod oauth_callback;
 mod orchestration;
+mod peer_delegation;
+mod peer_links;
 #[cfg(test)]
 mod perf_tests;
-mod peer_links;
-mod machine_handoff;
 mod permissions;
 mod pi_rpc;
 mod policy;
-mod preview;
 mod pr_watcher;
+mod preview;
+mod process;
 mod project_icons;
 mod project_scripts;
-mod process;
+mod prompt_suggestions;
 mod provider_switch;
 mod provider_update;
 mod providers;
 mod push;
+mod push_crypto;
 mod push_web;
 #[cfg(test)]
 mod record_dumps;
 mod remote;
 mod review;
 mod rpc;
-mod service;
-mod settings;
-mod shell_env;
-mod skills;
+mod run_output;
 mod scheduled_tasks;
 mod secrets;
 #[cfg(test)]
 mod sent_tests;
+mod service;
+mod settings;
+mod shell_env;
+mod skills;
 mod state;
 mod store;
 mod terminal;
-mod time_fmt;
 #[cfg(test)]
 mod test_records;
 mod text_gen;
 mod thread_permissions;
+mod time_fmt;
 mod tool_images;
 mod trace_diagnostics;
 mod trace_writer;
@@ -91,25 +101,26 @@ mod trace_writer;
 mod tray;
 mod untrusted;
 mod usage;
-mod usage_pricing;
 mod usage_limits;
+mod usage_pricing;
 mod usage_recovery;
 mod util;
 mod vcs;
 mod vcs_ops;
 mod webhooks;
-mod wire;
 #[cfg(windows)]
 mod win;
-mod worktree_setup;
+mod wire;
 mod workspace;
+mod worktree_setup;
 
+use crate::wire::environment::{
+    DATABASE_MIGRATION, EnvironmentDescriptor, ORCHESTRATION_PROTOCOL_VERSION, Platform,
+    SERVER_VERSION,
+};
 use clap::Parser;
 use std::path::PathBuf;
 use std::sync::Arc;
-use crate::wire::environment::{
-    DATABASE_MIGRATION, EnvironmentDescriptor, ORCHESTRATION_PROTOCOL_VERSION, Platform, SERVER_VERSION,
-};
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -238,6 +249,14 @@ enum Cmd {
         #[command(subcommand)]
         action: cli::ProvidersCmd,
     },
+    /// The model services Codex and Claude Code can run on (DeepSeek, Z.ai,
+    /// a self-hosted server…): list, presets, add, edit, test, models,
+    /// default, remove. Goes through the running server; with none running,
+    /// changes the home directory's files.
+    Services {
+        #[command(subcommand)]
+        action: cli::ServicesCmd,
+    },
     /// Stop the running server using this home directory.
     Stop,
     /// Check what a server using this home directory needs: the home
@@ -309,16 +328,35 @@ fn carried_flags(args: &Args) -> Vec<String> {
 }
 
 fn default_home() -> PathBuf {
-    dirs::home_dir().unwrap_or_else(|| ".".into()).join(".domovoi")
+    dirs::home_dir()
+        .unwrap_or_else(|| ".".into())
+        .join(".domovoi")
 }
 
 fn machine_label() -> String {
     let run = |cmd: &str, args: &[&str]| {
-        crate::process::output_blocking(crate::process::blocking_command(cmd).args(args), crate::process::QUICK).ok().filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned()).filter(|s| !s.is_empty())
+        crate::process::output_blocking(
+            crate::process::blocking_command(cmd).args(args),
+            crate::process::QUICK,
+        )
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .filter(|s| !s.is_empty())
     };
-    let computer_name = if cfg!(target_os = "macos") { run("scutil", &["--get", "ComputerName"]) } else { None };
-    computer_name.or_else(|| sysinfo::System::host_name().ok().as_deref().and_then(short_host_name)).unwrap_or_else(|| "This machine".into())
+    let computer_name = if cfg!(target_os = "macos") {
+        run("scutil", &["--get", "ComputerName"])
+    } else {
+        None
+    };
+    computer_name
+        .or_else(|| {
+            sysinfo::System::host_name()
+                .ok()
+                .as_deref()
+                .and_then(short_host_name)
+        })
+        .unwrap_or_else(|| "This machine".into())
 }
 
 /// A host name without its domain (`fedora-4.home` → `fedora-4`).
@@ -330,7 +368,9 @@ fn short_host_name(name: &str) -> Option<String> {
 type Fallible<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
-    tokio::runtime::Builder::new_multi_thread().enable_all().build()
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
 }
 
 /// How long tasks still running after the server stopped get before the
@@ -341,7 +381,10 @@ pub const RUNTIME_GRACE: std::time::Duration = std::time::Duration::from_secs(2)
 /// blocked on an agent's pipe, a turn mid-way) a moment and drops it. A
 /// runtime simply dropped would wait for its blocking tasks forever, and the
 /// process would never exit. Dropping the tasks ends their child processes.
-pub fn finish(runtime: tokio::runtime::Runtime, serve: impl std::future::Future<Output = Fallible>) -> Fallible {
+pub fn finish(
+    runtime: tokio::runtime::Runtime,
+    serve: impl std::future::Future<Output = Fallible>,
+) -> Fallible {
     let result = runtime.block_on(serve);
     runtime.shutdown_timeout(RUNTIME_GRACE);
     result
@@ -386,7 +429,13 @@ fn base(args: &Args, paths: &state::Paths) -> Fallible<Base> {
     };
     let auth = auth::Auth::new(db.clone());
     let web = format!("http://localhost:{}", args.port);
-    Ok(Base { remote, db, environment, auth, web })
+    Ok(Base {
+        remote,
+        db,
+        environment,
+        auth,
+        web,
+    })
 }
 
 fn main() -> std::process::ExitCode {
@@ -411,13 +460,18 @@ fn run() -> Fallible {
     #[allow(unused_mut)]
     let mut args = Args::parse();
     #[cfg(all(feature = "tray", target_os = "macos"))]
-    if args.command.is_none() && std::env::current_exe().is_ok_and(|exe| autostart::is_app_executable(&exe)) {
+    if args.command.is_none()
+        && std::env::current_exe().is_ok_and(|exe| autostart::is_app_executable(&exe))
+    {
         args.tray = true;
         args.no_startup_code = true;
     }
     // iroh brings reqwest's rustls backend without a crypto provider.
     let _ = rustls::crypto::ring::default_provider().install_default();
-    provider_switch::set_start_up(provider_switch::start_up_ids(&args.disable_provider, std::env::var("DOMOVOI_DISABLED_PROVIDERS").ok().as_deref()));
+    provider_switch::set_start_up(provider_switch::start_up_ids(
+        &args.disable_provider,
+        std::env::var("DOMOVOI_DISABLED_PROVIDERS").ok().as_deref(),
+    ));
     if matches!(args.command, Some(Cmd::AcpMcpBridge)) {
         return runtime()?.block_on(mcp::bridge::run()).map_err(Into::into);
     }
@@ -431,29 +485,59 @@ fn run() -> Fallible {
         use std::io::Write;
         let line = antigravity::browser_url_line(url);
         match to {
-            Some(file) => std::fs::OpenOptions::new().create(true).append(true).open(file)?.write_all(line.as_bytes())?,
+            Some(file) => std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(file)?
+                .write_all(line.as_bytes())?,
             // A closed pipe (the sign-in was cancelled) is no reason to fall back to a browser.
             None => drop(std::io::stderr().write_all(line.as_bytes())),
         }
         return Ok(());
     }
     // Before the home directory is touched: doctor changes nothing.
-    if let Some(Cmd::Doctor { json, records, events }) = &args.command {
+    if let Some(Cmd::Doctor {
+        json,
+        records,
+        events,
+    }) = &args.command
+    {
         let _log = logging::init(None);
         shell_env::hydrate();
         let records = records.then_some(doctor::Records { events: *events });
-        return runtime()?.block_on(doctor::run(&args.home_dir, &args.host, args.port, &args.relays, *json, records));
+        return runtime()?.block_on(doctor::run(
+            &args.home_dir,
+            &args.host,
+            args.port,
+            &args.relays,
+            *json,
+            records,
+        ));
     }
     let paths = state::Paths::new(args.home_dir.clone())?;
     match &args.command {
-        Some(Cmd::Pair { ttl_minutes, permissions, remote, light, json }) => {
+        Some(Cmd::Pair {
+            ttl_minutes,
+            permissions,
+            remote,
+            light,
+            json,
+        }) => {
             let _log = logging::init(None);
             let policy = policy::install_from_system()?;
             if *remote && !policy.allows_remote_clients() {
-                return Err(policy.refuse_remote_clients(Some("so no link for another device is made".into())).into());
+                return Err(policy
+                    .refuse_remote_clients(Some("so no link for another device is made".into()))
+                    .into());
             }
             let base = base(&args, &paths)?;
-            let output = if *json { PairOutput::Json } else if *remote { PairOutput::Remote { light: *light } } else { PairOutput::Local };
+            let output = if *json {
+                PairOutput::Json
+            } else if *remote {
+                PairOutput::Remote { light: *light }
+            } else {
+                PairOutput::Local
+            };
             runtime()?.block_on(pair(&base, *ttl_minutes, permissions, output))
         }
         Some(Cmd::Remote { action }) => {
@@ -463,12 +547,36 @@ fn run() -> Fallible {
             runtime()?.block_on(cli::remote(&base, &args.host, args.port, action))
         }
         // Run before the home directory is touched (above).
-        Some(Cmd::AcpMcpBridge | Cmd::AntigravityBrowserUrl { .. } | Cmd::Doctor { .. } | Cmd::DocumentText { .. } | Cmd::ReviewToolGuard { .. }) => Ok(()),
+        Some(
+            Cmd::AcpMcpBridge
+            | Cmd::AntigravityBrowserUrl { .. }
+            | Cmd::Doctor { .. }
+            | Cmd::DocumentText { .. }
+            | Cmd::ReviewToolGuard { .. },
+        ) => Ok(()),
         Some(Cmd::Providers { action }) => {
             let _log = logging::init(None);
             policy::install_from_system()?;
             let base = base(&args, &paths)?;
-            runtime()?.block_on(cli::providers(&base, &paths.userdata, &args.host, args.port, action))
+            runtime()?.block_on(cli::providers(
+                &base,
+                &paths.userdata,
+                &args.host,
+                args.port,
+                action,
+            ))
+        }
+        Some(Cmd::Services { action }) => {
+            let _log = logging::init(None);
+            policy::install_from_system()?;
+            let base = base(&args, &paths)?;
+            runtime()?.block_on(cli::services(
+                &base,
+                &paths.userdata,
+                &args.host,
+                args.port,
+                action,
+            ))
         }
         Some(Cmd::Stop) => {
             let _log = logging::init(None);
@@ -478,12 +586,24 @@ fn run() -> Fallible {
         Some(Cmd::Service { action }) => {
             let _log = logging::init(None);
             let base = base(&args, &paths)?;
-            let exec = service::Exec::current(&paths.home, &args.host, args.port, &args.relays, &carried_flags(&args))?;
+            let exec = service::Exec::current(
+                &paths.home,
+                &args.host,
+                args.port,
+                &args.relays,
+                &carried_flags(&args),
+            )?;
             service::service(&base, &exec, action)
         }
         Some(Cmd::Autostart { action }) => {
             let _log = logging::init(None);
-            let entry = autostart::Entry::current(&paths.home, &args.host, args.port, &args.relays, &carried_flags(&args))?;
+            let entry = autostart::Entry::current(
+                &paths.home,
+                &args.host,
+                args.port,
+                &args.relays,
+                &carried_flags(&args),
+            )?;
             let note = match action.as_str() {
                 "on" => autostart::enable(&entry)?,
                 "off" => {
@@ -492,7 +612,10 @@ fn run() -> Fallible {
                 }
                 _ => None,
             };
-            println!("Launch at login: {}", if autostart::is_enabled() { "on" } else { "off" });
+            println!(
+                "Launch at login: {}",
+                if autostart::is_enabled() { "on" } else { "off" }
+            );
             if let Some(note) = note {
                 println!("Next: {note}");
             }
@@ -503,7 +626,11 @@ fn run() -> Fallible {
             let shell = shell_env::hydrate();
             let _log = logging::init(Some(&paths.logs));
             tracing::info!(limits = ?process::descriptor_limits(), "file descriptor limits");
-            tracing::info!(version = env!("CARGO_PKG_VERSION"), commit = env!("DOMOVOI_BUILD_COMMIT"), "domovoi-server starting");
+            tracing::info!(
+                version = env!("CARGO_PKG_VERSION"),
+                commit = env!("DOMOVOI_BUILD_COMMIT"),
+                "domovoi-server starting"
+            );
             shell.log();
             // Before the database opens: a home an older server made is closed to other accounts.
             for warning in paths.make_private() {
@@ -517,7 +644,10 @@ fn run() -> Fallible {
                 // Devices paired before the policy came are signed out (`revokePairedClientsThePolicyDisallows`).
                 let revoked = base.auth.revoke_remote()?;
                 if revoked > 0 {
-                    tracing::info!(revoked, "signed out remote devices the managed policy does not allow");
+                    tracing::info!(
+                        revoked,
+                        "signed out remote devices the managed policy does not allow"
+                    );
                 }
             }
             let shutdown = tokio_util::sync::CancellationToken::new();
@@ -525,7 +655,9 @@ fn run() -> Fallible {
             if args.tray {
                 // The icon needs the main thread; the server gets its own.
                 let stop = shutdown.clone();
-                return tray::run(runtime()?, shutdown, move |on_ready| async move { serve(&args, paths, base, stop, on_ready).await });
+                return tray::run(runtime()?, shutdown, move |on_ready| async move {
+                    serve(&args, paths, base, stop, on_ready).await
+                });
             }
             finish(runtime()?, serve(&args, paths, base, shutdown, None))
         }
@@ -559,11 +691,24 @@ struct PairReport {
 
 /// `domovoi-server pair`: a one-time code for a server using this home
 /// directory (running or not: the code is in its database).
-async fn pair(base: &Base, ttl_minutes: u64, permissions: &[String], output: PairOutput) -> Fallible {
+async fn pair(
+    base: &Base,
+    ttl_minutes: u64,
+    permissions: &[String],
+    output: PairOutput,
+) -> Fallible {
     let ttl_minutes = ttl_minutes.clamp(1, auth::MAX_PAIRING_TTL.as_secs() / 60);
-    let grant = if permissions.is_empty() { auth::Grant::full() } else { auth::Grant::limited(permissions.to_vec()) };
-    let code = base.auth.issue_pairing_code_with(std::time::Duration::from_secs(ttl_minutes * 60), &grant)?;
-    let expires_at = crate::time_fmt::iso_from_millis(crate::time_fmt::now_millis() + (ttl_minutes * 60_000) as i64);
+    let grant = if permissions.is_empty() {
+        auth::Grant::full()
+    } else {
+        auth::Grant::limited(permissions.to_vec())
+    };
+    let code = base
+        .auth
+        .issue_pairing_code_with(std::time::Duration::from_secs(ttl_minutes * 60), &grant)?;
+    let expires_at = crate::time_fmt::iso_from_millis(
+        crate::time_fmt::now_millis() + (ttl_minutes * 60_000) as i64,
+    );
     let pairing_url = format!("{}/pair#token={code}", base.web.trim_end_matches('/'));
     let remote_enabled = base.remote.settings().enabled;
     match output {
@@ -585,13 +730,16 @@ async fn pair(base: &Base, ttl_minutes: u64, permissions: &[String], output: Pai
             return Ok(());
         }
         PairOutput::Remote { light } => {
-            let link = remote::pairing_link(&base.remote.ticket().await, &code, &base.environment.label);
+            let link =
+                remote::pairing_link(&base.remote.ticket().await, &code, &base.environment.label);
             if let Some(qr) = remote::terminal_qr(&link, !light) {
                 println!("{qr}");
             }
             println!("link: {link}");
             if !remote_enabled {
-                println!("note: remote access is off; start the server with --remote or turn it on in the app");
+                println!(
+                    "note: remote access is off; start the server with --remote or turn it on in the app"
+                );
             }
         }
         PairOutput::Local => {
@@ -601,19 +749,38 @@ async fn pair(base: &Base, ttl_minutes: u64, permissions: &[String], output: Pai
             }
         }
     }
-    println!("code: {code} (valid {ttl_minutes} min, grants: {})", grant.permissions.join(", "));
+    println!(
+        "code: {code} (valid {ttl_minutes} min, grants: {})",
+        grant.permissions.join(", ")
+    );
     println!("expires: {expires_at}");
     Ok(())
 }
 
 /// Runs the server until `shutdown` is cancelled (a signal, the status bar
 /// icon's Quit or `domovoi-server stop`), then cleans up.
-async fn serve(args: &Args, paths: state::Paths, base: Base, shutdown: tokio_util::sync::CancellationToken, on_ready: Option<OnReady>) -> Fallible {
-    let Base { remote, db, environment, auth, web } = base;
+async fn serve(
+    args: &Args,
+    paths: state::Paths,
+    base: Base,
+    shutdown: tokio_util::sync::CancellationToken,
+    on_ready: Option<OnReady>,
+) -> Fallible {
+    let Base {
+        remote,
+        db,
+        environment,
+        auth,
+        web,
+    } = base;
     let initial_settings = settings::load(&paths.userdata);
     provider_switch::warn_of_unknown_start_up(&initial_settings);
     // The code printed at start lives a day, so it only works from this machine.
-    let pairing = if args.no_startup_code { None } else { Some(auth.issue_local_pairing_code(auth::STARTUP_PAIRING_TTL)?) };
+    let pairing = if args.no_startup_code {
+        None
+    } else {
+        Some(auth.issue_local_pairing_code(auth::STARTUP_PAIRING_TTL)?)
+    };
     let push_config = push::PushConfig::load(
         &paths.home,
         push::PushConfig {
@@ -636,23 +803,29 @@ async fn serve(args: &Args, paths: state::Paths, base: Base, shutdown: tokio_uti
     let (orchestrator, effects) = orchestration::commands::Orchestrator::new(store.clone());
     let orchestrator = Arc::new(orchestrator);
     providers::init_claude_commands(&paths.userdata);
-    if !claude_acp::active() {
-        tracing::warn!("DOMOVOI_CLAUDE_DRIVER=stream-json: Claude Code runs through the driver its adapter replaced, which has no billing guard");
-    }
     usage_limits::init(&paths.userdata);
     skills::init(&paths.userdata);
-    let host = adapters::Host::new(orchestrator.clone(), paths.userdata.clone(), paths.logs.join("provider"));
+    let host = adapters::Host::new(
+        orchestrator.clone(),
+        paths.userdata.clone(),
+        paths.logs.join("provider"),
+    );
     let _ = adapters::HOST.set(host.clone());
+    host_pressure::set_folders(vec![paths.userdata.clone(), paths.home.join("worktrees")]);
     orchestration::effects::spawn(orchestrator.clone(), host, effects);
     // Before anything listens: runs a stopped server left open are settled,
     // and effects it left undone are queued again.
     let continuation = orchestration::recovery::take_restart_continuation(&store);
     orchestration::recovery::recover(orchestrator.clone());
+    claude_acp::terminal::recover(&orchestrator, &paths.userdata).await;
     let replayed = orchestrator.replay_outbox();
     if replayed > 0 {
         tracing::info!(replayed, "queued effects a stopped server left undone");
     }
-    let terminals = terminal::Terminals::load(store.db().clone(), initial_settings.save_terminal_screens.unwrap_or(false))?;
+    let terminals = terminal::Terminals::load(
+        store.db().clone(),
+        initial_settings.save_terminal_screens.unwrap_or(false),
+    )?;
     #[cfg(unix)]
     {
         let activity = terminals.clone();
@@ -686,7 +859,10 @@ async fn serve(args: &Args, paths: state::Paths, base: Base, shutdown: tokio_uti
     let pulse = Arc::new(tokio::sync::Notify::new());
     let hosts = {
         let machine = http::machine_names();
-        let names = [Some(args.host.as_str()), args.hooks_url.as_deref()].into_iter().flatten().chain(machine.iter().map(String::as_str));
+        let names = [Some(args.host.as_str()), args.hooks_url.as_deref()]
+            .into_iter()
+            .flatten()
+            .chain(machine.iter().map(String::as_str));
         http::HostRules::new(names, &args.allowed_hosts)
     };
     let home = paths.home.clone();
@@ -696,6 +872,7 @@ async fn serve(args: &Args, paths: state::Paths, base: Base, shutdown: tokio_uti
         auth,
         store,
         providers: orchestrator.providers().clone(),
+        prompt_suggestions: prompt_suggestions::Service::new(),
         settings: tokio::sync::RwLock::new(initial_settings),
         cwd: std::env::current_dir()?.to_string_lossy().into_owned(),
         server_epoch: util::new_uuid(),
@@ -713,7 +890,14 @@ async fn serve(args: &Args, paths: state::Paths, base: Base, shutdown: tokio_uti
     });
     let _ = state::STATE.set(state.clone());
     machine_handoff::spawn(state.clone());
-    if state.settings.read().await.continue_threads_after_server_update != Some(false) {
+    peer_delegation::spawn(state.clone());
+    if state
+        .settings
+        .read()
+        .await
+        .continue_threads_after_server_update
+        != Some(false)
+    {
         orchestration::recovery::continue_after_restart(state.orchestrator.clone(), continuation);
     }
     {
@@ -743,13 +927,21 @@ async fn serve(args: &Args, paths: state::Paths, base: Base, shutdown: tokio_uti
             if subagents > 0 {
                 tracing::info!("repaired {subagents} Antigravity subagent(s)");
             }
+            let foreign = adapters::repair::foreign_native_threads(&store);
+            if foreign > 0 {
+                tracing::info!(
+                    "cleared {foreign} provider thread session reference(s) of another agent"
+                );
+            }
         });
     }
     folder_access::spawn(state.clone(), shutdown.clone());
     control::spawn_status(state.clone());
     control::spawn_maintenance(state.clone());
     keep_awake::spawn(state.clone());
-    if !args.no_session_import && std::env::var_os("DOMOVOI_NO_SESSION_IMPORT").is_none_or(|v| v.is_empty()) {
+    if !args.no_session_import
+        && std::env::var_os("DOMOVOI_NO_SESSION_IMPORT").is_none_or(|v| v.is_empty())
+    {
         agent_sync::spawn(state.clone());
     }
     if let Some(apns) = apns {
@@ -762,7 +954,10 @@ async fn serve(args: &Args, paths: state::Paths, base: Base, shutdown: tokio_uti
         let state = state.clone();
         tokio::spawn(async move {
             // A failure is logged by `start` and shown in the status.
-            let _ = state.remote.start(http::router(state.clone()), http::remote_rpc(state.clone())).await;
+            let _ = state
+                .remote
+                .start(http::router(state.clone()), http::remote_rpc(state.clone()))
+                .await;
         });
     }
     {
@@ -812,7 +1007,11 @@ async fn serve(args: &Args, paths: state::Paths, base: Base, shutdown: tokio_uti
     }
     {
         // Spans go to `observability.otlpTracesUrl` too, from the moment it is saved.
-        let otlp = |s: &settings::Settings| s.observability.as_ref().and_then(|o| o.otlp_traces_url.clone());
+        let otlp = |s: &settings::Settings| {
+            s.observability
+                .as_ref()
+                .and_then(|o| o.otlp_traces_url.clone())
+        };
         trace_writer::set_otlp_traces_url(otlp(&*state.settings.read().await));
         let mut saved = settings::subscribe();
         tokio::spawn(async move {
@@ -831,7 +1030,10 @@ async fn serve(args: &Args, paths: state::Paths, base: Base, shutdown: tokio_uti
         tokio::spawn(async move {
             let settings = state.settings.read().await.clone();
             let base = state.paths.home.clone();
-            let _ = tokio::task::spawn_blocking(move || usage::warm(&agent_sessions::ScanEnv::new(&settings, &base))).await;
+            let _ = tokio::task::spawn_blocking(move || {
+                usage::warm(&agent_sessions::ScanEnv::new(&settings, &base))
+            })
+            .await;
         });
     }
     // Recovers interrupted scheduled runs and starts their timer.
@@ -847,7 +1049,10 @@ async fn serve(args: &Args, paths: state::Paths, base: Base, shutdown: tokio_uti
         tracing::info!("Serving webhook URLs on http://{}", hooks.local_addr()?);
         let (router, stop) = (http::hooks_router(state.clone()), shutdown.clone());
         tokio::spawn(async move {
-            if let Err(e) = axum::serve(hooks, router).with_graceful_shutdown(stop.cancelled_owned()).await {
+            if let Err(e) = axum::serve(hooks, router)
+                .with_graceful_shutdown(stop.cancelled_owned())
+                .await
+            {
                 tracing::warn!(error = %e, "the webhook listener stopped");
             }
         });
@@ -857,32 +1062,63 @@ async fn serve(args: &Args, paths: state::Paths, base: Base, shutdown: tokio_uti
     let local = listener.local_addr()?;
     tracing::info!("Listening on http://{local}");
     // Agents reach the MCP tools on this machine's loopback.
-    let mcp_host = if local.ip().is_unspecified() || local.ip().is_loopback() { "127.0.0.1".to_owned() } else { local.ip().to_string() };
+    let mcp_host = if local.ip().is_unspecified() || local.ip().is_loopback() {
+        "127.0.0.1".to_owned()
+    } else {
+        local.ip().to_string()
+    };
     let _ = mcp::ENDPOINT.set(format!("http://{mcp_host}:{}/mcp", local.port()));
     if !local.ip().is_loopback() {
         // Plain TCP sessions count as the local owner: no rate limit, no device binding.
-        tracing::warn!("--host {} exposes the server beyond this machine without TLS; prefer --remote (iroh) for other devices", args.host);
+        tracing::warn!(
+            "--host {} exposes the server beyond this machine without TLS; prefer --remote (iroh) for other devices",
+            args.host
+        );
     }
     // Now that the port is this server's: apps on this machine can find it and sign in by themselves.
     if args.no_local_sign_in {
         tracing::info!("Apps on this machine pair with a code (--no-local-sign-in)");
     } else if !policy::current().allows_desktop_client() {
-        tracing::info!("Apps on this machine pair with a code: the managed policy leaves out the desktop client");
+        tracing::info!(
+            "Apps on this machine pair with a code: the managed policy leaves out the desktop client"
+        );
     } else {
-        match state.local.publish(local, &state.environment.environment_id, &state.environment.label) {
-            Ok(true) => tracing::info!("Apps on this machine sign in without a code ({})", domovoi_local::descriptor_path(&state.paths.home).display()),
-            Ok(false) => tracing::info!("Apps on this machine pair with a code: the server listens beyond this machine"),
-            Err(e) => tracing::warn!("Apps on this machine pair with a code: {} could not be written: {e}", domovoi_local::descriptor_path(&state.paths.home).display()),
+        match state.local.publish(
+            local,
+            &state.environment.environment_id,
+            &state.environment.label,
+        ) {
+            Ok(true) => tracing::info!(
+                "Apps on this machine sign in without a code ({})",
+                domovoi_local::descriptor_path(&state.paths.home).display()
+            ),
+            Ok(false) => tracing::info!(
+                "Apps on this machine pair with a code: the server listens beyond this machine"
+            ),
+            Err(e) => tracing::warn!(
+                "Apps on this machine pair with a code: {} could not be written: {e}",
+                domovoi_local::descriptor_path(&state.paths.home).display()
+            ),
         }
     }
     if let Some(pairing) = &pairing {
         tracing::info!("Authentication required. Open Domovoi using the pairing URL.");
         // stdout, not the log: the code grants full access for a day.
-        println!("pairingUrl: {}/pair#token={pairing}", web.trim_end_matches('/'));
+        println!(
+            "pairingUrl: {}/pair#token={pairing}",
+            web.trim_end_matches('/')
+        );
     }
     lifecycle::watch_signals(shutdown.clone());
     // An entry left by an older copy of this executable is brought up to date.
-    let login_entry = autostart::Entry::current(&state.paths.home, &args.host, args.port, &args.relays, &carried_flags(args)).ok();
+    let login_entry = autostart::Entry::current(
+        &state.paths.home,
+        &args.host,
+        args.port,
+        &args.relays,
+        &carried_flags(args),
+    )
+    .ok();
     if let Some(entry) = &login_entry {
         autostart::ensure(entry);
     }
@@ -891,8 +1127,10 @@ async fn serve(args: &Args, paths: state::Paths, base: Base, shutdown: tokio_uti
     }
     let served = {
         // Each request knows the address it came from: what "this machine" is decided by.
-        let service = http::router(state.clone()).into_make_service_with_connect_info::<std::net::SocketAddr>();
-        let serving = axum::serve(listener, service).with_graceful_shutdown(shutdown.clone().cancelled_owned());
+        let service = http::router(state.clone())
+            .into_make_service_with_connect_info::<std::net::SocketAddr>();
+        let serving = axum::serve(listener, service)
+            .with_graceful_shutdown(shutdown.clone().cancelled_owned());
         let state = state.clone();
         let stop = shutdown.clone();
         tokio::select! {
@@ -927,7 +1165,10 @@ const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
 mod tests {
     #[test]
     fn the_machine_label_drops_the_domain() {
-        assert_eq!(super::short_host_name("fedora-4.home").as_deref(), Some("fedora-4"));
+        assert_eq!(
+            super::short_host_name("fedora-4.home").as_deref(),
+            Some("fedora-4")
+        );
         assert_eq!(super::short_host_name("box").as_deref(), Some("box"));
         assert_eq!(super::short_host_name(" "), None);
     }
@@ -936,23 +1177,63 @@ mod tests {
     fn providers_are_named_on_the_command_line() {
         use super::{Args, Cmd, cli::ProvidersCmd, provider_switch};
         use clap::Parser;
-        let parsed = |args: &[&str]| Args::try_parse_from(["domovoi-server"].iter().chain(args)).map_err(|e| e.to_string());
+        let parsed = |args: &[&str]| {
+            Args::try_parse_from(["domovoi-server"].iter().chain(args)).map_err(|e| e.to_string())
+        };
         // The flag repeats, and each use takes one id or a list.
-        let args = parsed(&["--disable-provider", "pi", "--disable-provider", "opencode,codex"]).unwrap();
-        assert_eq!(provider_switch::start_up_ids(&args.disable_provider, Some("grok")).into_iter().collect::<Vec<_>>(), ["codex", "grok", "opencode", "pi"]);
+        let args = parsed(&[
+            "--disable-provider",
+            "pi",
+            "--disable-provider",
+            "opencode,codex",
+        ])
+        .unwrap();
+        assert_eq!(
+            provider_switch::start_up_ids(&args.disable_provider, Some("grok"))
+                .into_iter()
+                .collect::<Vec<_>>(),
+            ["codex", "grok", "opencode", "pi"]
+        );
         assert!(parsed(&[]).unwrap().disable_provider.is_empty());
 
         let command = |args: &[&str]| match parsed(args).unwrap().command {
             Some(Cmd::Providers { action }) => action,
             _ => panic!("{args:?} is a providers command"),
         };
-        assert!(matches!(command(&["providers", "list"]), ProvidersCmd::List { json: false }));
-        assert!(matches!(command(&["providers", "list", "--json"]), ProvidersCmd::List { json: true }));
-        assert!(matches!(command(&["providers", "enable", "pi"]), ProvidersCmd::Enable { id } if id == "pi"));
-        assert!(matches!(command(&["providers", "disable", "claudeAgent"]), ProvidersCmd::Disable { id } if id == "claudeAgent"));
-        assert!(matches!(command(&["providers", "import", "codex", "off"]), ProvidersCmd::Import { id, state } if id == "codex" && state == "off"));
-        assert!(matches!(command(&["providers", "remove-imported", "codex"]), ProvidersCmd::RemoveImported { id, include_continued: false, yes: false } if id == "codex"));
-        assert!(matches!(command(&["providers", "remove-imported", "codex", "--include-continued", "--yes"]), ProvidersCmd::RemoveImported { include_continued: true, yes: true, .. }));
+        assert!(matches!(
+            command(&["providers", "list"]),
+            ProvidersCmd::List { json: false }
+        ));
+        assert!(matches!(
+            command(&["providers", "list", "--json"]),
+            ProvidersCmd::List { json: true }
+        ));
+        assert!(
+            matches!(command(&["providers", "enable", "pi"]), ProvidersCmd::Enable { id } if id == "pi")
+        );
+        assert!(
+            matches!(command(&["providers", "disable", "claudeAgent"]), ProvidersCmd::Disable { id } if id == "claudeAgent")
+        );
+        assert!(
+            matches!(command(&["providers", "import", "codex", "off"]), ProvidersCmd::Import { id, state } if id == "codex" && state == "off")
+        );
+        assert!(
+            matches!(command(&["providers", "remove-imported", "codex"]), ProvidersCmd::RemoveImported { id, include_continued: false, yes: false } if id == "codex")
+        );
+        assert!(matches!(
+            command(&[
+                "providers",
+                "remove-imported",
+                "codex",
+                "--include-continued",
+                "--yes"
+            ]),
+            ProvidersCmd::RemoveImported {
+                include_continued: true,
+                yes: true,
+                ..
+            }
+        ));
         // Import is on or off, and a switch names its provider.
         assert!(parsed(&["providers", "import", "codex", "maybe"]).is_err());
         assert!(parsed(&["providers", "disable"]).is_err());

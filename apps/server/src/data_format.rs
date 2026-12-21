@@ -38,8 +38,16 @@ pub struct Step {
 
 /// Every step, in order: `STEPS[n].to == n + 2`.
 const STEPS: &[Step] = &[
-    Step { to: 2, what: "the event log trimmed to what a reconnecting client replays", run: trim_event_log },
-    Step { to: 3, what: "the execution nodes of turn items deleted", run: delete_item_nodes },
+    Step {
+        to: 2,
+        what: "the event log trimmed to what a reconnecting client replays",
+        run: trim_event_log,
+    },
+    Step {
+        to: 3,
+        what: "the execution nodes of turn items deleted",
+        run: delete_item_nodes,
+    },
 ];
 
 /// Until format 2 every event ever recorded was kept, most of the database's
@@ -59,10 +67,21 @@ fn trim_event_log(db: &Db) -> Result<(), StepError> {
 /// format 3: one beside every command, tool call, reasoning block, reply,
 /// approval and task list, which nothing ever read. A run's root node, a
 /// subagent's node and a plan's are read and stay.
-const ITEM_NODE_KINDS: &[&str] = &["tool_call", "reasoning", "assistant_message", "approval_request", "todo_list", "system"];
+const ITEM_NODE_KINDS: &[&str] = &[
+    "tool_call",
+    "reasoning",
+    "assistant_message",
+    "approval_request",
+    "todo_list",
+    "system",
+];
 
 fn delete_item_nodes(db: &Db) -> Result<(), StepError> {
-    let kinds = ITEM_NODE_KINDS.iter().map(|kind| format!("'{kind}'")).collect::<Vec<_>>().join(", ");
+    let kinds = ITEM_NODE_KINDS
+        .iter()
+        .map(|kind| format!("'{kind}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
     db.with(|c| {
         c.execute(&format!("DELETE FROM thread_entities WHERE kind = 'nodes' AND json_extract(record, '$.kind') IN ({kinds})"), [])?;
         c.execute_batch("VACUUM")
@@ -83,7 +102,12 @@ pub enum Error {
     #[error("the database could not be copied to {} before its records are rewritten: {source}", path.display())]
     Backup { path: PathBuf, source: StepError },
     #[error("rewriting the records for format {to} ({what}) failed: {source}. The copy made before it is {}", backup.display())]
-    Step { to: u32, what: &'static str, backup: PathBuf, source: StepError },
+    Step {
+        to: u32,
+        what: &'static str,
+        backup: PathBuf,
+        source: StepError,
+    },
 }
 
 /// Whether the database holds no event, thread or project yet.
@@ -106,7 +130,14 @@ pub struct Upgraded {
 
 impl std::fmt::Display for Upgraded {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "records rewritten from format {} to {}; copy of the old database: {} ({} ms)", self.from, self.to, self.backup.display(), self.backup_took.as_millis())?;
+        write!(
+            f,
+            "records rewritten from format {} to {}; copy of the old database: {} ({} ms)",
+            self.from,
+            self.to,
+            self.backup.display(),
+            self.backup_took.as_millis()
+        )?;
         for (to, what, took) in &self.steps {
             write!(f, "; format {to} ({what}): {} ms", took.as_millis())?;
         }
@@ -129,7 +160,11 @@ pub fn refuse_newer(db: &Db) -> Result<(), Error> {
 
 fn refuse_newer_than(db: &Db, known: u32) -> Result<(), Error> {
     let found = found(db)?;
-    if found > known { Err(Error::Newer { found, known }) } else { Ok(()) }
+    if found > known {
+        Err(Error::Newer { found, known })
+    } else {
+        Ok(())
+    }
 }
 
 /// Brings the records to [`CURRENT`], copying the database into `backups`
@@ -138,7 +173,12 @@ pub fn upgrade(db: &Db, backups: &Path) -> Result<Option<Upgraded>, Error> {
     upgrade_with(db, backups, STEPS, CURRENT)
 }
 
-fn upgrade_with(db: &Db, backups: &Path, steps: &[Step], current: u32) -> Result<Option<Upgraded>, Error> {
+fn upgrade_with(
+    db: &Db,
+    backups: &Path,
+    steps: &[Step],
+    current: u32,
+) -> Result<Option<Upgraded>, Error> {
     refuse_newer_than(db, current)?;
     // A database nothing was recorded in holds no record in an older format:
     // it is in this build's from the start, with nothing to copy or rewrite.
@@ -150,16 +190,38 @@ fn upgrade_with(db: &Db, backups: &Path, steps: &[Step], current: u32) -> Result
     if from == current {
         return Ok(None);
     }
-    let backup = backups.join(format!("domovoi-format-{from}-{}.sqlite", crate::time_fmt::now_millis()));
+    let backup = backups.join(format!(
+        "domovoi-format-{from}-{}.sqlite",
+        crate::time_fmt::now_millis()
+    ));
     let started = Instant::now();
-    let copied = crate::state::create_private_dir(backups).map_err(StepError::from).and_then(|()| db.backup_to(&backup).map_err(StepError::from));
+    let copied = crate::state::create_private_dir(backups)
+        .map_err(StepError::from)
+        .and_then(|()| db.backup_to(&backup).map_err(StepError::from));
     if let Err(source) = copied {
-        return Err(Error::Backup { path: backup, source });
+        return Err(Error::Backup {
+            path: backup,
+            source,
+        });
     }
-    let mut done = Upgraded { from, to: from, backup, backup_took: started.elapsed(), steps: Vec::new() };
-    for step in steps.iter().filter(|step| step.to > from && step.to <= current) {
+    let mut done = Upgraded {
+        from,
+        to: from,
+        backup,
+        backup_took: started.elapsed(),
+        steps: Vec::new(),
+    };
+    for step in steps
+        .iter()
+        .filter(|step| step.to > from && step.to <= current)
+    {
         let started = Instant::now();
-        (step.run)(db).map_err(|source| Error::Step { to: step.to, what: step.what, backup: done.backup.clone(), source })?;
+        (step.run)(db).map_err(|source| Error::Step {
+            to: step.to,
+            what: step.what,
+            backup: done.backup.clone(),
+            source,
+        })?;
         db.meta_set(KEY, &step.to.to_string())?;
         done.to = step.to;
         done.steps.push((step.to, step.what, started.elapsed()));
@@ -174,14 +236,19 @@ mod tests {
     /// A home a server has recorded in, with no format written (format 1).
     fn home() -> (Db, PathBuf) {
         let (db, backups) = new_home();
-        db.with(|c| c.execute("INSERT INTO projects (id, shell) VALUES ('p1', '{}')", [])).unwrap();
+        db.with(|c| c.execute("INSERT INTO projects (id, shell) VALUES ('p1', '{}')", []))
+            .unwrap();
         (db, backups)
     }
 
     fn new_home() -> (Db, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("domovoi-data-format-{}", crate::util::new_uuid()));
+        let dir =
+            std::env::temp_dir().join(format!("domovoi-data-format-{}", crate::util::new_uuid()));
         std::fs::create_dir_all(&dir).unwrap();
-        (Db::open(&dir.join("t.sqlite")).unwrap(), dir.join("backups"))
+        (
+            Db::open(&dir.join("t.sqlite")).unwrap(),
+            dir.join("backups"),
+        )
     }
 
     fn marks(db: &Db, key: &str) -> Result<(), StepError> {
@@ -190,19 +257,31 @@ mod tests {
     }
 
     const TWO: &[Step] = &[
-        Step { to: 2, what: "first", run: |db| marks(db, "first") },
-        Step { to: 3, what: "second", run: |db| marks(db, "second") },
+        Step {
+            to: 2,
+            what: "first",
+            run: |db| marks(db, "first"),
+        },
+        Step {
+            to: 3,
+            what: "second",
+            run: |db| marks(db, "second"),
+        },
     ];
 
     #[test]
     fn a_new_database_starts_in_this_builds_format() {
         let (db, backups) = new_home();
         assert!(upgrade_with(&db, &backups, TWO, 3).unwrap().is_none());
-        assert!(!backups.exists(), "nothing was rewritten, so nothing was copied");
+        assert!(
+            !backups.exists(),
+            "nothing was rewritten, so nothing was copied"
+        );
         assert_eq!(found(&db).unwrap(), 3);
         assert_eq!(db.meta_get("first").unwrap(), None, "no step ran");
         // And one already current is left alone.
-        db.with(|c| c.execute("INSERT INTO projects (id, shell) VALUES ('p1', '{}')", [])).unwrap();
+        db.with(|c| c.execute("INSERT INTO projects (id, shell) VALUES ('p1', '{}')", []))
+            .unwrap();
         assert!(upgrade_with(&db, &backups, TWO, 3).unwrap().is_none());
         assert!(!backups.exists());
     }
@@ -224,12 +303,28 @@ mod tests {
         .unwrap();
         let done = upgrade(&db, &backups).unwrap().expect("the step ran");
         assert_eq!((done.from, done.to), (1, CURRENT));
-        let (events, oldest, newest): (i64, i64, i64) = db.read(|c| c.query_row("SELECT COUNT(*), MIN(sequence), MAX(sequence) FROM events", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))).unwrap();
+        let (events, oldest, newest): (i64, i64, i64) = db
+            .read(|c| {
+                c.query_row(
+                    "SELECT COUNT(*), MIN(sequence), MAX(sequence) FROM events",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+            })
+            .unwrap();
         assert_eq!((events, oldest, newest), (keep, 501, keep + 500));
-        assert_eq!(db.read(|c| c.query_row("SELECT COUNT(*) FROM threads", [], |r| r.get::<_, i64>(0))).unwrap(), 1);
+        assert_eq!(
+            db.read(|c| c.query_row("SELECT COUNT(*) FROM threads", [], |r| r.get::<_, i64>(0)))
+                .unwrap(),
+            1
+        );
         // The copy made first still holds every event.
         let copy = Db::open(&done.backup).unwrap();
-        assert_eq!(copy.read(|c| c.query_row("SELECT COUNT(*) FROM events", [], |r| r.get::<_, i64>(0))).unwrap(), keep + 500);
+        assert_eq!(
+            copy.read(|c| c.query_row("SELECT COUNT(*) FROM events", [], |r| r.get::<_, i64>(0)))
+                .unwrap(),
+            keep + 500
+        );
     }
 
     /// Format 3: the node recorded beside every turn item goes; a run's
@@ -250,7 +345,13 @@ mod tests {
         .unwrap();
         let done = upgrade(&db, &backups).unwrap().expect("the steps ran");
         assert_eq!(done.to, 3);
-        let left: Vec<String> = db.read(|c| c.prepare("SELECT entity_id FROM thread_entities ORDER BY entity_id")?.query_map([], |r| r.get(0))?.collect()).unwrap();
+        let left: Vec<String> = db
+            .read(|c| {
+                c.prepare("SELECT entity_id FROM thread_entities ORDER BY entity_id")?
+                    .query_map([], |r| r.get(0))?
+                    .collect()
+            })
+            .unwrap();
         assert_eq!(left, ["i1", "n-plan", "n-root", "n-sub"]);
     }
 
@@ -258,9 +359,17 @@ mod tests {
     fn steps_run_once_in_order_after_a_copy_is_made() {
         let (db, backups) = home();
         db.meta_set("kept", "as it was").unwrap();
-        let done = upgrade_with(&db, &backups, TWO, 3).unwrap().expect("two steps ran");
+        let done = upgrade_with(&db, &backups, TWO, 3)
+            .unwrap()
+            .expect("two steps ran");
         assert_eq!((done.from, done.to), (1, 3));
-        assert_eq!(done.steps.iter().map(|(to, what, _)| (*to, *what)).collect::<Vec<_>>(), [(2, "first"), (3, "second")]);
+        assert_eq!(
+            done.steps
+                .iter()
+                .map(|(to, what, _)| (*to, *what))
+                .collect::<Vec<_>>(),
+            [(2, "first"), (3, "second")]
+        );
         assert_eq!(found(&db).unwrap(), 3);
         // The copy is the database as it was: readable, and without the steps' marks.
         let copy = Db::open(&done.backup).unwrap();
@@ -275,24 +384,47 @@ mod tests {
     #[test]
     fn a_failed_step_is_where_the_next_start_resumes() {
         const FAILS: &[Step] = &[
-            Step { to: 2, what: "first", run: |db| marks(db, "first") },
-            Step { to: 3, what: "second", run: |_| Err("no".into()) },
+            Step {
+                to: 2,
+                what: "first",
+                run: |db| marks(db, "first"),
+            },
+            Step {
+                to: 3,
+                what: "second",
+                run: |_| Err("no".into()),
+            },
         ];
         let (db, backups) = home();
         let error = upgrade_with(&db, &backups, FAILS, 3).unwrap_err();
         assert!(matches!(error, Error::Step { to: 3, .. }), "{error}");
-        assert!(error.to_string().contains("domovoi-format-1-"), "the message names the copy: {error}");
+        assert!(
+            error.to_string().contains("domovoi-format-1-"),
+            "the message names the copy: {error}"
+        );
         assert_eq!(found(&db).unwrap(), 2, "the step that worked is recorded");
-        let done = upgrade_with(&db, &backups, TWO, 3).unwrap().expect("the second step ran");
+        let done = upgrade_with(&db, &backups, TWO, 3)
+            .unwrap()
+            .expect("the second step ran");
         assert_eq!(done.steps.len(), 1);
-        assert_eq!(db.meta_get("first").unwrap().as_deref(), Some("x"), "the first step did not run twice");
+        assert_eq!(
+            db.meta_get("first").unwrap().as_deref(),
+            Some("x"),
+            "the first step did not run twice"
+        );
     }
 
     #[test]
     fn records_from_a_newer_server_are_refused() {
         let (db, backups) = home();
         db.meta_set(KEY, "7").unwrap();
-        assert!(matches!(refuse_newer(&db), Err(Error::Newer { found: 7, known: CURRENT })));
+        assert!(matches!(
+            refuse_newer(&db),
+            Err(Error::Newer {
+                found: 7,
+                known: CURRENT
+            })
+        ));
         let error = upgrade(&db, &backups).unwrap_err();
         assert!(error.to_string().contains("newer version"), "{error}");
         assert!(!backups.exists());

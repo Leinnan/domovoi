@@ -12,15 +12,17 @@
 //! Only token hashes are stored.
 
 use crate::db::Db;
+use crate::time_fmt::{iso_from_millis, now_millis};
 use crate::util::{pairing_code, random_bytes, sha256_hex};
+use crate::wire::auth::{
+    AuthDescriptor, AuthSessionState, DEFAULT_PERMISSIONS, DEFAULT_SCOPES, strings,
+};
 use axum::http::HeaderMap;
 use base64::Engine;
 use rusqlite::{OptionalExtension, params};
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
-use crate::wire::auth::{AuthDescriptor, AuthSessionState, DEFAULT_PERMISSIONS, DEFAULT_SCOPES, strings};
-use crate::time_fmt::{iso_from_millis, now_millis};
 
 const SESSION_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 /// A session in use is extended once less than this remains, so a device
@@ -118,7 +120,10 @@ struct Window {
 impl Window {
     fn forget_old(&mut self, now: std::time::Instant) {
         let fresh = |q: &mut std::collections::VecDeque<std::time::Instant>| {
-            while q.front().is_some_and(|t| now.duration_since(*t) > TCP_PAIRING_WINDOW) {
+            while q
+                .front()
+                .is_some_and(|t| now.duration_since(*t) > TCP_PAIRING_WINDOW)
+            {
                 q.pop_front();
             }
         };
@@ -130,7 +135,11 @@ impl Window {
     }
 
     fn spent(&self, address: std::net::IpAddr, per_address: usize, total: usize) -> bool {
-        self.all.len() >= total || self.by_address.get(&address).is_some_and(|q| q.len() >= per_address)
+        self.all.len() >= total
+            || self
+                .by_address
+                .get(&address)
+                .is_some_and(|q| q.len() >= per_address)
     }
 
     fn count(&mut self, address: std::net::IpAddr, now: std::time::Instant) {
@@ -140,7 +149,9 @@ impl Window {
 
     /// Takes back the newest count of `address`.
     fn uncount(&mut self, address: std::net::IpAddr) {
-        let Some(at) = self.by_address.get_mut(&address).and_then(|q| q.pop_back()) else { return };
+        let Some(at) = self.by_address.get_mut(&address).and_then(|q| q.pop_back()) else {
+            return;
+        };
         if let Some(i) = self.all.iter().rposition(|t| *t == at) {
             self.all.remove(i);
         }
@@ -165,7 +176,10 @@ pub struct Grant {
 impl Grant {
     /// t3code's default one-time-token grant.
     pub fn full() -> Self {
-        Grant { scopes: strings(DEFAULT_SCOPES), permissions: strings(DEFAULT_PERMISSIONS) }
+        Grant {
+            scopes: strings(DEFAULT_SCOPES),
+            permissions: strings(DEFAULT_PERMISSIONS),
+        }
     }
 
     /// A grant limited to `permissions`; scopes are the legacy names covering them.
@@ -178,7 +192,10 @@ impl Grant {
         if scopes.is_empty() {
             scopes.push("orchestration:read".into());
         }
-        Grant { scopes, permissions }
+        Grant {
+            scopes,
+            permissions,
+        }
     }
 }
 
@@ -202,7 +219,11 @@ pub enum AuthError {
 
 impl Auth {
     pub fn new(db: Db) -> Self {
-        Auth { db, tickets: Mutex::new(HashMap::new()), tcp_pairing: Mutex::default() }
+        Auth {
+            db,
+            tickets: Mutex::new(HashMap::new()),
+            tcp_pairing: Mutex::default(),
+        }
     }
 
     /// Whether `code` is a pairing code that would still be accepted.
@@ -227,29 +248,45 @@ impl Auth {
     /// that floods the server with guesses must not lock them out. Those
     /// lookups have a budget of their own, far larger, so guessing is capped
     /// either way; what makes a guess hopeless is the code's 60 bits.
-    pub fn begin_tcp_pairing(&self, address: Option<std::net::IpAddr>, code: &str) -> Result<TcpAttempt, AuthError> {
+    pub fn begin_tcp_pairing(
+        &self,
+        address: Option<std::net::IpAddr>,
+        code: &str,
+    ) -> Result<TcpAttempt, AuthError> {
         let address = address.unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
         let now = std::time::Instant::now();
         {
             let mut pairing = crate::util::locked(&self.tcp_pairing);
             pairing.failures.forget_old(now);
-            if !pairing.failures.spent(address, TCP_FAILURES_PER_ADDRESS, TCP_FAILURES_TOTAL) {
+            if !pairing
+                .failures
+                .spent(address, TCP_FAILURES_PER_ADDRESS, TCP_FAILURES_TOTAL)
+            {
                 pairing.failures.count(address, now);
                 return Ok(TcpAttempt::Counted);
             }
             pairing.checks.forget_old(now);
-            if pairing.checks.spent(address, TCP_CHECKS_PER_ADDRESS, TCP_CHECKS_TOTAL) {
+            if pairing
+                .checks
+                .spent(address, TCP_CHECKS_PER_ADDRESS, TCP_CHECKS_TOTAL)
+            {
                 return Ok(TcpAttempt::Refused);
             }
             pairing.checks.count(address, now);
         }
-        Ok(if self.code_is_live(code)? { TcpAttempt::Live } else { TcpAttempt::Refused })
+        Ok(if self.code_is_live(code)? {
+            TcpAttempt::Live
+        } else {
+            TcpAttempt::Refused
+        })
     }
 
     /// A [`TcpAttempt::Counted`] attempt from `address` ended in a session.
     pub fn tcp_pairing_succeeded(&self, address: Option<std::net::IpAddr>) {
         let address = address.unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
-        crate::util::locked(&self.tcp_pairing).failures.uncount(address);
+        crate::util::locked(&self.tcp_pairing)
+            .failures
+            .uncount(address);
     }
 
     pub fn descriptor(&self) -> AuthDescriptor {
@@ -267,7 +304,11 @@ impl Auth {
         self.issue(ttl, &Grant::full(), true)
     }
 
-    pub fn issue_pairing_code_with(&self, ttl: Duration, grant: &Grant) -> Result<String, AuthError> {
+    pub fn issue_pairing_code_with(
+        &self,
+        ttl: Duration,
+        grant: &Grant,
+    ) -> Result<String, AuthError> {
         self.issue(ttl, grant, false)
     }
 
@@ -302,13 +343,20 @@ impl Auth {
 
     /// Consumes a pairing code and creates a session with its grant (narrowed
     /// to `new.scope`). Returns the raw session token and the session.
-    pub fn create_session(&self, credential: &str, new: NewSession) -> Result<(String, Session), AuthError> {
+    pub fn create_session(
+        &self,
+        credential: &str,
+        new: NewSession,
+    ) -> Result<(String, Session), AuthError> {
         let key = sha256_hex(credential.trim().as_bytes());
         let now = now_millis();
+        let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(random_bytes::<32>());
         // Consume atomically: of two concurrent exchanges only one updates the row.
-        // A code asked for a scope it does not grant stays unused.
-        type Granted = Result<Option<(Vec<String>, Vec<String>)>, AuthError>;
-        let grant: Granted = self.db.with(|c| {
+        // A code asked for a scope it does not grant stays unused. The session is
+        // written with it: between the two, "revoke all others" would miss a
+        // sign-in whose code is already used up.
+        type Created = Result<Option<Session>, AuthError>;
+        let created: Created = self.db.with(|c| {
             let tx = c.savepoint()?;
             let row: Option<(String, String, bool)> = tx
                 .query_row(
@@ -335,24 +383,16 @@ impl Auth {
                 }
             }
             tx.execute("UPDATE pairing_grants SET consumed_at = ?2 WHERE code_hash = ?1", params![key, iso_from_millis(now)])?;
-            tx.commit()?;
-            Ok(Ok(Some((scopes, permissions))))
-        })?;
-        let Some((scopes, permissions)) = grant? else {
-            return Err(AuthError::InvalidCredential);
-        };
-        let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(random_bytes::<32>());
-        let session = Session {
-            subject: "one-time-token".into(),
-            scopes,
-            permissions,
-            expires_at: iso_from_millis(now + SESSION_TTL_MS),
-            token_hash: sha256_hex(token.as_bytes()),
-            method: METHOD_BEARER.into(),
-            bound_endpoint: new.peer,
-        };
-        self.db.with(|c| {
-            c.execute(
+            let session = Session {
+                subject: "one-time-token".into(),
+                scopes,
+                permissions,
+                expires_at: iso_from_millis(now + SESSION_TTL_MS),
+                token_hash: sha256_hex(token.as_bytes()),
+                method: METHOD_BEARER.into(),
+                bound_endpoint: new.peer.clone(),
+            };
+            tx.execute(
                 "INSERT INTO auth_sessions (token_hash, subject, scopes, permissions, created_at, expires_at, expires_at_ms, method, bound_endpoint, client)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
@@ -367,8 +407,11 @@ impl Auth {
                     session.bound_endpoint,
                     serde_json::to_string(&new.client).expect("plain data serializes"),
                 ],
-            )
+            )?;
+            tx.commit()?;
+            Ok(Ok(Some(session)))
         })?;
+        let session = created?.ok_or(AuthError::InvalidCredential)?;
         Ok((token, session))
     }
 
@@ -422,26 +465,43 @@ impl Auth {
         crate::util::locked(&self.tickets).retain(|_, (_, exp)| *exp > now);
         Ok(self.db.with(|c| {
             let gone: Vec<String> = {
-                let mut st = c.prepare("SELECT token_hash FROM auth_sessions WHERE expires_at_ms <= ?1")?;
+                let mut st =
+                    c.prepare("SELECT token_hash FROM auth_sessions WHERE expires_at_ms <= ?1")?;
                 let rows = st.query_map(params![now], |r| r.get(0))?;
                 rows.collect::<rusqlite::Result<_>>()?
             };
-            c.execute("DELETE FROM auth_sessions WHERE expires_at_ms <= ?1", params![now])?;
-            c.execute("DELETE FROM pairing_grants WHERE expires_at_ms <= ?1", params![now])?;
+            c.execute(
+                "DELETE FROM auth_sessions WHERE expires_at_ms <= ?1",
+                params![now],
+            )?;
+            c.execute(
+                "DELETE FROM pairing_grants WHERE expires_at_ms <= ?1",
+                params![now],
+            )?;
             Ok(gone)
         })?)
     }
 
     /// Token hashes of every live session.
     pub fn live_hashes(&self) -> Result<std::collections::HashSet<String>, AuthError> {
-        Ok(self.session_hashes()?.into_iter().map(|(_, hash, _)| hash).collect())
+        Ok(self
+            .session_hashes()?
+            .into_iter()
+            .map(|(_, hash, _)| hash)
+            .collect())
     }
 
     /// Authenticates a request by its bearer token, on a connection from
     /// `peer` (`None` for plain TCP).
-    pub fn authenticate(&self, headers: &HeaderMap, peer: Option<&str>) -> Result<Option<Session>, AuthError> {
+    pub fn authenticate(
+        &self,
+        headers: &HeaderMap,
+        peer: Option<&str>,
+    ) -> Result<Option<Session>, AuthError> {
         match bearer_token(headers) {
-            Some(token) => Ok(self.session_for_token(&token)?.filter(|s| bound_to(s, peer))),
+            Some(token) => Ok(self
+                .session_for_token(&token)?
+                .filter(|s| bound_to(s, peer))),
             None => Ok(None),
         }
     }
@@ -455,15 +515,24 @@ impl Auth {
         let expires = now + WS_TICKET_TTL_MS;
         let mut tickets = crate::util::locked(&self.tickets);
         tickets.retain(|_, (_, exp)| *exp > now);
-        tickets.insert(sha256_hex(ticket.as_bytes()), (session.token_hash.clone(), expires));
+        tickets.insert(
+            sha256_hex(ticket.as_bytes()),
+            (session.token_hash.clone(), expires),
+        );
         (ticket, iso_from_millis(expires))
     }
 
     /// Redeems a WebSocket ticket on a connection from `peer`.
-    pub fn redeem_ws_ticket(&self, ticket: &str, peer: Option<&str>) -> Result<Option<Session>, AuthError> {
+    pub fn redeem_ws_ticket(
+        &self,
+        ticket: &str,
+        peer: Option<&str>,
+    ) -> Result<Option<Session>, AuthError> {
         let entry = crate::util::locked(&self.tickets).remove(&sha256_hex(ticket.as_bytes()));
         match entry {
-            Some((hash, expires)) if expires > now_millis() => Ok(self.session_for_hash(&hash)?.filter(|s| bound_to(s, peer))),
+            Some((hash, expires)) if expires > now_millis() => {
+                Ok(self.session_for_hash(&hash)?.filter(|s| bound_to(s, peer)))
+            }
             _ => Ok(None),
         }
     }
@@ -486,45 +555,66 @@ impl Auth {
     fn session_hashes(&self) -> Result<Vec<(String, String, bool)>, AuthError> {
         let now = now_millis();
         let rows: Vec<(String, Option<String>)> = self.db.with(|c| {
-            let mut st = c.prepare("SELECT token_hash, bound_endpoint FROM auth_sessions WHERE expires_at_ms > ?1")?;
+            let mut st = c.prepare(
+                "SELECT token_hash, bound_endpoint FROM auth_sessions WHERE expires_at_ms > ?1",
+            )?;
             let rows = st.query_map(params![now], |r| Ok((r.get(0)?, r.get(1)?)))?;
             rows.collect()
         })?;
-        Ok(rows.into_iter().map(|(h, bound)| (session_id(&h), h, bound.is_some())).collect())
+        Ok(rows
+            .into_iter()
+            .map(|(h, bound)| (session_id(&h), h, bound.is_some()))
+            .collect())
     }
 
     /// Ends the session with public id `session_id`; `Done` carries its token
     /// hash (to close its live connections). With `remote_only` (the caller
     /// is a remote device) sessions on the machine itself are off limits.
     pub fn revoke(&self, session_id: &str, remote_only: bool) -> Result<Revoke, AuthError> {
-        let Some((_, hash, remote)) = self.session_hashes()?.into_iter().find(|(id, _, _)| id == session_id) else {
+        let Some((_, hash, remote)) = self
+            .session_hashes()?
+            .into_iter()
+            .find(|(id, _, _)| id == session_id)
+        else {
             return Ok(Revoke::NotFound);
         };
         if remote_only && !remote {
             return Ok(Revoke::Forbidden);
         }
-        self.db.with(|c| c.execute("DELETE FROM auth_sessions WHERE token_hash = ?1", params![hash]))?;
+        self.db.with(|c| {
+            c.execute(
+                "DELETE FROM auth_sessions WHERE token_hash = ?1",
+                params![hash],
+            )
+        })?;
         Ok(Revoke::Done(hash))
     }
 
     /// Ends every session bound to an iroh device (the managed policy allows
     /// no remote clients); returns how many.
     pub fn revoke_remote(&self) -> Result<usize, AuthError> {
-        Ok(self.db.with(|c| c.execute("DELETE FROM auth_sessions WHERE bound_endpoint IS NOT NULL", []))?)
+        Ok(self.db.with(|c| {
+            c.execute(
+                "DELETE FROM auth_sessions WHERE bound_endpoint IS NOT NULL",
+                [],
+            )
+        })?)
     }
 
     /// Ends every session except `keep` (a token hash), sparing local ones
     /// with `remote_only`. Returns the revoked hashes.
     pub fn revoke_others(&self, keep: &str, remote_only: bool) -> Result<Vec<String>, AuthError> {
-        let others: Vec<String> =
-            self.session_hashes()?.into_iter().filter(|(_, h, remote)| h != keep && (*remote || !remote_only)).map(|(_, h, _)| h).collect();
-        self.db.with(|c| {
-            for h in &others {
-                c.execute("DELETE FROM auth_sessions WHERE token_hash = ?1", params![h])?;
-            }
-            Ok(())
-        })?;
-        Ok(others)
+        // One statement: a session made while this runs is either ended here or made after it.
+        Ok(self.db.with(|c| {
+            let mut st = c.prepare(
+                "DELETE FROM auth_sessions
+                 WHERE token_hash <> ?1 AND (bound_endpoint IS NOT NULL OR NOT ?2)
+                   AND expires_at_ms > ?3
+                 RETURNING token_hash",
+            )?;
+            let ended = st.query_map(params![keep, remote_only, now_millis()], |r| r.get(0))?;
+            ended.collect()
+        })?)
     }
 
     pub fn session_state(&self, session: Option<&Session>) -> AuthSessionState {
@@ -552,9 +642,13 @@ fn bound_to(session: &Session, peer: Option<&str>) -> bool {
 
 /// `Authorization: Bearer <token>`.
 pub fn bearer_token(headers: &HeaderMap) -> Option<String> {
-    let value = headers.get(axum::http::header::AUTHORIZATION)?.to_str().ok()?;
+    let value = headers
+        .get(axum::http::header::AUTHORIZATION)?
+        .to_str()
+        .ok()?;
     let (scheme, token) = value.trim().split_once(' ')?;
-    (scheme.eq_ignore_ascii_case("bearer") && !token.trim().is_empty()).then(|| token.trim().to_owned())
+    (scheme.eq_ignore_ascii_case("bearer") && !token.trim().is_empty())
+        .then(|| token.trim().to_owned())
 }
 
 #[cfg(test)]
@@ -572,21 +666,35 @@ mod tests {
         let (token, session) = a.create_local_session(&code).unwrap();
         assert_eq!(session.scopes, strings(DEFAULT_SCOPES));
         assert!(a.session_for_token(&token).unwrap().is_some());
-        assert!(matches!(a.create_local_session(&code), Err(AuthError::InvalidCredential)));
+        assert!(matches!(
+            a.create_local_session(&code),
+            Err(AuthError::InvalidCredential)
+        ));
     }
 
     #[test]
     fn unknown_and_expired_codes_are_rejected() {
         let a = auth();
-        assert!(matches!(a.create_local_session("NOPE"), Err(AuthError::InvalidCredential)));
+        assert!(matches!(
+            a.create_local_session("NOPE"),
+            Err(AuthError::InvalidCredential)
+        ));
         let code = a.issue_pairing_code(Duration::from_secs(0)).unwrap();
-        assert!(matches!(a.create_local_session(&code), Err(AuthError::InvalidCredential)));
+        assert!(matches!(
+            a.create_local_session(&code),
+            Err(AuthError::InvalidCredential)
+        ));
     }
 
     #[test]
     fn limited_grants_carry_their_permissions() {
         let a = auth();
-        let code = a.issue_pairing_code_with(Duration::from_secs(60), &Grant::limited(vec!["orchestration:read".into()])).unwrap();
+        let code = a
+            .issue_pairing_code_with(
+                Duration::from_secs(60),
+                &Grant::limited(vec!["orchestration:read".into()]),
+            )
+            .unwrap();
         let (_, session) = a.create_local_session(&code).unwrap();
         assert_eq!(session.permissions, vec!["orchestration:read".to_owned()]);
         assert_eq!(session.scopes, vec!["orchestration:read".to_owned()]);
@@ -612,7 +720,12 @@ mod tests {
         assert_eq!(session.method, METHOD_BEARER);
         assert!(a.authenticate(&bearer(&token), None).unwrap().is_some());
         let mut h = HeaderMap::new();
-        h.insert("cookie", format!("t3_session={token}; session={token}").parse().unwrap());
+        h.insert(
+            "cookie",
+            format!("t3_session={token}; session={token}")
+                .parse()
+                .unwrap(),
+        );
         assert!(a.authenticate(&h, None).unwrap().is_none());
     }
 
@@ -626,12 +739,27 @@ mod tests {
     fn bearer_sessions_are_bound_to_their_peer() {
         let a = auth();
         let code = a.issue_pairing_code(Duration::from_secs(60)).unwrap();
-        let new = NewSession { peer: Some("peer-a".into()), ..Default::default() };
+        let new = NewSession {
+            peer: Some("peer-a".into()),
+            ..Default::default()
+        };
         let (token, session) = a.create_session(&code, new).unwrap();
         assert_eq!(session.method, METHOD_BEARER);
-        assert!(a.authenticate(&bearer(&token), Some("peer-a")).unwrap().is_some());
-        assert!(a.authenticate(&bearer(&token), Some("peer-b")).unwrap().is_none(), "another key");
-        assert!(a.authenticate(&bearer(&token), None).unwrap().is_none(), "plain TCP");
+        assert!(
+            a.authenticate(&bearer(&token), Some("peer-a"))
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            a.authenticate(&bearer(&token), Some("peer-b"))
+                .unwrap()
+                .is_none(),
+            "another key"
+        );
+        assert!(
+            a.authenticate(&bearer(&token), None).unwrap().is_none(),
+            "plain TCP"
+        );
         assert!(a.known_peer("peer-a").unwrap());
         assert!(!a.known_peer("peer-b").unwrap());
 
@@ -639,18 +767,31 @@ mod tests {
         let code = a.issue_pairing_code(Duration::from_secs(60)).unwrap();
         let (local, _) = a.create_local_session(&code).unwrap();
         assert!(a.authenticate(&bearer(&local), None).unwrap().is_some());
-        assert!(a.authenticate(&bearer(&local), Some("peer-a")).unwrap().is_none());
+        assert!(
+            a.authenticate(&bearer(&local), Some("peer-a"))
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
     fn scope_narrows_and_a_bad_scope_keeps_the_code() {
         let a = auth();
         let code = a.issue_pairing_code(Duration::from_secs(60)).unwrap();
-        let mut new = NewSession { scope: Some(vec!["nope".into()]), ..Default::default() };
-        assert!(matches!(a.create_session(&code, new.clone()), Err(AuthError::InvalidScope)));
+        let mut new = NewSession {
+            scope: Some(vec!["nope".into()]),
+            ..Default::default()
+        };
+        assert!(matches!(
+            a.create_session(&code, new.clone()),
+            Err(AuthError::InvalidScope)
+        ));
         new.scope = Some(vec!["orchestration:read".into(), "terminal:read".into()]);
         let (_, session) = a.create_session(&code, new).unwrap();
-        assert_eq!(session.permissions, vec!["orchestration:read".to_owned(), "terminal:read".to_owned()]);
+        assert_eq!(
+            session.permissions,
+            vec!["orchestration:read".to_owned(), "terminal:read".to_owned()]
+        );
         assert_eq!(session.scopes, vec!["orchestration:read".to_owned()]);
     }
 
@@ -658,15 +799,34 @@ mod tests {
     fn ws_tickets_are_single_use_and_bound() {
         let a = auth();
         let code = a.issue_pairing_code(Duration::from_secs(60)).unwrap();
-        let new = NewSession { peer: Some("peer-a".into()), ..Default::default() };
+        let new = NewSession {
+            peer: Some("peer-a".into()),
+            ..Default::default()
+        };
         let (_, session) = a.create_session(&code, new).unwrap();
         let (ticket, _) = a.mint_ws_ticket(&session);
-        assert!(a.redeem_ws_ticket(&ticket, Some("peer-b")).unwrap().is_none());
+        assert!(
+            a.redeem_ws_ticket(&ticket, Some("peer-b"))
+                .unwrap()
+                .is_none()
+        );
         // The failed attempt consumed it.
-        assert!(a.redeem_ws_ticket(&ticket, Some("peer-a")).unwrap().is_none());
+        assert!(
+            a.redeem_ws_ticket(&ticket, Some("peer-a"))
+                .unwrap()
+                .is_none()
+        );
         let (ticket, _) = a.mint_ws_ticket(&session);
-        assert!(a.redeem_ws_ticket(&ticket, Some("peer-a")).unwrap().is_some());
-        assert!(a.redeem_ws_ticket(&ticket, Some("peer-a")).unwrap().is_none());
+        assert!(
+            a.redeem_ws_ticket(&ticket, Some("peer-a"))
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            a.redeem_ws_ticket(&ticket, Some("peer-a"))
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -678,22 +838,60 @@ mod tests {
             tokens.push(a.create_local_session(&code).unwrap());
         }
         let (t0, s0) = &tokens[0];
-        assert!(matches!(a.revoke(&session_id(&s0.token_hash), false).unwrap(), Revoke::Done(h) if h == s0.token_hash));
+        assert!(
+            matches!(a.revoke(&session_id(&s0.token_hash), false).unwrap(), Revoke::Done(h) if h == s0.token_hash)
+        );
         assert!(a.session_for_token(t0).unwrap().is_none());
-        assert!(matches!(a.revoke(&session_id(&s0.token_hash), false).unwrap(), Revoke::NotFound));
+        assert!(matches!(
+            a.revoke(&session_id(&s0.token_hash), false).unwrap(),
+            Revoke::NotFound
+        ));
         let (t1, s1) = &tokens[1];
         assert_eq!(a.revoke_others(&s1.token_hash, false).unwrap().len(), 1);
         assert!(a.session_for_token(t1).unwrap().is_some());
         assert!(a.session_for_token(&tokens[2].0).unwrap().is_none());
     }
 
+    #[test]
+    fn a_code_whose_session_cannot_be_written_stays_unused() {
+        let a = auth();
+        let code = a.issue_pairing_code(Duration::from_secs(60)).unwrap();
+        a.db.with(|c| {
+            c.execute_batch(
+                "CREATE TRIGGER no_sessions BEFORE INSERT ON auth_sessions
+                 BEGIN SELECT RAISE(ABORT, 'no'); END",
+            )
+        })
+        .unwrap();
+        assert!(a.create_local_session(&code).is_err());
+        a.db.with(|c| c.execute_batch("DROP TRIGGER no_sessions"))
+            .unwrap();
+        assert!(
+            a.create_local_session(&code).is_ok(),
+            "using up the code and making its session is one step"
+        );
+    }
+
     /// Moves a session's expiry to `remaining_ms` from now.
     fn expire_in(a: &Auth, hash: &str, remaining_ms: i64) {
-        a.db.with(|c| c.execute("UPDATE auth_sessions SET expires_at_ms = ?2 WHERE token_hash = ?1", params![hash, now_millis() + remaining_ms])).unwrap();
+        a.db.with(|c| {
+            c.execute(
+                "UPDATE auth_sessions SET expires_at_ms = ?2 WHERE token_hash = ?1",
+                params![hash, now_millis() + remaining_ms],
+            )
+        })
+        .unwrap();
     }
 
     fn expiry(a: &Auth, hash: &str) -> i64 {
-        a.db.with(|c| c.query_row("SELECT expires_at_ms FROM auth_sessions WHERE token_hash = ?1", params![hash], |r| r.get(0))).unwrap()
+        a.db.with(|c| {
+            c.query_row(
+                "SELECT expires_at_ms FROM auth_sessions WHERE token_hash = ?1",
+                params![hash],
+                |r| r.get(0),
+            )
+        })
+        .unwrap()
     }
 
     #[test]
@@ -711,7 +909,11 @@ mod tests {
         let renewed = a.session_for_token(&token).unwrap().unwrap();
         let left = expiry(&a, &session.token_hash) - now_millis();
         assert!(left > 29 * day, "renewed to a month, got {left} ms");
-        assert_eq!(renewed.expires_at, iso_from_millis(expiry(&a, &session.token_hash)), "the reported expiry moves too");
+        assert_eq!(
+            renewed.expires_at,
+            iso_from_millis(expiry(&a, &session.token_hash)),
+            "the reported expiry moves too"
+        );
         // Left alone past its expiry: gone, and cleanup reports it once.
         expire_in(&a, &session.token_hash, -1);
         assert!(a.session_for_token(&token).unwrap().is_none());
@@ -724,9 +926,18 @@ mod tests {
     fn a_local_code_is_refused_over_iroh_and_stays_usable_locally() {
         let a = auth();
         let code = a.issue_local_pairing_code(Duration::from_secs(60)).unwrap();
-        let remote = NewSession { peer: Some("peer-key".into()), ..Default::default() };
-        assert!(matches!(a.create_session(&code, remote), Err(AuthError::InvalidCredential)));
-        assert!(a.create_session(&code, NewSession::default()).is_ok(), "the refused attempt did not use the code up");
+        let remote = NewSession {
+            peer: Some("peer-key".into()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            a.create_session(&code, remote),
+            Err(AuthError::InvalidCredential)
+        ));
+        assert!(
+            a.create_session(&code, NewSession::default()).is_ok(),
+            "the refused attempt did not use the code up"
+        );
     }
 
     #[test]
@@ -737,15 +948,28 @@ mod tests {
 
         // Attempts that succeed use nothing up.
         for _ in 0..TCP_FAILURES_PER_ADDRESS * 3 {
-            assert_eq!(a.begin_tcp_pairing(here, "whatever").unwrap(), TcpAttempt::Counted);
+            assert_eq!(
+                a.begin_tcp_pairing(here, "whatever").unwrap(),
+                TcpAttempt::Counted
+            );
             a.tcp_pairing_succeeded(here);
         }
         // Failed ones do, for their address.
         for _ in 0..TCP_FAILURES_PER_ADDRESS {
-            assert_eq!(a.begin_tcp_pairing(here, "WRONGWRONGWR").unwrap(), TcpAttempt::Counted);
+            assert_eq!(
+                a.begin_tcp_pairing(here, "WRONGWRONGWR").unwrap(),
+                TcpAttempt::Counted
+            );
         }
-        assert_eq!(a.begin_tcp_pairing(here, "WRONGWRONGWR").unwrap(), TcpAttempt::Refused);
-        assert_eq!(a.begin_tcp_pairing(other, "WRONGWRONGWR").unwrap(), TcpAttempt::Counted, "another address has its own");
+        assert_eq!(
+            a.begin_tcp_pairing(here, "WRONGWRONGWR").unwrap(),
+            TcpAttempt::Refused
+        );
+        assert_eq!(
+            a.begin_tcp_pairing(other, "WRONGWRONGWR").unwrap(),
+            TcpAttempt::Counted,
+            "another address has its own"
+        );
 
         // A live code still pairs, as often as codes are minted; a used or expired one does not.
         let code = a.issue_pairing_code(Duration::from_secs(60)).unwrap();
@@ -753,41 +977,79 @@ mod tests {
         assert_eq!(a.begin_tcp_pairing(here, &code).unwrap(), TcpAttempt::Live);
         a.create_local_session(&code).unwrap();
         assert!(!a.code_is_live(&code).unwrap());
-        assert_eq!(a.begin_tcp_pairing(here, &code).unwrap(), TcpAttempt::Refused, "used");
+        assert_eq!(
+            a.begin_tcp_pairing(here, &code).unwrap(),
+            TcpAttempt::Refused,
+            "used"
+        );
         let expired = a.issue_pairing_code(Duration::from_secs(0)).unwrap();
-        assert_eq!(a.begin_tcp_pairing(here, &expired).unwrap(), TcpAttempt::Refused);
+        assert_eq!(
+            a.begin_tcp_pairing(here, &expired).unwrap(),
+            TcpAttempt::Refused
+        );
 
         // Looking at codes with the budget spent is capped too: then even a live one waits.
         let code = a.issue_pairing_code(Duration::from_secs(60)).unwrap();
         for _ in 0..TCP_CHECKS_PER_ADDRESS {
             let _ = a.begin_tcp_pairing(here, "WRONGWRONGWR").unwrap();
         }
-        assert_eq!(a.begin_tcp_pairing(here, &code).unwrap(), TcpAttempt::Refused);
+        assert_eq!(
+            a.begin_tcp_pairing(here, &code).unwrap(),
+            TcpAttempt::Refused
+        );
         assert!(a.code_is_live(&code).unwrap(), "refused, not used up");
 
         // The window passing gives the budget back.
-        let earlier = std::time::Instant::now().checked_sub(TCP_PAIRING_WINDOW + Duration::from_secs(1)).unwrap();
+        let earlier = std::time::Instant::now()
+            .checked_sub(TCP_PAIRING_WINDOW + Duration::from_secs(1))
+            .unwrap();
         {
             let mut pairing = crate::util::locked(&a.tcp_pairing);
             let TcpPairing { failures, checks } = &mut *pairing;
             for window in [failures, checks] {
                 window.all.iter_mut().for_each(|t| *t = earlier);
-                window.by_address.values_mut().flatten().for_each(|t| *t = earlier);
+                window
+                    .by_address
+                    .values_mut()
+                    .flatten()
+                    .for_each(|t| *t = earlier);
             }
         }
-        assert_eq!(a.begin_tcp_pairing(here, "WRONGWRONGWR").unwrap(), TcpAttempt::Counted);
+        assert_eq!(
+            a.begin_tcp_pairing(here, "WRONGWRONGWR").unwrap(),
+            TcpAttempt::Counted
+        );
     }
 
     #[test]
     fn every_address_together_has_a_budget_of_failed_pairings() {
         let a = auth();
-        let address = |i: usize| Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, (i / 250) as u8, (i % 250) as u8 + 1)));
+        let address = |i: usize| {
+            Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                10,
+                0,
+                (i / 250) as u8,
+                (i % 250) as u8 + 1,
+            )))
+        };
         for i in 0..TCP_FAILURES_TOTAL {
-            assert_eq!(a.begin_tcp_pairing(address(i), "WRONGWRONGWR").unwrap(), TcpAttempt::Counted);
+            assert_eq!(
+                a.begin_tcp_pairing(address(i), "WRONGWRONGWR").unwrap(),
+                TcpAttempt::Counted
+            );
         }
-        assert_eq!(a.begin_tcp_pairing(address(TCP_FAILURES_TOTAL + 1), "WRONGWRONGWR").unwrap(), TcpAttempt::Refused);
+        assert_eq!(
+            a.begin_tcp_pairing(address(TCP_FAILURES_TOTAL + 1), "WRONGWRONGWR")
+                .unwrap(),
+            TcpAttempt::Refused
+        );
         let code = a.issue_pairing_code(Duration::from_secs(60)).unwrap();
-        assert_eq!(a.begin_tcp_pairing(Some("127.0.0.1".parse().unwrap()), &code).unwrap(), TcpAttempt::Live, "this machine still pairs");
+        assert_eq!(
+            a.begin_tcp_pairing(Some("127.0.0.1".parse().unwrap()), &code)
+                .unwrap(),
+            TcpAttempt::Live,
+            "this machine still pairs"
+        );
     }
 
     #[test]
@@ -797,13 +1059,24 @@ mod tests {
         let (_, session) = a.create_local_session(&code).unwrap();
         let (ticket, _) = a.mint_ws_ticket(&session);
         assert!(a.redeem_ws_ticket(&ticket, None).unwrap().is_some());
-        assert!(a.redeem_ws_ticket(&ticket, None).unwrap().is_none(), "single use");
+        assert!(
+            a.redeem_ws_ticket(&ticket, None).unwrap().is_none(),
+            "single use"
+        );
         let (ticket, _) = a.mint_ws_ticket(&session);
         for (_, expires) in crate::util::locked(&a.tickets).values_mut() {
             *expires = now_millis() - 1;
         }
-        assert!(a.redeem_ws_ticket(&ticket, None).unwrap().is_none(), "expired");
+        assert!(
+            a.redeem_ws_ticket(&ticket, None).unwrap().is_none(),
+            "expired"
+        );
         let (ticket, _) = a.mint_ws_ticket(&session);
-        assert!(a.redeem_ws_ticket(&ticket, Some("peer-key")).unwrap().is_none(), "a local session's ticket is useless over iroh");
+        assert!(
+            a.redeem_ws_ticket(&ticket, Some("peer-key"))
+                .unwrap()
+                .is_none(),
+            "a local session's ticket is useless over iroh"
+        );
     }
 }

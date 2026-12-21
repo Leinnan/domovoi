@@ -57,10 +57,26 @@ final class ThreadHistory {
 }
 
 /// Checks whether the macOS sidebar list or sidebar search field currently holds
-/// keyboard focus, so switching chats via arrow keys or clicks in the sidebar
-/// does not steal focus away into the composer.
+/// keyboard focus, so switching chats via arrow keys does not steal focus away
+/// into the composer. Mouse-clicked selections do hand the caret over, so
+/// typing goes straight to the message field.
 enum SidebarFocus {
     static let transcriptTableIdentifier = NSUserInterfaceItemIdentifier("domovoi.transcript.table")
+
+    /// The kinds of events that mean a selection was made with the mouse.
+    private static let mouseTypes: Set<NSEvent.EventType> = [
+        .leftMouseDown, .leftMouseUp, .leftMouseDragged,
+        .rightMouseDown, .rightMouseUp, .rightMouseDragged,
+        .otherMouseDown, .otherMouseUp, .otherMouseDragged,
+    ]
+
+    /// Whether the event being processed is a mouse click, so a selection it
+    /// triggers should put the cursor in the composer.
+    @MainActor
+    static var isMouseDrivenSelection: Bool {
+        guard let event = NSApp.currentEvent else { return false }
+        return mouseTypes.contains(event.type)
+    }
 
     @MainActor
     static var isSidebarListFirstResponder: Bool {

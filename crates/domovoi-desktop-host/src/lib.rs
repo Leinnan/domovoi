@@ -1,5 +1,4 @@
-//! Runs `domovoi_core::DomovoiApp` on Tokio for the Rust desktop clients:
-//! the Iced app (`apps/domovoi-iced`) and the WinUI 3 app for Windows.
+//! Runs `domovoi_core::DomovoiApp` on Tokio for the Raven desktop client.
 //!
 //! - [`start`] runs the core's six effects (`Render`, `Http`, `Socket`,
 //!   `Tunnel`, `Store`, `Notify`). It merges bursts of renders into one
@@ -11,6 +10,8 @@
 //! Nothing here knows the UI toolkit. Each client forwards the channel to its
 //! own UI thread.
 
+#[cfg(not(target_os = "macos"))]
+pub mod appearance;
 pub mod attach;
 mod engine;
 pub mod links;
@@ -23,9 +24,9 @@ pub mod system;
 pub mod windows;
 
 pub use engine::{HostConfig, HostEvent, HostHandle, TerminalProbe, start};
-pub use store::{SecureStore, default_data_dir, parse_secret_key};
 #[cfg(target_os = "macos")]
 pub use store::StoreOpenError;
+pub use store::{SecureStore, default_data_dir, parse_secret_key};
 
 /// What tells one desktop client's data, keychain entries, single-instance
 /// channel and Windows app id apart from another's.
@@ -44,21 +45,11 @@ pub struct Identity {
 }
 
 impl Identity {
-    /// Domovoi Desktop, the Iced app.
-    pub const ICED: Identity = Identity {
-        dir_name: "domovoi-desktop",
-        keyring_service: "com.crayen.domovoi.client",
-        app_user_model_id: "Domovoi.Desktop",
-        display_name: "Domovoi Desktop",
-    };
-
-    /// Domovoi for Windows, the WinUI 3 app (`apps/domovoi-windows`). Paired
-    /// on its own: it shares nothing with the Iced app.
-    pub const WINDOWS: Identity = Identity {
-        dir_name: "domovoi-windows",
-        keyring_service: "com.crayen.domovoi.windows",
-        app_user_model_id: "Domovoi.Client",
-        display_name: "Domovoi",
+    pub const RAVEN: Identity = Identity {
+        dir_name: "domovoi-raven",
+        keyring_service: "com.crayen.domovoi.raven",
+        app_user_model_id: "Domovoi.Raven",
+        display_name: "Domovoi Raven",
     };
 }
 

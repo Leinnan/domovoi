@@ -24,17 +24,37 @@ use std::ops::Deref;
 /// Everything a server lets its user configure (`ServerSettings`).
 ///
 /// The default value is settings of which nothing was sent.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerSettings {
     /// The models the user starred. Defaults to `null`, which means the list was never set; an empty list is a choice.
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub favorites: Option<Option<Vec<ModelFavorite>>>,
     /// Hidden models and model order, by provider instance. Defaults to `null`, which means never set.
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
-    pub provider_model_preferences: Option<Option<BTreeMap<ProviderInstanceId, ProviderModelPreference>>>,
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub provider_model_preferences:
+        Option<Option<BTreeMap<ProviderInstanceId, ProviderModelPreference>>>,
+    /// The order of the model picker's sections; sections left out follow in catalogue order. Defaults to `null`, which means catalogue order.
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub model_group_order: Option<Option<Vec<ModelGroupRef>>>,
     /// Defaults to `null`, which follows `storageCleanup`.
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub worktree_cleanup: Option<Option<WorktreeCleanup>>,
     /// Defaults to a `StorageCleanupSettings` with every field at its own default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -90,7 +110,11 @@ pub struct ServerSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speech_project_custom_words: Option<Vec<SpeechCustomWord>>,
     /// Defaults to `null`, which follows `textGenerationModelSelection`.
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub speech_post_processing_model_selection: Option<Option<ModelSelection>>,
     /// Defaults to `{}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -108,10 +132,18 @@ pub struct ServerSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_auto_pull_overrides: Option<BTreeMap<ProjectId, bool>>,
     /// Defaults to `null`.
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub default_model_selection: Option<Option<ModelSelection>>,
     /// Defaults to `null`.
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub fallback_model_selection: Option<Option<ModelSelection>>,
     /// Defaults to `full-access`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -146,7 +178,11 @@ pub struct ServerSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub simlock_device_hosts_enabled: Option<bool>,
     /// Days from 1 to 90, or `null` for never. Defaults to `7`.
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub sidebar_auto_settle_after_days: Option<Option<Number>>,
     /// Defaults to `false`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -211,17 +247,29 @@ pub struct ServerSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_appearance_set_at: Option<String>,
     /// Defaults to `null`; a kind this build does not know reads as `null` too.
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub environment_icon: Option<Option<EnvironmentMachineKind>>,
     /// Absent inherits the project's own file, then `local`; a mode this build does not know reads as absent.
     /// The TypeScript server never writes `null` here; the Domovoi server keeps the `null` a patch set.
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub default_thread_env_mode: Option<Option<ThreadEnvMode>>,
     /// Defaults to `true`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_worktrees_start_from_origin: Option<bool>,
     /// Defaults to `null`, which inherits the project's own file, then `recursive`; a value this build does not know reads as `null` too.
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub worktree_submodules: Option<Option<WorktreeSubmodules>>,
     /// Defaults to `""`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -251,20 +299,41 @@ pub struct ServerSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_control_writing_style: Option<SourceControlWritingStyle>,
     /// Defaults to `null`.
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub source_control_writer_model_selection: Option<Option<ModelSelection>>,
+    /// The model that drafts commit messages when asked
+    /// (`git.generateCommitMessage`), for every project. Defaults to `null`:
+    /// none is asked, and no other setting stands in for it.
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub commit_message_model_selection: Option<Option<ModelSelection>>,
     /// Defaults to `false`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_guides_enabled: Option<bool>,
     /// Defaults to `null`.
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub review_guide_model_selection: Option<Option<ModelSelection>>,
     /// Defaults to `""`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_guide_instructions: Option<String>,
 
     /// Defaults to `null`.
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub pull_request_merge_method: Option<Option<PullRequestMergeMethod>>,
 
     /// Defaults to `{}`.
@@ -307,7 +376,6 @@ pub struct ServerSettings {
     pub usage_model_filter: Option<Lenient<UsageModelFilter>>,
 
     // ---- Domovoi AI code review, failover pools & PR watcher ----
-
     /// Priority-ordered provider-instance failover pools.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failover_pools: Option<Vec<crate::typed::FailoverPoolConfig>>,
@@ -318,7 +386,11 @@ pub struct ServerSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ai_review_enabled: Option<bool>,
     /// Model selection for AI PR reviews; falls back to `reviewGuideModelSelection`, then `textGenerationModelSelection`.
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub ai_review_model_selection: Option<Option<ModelSelection>>,
     /// `auto` | `economic` | `deep`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -351,7 +423,6 @@ pub struct ServerSettings {
     pub pr_watch_max_fix_attempts: Option<serde_json::Number>,
 
     // ---- Domovoi: Claude Code ----
-
     /// Whether a claude.ai subscription may pay for Claude's work. Defaults to `never`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_subscription_use: Option<SubscriptionUse>,
@@ -360,7 +431,6 @@ pub struct ServerSettings {
     pub claude_code_artifacts: Option<bool>,
 
     // ---- Domovoi: Codex ----
-
     /// Whether a ChatGPT plan may pay for Codex's work. Defaults to `attended`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_subscription_use: Option<SubscriptionUse>,
@@ -454,7 +524,12 @@ pub struct TextGenerationModelSelection {
 impl TextGenerationModelSelection {
     /// The selection, when it names both its instance and its model.
     pub fn selection(&self) -> Option<ModelSelection> {
-        Some(ModelSelection { instance_id: self.instance_id.clone()?, model: self.model.clone()?, options: self.options.clone() })
+        Some(ModelSelection {
+            instance_id: self.instance_id.clone()?,
+            model: self.model.clone()?,
+            options: self.options.clone(),
+            model_service: None,
+        })
     }
 }
 
@@ -464,10 +539,13 @@ impl TextGenerationModelSelection {
 pub struct ModelFavorite {
     pub provider: ProviderInstanceId,
     pub model: String,
+    /// The model service the model is offered on; absent for the agent's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
 }
 
 /// The models of one provider instance the user hid, and the order the user put its models in (an entry of `ProviderModelPreferences`).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderModelPreference {
     /// Defaults to `[]`.
@@ -476,6 +554,31 @@ pub struct ProviderModelPreference {
     /// Defaults to `[]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_order: Option<Vec<String>>,
+    /// The same, for the instance's models on each model service, by service id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub services: Option<BTreeMap<String, ServiceModelPreference>>,
+}
+
+/// The hidden models and model order of one model service's models under a provider instance.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceModelPreference {
+    /// Defaults to `[]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden_models: Option<Vec<String>>,
+    /// Defaults to `[]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_order: Option<Vec<String>>,
+}
+
+/// A section of the model picker: a provider instance's own models, or its models on one service (`ModelGroupRef`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelGroupRef {
+    pub provider: ProviderInstanceId,
+    /// Absent for the instance's own models.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
 }
 
 string_enum! {
@@ -495,10 +598,18 @@ pub struct WorktreeCleanupRules {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_keep_when: Option<WorktreeKeepWhen>,
     /// Days from 1 to 3650, or `null` for never. Required by the schema; the Domovoi server leaves out a rule no patch has set.
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub worktree_after_days: Option<Option<u64>>,
     /// Days from 0 to 3650, or `null` for never. Defaults to `null`.
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub worktree_settled_after_days: Option<Option<u64>>,
     /// Required by the schema; the Domovoi server leaves out a rule no patch has set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -537,17 +648,25 @@ impl<'de> Deserialize<'de> for WorktreeCleanup {
         match tag_of::<D::Error>(&fields, "mode")? {
             "off" => Ok(Self::Off),
             "custom" => Custom::deserialize(Value::Object(fields))
-                .map(|custom| Self::Custom { rules: custom.rules })
-                .map_err(|error| D::Error::custom(format_args!("WorktreeCleanup `custom`: {error}"))),
+                .map(|custom| Self::Custom {
+                    rules: custom.rules,
+                })
+                .map_err(|error| {
+                    D::Error::custom(format_args!("WorktreeCleanup `custom`: {error}"))
+                }),
             _ => Ok(Self::Other(fields)),
         }
     }
 }
 
 /// The string a union's member is named by.
-fn tag_of<'a, E: serde::de::Error>(fields: &'a Map<String, Value>, field: &'static str) -> Result<&'a str, E> {
+fn tag_of<'a, E: serde::de::Error>(
+    fields: &'a Map<String, Value>,
+    field: &'static str,
+) -> Result<&'a str, E> {
     let tag = fields.get(field).ok_or_else(|| E::missing_field(field))?;
-    tag.as_str().ok_or_else(|| E::custom(format_args!("`{field}` is not a string")))
+    tag.as_str()
+        .ok_or_else(|| E::custom(format_args!("`{field}` is not a string")))
 }
 
 /// What the server removes on its own to free disk space, and when (`StorageCleanupSettings`).
@@ -558,10 +677,18 @@ pub struct StorageCleanupSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_keep_when: Option<WorktreeKeepWhen>,
     /// Days from 1 to 3650, or `null` for never. Defaults to `null`.
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub worktree_after_days: Option<Option<u64>>,
     /// Days from 0 to 3650, or `null` for never. Defaults to `null`.
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub worktree_settled_after_days: Option<Option<u64>>,
     /// Defaults to `false`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -573,10 +700,18 @@ pub struct StorageCleanupSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_unchanged: Option<bool>,
     /// Days from 1 to 3650, or `null` for never. Defaults to `null`.
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub browser_artifacts_after_days: Option<Option<u64>>,
     /// Days from 1 to 3650, or `null` for never. Defaults to `null`.
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub logs_after_days: Option<Option<u64>>,
 }
 
@@ -629,10 +764,14 @@ impl<'de> Deserialize<'de> for UsageHistoryRetentionDays {
             Text(String),
         }
         match Wire::deserialize(deserializer)? {
-            Wire::Days(0) => Err(serde::de::Error::custom("usageHistoryRetentionDays must be greater than 0")),
+            Wire::Days(0) => Err(serde::de::Error::custom(
+                "usageHistoryRetentionDays must be greater than 0",
+            )),
             Wire::Days(days) => Ok(UsageHistoryRetentionDays::Days(days)),
             Wire::Text(text) if text == "unlimited" => Ok(UsageHistoryRetentionDays::Unlimited),
-            Wire::Text(text) => Err(serde::de::Error::custom(format!("unknown usageHistoryRetentionDays `{text}`"))),
+            Wire::Text(text) => Err(serde::de::Error::custom(format!(
+                "unknown usageHistoryRetentionDays `{text}`"
+            ))),
         }
     }
 }
@@ -704,9 +843,17 @@ pub struct ProjectProviderInstanceOverride {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectSettingsOverrides {
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub worktree_cleanup: Option<Option<WorktreeCleanup>>,
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub default_model_selection: Option<Option<ModelSelection>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_runtime_mode: Option<RuntimeMode>,
@@ -729,9 +876,17 @@ pub struct ProjectSettingsOverrides {
     pub text_generation_model_selection: Option<ModelSelection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_title_instructions: Option<String>,
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub source_control_writer_model_selection: Option<Option<ModelSelection>>,
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub review_guide_model_selection: Option<Option<ModelSelection>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_guide_instructions: Option<String>,
@@ -745,12 +900,20 @@ pub struct ProjectSettingsOverrides {
     pub branch_name_prefix: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch_name_instructions: Option<String>,
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub pull_request_merge_method: Option<Option<PullRequestMergeMethod>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sidebar_auto_settle_on_merge: Option<bool>,
     /// Days from 1 to 90, or `null` for never.
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub sidebar_auto_settle_after_days: Option<Option<Number>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sidebar_auto_settle_keep_pull_requests: Option<bool>,
@@ -846,10 +1009,12 @@ impl Serialize for ProjectSettingsOverrideEntry {
 
 impl<'de> Deserialize<'de> for ProjectSettingsOverrideEntry {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let (known, unknown): (Map<String, Value>, Map<String, Value>) = Map::<String, Value>::deserialize(deserializer)?
-            .into_iter()
-            .partition(|(key, _)| PROJECT_SETTINGS_OVERRIDE_KEYS.contains(&key.as_str()));
-        let overrides = ProjectSettingsOverrides::deserialize(Value::Object(known)).map_err(serde::de::Error::custom)?;
+        let (known, unknown): (Map<String, Value>, Map<String, Value>) =
+            Map::<String, Value>::deserialize(deserializer)?
+                .into_iter()
+                .partition(|(key, _)| PROJECT_SETTINGS_OVERRIDE_KEYS.contains(&key.as_str()));
+        let overrides = ProjectSettingsOverrides::deserialize(Value::Object(known))
+            .map_err(serde::de::Error::custom)?;
         Ok(Self { overrides, unknown })
     }
 }
@@ -978,11 +1143,20 @@ impl<'de> Deserialize<'de> for SnoozePresetSetting {
         let fields = Map::<String, Value>::deserialize(deserializer)?;
         match tag_of::<D::Error>(&fields, "kind")? {
             "after" => After::deserialize(Value::Object(fields))
-                .map(|after| Self::After { minutes: after.minutes })
-                .map_err(|error| D::Error::custom(format_args!("SnoozePresetSetting `after`: {error}"))),
+                .map(|after| Self::After {
+                    minutes: after.minutes,
+                })
+                .map_err(|error| {
+                    D::Error::custom(format_args!("SnoozePresetSetting `after`: {error}"))
+                }),
             "at" => At::deserialize(Value::Object(fields))
-                .map(|at| Self::At { day: at.day, time: at.time })
-                .map_err(|error| D::Error::custom(format_args!("SnoozePresetSetting `at`: {error}"))),
+                .map(|at| Self::At {
+                    day: at.day,
+                    time: at.time,
+                })
+                .map_err(|error| {
+                    D::Error::custom(format_args!("SnoozePresetSetting `at`: {error}"))
+                }),
             _ => Ok(Self::Other(fields)),
         }
     }
@@ -1134,7 +1308,11 @@ pub struct ProviderInstanceConfig {
     pub import_sessions: Option<bool>,
     /// The driver's own settings, which only the driver reads (`Schema.Unknown`):
     /// the config of a driver this build does not know passes through whole.
-    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub config: Option<Value>,
 }
 
@@ -1202,7 +1380,11 @@ pub struct SecretProviderConfig {
     pub kind: String,
     pub label: String,
     /// The kind's own settings, which only it reads (`Schema.Unknown`).
-    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub config: Option<Value>,
 }
 
@@ -1234,31 +1416,70 @@ mod tests {
     #[test]
     fn settings_a_server_left_out_stay_absent() {
         let settings: ServerSettings = round_trip(json!({}));
-        assert_eq!((settings.favorites, settings.default_runtime_mode, settings.worktrees_directory), (None, None, None));
+        assert_eq!(
+            (
+                settings.favorites,
+                settings.default_runtime_mode,
+                settings.worktrees_directory
+            ),
+            (None, None, None)
+        );
     }
 
     #[test]
     fn a_subscription_pays_only_for_what_the_setting_names() {
-        let settings: ServerSettings = round_trip(json!({ "claudeSubscriptionUse": "attended", "claudeCodeArtifacts": true }));
-        assert_eq!((settings.claude_subscription_use.clone(), settings.claude_code_artifacts), (Some(SubscriptionUse::Attended), Some(true)));
+        let settings: ServerSettings =
+            round_trip(json!({ "claudeSubscriptionUse": "attended", "claudeCodeArtifacts": true }));
+        assert_eq!(
+            (
+                settings.claude_subscription_use.clone(),
+                settings.claude_code_artifacts
+            ),
+            (Some(SubscriptionUse::Attended), Some(true))
+        );
         let allows = |value: &str| {
             let use_ = SubscriptionUse::from(value);
             (use_.allows(true), use_.allows(false))
         };
         assert_eq!(allows("never"), (false, false));
-        assert_eq!(allows("attended"), (true, false), "a person's turn, not background work");
+        assert_eq!(
+            allows("attended"),
+            (true, false),
+            "a person's turn, not background work"
+        );
         assert_eq!(allows("always"), (true, true));
-        assert_eq!(allows("sometimes"), (false, false), "a value this build does not know allows nothing");
+        assert_eq!(
+            allows("sometimes"),
+            (false, false),
+            "a value this build does not know allows nothing"
+        );
         let newer: ServerSettings = round_trip(json!({ "claudeSubscriptionUse": "sometimes" }));
-        assert_eq!(newer.claude_subscription_use.unwrap().as_str(), "sometimes", "and is kept as it was sent");
+        assert_eq!(
+            newer.claude_subscription_use.unwrap().as_str(),
+            "sometimes",
+            "and is kept as it was sent"
+        );
         let codex: ServerSettings = round_trip(json!({ "codexSubscriptionUse": "always" }));
-        assert_eq!((codex.codex_subscription_use, codex.claude_subscription_use), (Some(SubscriptionUse::Always), None), "each agent's is its own");
+        assert_eq!(
+            (codex.codex_subscription_use, codex.claude_subscription_use),
+            (Some(SubscriptionUse::Always), None),
+            "each agent's is its own"
+        );
     }
 
     #[test]
     fn a_null_setting_is_told_from_an_absent_one() {
-        let settings: ServerSettings = round_trip(json!({ "favorites": null, "sidebarAutoSettleAfterDays": null, "defaultThreadEnvMode": null }));
-        assert_eq!((settings.favorites, settings.sidebar_auto_settle_after_days, settings.default_thread_env_mode), (Some(None), Some(None), Some(None)));
+        let settings: ServerSettings = round_trip(
+            json!({ "favorites": null, "sidebarAutoSettleAfterDays": null, "defaultThreadEnvMode": null }),
+        );
+        assert_eq!(
+            (
+                settings.favorites,
+                settings.sidebar_auto_settle_after_days,
+                settings.default_thread_env_mode
+            ),
+            (Some(None), Some(None), Some(None))
+        );
     }
 
     #[test]
@@ -1274,21 +1495,41 @@ mod tests {
             "hiddenThreadTags": ["wip", 7, "later"],
             "usageModelFilter": { "include": "everything" },
         }));
-        assert_eq!(settings.default_runtime_mode, Some(RuntimeMode::Other("supervised".into())));
-        assert_eq!(settings.branch_naming_mode, Some(BranchNamingMode::Other("poetic".into())));
-        assert_eq!(settings.compact_idle_threads, Some(CompactIdleThreads::Mode(IdleCompactionMode::Other("nightly".into()))));
-        assert!(matches!(settings.worktree_cleanup, Some(Some(WorktreeCleanup::Other(_)))));
+        assert_eq!(
+            settings.default_runtime_mode,
+            Some(RuntimeMode::Other("supervised".into()))
+        );
+        assert_eq!(
+            settings.branch_naming_mode,
+            Some(BranchNamingMode::Other("poetic".into()))
+        );
+        assert_eq!(
+            settings.compact_idle_threads,
+            Some(CompactIdleThreads::Mode(IdleCompactionMode::Other(
+                "nightly".into()
+            )))
+        );
+        assert!(matches!(
+            settings.worktree_cleanup,
+            Some(Some(WorktreeCleanup::Other(_)))
+        ));
         let presets = settings.snooze_presets.unwrap();
         assert_eq!(presets[0], SnoozePresetSetting::After { minutes: 5 });
         assert!(matches!(presets[1], SnoozePresetSetting::Other(_)));
         let tags = settings.hidden_thread_tags.unwrap();
-        assert_eq!((&*tags, tags.unread()), (&["wip".to_owned(), "later".to_owned()][..], 1));
+        assert_eq!(
+            (&*tags, tags.unread()),
+            (&["wip".to_owned(), "later".to_owned()][..], 1)
+        );
         assert_eq!(settings.usage_model_filter.unwrap().read(), None);
     }
 
     #[test]
     fn a_known_union_member_must_decode_in_full() {
-        assert!(serde_json::from_value::<SnoozePresetSetting>(json!({ "kind": "at", "day": "today" })).is_err());
+        assert!(
+            serde_json::from_value::<SnoozePresetSetting>(json!({ "kind": "at", "day": "today" }))
+                .is_err()
+        );
         assert!(serde_json::from_value::<SnoozePresetSetting>(json!({ "minutes": 5 })).is_err());
         assert!(serde_json::from_value::<WorktreeCleanup>(json!({ "mode": "custom" })).is_err());
         assert!(serde_json::from_value::<WorktreeCleanup>(json!({ "mode": 1 })).is_err());
@@ -1297,11 +1538,26 @@ mod tests {
     #[test]
     fn a_record_missing_a_required_field_does_not_decode() {
         assert!(serde_json::from_value::<ModelFavorite>(json!({ "provider": "codex" })).is_err());
-        assert!(serde_json::from_value::<ProviderInstanceConfig>(json!({ "displayName": "Codex" })).is_err());
-        assert!(serde_json::from_value::<TextGeneratorConfig>(json!({ "kind": "anthropic" })).is_err());
-        assert!(serde_json::from_value::<UsageModelPriceOverride>(json!({ "inputCostPerMillionTokens": 1 })).is_err());
-        assert!(serde_json::from_value::<ServerSettings>(json!({ "favorites": [{ "model": "gpt" }] })).is_err());
-        assert!(serde_json::from_value::<ServerSettings>(json!({ "defaultAutoPull": "yes" })).is_err());
+        assert!(
+            serde_json::from_value::<ProviderInstanceConfig>(json!({ "displayName": "Codex" }))
+                .is_err()
+        );
+        assert!(
+            serde_json::from_value::<TextGeneratorConfig>(json!({ "kind": "anthropic" })).is_err()
+        );
+        assert!(
+            serde_json::from_value::<UsageModelPriceOverride>(
+                json!({ "inputCostPerMillionTokens": 1 })
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<ServerSettings>(json!({ "favorites": [{ "model": "gpt" }] }))
+                .is_err()
+        );
+        assert!(
+            serde_json::from_value::<ServerSettings>(json!({ "defaultAutoPull": "yes" })).is_err()
+        );
     }
 
     #[test]
@@ -1314,8 +1570,16 @@ mod tests {
         }));
         assert_eq!(entry.default_runtime_mode, Some(RuntimeMode::Auto));
         assert_eq!(entry.default_model_selection, Some(None));
-        assert_eq!(entry.unknown.keys().collect::<Vec<_>>(), ["futureSetting", "anotherOne"]);
-        assert!(serde_json::from_value::<ProjectSettingsOverrideEntry>(json!({ "defaultAutoPull": "yes" })).is_err());
+        assert_eq!(
+            entry.unknown.keys().collect::<Vec<_>>(),
+            ["futureSetting", "anotherOne"]
+        );
+        assert!(
+            serde_json::from_value::<ProjectSettingsOverrideEntry>(
+                json!({ "defaultAutoPull": "yes" })
+            )
+            .is_err()
+        );
     }
 
     /// The key list that tells known settings from unknown ones names exactly the fields of the record.
@@ -1326,14 +1590,18 @@ mod tests {
         for key in PROJECT_SETTINGS_OVERRIDE_KEYS {
             let value = match key {
                 "worktreeCleanup" => json!({ "mode": "off" }),
-                "defaultModelSelection" | "textGenerationModelSelection" | "sourceControlWriterModelSelection" | "reviewGuideModelSelection" => {
-                    selection.clone()
-                }
+                "defaultModelSelection"
+                | "textGenerationModelSelection"
+                | "sourceControlWriterModelSelection"
+                | "reviewGuideModelSelection" => selection.clone(),
                 "defaultRuntimeMode" => json!("auto"),
                 "defaultThreadEnvMode" => json!("worktree"),
                 "worktreeSubmodules" => json!("none"),
                 "defaultProjectScripts" | "speechProjectCustomWords" => json!([]),
-                "threadTitleInstructions" | "reviewGuideInstructions" | "branchNamePrefix" | "branchNameInstructions" => json!("text"),
+                "threadTitleInstructions"
+                | "reviewGuideInstructions"
+                | "branchNamePrefix"
+                | "branchNameInstructions" => json!("text"),
                 "sourceControlWritingStyle" => json!({ "mode": "custom" }),
                 "branchNamingMode" => json!("semantic"),
                 "pullRequestMergeMethod" => json!("squash"),
@@ -1348,39 +1616,77 @@ mod tests {
         let entry: ProjectSettingsOverrideEntry = round_trip(Value::Object(sent.clone()));
         assert!(entry.unknown.is_empty());
         // Read without the key list, the record itself writes back every key: none is missing from the record.
-        let overrides: ProjectSettingsOverrides = serde_json::from_value(Value::Object(sent.clone())).unwrap();
-        assert_eq!(serde_json::to_value(&overrides).unwrap(), Value::Object(sent));
+        let overrides: ProjectSettingsOverrides =
+            serde_json::from_value(Value::Object(sent.clone())).unwrap();
+        assert_eq!(
+            serde_json::to_value(&overrides).unwrap(),
+            Value::Object(sent)
+        );
         // And the record has no field the list lacks: a field outside it would be written here.
         let full = serde_json::to_value(&entry.overrides).unwrap();
-        assert_eq!(full.as_object().unwrap().len(), PROJECT_SETTINGS_OVERRIDE_KEYS.len());
+        assert_eq!(
+            full.as_object().unwrap().len(),
+            PROJECT_SETTINGS_OVERRIDE_KEYS.len()
+        );
     }
 
     #[test]
     fn a_text_generation_selection_may_lack_what_a_patch_did_not_name() {
-        let settings: ServerSettings = round_trip(json!({ "textGenerationModelSelection": { "model": "gpt-6-luna" } }));
-        assert_eq!(settings.text_generation_model_selection.unwrap().selection(), None);
+        let settings: ServerSettings =
+            round_trip(json!({ "textGenerationModelSelection": { "model": "gpt-6-luna" } }));
+        assert_eq!(
+            settings
+                .text_generation_model_selection
+                .unwrap()
+                .selection(),
+            None
+        );
         let settings: ServerSettings = round_trip(json!({
             "textGenerationModelSelection": { "instanceId": "codex", "model": "gpt-6-luna", "options": [{ "id": "reasoningEffort", "value": "low" }] },
         }));
-        let selection = settings.text_generation_model_selection.unwrap().selection().unwrap();
-        assert_eq!((selection.instance_id.as_str(), selection.model.as_str()), ("codex", "gpt-6-luna"));
+        let selection = settings
+            .text_generation_model_selection
+            .unwrap()
+            .selection()
+            .unwrap();
+        assert_eq!(
+            (selection.instance_id.as_str(), selection.model.as_str()),
+            ("codex", "gpt-6-luna")
+        );
     }
 
     #[test]
     fn a_secret_is_a_literal_or_a_reference() {
-        let credentials: CloudSpeechCredentials =
-            round_trip(json!({ "openai": "", "xai": { "provider": "1password", "reference": "op://vault/xai/key" } }));
-        assert_eq!(credentials.openai, Some(SettingsSecretValue::Literal(String::new())));
-        assert!(matches!(credentials.xai, Some(SettingsSecretValue::Reference(_))));
+        let credentials: CloudSpeechCredentials = round_trip(
+            json!({ "openai": "", "xai": { "provider": "1password", "reference": "op://vault/xai/key" } }),
+        );
+        assert_eq!(
+            credentials.openai,
+            Some(SettingsSecretValue::Literal(String::new()))
+        );
+        assert!(matches!(
+            credentials.xai,
+            Some(SettingsSecretValue::Reference(_))
+        ));
         assert_eq!(credentials.openrouter, None);
     }
 
     #[test]
     fn a_writing_style_is_settings_or_the_older_instructions() {
-        let settings: ServerSettings = round_trip(json!({ "sourceControlWritingStyle": "Keep it short." }));
-        assert_eq!(settings.source_control_writing_style, Some(SourceControlWritingStyle::Legacy("Keep it short.".to_owned())));
-        let settings: ServerSettings = round_trip(json!({ "sourceControlWritingStyle": { "mode": "custom" } }));
-        assert!(matches!(settings.source_control_writing_style, Some(SourceControlWritingStyle::Settings(_))));
+        let settings: ServerSettings =
+            round_trip(json!({ "sourceControlWritingStyle": "Keep it short." }));
+        assert_eq!(
+            settings.source_control_writing_style,
+            Some(SourceControlWritingStyle::Legacy(
+                "Keep it short.".to_owned()
+            ))
+        );
+        let settings: ServerSettings =
+            round_trip(json!({ "sourceControlWritingStyle": { "mode": "custom" } }));
+        assert!(matches!(
+            settings.source_control_writing_style,
+            Some(SourceControlWritingStyle::Settings(_))
+        ));
     }
 
     #[test]
@@ -1388,7 +1694,8 @@ mod tests {
         let config = json!({ "driver": "futureDriver", "config": { "anything": [1, 2.0, null], "nested": { "deep": true } } });
         let instance: ProviderInstanceConfig = round_trip(config);
         assert_eq!(instance.driver.as_str(), "futureDriver");
-        let null_config: ProviderInstanceConfig = round_trip(json!({ "driver": "codex", "config": null }));
+        let null_config: ProviderInstanceConfig =
+            round_trip(json!({ "driver": "codex", "config": null }));
         assert_eq!(null_config.config, Some(Value::Null));
     }
 }

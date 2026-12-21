@@ -8,7 +8,7 @@ Domovoi collects **zero** analytics, **zero** crash reports, **zero** usage metr
 
 | Component | What leaves your machine | Verification |
 | --- | --- | --- |
-| **Domovoi Server** (`domovoi-server`) | Nothing to Domovoi. Agent CLIs talk directly to the AI providers you configure and sign in to. Their credentials stay theirs: for Claude Code and Codex, Domovoi reads no credential file or keychain entry and makes no request to Anthropic or OpenAI of its own ([Claude Code in Domovoi](claude-code.md), [Codex in Domovoi](codex.md)). | Open-source Rust in `apps/server`; zero analytics dependencies or phone-home endpoints. |
+| **Domovoi Server** (`domovoi-server`) | Nothing to Domovoi. Agent CLIs talk directly to the AI providers you configure and sign in to. Their credentials stay theirs: for Claude Code and Codex, Domovoi reads no credential file or keychain entry and makes no request to Anthropic or OpenAI of its own. Signing in to Claude Code from an app runs Claude Code's own sign-in in a terminal on the server ([Claude Code in Domovoi](claude-code.md), [Codex in Domovoi](codex.md)). | Open-source Rust in `apps/server`; zero analytics dependencies or phone-home endpoints. |
 | **Native Apps** (macOS, iOS, Windows, Linux, Android) | Only traffic to Domovoi servers you explicitly pair with. Zero third-party analytics or crash SDKs. | Apple iOS manifest (`apps/domovoi-apple/iOS/PrivacyInfo.xcprivacy`) declares `NSPrivacyTracking: false` and `NSPrivacyCollectedDataTypes: []`. |
 | **iPhone Push Notifications** | Optional; uses **your own** Apple APNs key. `--apns-private-alerts` keeps thread titles, commands, files, questions, and answers away from Apple. | Configured locally in `<home>/push.json` (`apps/server/src/push.rs`). |
 | **Android Push Notifications** | Optional; uses **UnifiedPush** (ntfy, NextPush, etc.) with RFC 8291 end-to-end encrypted Web Push signed with your server's own VAPID key. Zero Google Play Services required. | `apps/server/src/push_web.rs` and `unifiedpush-connector` in `apps/domovoi-android`. |
@@ -75,6 +75,18 @@ Even on loopback (`127.0.0.1`), `domovoi-server` defends against malicious web p
 ### Secrets outside transcripts (`request_secret`)
 
 When a coding agent needs a login token, API key, pairing code, or `sudo` password, Domovoi's built-in `request_secret` tool presents a dedicated single-line password card in your app. The value is delivered via an owner-only temporary file or one-use reference — it is never written into the conversation transcript or model context.
+
+### Model service keys
+
+A key for a [model service](model-services.md) (DeepSeek, Z.ai, a self-hosted server) is write-only. It is kept in the server's secret store and never written to settings, logs or command lines. Clients are told only whether one is saved. The command line takes it only from standard input or a named environment variable, never as an argument. A connection check does not follow redirects, so the key goes only to the address you entered. Plain HTTP is accepted only for addresses that cannot be on the public internet.
+
+The agent that uses a key receives it in its environment, as the vendors' integrations require. Commands and MCP servers that agent starts run with an environment that contains it. Prompts and project content of work on a service go to that service.
+
+#### Account report reads
+
+To show DeepSeek's balance or Z.ai's GLM Coding Plan usage, the server makes a direct HTTPS request to the vendor's own account-report endpoint (`https://api.deepseek.com/user/balance` or `https://api.z.ai/api/monitor/usage/quota/limit`) with the saved key as a bearer token. A reader is allowed only when the service's preset declares it and every configured endpoint is that vendor's HTTPS host; a proxy or custom address is never sent a vendor account read. These reads use the server's request timeout (10 seconds) and response-size cap (64 KiB), disable proxies, and never follow redirects, so a key cannot be forwarded to a proxy or redirect target.
+
+Successful reports are cached in `<home>/userdata/model-service-balances.json` and `<home>/userdata/model-service-usage.json`, readable only by this user. Each entry contains the normalized report, its checked time, the destination revision and a fingerprint of the key, never the API key itself. A cached report is discarded when the key or service address changes or the service is removed, including changes made while the server was stopped. Reads happen only on the shared account-report triggers (opening Usage, an explicit refresh, a passing connection test, or after work on the service); usage refreshes do not change the service revision or move conversations.
 
 ### Administrator policy (`policy.json`)
 

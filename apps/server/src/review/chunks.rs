@@ -14,12 +14,21 @@ pub struct ReviewChunk {
 
 /// Computes the effective chunk size for a provider (smaller chunks for slower OpenCode models).
 pub fn effective_chunk_size(configured: u32, is_opencode: bool) -> usize {
-    let base = if configured == 0 { 8 } else { configured.clamp(2, 20) as usize };
+    let base = if configured == 0 {
+        8
+    } else {
+        configured.clamp(2, 20) as usize
+    };
     if is_opencode { base.min(3) } else { base }
 }
 
 /// Decides whether to split a review into parallel chunks.
-pub fn should_chunk(file_count: usize, chunk_size: usize, depth_mode: &str, is_opencode: bool) -> bool {
+pub fn should_chunk(
+    file_count: usize,
+    chunk_size: usize,
+    depth_mode: &str,
+    is_opencode: bool,
+) -> bool {
     if file_count <= chunk_size {
         return false;
     }
@@ -33,13 +42,20 @@ pub fn should_chunk(file_count: usize, chunk_size: usize, depth_mode: &str, is_o
 
 /// Partitions `reviewable_files` into chunks of at most `max_chunk_size`,
 /// grouping graph-connected files together first.
-pub fn plan_chunks(reviewable_files: &[String], edges: &[(String, String)], max_chunk_size: usize) -> Vec<ReviewChunk> {
+pub fn plan_chunks(
+    reviewable_files: &[String],
+    edges: &[(String, String)],
+    max_chunk_size: usize,
+) -> Vec<ReviewChunk> {
     if reviewable_files.is_empty() {
         return Vec::new();
     }
     let cap = max_chunk_size.max(1);
     if reviewable_files.len() <= cap {
-        return vec![ReviewChunk { id: 1, files: reviewable_files.to_vec() }];
+        return vec![ReviewChunk {
+            id: 1,
+            files: reviewable_files.to_vec(),
+        }];
     }
 
     // Build undirected adjacency among `reviewable_files`.
@@ -107,7 +123,11 @@ pub fn plan_chunks(reviewable_files: &[String], edges: &[(String, String)], max_
         }
     }
 
-    chunks.into_iter().enumerate().map(|(i, files)| ReviewChunk { id: i + 1, files }).collect()
+    chunks
+        .into_iter()
+        .enumerate()
+        .map(|(i, files)| ReviewChunk { id: i + 1, files })
+        .collect()
 }
 
 #[cfg(test)]
@@ -116,10 +136,18 @@ mod tests {
 
     #[test]
     fn keeps_connected_files_in_same_chunk() {
-        let files: Vec<String> = ["a.rs", "b.rs", "c.rs", "d.rs", "e.rs"].into_iter().map(str::to_owned).collect();
-        let edges = vec![("a.rs".into(), "b.rs".into()), ("b.rs".into(), "c.rs".into())];
+        let files: Vec<String> = ["a.rs", "b.rs", "c.rs", "d.rs", "e.rs"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let edges = vec![
+            ("a.rs".into(), "b.rs".into()),
+            ("b.rs".into(), "c.rs".into()),
+        ];
         let chunks = plan_chunks(&files, &edges, 3);
         assert_eq!(chunks.len(), 2);
-        assert!(chunks.iter().any(|c| c.files.contains(&"a.rs".into()) && c.files.contains(&"b.rs".into()) && c.files.contains(&"c.rs".into())));
+        assert!(chunks.iter().any(|c| c.files.contains(&"a.rs".into())
+            && c.files.contains(&"b.rs".into())
+            && c.files.contains(&"c.rs".into())));
     }
 }

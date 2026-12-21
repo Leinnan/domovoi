@@ -35,8 +35,9 @@ private struct ShareView: View {
     @State private var images: [ShareImage] = []
     @State private var loading = true
     @State private var error: String?
-    /// The app's last list: the server and its projects (nil before pairing).
-    private let snapshot = WidgetSnapshot.load()
+    /// The app's last list: the active server and its projects (reads v2 store first).
+    private let store = WidgetStore.load()
+    private let legacy = WidgetSnapshot.load()
     @State private var projectId = ""
 
     var body: some View {
@@ -51,7 +52,7 @@ private struct ShareView: View {
                         Text(shared).font(.footnote).foregroundStyle(.secondary).lineLimit(8).textSelection(.enabled)
                     }
                 }
-                if let projects = snapshot?.projects, !projects.isEmpty {
+                if let projects = store.activeServer?.projects ?? legacy?.projects.map({ $0.map { WidgetStore.ProjectItem(id: $0.id, title: $0.title) } }), !projects.isEmpty {
                     Section {
                         Picker("Project", selection: $projectId) {
                             Text("Last used").tag("")
@@ -71,7 +72,7 @@ private struct ShareView: View {
                     }
                 }
                 Section {
-                    if let server = snapshot?.server, !server.isEmpty {
+                    if let server = store.activeServer?.label ?? legacy?.server, !server.isEmpty {
                         Text("Domovoi opens a new thread on \(server) with this the next time you open it.").font(.footnote).foregroundStyle(.secondary)
                     } else {
                         Label("Domovoi isn't paired with a server yet. This waits until you pair it.", systemImage: "exclamationmark.triangle")

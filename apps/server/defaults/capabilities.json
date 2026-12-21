@@ -1,4 +1,5 @@
 {
+ "claudeContinueInTerminal": true,
  "openCodeSessionControls": true,
  "repositoryIdentity": true,
  "connectionProbe": true,
@@ -71,5 +72,7 @@
  "cloudVoiceTranscription": true,
  "shellThreadFamilies": true,
  "shellOlderSettled": true,
- "linkedThreadRefreshes": true
+ "linkedThreadRefreshes": true,
+ "promptSuggestions": true,
+ "commitMessageGeneration": true
 }

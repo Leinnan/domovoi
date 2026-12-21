@@ -88,11 +88,26 @@ string_enum! {
     }
 }
 
+/// The unset value a client state starts with: an empty `Other`, which reads
+/// as "not chosen here" and falls back to the thread's or the server's mode.
+impl Default for RuntimeMode {
+    fn default() -> Self {
+        Self::Other("".into())
+    }
+}
+
 string_enum! {
     /// Whether the agent works normally or only plans.
     InteractionMode {
         Default = "default",
         Plan = "plan",
+    }
+}
+
+/// The unset value a client state starts with (see `RuntimeMode::default`).
+impl Default for InteractionMode {
+    fn default() -> Self {
+        Self::Other("".into())
     }
 }
 
@@ -202,6 +217,11 @@ pub struct ModelSelection {
     pub model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub options: Option<Vec<OptionSelection>>,
+    /// Where the model is served. Absent on records and requests written
+    /// before services existed; commands resolve that from the thread (see
+    /// the server's model-service module).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_service: Option<super::provider::ModelServiceRef>,
 }
 
 /// One provider option set on a model selection, such as reasoning effort.

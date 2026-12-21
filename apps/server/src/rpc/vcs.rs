@@ -4,6 +4,10 @@ use super::Never;
 use crate::state::ConnCtx;
 use crate::vcs;
 use crate::vcs_ops::sent;
+use domovoi_model::typed::{
+    VcsBranchStatus, VcsStatusLocalUpdated, VcsStatusRemoteUpdated, VcsStatusSnapshot,
+    VcsStatusStreamEvent,
+};
 use domovoi_rpc::Router;
 use futures::StreamExt;
 use futures::stream::BoxStream;
@@ -11,7 +15,6 @@ use serde::Deserialize;
 use serde::de::IgnoredAny;
 use std::sync::Arc;
 use std::time::Duration;
-use domovoi_model::typed::{VcsBranchStatus, VcsStatusLocalUpdated, VcsStatusRemoteUpdated, VcsStatusSnapshot, VcsStatusStreamEvent};
 
 const POLL: Duration = Duration::from_secs(4);
 
@@ -75,15 +78,34 @@ fn status_stream(input: CwdInput) -> BoxStream<'static, Result<VcsStatusStreamEv
 }
 
 pub fn register(r: Router<ConnCtx>) -> Router<ConnCtx> {
-    r.stream("subscribeVcsBranch", |_, input: CwdInput| branch_stream(input))
-        .stream("subscribeVcsStatus", |_, input: CwdInput| status_stream(input))
-        .unary("vcs.listRefs", |_: Arc<ConnCtx>, input: ListRefsInput| async move {
-            Ok::<_, Never>(vcs::list_refs(&input.cwd, input.query.as_deref(), input.limit.unwrap_or(100)).await)
-        })
-        .unary("server.discoverSourceControl", |_, _: IgnoredAny| async { Ok::<_, Never>(vcs::discover_source_control().await) })
-        .unary("review.getBranchCommits", |_: Arc<ConnCtx>, input: BranchCommitsInput| async move {
+    r.stream("subscribeVcsBranch", |_, input: CwdInput| {
+        branch_stream(input)
+    })
+    .stream("subscribeVcsStatus", |_, input: CwdInput| {
+        status_stream(input)
+    })
+    .unary(
+        "vcs.listRefs",
+        |_: Arc<ConnCtx>, input: ListRefsInput| async move {
+            Ok::<_, Never>(
+                vcs::list_refs(
+                    &input.cwd,
+                    input.query.as_deref(),
+                    input.limit.unwrap_or(100),
+                )
+                .await,
+            )
+        },
+    )
+    .unary("server.discoverSourceControl", |_, _: IgnoredAny| async {
+        Ok::<_, Never>(vcs::discover_source_control().await)
+    })
+    .unary(
+        "review.getBranchCommits",
+        |_: Arc<ConnCtx>, input: BranchCommitsInput| async move {
             Ok::<_, Never>(vcs::branch_commits(&input.cwd, input.base_ref.as_deref()).await)
-        })
+        },
+    )
 }
 
 #[cfg(test)]
@@ -95,21 +117,45 @@ mod tests {
     /// checkout changes while it is watched.
     #[tokio::test]
     async fn status_updates_are_written_as_their_tagged_events() {
-        let dir = std::env::temp_dir().join(format!("domovoi-vcs-events-{}", crate::util::new_uuid()));
+        let dir =
+            std::env::temp_dir().join(format!("domovoi-vcs-events-{}", crate::util::new_uuid()));
         std::fs::create_dir_all(&dir).unwrap();
         let cwd = dir.to_string_lossy().into_owned();
         let local = vcs::local_status(&cwd).await;
         let local_json = json!({ "isRepo": false, "hasPrimaryRemote": false, "isDefaultRef": false, "refName": null, "hasWorkingTreeChanges": false,
             "workingTree": { "files": [], "insertions": 0, "deletions": 0 } });
         assert_eq!(
-            json!(VcsStatusStreamEvent::Snapshot(VcsStatusSnapshot { local: local.clone(), remote: vcs::remote_status(&cwd).await })),
+            json!(VcsStatusStreamEvent::Snapshot(VcsStatusSnapshot {
+                local: local.clone(),
+                remote: vcs::remote_status(&cwd).await
+            })),
             json!({ "_tag": "snapshot", "local": local_json, "remote": null })
         );
-        assert_eq!(json!(VcsStatusStreamEvent::LocalUpdated(VcsStatusLocalUpdated { local })), json!({ "_tag": "localUpdated", "local": local_json }));
-        assert_eq!(json!(VcsStatusStreamEvent::RemoteUpdated(VcsStatusRemoteUpdated { remote: None })), json!({ "_tag": "remoteUpdated", "remote": null }));
-        let remote = domovoi_model::typed::VcsStatusRemote { has_upstream: true, ahead_count: 2, behind_count: 1, ahead_of_default_count: Some(0), pr: None };
         assert_eq!(
-            json!(VcsStatusStreamEvent::RemoteUpdated(VcsStatusRemoteUpdated { remote: Some(remote) })),
+            json!(VcsStatusStreamEvent::LocalUpdated(VcsStatusLocalUpdated {
+                local
+            })),
+            json!({ "_tag": "localUpdated", "local": local_json })
+        );
+        assert_eq!(
+            json!(VcsStatusStreamEvent::RemoteUpdated(
+                VcsStatusRemoteUpdated { remote: None }
+            )),
+            json!({ "_tag": "remoteUpdated", "remote": null })
+        );
+        let remote = domovoi_model::typed::VcsStatusRemote {
+            has_upstream: true,
+            ahead_count: 2,
+            behind_count: 1,
+            ahead_of_default_count: Some(0),
+            pr: None,
+        };
+        assert_eq!(
+            json!(VcsStatusStreamEvent::RemoteUpdated(
+                VcsStatusRemoteUpdated {
+                    remote: Some(remote)
+                }
+            )),
             json!({ "_tag": "remoteUpdated", "remote": { "hasUpstream": true, "aheadCount": 2, "behindCount": 1, "aheadOfDefaultCount": 0, "pr": null } })
         );
         let _ = std::fs::remove_dir_all(&dir);

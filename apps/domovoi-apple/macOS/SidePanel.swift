@@ -6,32 +6,53 @@ struct SidePanel: View {
     @ObservedObject var core: Core
 
     private var panel: PanelView { core.view.panel }
+    /// A session known to have no artifacts does not offer their gallery.
+    private var showsArtifacts: Bool { core.view.thread?.artifactPresence == .present }
     /// The side chat's tab shows while one is open.
-    private var tabs: [PanelTab] { core.view.sideChat == nil ? PanelTab.all : PanelTab.all + [PanelTab.sideChat] }
+    private var tabs: [SidePanelTab] {
+        let offered = SidePanelTab.all.filter { $0.id != "artifacts" || showsArtifacts }
+        return core.view.sideChat == nil ? offered : offered + [SidePanelTab.sideChat]
+    }
 
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: Space.xxs) {
                 ForEach(tabs, id: \.id) { tab in
-                    PanelTabButton(tab: tab, selected: panel.tab == tab.id || (tab.id == "diff" && !PanelTab.ids.contains(panel.tab))) {
-                        core.update(.showPanel(tab: tab.id))
+                    PanelTabButton(tab: tab, selected: panel.tab.wire == tab.id) {
+                        // Opening the tab keeps the Files view the user left.
+                        if tab.id == "files" {
+                            core.update(.selectFilesMode(mode: panel.filesMode))
+                        } else {
+                            core.update(.showPanel(tab: tab.id))
+                        }
                     }
                 }
             }
             .padding(Space.s)
             Divider()
             switch panel.tab {
-            case PanelTab.sideChat.id where core.view.sideChat != nil:
+            case .sideChat where core.view.sideChat != nil:
                 if let chat = core.view.sideChat { SideChatPane(core: core, chat: chat) }
-            case "pr":
+            case .pullRequest:
                 PullRequestInspectorPane(
                     core: core,
                     onExpand: { core.update(.showRoute(route: "pull-requests")) }
                 )
-            case "artifacts": ArtifactPane(core: core, artifacts: panel.artifacts)
-            case "terminal": TerminalPane(core: core, terminal: panel.terminal)
-            case "files": FilesPane(core: core, files: panel.files)
-            case "git": GitPane(core: core, git: panel.git)
+            case .artifacts:
+                ArtifactPane(core: core, artifacts: panel.artifacts)
+                    .task(id: core.view.threadId) { core.update(.loadArtifactGallery) }
+            case .agents:
+                if let thread = core.view.thread {
+                    AgentsRosterView(core: core, thread: thread) { core.update(.selectThread(threadId: $0)) }
+                } else {
+                    Text("Open a conversation to inspect its subagents.")
+                        .font(TypeRole.meta)
+                        .foregroundStyle(.secondary)
+                        .padding(Space.m)
+                }
+            case .terminal: TerminalPane(core: core, terminal: panel.terminal)
+            case .files: WorkspacePane(core: core)
+            case .git: GitPane(core: core, git: panel.git)
             default: DiffPane(core: core, diff: panel.diff)
             }
         }
@@ -41,26 +62,26 @@ struct SidePanel: View {
 }
 
 /// The side panel's tabs.
-struct PanelTab {
+struct SidePanelTab {
     let id: String
     let title: String
     let icon: String
     let shortcut: String
 
     static let all = [
-        PanelTab(id: "diff", title: "Diff", icon: "plus.forwardslash.minus", shortcut: "⌘⇧D"),
-        PanelTab(id: "pr", title: "PR", icon: "arrow.triangle.pull", shortcut: "⌥⌘P"),
-        PanelTab(id: "artifacts", title: "Artifacts", icon: "sparkles.rectangle.stack", shortcut: "⌘⇧A"),
-        PanelTab(id: "terminal", title: "Terminal", icon: "terminal", shortcut: "⌘⇧T"),
-        PanelTab(id: "files", title: "Files", icon: "folder", shortcut: "⌘⇧E"),
-        PanelTab(id: "git", title: "Git", icon: "arrow.triangle.branch", shortcut: "⌥⌘G"),
+        SidePanelTab(id: "files", title: "Files", icon: "folder", shortcut: "⌘⇧E"),
+        SidePanelTab(id: "pr", title: "PR", icon: "arrow.triangle.pull", shortcut: "⌥⌘P"),
+        SidePanelTab(id: "artifacts", title: "Artifacts", icon: "sparkles.rectangle.stack", shortcut: "⌘⇧A"),
+        SidePanelTab(id: "agents", title: "Agents", icon: "person.2", shortcut: "⌥⌘A"),
+        SidePanelTab(id: "terminal", title: "Terminal", icon: "terminal", shortcut: "⌘⇧T"),
+        SidePanelTab(id: "git", title: "Git", icon: "arrow.triangle.branch", shortcut: "⌥⌘G"),
     ]
-    static let sideChat = PanelTab(id: "side-chat", title: "Side Chat", icon: "text.bubble", shortcut: "⇧⌘L")
+    static let sideChat = SidePanelTab(id: "side-chat", title: "Side Chat", icon: "text.bubble", shortcut: "⇧⌘L")
     static let ids = Set((all + [sideChat]).map(\.id))
 }
 
 private struct PanelTabButton: View {
-    let tab: PanelTab
+    let tab: SidePanelTab
     let selected: Bool
     let action: () -> Void
 
@@ -82,6 +103,42 @@ private struct PanelTabButton: View {
         .buttonStyle(.plain)
         .help("\(tab.title) (\(tab.shortcut))")
         .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+/// The workspace in one place: changes for review, or its whole file tree.
+/// Both stay mounted so switching views keeps searches, selections and scroll.
+struct WorkspacePane: View {
+    @ObservedObject var core: Core
+
+    private var mode: FilesMode { core.view.panel.filesMode }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Picker("Files view", selection: Binding(
+                get: { mode },
+                set: { core.update(.selectFilesMode(mode: $0)) }
+            )) {
+                Text("Changes").tag(FilesMode.changes)
+                Text("All files").tag(FilesMode.allFiles)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .padding(.horizontal, Space.m)
+            .padding(.vertical, Space.xs)
+            Divider()
+            ZStack {
+                DiffPane(core: core, diff: core.view.panel.diff)
+                    .opacity(mode == .changes ? 1 : 0)
+                    .allowsHitTesting(mode == .changes)
+                    .accessibilityHidden(mode != .changes)
+                FilesPane(core: core, files: core.view.panel.files)
+                    .opacity(mode == .allFiles ? 1 : 0)
+                    .allowsHitTesting(mode == .allFiles)
+                    .accessibilityHidden(mode != .allFiles)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
     }
 }
 
@@ -149,7 +206,7 @@ struct DiffFileCard: View {
                         .truncationMode(.head)
                     Spacer()
                     if file.change != "modified" {
-                        Text(file.change).font(.caption2).padding(.horizontal, Space.xs + 1).background(.quaternary, in: Capsule())
+                        Text(file.change.wire).font(.caption2).padding(.horizontal, Space.xs + 1).background(.quaternary, in: Capsule())
                     }
                     Text("+\(file.additions)").foregroundStyle(Tint.success).font(.caption.monospacedDigit())
                     Text("−\(file.deletions)").foregroundStyle(Tint.danger).font(.caption.monospacedDigit())
@@ -405,13 +462,10 @@ final class FileEdit {
 struct GitPane: View {
     @ObservedObject var core: Core
     let git: GitPanelView
-    @State private var message = ""
     @State private var newBranch = ""
     @State private var showNewBranch = false
     /// A commit that also pushes, waiting for a yes.
     @State private var confirming: String?
-    /// A commit under way: its message clears once it has gone through.
-    @State private var committing = false
 
     var body: some View {
         if !git.isRepo {
@@ -462,27 +516,27 @@ struct GitPane: View {
                         Text("Working tree clean").foregroundStyle(.secondary)
                     }
                     ForEach(git.changedFiles, id: \.path) { f in
-                        HStack {
-                            Text(f.path).font(TypeRole.mono).lineLimit(1).truncationMode(.head)
-                            Spacer()
-                            Text("+\(f.insertions)").foregroundStyle(Tint.success).font(.caption.monospacedDigit())
-                            Text("−\(f.deletions)").foregroundStyle(Tint.danger).font(.caption.monospacedDigit())
-                        }
+                        GitChangedFileRow(
+                            file: f,
+                            diff: git.fileDiffs.first { $0.path == f.path },
+                            setExpanded: { core.update(.setGitFileExpanded(path: f.path, expanded: $0)) },
+                            retry: { core.update(.reloadGitFileDiff(path: f.path)) }
+                        )
                     }
                 }
                 Section("Commit") {
-                    TextField("Commit message", text: $message, axis: .vertical).lineLimit(2...5)
+                    CommitDraftFields(commit: git.commit) { core.update($0) }
                     // One button (the push variants in its menu) fits a
                     // narrow panel where three in a row were cut short.
                     Menu("Commit") {
                         Button("Commit & Push…") { confirming = "commit_push" }.disabled(!git.hasRemote)
-                        Button("Commit, Push & Open PR…") { core.update(.gitAction(action: "commit_push_pr", message: message)) }.disabled(!git.hasRemote)
+                        Button("Commit, Push & Open PR…") { run("commit_push_pr") }.disabled(!git.hasRemote)
                     } primaryAction: {
                         run("commit")
                     }
                     .menuStyle(.button)
                     .fixedSize()
-                    .disabled(git.changedFiles.isEmpty || message.isEmpty)
+                    .disabled(!git.commit.canCommit)
                     HStack {
                         Button("Push") { run("push") }.disabled(!git.hasRemote || git.ahead == 0 && git.hasUpstream)
                         Button("Pull") { core.update(.gitPull) }.disabled(!git.hasUpstream || git.behind == 0)
@@ -516,11 +570,6 @@ struct GitPane: View {
             } message: { _ in
                 Text("Commits ^[\(git.changedFiles.count) changed file](inflect: true) and pushes to the remote.")
             }
-            .onChange(of: git.busy) { _, busy in
-                guard !busy, committing else { return }
-                committing = false
-                if git.error == nil { message = "" }
-            }
             .alert("New Branch", isPresented: $showNewBranch) {
                 TextField("Name", text: $newBranch)
                 Button("Create") {
@@ -533,7 +582,6 @@ struct GitPane: View {
     }
 
     private func run(_ action: String) {
-        core.update(.gitAction(action: action, message: message))
-        if action.hasPrefix("commit") { committing = true }
+        core.update(.gitAction(action: action))
     }
 }

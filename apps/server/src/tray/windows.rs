@@ -14,8 +14,9 @@ use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, 
 use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, EVENT_SYSTEM_MENUPOPUPSTART, GetClassNameW, GetMessageW, HWND_TOPMOST, MSG, OBJID_WINDOW,
-    RegisterClassExW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, TranslateMessage, WINEVENT_OUTOFCONTEXT, WM_CLOSE, WM_ENDSESSION,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, EVENT_SYSTEM_MENUPOPUPSTART, GetClassNameW,
+    GetMessageW, HWND_TOPMOST, MSG, OBJID_WINDOW, RegisterClassExW, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SetWindowPos, TranslateMessage, WINEVENT_OUTOFCONTEXT, WM_CLOSE, WM_ENDSESSION,
     WM_QUERYENDSESSION, WNDCLASSEXW, WS_EX_TOOLWINDOW,
 };
 
@@ -43,7 +44,15 @@ pub fn taskbar_is_dark() -> bool {
     // SAFETY: the strings are NUL-terminated and outlive the call; `light`
     // and `size` are valid for writes of the sizes given.
     let status = unsafe {
-        RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), value.as_ptr(), RRF_RT_REG_DWORD, std::ptr::null_mut(), (&raw mut light).cast(), &raw mut size)
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&raw mut light).cast(),
+            &raw mut size,
+        )
     };
     // Unknown: Windows' default taskbar is dark.
     status != 0 || light == 0
@@ -104,17 +113,37 @@ fn class_name(hwnd: HWND) -> String {
     let mut buf = [0u16; 64];
     // SAFETY: `buf` is valid for `buf.len()` UTF-16 units.
     let len = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
-    usize::try_from(len).ok().and_then(|len| buf.get(..len)).map(String::from_utf16_lossy).unwrap_or_default()
+    usize::try_from(len)
+        .ok()
+        .and_then(|len| buf.get(..len))
+        .map(String::from_utf16_lossy)
+        .unwrap_or_default()
 }
 
-unsafe extern "system" fn on_menu_popup_start(_hook: HWINEVENTHOOK, _event: u32, hwnd: HWND, id_object: i32, _id_child: i32, _thread: u32, _time: u32) {
+unsafe extern "system" fn on_menu_popup_start(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    _id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
     if hwnd.is_null() || id_object != OBJID_WINDOW || class_name(hwnd) != POPUP_MENU_CLASS {
         return;
     }
     // SAFETY: `hwnd` is a live window the system just told us about; the
     // flags change only its z-order.
     unsafe {
-        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
     }
 }
 
@@ -134,11 +163,23 @@ static SESSION_END: OnceLock<SessionEnd> = OnceLock::new();
 /// ignores the session messages. A hidden window on its own thread turns
 /// them into the normal shutdown. `finished` becomes true once the server
 /// has stopped.
-pub fn watch_session_end(request_shutdown: impl Fn() + Send + Sync + 'static, finished: Arc<AtomicBool>) {
-    if SESSION_END.set(SessionEnd { request_shutdown: Box::new(request_shutdown), finished }).is_err() {
+pub fn watch_session_end(
+    request_shutdown: impl Fn() + Send + Sync + 'static,
+    finished: Arc<AtomicBool>,
+) {
+    if SESSION_END
+        .set(SessionEnd {
+            request_shutdown: Box::new(request_shutdown),
+            finished,
+        })
+        .is_err()
+    {
         return;
     }
-    if let Err(e) = std::thread::Builder::new().name("session-end".into()).spawn(run_window) {
+    if let Err(e) = std::thread::Builder::new()
+        .name("session-end".into())
+        .spawn(run_window)
+    {
         tracing::warn!("Cannot watch for the Windows session ending: {e}");
     }
 }
@@ -158,7 +199,20 @@ fn run_window() {
             return;
         }
         // Top-level and never shown: a message-only window gets no broadcasts.
-        let window = CreateWindowExW(WS_EX_TOOLWINDOW, class.as_ptr(), class.as_ptr(), 0, 0, 0, 0, 0, std::ptr::null_mut(), std::ptr::null_mut(), instance, std::ptr::null());
+        let window = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            class.as_ptr(),
+            class.as_ptr(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            instance,
+            std::ptr::null(),
+        );
         if window.is_null() {
             return;
         }
@@ -171,7 +225,9 @@ fn run_window() {
 }
 
 fn shut_down_and_wait() {
-    let Some(handler) = SESSION_END.get() else { return };
+    let Some(handler) = SESSION_END.get() else {
+        return;
+    };
     (handler.request_shutdown)();
     let deadline = Instant::now() + ENDSESSION_WAIT;
     while !handler.finished.load(Ordering::Acquire) && Instant::now() < deadline {
@@ -179,7 +235,12 @@ fn shut_down_and_wait() {
     }
 }
 
-unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+unsafe extern "system" fn window_proc(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
     match message {
         // Agree to end; the work happens in WM_ENDSESSION.
         WM_QUERYENDSESSION => 1,

@@ -32,8 +32,8 @@ avd := "Pixel_5"
 linux_host := env("DOMOVOI_LINUX_HOST", "piotr@192.168.1.99")
 android_id := "com.crayen.domovoi"
 # Size budgets (MB) of the Mac apps' executables; `mac-package` fails above them.
-client_budget := "30"
-server_budget := "60"
+client_budget := "32"
+server_budget := "66"
 lsregister := "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 
 # Signing team for the macOS release and iPhone apps.
@@ -119,8 +119,7 @@ check: lfs-check parity
     set -uo pipefail
     for cmd in "cargo build --workspace" "cargo test --workspace --no-run"; do
       out=$($cmd 2>&1) || { echo "$out"; exit 1; }
-      # A dependency's future-incompatibility notice (block 0.1.6, pulled in by
-      # iced on macOS) is not a warning about this code.
+      # A dependency's future-incompatibility notice is not a warning about this code.
       if grep -v 'will be rejected by a future version of Rust' <<<"$out" | grep -E -A6 '^(warning|error)'; then exit 1; fi
     done
     # The lint gate, outside tests: no `unwrap()` (an `expect` names its
@@ -186,12 +185,14 @@ check-linux *args="test --no-fail-fast -p domovoi-server -p domovoi-remote -p do
 
 # --- Apple apps (macOS and iOS) ---
 
-# Swift types for the core's events and view model
+# Swift types for the core's events and view model (with zero-copy Serde overrides)
 mac-typegen:
     cargo run -q -p domovoi_core --bin codegen --features codegen -- --output-dir {{mac}}/generated
+    cp tools/apple-serde/*.swift {{mac}}/generated/App/Sources/Serde/
 
 # The core as a Swift package (xcframework: macOS arm64, iOS, simulator); `release=true` optimizes it
 mac-ffi release="false":
+    rm -rf {{mac}}/generated/Shared
     cd apps/domovoi-core && boltffi pack apple {{ if release == "true" { "--release" } else { "" } }}
 
 # Generated sources and the Xcode project
@@ -201,6 +202,7 @@ mac-generate release="false": mac-typegen (mac-ffi release)
 # Package only the macOS slice for the Mac release.
 [private]
 _mac-release-generate: mac-typegen
+    rm -rf {{mac}}/generated/SharedMac
     cd apps/domovoi-core && boltffi pack apple --release --overlay boltffi-macos.toml
     cd {{mac}} && xcodegen -q --spec project-macos.yml
 
@@ -217,6 +219,15 @@ mac-build: mac-generate
 # Build and launch the debug app
 mac-run: mac-build
     open {{derived}}/Build/Products/Debug/Domovoi.app
+
+# Decode and apply the same transcript delta stream used by the Rust and Android tests.
+mac-transcript-test: mac-typegen
+    rm -rf {{mac}}/generated/SharedMac
+    cd apps/domovoi-core && boltffi pack apple --overlay boltffi-macos.toml
+    cd {{mac}} && xcodegen -q --spec project-macos.yml
+    DOMOVOI_FIXTURE_DIR="{{justfile_directory()}}/{{derived}}/fixtures" cargo test -q -p domovoi_core --test view_digests transcript_delta_conformance
+    xcodebuild -project {{mac}}/DomovoiMacRelease.xcodeproj -scheme DomovoiSmoke -configuration Debug -derivedDataPath {{derived}} -destination 'platform=macOS,arch=arm64' -skipPackagePluginValidation CODE_SIGNING_ALLOWED=NO -quiet build
+    "{{derived}}/Build/Products/Debug/DomovoiSmoke" --transcript-deltas "{{derived}}/fixtures/transcript-deltas"
 
 # Headless check of the app's core against a running server (mints a pairing
 # code). Fails if the main thread stalls longer than half a frame. The smoke
@@ -405,7 +416,7 @@ android-release abi="all": (android-generate "true")
 # The core's view at each step of its test walks (bincode, one file per step): what the screenshot tests draw
 android-fixtures:
     rm -rf {{droid}}/app/src/test/fixtures
-    DOMOVOI_FIXTURE_DIR="{{justfile_directory()}}/{{droid}}/app/src/test/fixtures" cargo test -q -p domovoi_core --test view_digests views_for_the_shells
+    DOMOVOI_FIXTURE_DIR="{{justfile_directory()}}/{{droid}}/app/src/test/fixtures" cargo test -q -p domovoi_core --test view_digests -- views_for_the_shells transcript_delta_conformance
 
 # Kotlin unit tests for the shell (effects, store, the core's thread and render coalescing), and its
 # screens drawn from the fixtures and compared with the recorded ones (app/src/test/screenshots)
@@ -524,6 +535,51 @@ package: mac-package server-package
     cd {{dist}} && shasum -a 256 *.zip *.dmg *.tar.gz > SHA256SUMS
     @cat {{dist}}/SHA256SUMS
 
+# Stop the Mac apps, replace their /Applications copies with the dist builds, then start the server
+[macos]
+mac-install dest="/Applications":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    root="{{justfile_directory()}}"
+    client_name="Domovoi.app"
+    server_name="Domovoi Server.app"
+    client_src="$root/{{dist}}/$client_name"
+    server_src="$root/{{dist}}/$server_name"
+    client_bin="$client_src/Contents/MacOS/Domovoi"
+    server_bin="$server_src/Contents/MacOS/domovoi-server"
+    if [[ ! -d "$client_src" || ! -x "$client_bin" ]]; then
+      echo "mac-install: $client_src is missing or incomplete; run just mac-package" >&2
+      exit 1
+    fi
+    if [[ ! -d "$server_src" || ! -x "$server_bin" ]]; then
+      echo "mac-install: $server_src is missing or incomplete; run just mac-package" >&2
+      exit 1
+    fi
+    dest="{{dest}}"
+    client_tmp="$dest/.$client_name.install.$$"
+    server_tmp="$dest/.$server_name.install.$$"
+    trap 'rm -rf "$client_tmp" "$server_tmp"' EXIT
+    pkill -TERM -x Domovoi 2>/dev/null || true
+    pkill -TERM -x domovoi-server 2>/dev/null || true
+    for _ in $(seq 1 50); do
+      if ! pgrep -qx Domovoi && ! pgrep -qx domovoi-server; then
+        break
+      fi
+      sleep .1
+    done
+    pkill -KILL -x Domovoi 2>/dev/null || true
+    pkill -KILL -x domovoi-server 2>/dev/null || true
+    rm -rf "$client_tmp" "$server_tmp"
+    ditto "$client_src" "$client_tmp"
+    ditto "$server_src" "$server_tmp"
+    rm -rf "$dest/$client_name"
+    mv "$client_tmp" "$dest/$client_name"
+    rm -rf "$dest/$server_name"
+    mv "$server_tmp" "$dest/$server_name"
+    "{{just_executable()}}" --justfile "{{justfile()}}" _mac-register "$dest/$client_name"
+    "{{just_executable()}}" --justfile "{{justfile()}}" _mac-register "$dest/$server_name"
+    open -g "$dest/$server_name"
+
 # Redraw the app icons (tools/icons.py); `export` also renders PNGs and the server's Windows .ico (needs Xcode 26 and Pillow),
 # which are kept in Git LFS
 icons *args:
@@ -534,98 +590,116 @@ icons *args:
 clean:
     rm -rf {{dist}} {{derived}} {{mac}}/generated {{mac}}/Domovoi.xcodeproj {{mac}}/DomovoiMacRelease.xcodeproj {{droid}}/shared-types {{droid}}/shared/src/main/kotlin {{droid}}/shared/src/main/jniLibs {{droid}}/app/build {{droid}}/shared/build
 
-# --- Desktop app (Iced: Linux, Windows, macOS) ---
+# --- Desktop app (Raven: macOS, Windows, Linux) ---
 
-# Run the Iced desktop app (release build)
+# Run the Raven desktop app (release build)
 desktop:
     #!/usr/bin/env bash
     set -euo pipefail
-    if [[ "{{os()}}" == macos && "${DOMOVOI_STORE:-}" != file && "${DOMOVOI_STORE:-}" != memory ]]; then
-      "{{just_executable()}}" --justfile "{{justfile()}}" _desktop-mac-bundle target/release
-      exec "target/release/Domovoi Desktop.app/Contents/MacOS/domovoi-desktop"
+    sdk="$(bash tools/raven/sdk.sh target/raven)"
+    export RAVEN_LIB_DIR="$sdk/lib"
+    export RAVEN_STATIC=1
+    if [[ "{{os()}}" == macos ]]; then
+      cargo build --release -p domovoi-raven --features raven-ui
+      app="$(bash tools/raven/build.sh bundle "$sdk" target/release/domovoi-raven)"
+      "{{lsregister}}" -f "$app" || true
+      exec "$app/Contents/MacOS/domovoi-raven"
     fi
-    exec cargo run -p domovoi-iced --release
+    exec cargo run -p domovoi-raven --features raven-ui --release
 
-# Run the Iced desktop app (debug build, quicker compile while iterating). The
+# Run the Raven desktop app (debug build, quicker compile while iterating). The
 # server it finds on this machine is `just server`'s (state in `home`), not the
 # one in ~/.domovoi; `DOMOVOI_LOCAL_SERVER` names another descriptor, or `off`.
 desktop-dev home=home:
-    DOMOVOI_LOCAL_SERVER="${DOMOVOI_LOCAL_SERVER:-$PWD/{{home}}/local/server.json}" cargo run -p domovoi-iced
-
-# Unit tests and headless Iced UI snapshot flows (snapshots in target/ui-snapshots/)
-desktop-test:
-    cargo test -p domovoi-iced
-
-# Build the signed Iced bundle used for both release launches and distribution.
-[private]
-_desktop-mac-bundle out:
     #!/usr/bin/env bash
     set -euo pipefail
-    identity=$("{{just_executable()}}" --justfile "{{justfile()}}" _mac-client-identity)
-    cargo build --release -p domovoi-iced
-    app="{{out}}/Domovoi Desktop.app"
-    rm -rf "$app"
-    mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-    cp target/release/domovoi-desktop "$app/Contents/MacOS/domovoi-desktop"
-    sed -e "s/@VERSION@/{{version}}/" -e "s/@BUILD@/$(git rev-list --count HEAD)/" \
-      apps/domovoi-iced/packaging/macos/Info.plist > "$app/Contents/Info.plist"
-    # Assets.car (Liquid Glass, `CFBundleIconName`) and AppIcon.icns (`CFBundleIconFile`).
-    # A bundle runs without the PNG Dock icon an unbundled build sets, so no icon is an error.
-    if ! xcrun --find actool >/dev/null 2>&1; then
-      echo "Domovoi Desktop.app needs Xcode's actool for its icon (xcode-select -s /Applications/Xcode.app)" >&2
-      exit 1
+    export DOMOVOI_LOCAL_SERVER="${DOMOVOI_LOCAL_SERVER:-$PWD/{{home}}/local/server.json}"
+    if [[ "{{os()}}" == macos ]]; then
+      app="$("{{just_executable()}}" --justfile "{{justfile()}}" raven-build)"
+      "{{lsregister}}" -f "$app" || true
+      exec "$app/Contents/MacOS/domovoi-raven"
     fi
-    xcrun actool apps/domovoi-apple/Common/AppIcon.icon --compile "$app/Contents/Resources" --platform macosx \
-      --minimum-deployment-target 13.0 --app-icon AppIcon --output-partial-info-plist /dev/null \
-      --errors --output-format human-readable-text >/dev/null
-    codesign --force --sign "$identity" "$app"
-    codesign --verify --deep --strict "$app"
-    "{{just_executable()}}" --justfile "{{justfile()}}" _mac-register "$app" || true
+    sdk="$(bash tools/raven/sdk.sh target/raven)"
+    export RAVEN_LIB_DIR="$sdk/lib"
+    export RAVEN_STATIC=1
+    exec cargo run -p domovoi-raven --features raven-ui
 
-# The Iced desktop app as dist/Domovoi Desktop.app (icon, Developer ID signature) and a .zip of it
-[macos]
-package-mac-iced: lfs-check
+# Unit tests and clippy for the Raven desktop client
+desktop-test:
+    bash tools/raven/build.sh test
+
+# Build the Raven desktop app without launching it (macOS: signed .app bundle).
+raven-build:
+    bash tools/raven/build.sh
+
+# Open the Raven desktop client. On macOS, runs from its local app bundle.
+raven-dev:
     #!/usr/bin/env bash
     set -euo pipefail
-    "{{just_executable()}}" --justfile "{{justfile()}}" _desktop-mac-bundle {{dist}}
-    app="{{dist}}/Domovoi Desktop.app"
-    zip="{{dist}}/Domovoi-Desktop-{{version}}-macos.zip"
-    rm -f "$zip"
-    ditto -c -k --keepParent "$app" "$zip"
-    echo "$app ($(lipo -archs "$app/Contents/MacOS/domovoi-desktop"))"
-    echo "$zip"
+    out="$("{{just_executable()}}" --justfile "{{justfile()}}" raven-build)"
+    if [[ "{{os()}}" == macos ]]; then
+      "{{lsregister}}" -f "$out" || true
+      exec "$out/Contents/MacOS/domovoi-raven"
+    fi
+    exec "$out"
 
-# Package the Iced desktop app for this OS into dist/: .app/.zip (macOS), .tar.gz with .desktop (Linux), or .exe (Windows, which registers domovoi:// itself on first run)
+# Headless shell tests, clippy, and a linked binary/bundle. No server required.
+raven-test:
+    bash tools/raven/build.sh test
+
+# Package the Raven desktop app for this OS into dist/: .app/.zip (macOS), .tar.gz with .desktop (Linux), or .exe (Windows)
 desktop-package: lfs-check
     #!/usr/bin/env bash
     set -euo pipefail
-    if [[ "{{os()}}" == macos ]]; then
-      exec "{{just_executable()}}" --justfile "{{justfile()}}" package-mac-iced
-    fi
-    cargo build --release -p domovoi-iced
-    bin=target/release/domovoi-desktop
-    iced=apps/domovoi-iced
+    sdk="$(bash tools/raven/sdk.sh target/raven)"
+    export RAVEN_LIB_DIR="$sdk/lib"
+    export RAVEN_STATIC=1
+    bin=target/release/domovoi-raven
+    raven_dir=apps/domovoi-raven
     mkdir -p {{dist}}
+    if [[ "{{os()}}" == macos ]]; then
+      # libraven.a uses availability checks that need Clang's compiler runtime;
+      # rustc links with -nodefaultlibs, so pass the archive to the final link.
+      rt="$(xcrun clang --print-runtime-dir)/libclang_rt.osx.a"
+      if [[ ! -f "$rt" ]]; then
+        echo "domovoi-raven needs Xcode's compiler runtime ($rt)" >&2
+        exit 1
+      fi
+      MACOSX_DEPLOYMENT_TARGET=15.0 cargo rustc --release -p domovoi-raven --features raven-ui --bin domovoi-raven -- -C "link-arg=$rt"
+    else
+      cargo build --release -p domovoi-raven --features raven-ui
+    fi
     case "{{os()}}" in
+      macos)
+        app="$(bash tools/raven/build.sh bundle "$sdk" "$bin")"
+        dest="{{dist}}/Domovoi Raven.app"
+        rm -rf "$dest"
+        cp -R "$app" "$dest"
+        zip="{{dist}}/Domovoi-Raven-{{version}}-macos.zip"
+        rm -f "$zip"
+        ditto -c -k --keepParent "$dest" "$zip"
+        echo "$dest ($(lipo -archs "$dest/Contents/MacOS/domovoi-raven"))"
+        echo "$zip"
+        ;;
       linux)
-        name="domovoi-desktop-{{version}}-linux-$(uname -m)"
+        name="domovoi-raven-{{version}}-linux-$(uname -m)"
         stage="{{dist}}/$name"
         rm -rf "$stage" && mkdir -p "$stage/bin" "$stage/share/applications" "$stage/share/icons/hicolor/256x256/apps"
         cp "$bin" "$stage/bin/"
-        cp "$iced/packaging/linux/domovoi.desktop" "$stage/share/applications/"
-        cp "$iced/assets/app-icon-256.png" "$stage/share/icons/hicolor/256x256/apps/domovoi.png"
-        install -m 755 "$iced/packaging/linux/install.sh" "$stage/install.sh"
+        cp "$raven_dir/packaging/linux/domovoi.desktop" "$stage/share/applications/"
+        cp "$raven_dir/assets/app-icon-256.png" "$stage/share/icons/hicolor/256x256/apps/domovoi.png"
+        install -m 755 "$raven_dir/packaging/linux/install.sh" "$stage/install.sh"
         tar -C {{dist}} -czf "{{dist}}/$name.tar.gz" "$name"
         rm -rf "$stage"
         echo "{{dist}}/$name.tar.gz"
         ;;
       windows)
-        cp "$bin.exe" "{{dist}}/domovoi-desktop-{{version}}-windows.exe"
-        echo "{{dist}}/domovoi-desktop-{{version}}-windows.exe"
+        cp "$bin.exe" "{{dist}}/domovoi-raven-{{version}}-windows.exe"
+        echo "{{dist}}/domovoi-raven-{{version}}-windows.exe"
         ;;
     esac
 
-# --- Windows (WinUI app, server, installers; docs/windows.md) ---
+# --- Windows (Raven app, server, installers; docs/windows.md) ---
 # Native Windows only: MSVC, the Windows SDK, Git for Windows (this file's
 # shell), pwsh 7 and the .NET SDK (WiX, pinned in .config/dotnet-tools.json).
 
@@ -646,38 +720,58 @@ windows-doctor:
     have {{python}} "$({{python}} --version 2>&1)" "install Python 3 (parity check, test fakes)"
     have pwsh "$(pwsh -v 2>/dev/null)" "install PowerShell 7 (winget install Microsoft.PowerShell)"
     have dotnet "$(dotnet --version 2>/dev/null)" "install the .NET SDK (winget install Microsoft.DotNet.SDK.9)"
+    have cmake "$(cmake --version 2>/dev/null | head -1)" "install CMake (winget install Kitware.CMake): the installers build Raven's library with it"
     if rustup target list --installed 2>/dev/null | grep -q x86_64-pc-windows-msvc; then echo "ok    target x86_64-pc-windows-msvc"; else echo "MISSING the x86_64-pc-windows-msvc target: rustup target add x86_64-pc-windows-msvc"; status=1; fi
     kits="$(printenv 'ProgramFiles(x86)' || echo 'C:/Program Files (x86)')/Windows Kits/10/bin"
     if ls "$kits"/*/x64/rc.exe >/dev/null 2>&1; then echo "ok    rc.exe (Windows SDK: the executables' icons)"; else echo "MISSING rc.exe: install the Windows SDK (Visual Studio Installer, Desktop development with C++)"; status=1; fi
     if dotnet tool restore >/dev/null 2>&1; then echo "ok    wix $(dotnet tool run wix -- --version 2>/dev/null) (pinned)"; else echo "MISSING the pinned WiX: dotnet tool restore failed"; status=1; fi
     exit $status
 
-# Build the WinUI app (debug, or `release=true`); its runtime is staged beside it
+# Build the Raven desktop app on Windows (debug, or `release=true`)
 [windows]
 windows-build release="false":
-    cargo build -p domovoi-windows {{ if release == "true" { "--release" } else { "" } }}
-    @echo "target/{{ if release == "true" { "release" } else { "debug" } }}/Domovoi.exe"
+    #!/usr/bin/env bash
+    set -euo pipefail
+    sdk="$(bash tools/raven/sdk.sh target/raven)"
+    export RAVEN_LIB_DIR="$sdk/lib"
+    export RAVEN_STATIC=1
+    cargo build -p domovoi-raven --features raven-ui {{ if release == "true" { "--release" } else { "" } }}
+    echo "target/{{ if release == "true" { "release" } else { "debug" } }}/domovoi-raven.exe"
 
-# Run the WinUI app (debug build); extra arguments go to it (a domovoi:// link)
+# Run the Raven desktop app on Windows (debug build); extra arguments go to it (a domovoi:// link)
 [windows]
 windows-run *args:
-    cargo run -p domovoi-windows -- {{args}}
+    #!/usr/bin/env bash
+    set -euo pipefail
+    sdk="$(bash tools/raven/sdk.sh target/raven)"
+    export RAVEN_LIB_DIR="$sdk/lib"
+    export RAVEN_STATIC=1
+    cargo run -p domovoi-raven --features raven-ui -- {{args}}
 
 # Build the workspace and its tests on Windows with no warning, then the lint gate `check` runs
 [windows]
 windows-check:
     #!/usr/bin/env bash
     set -uo pipefail
-    for cmd in "cargo build --workspace" "cargo test --workspace --no-run"; do
+    sdk="$(bash tools/raven/sdk.sh target/raven)"
+    export RAVEN_LIB_DIR="$sdk/lib"
+    export RAVEN_STATIC=1
+    for cmd in "cargo build --workspace" "cargo build -p domovoi-raven --features raven-ui" "cargo test --workspace --no-run"; do
       out=$($cmd 2>&1) || { echo "$out"; exit 1; }
       if grep -E -A6 '^(warning|error)' <<<"$out"; then exit 1; fi
     done
     cargo clippy -q --workspace --lib --bins -- -A clippy::all       -D clippy::unwrap_used -D clippy::await_holding_lock -D clippy::large_enum_variant       -D clippy::disallowed_methods -D clippy::disallowed_types -D clippy::disallowed_macros       -D unfulfilled_lint_expectations
 
-# Unit tests of the Windows app, the shared host, the launcher, the server and the Iced app
+# Unit tests of the Raven app, the shared host, the launcher, and the server
 [windows]
 windows-test:
-    {{windows_test_env}} cargo test -p domovoi-windows -p domovoi-desktop-host -p domovoi-server-launcher -p domovoi-iced
+    #!/usr/bin/env bash
+    set -euo pipefail
+    sdk="$(bash tools/raven/sdk.sh target/raven)"
+    export RAVEN_LIB_DIR="$sdk/lib"
+    export RAVEN_STATIC=1
+    {{windows_test_env}} cargo test -p domovoi-raven --features raven-ui
+    {{windows_test_env}} cargo test -p domovoi-desktop-host -p domovoi-server-launcher
     {{windows_test_env}} cargo test -p domovoi-server --bins
 
 # The server's integration tests on Windows (all but the live ones, which need real agent CLIs)
@@ -685,17 +779,11 @@ windows-test:
 windows-test-server:
     {{windows_test_env}} cargo test -p domovoi-server --test config_wire --test document_text --test managed_policy --test ops --test pairing_permissions --test peer_links --test preview --test provider_turns --test push --test remote_access --test rpc_calls --test webpush
 
-# Start the WinUI app against a running server with a fresh pairing code; fails unless it connects
+# Start the Raven app against a running server with a fresh pairing code; fails unless it connects
 [windows]
 windows-smoke url=("http://127.0.0.1:" + port) home=home: (windows-build "false")
     code=$(cargo run -q -p domovoi-server -- --home-dir {{home}} --port {{port}} pair | grep -o 'token=[A-Z0-9-]*' | cut -d= -f2); \
-    DOMOVOI_STORE=memory DOMOVOI_LOCAL_SERVER=off DOMOVOI_SMOKE=1 DOMOVOI_SERVER={{url}} DOMOVOI_PAIRING="$code" timeout 60 target/debug/Domovoi.exe
-
-# Pictures of the WinUI app's screens in target/ui-snapshots/windows, against a server of its own; fails when a screen cannot be reached
-[windows]
-windows-snapshots: (windows-build "false")
-    cargo build -q -p domovoi-server
-    pwsh -NoProfile -File apps/domovoi-windows/tools/snapshots.ps1
+    DOMOVOI_STORE=memory DOMOVOI_LOCAL_SERVER=off DOMOVOI_SMOKE=1 DOMOVOI_SERVER={{url}} DOMOVOI_PAIRING="$code" timeout 60 target/debug/domovoi-raven.exe
 
 # The server and its launcher (release) as a zip in dist/, for a machine that takes no installer
 [windows]
@@ -706,7 +794,7 @@ windows-server-package: lfs-check
     cd target/windows-package/release && pwsh -NoProfile -Command "Compress-Archive -Force -Path domovoi-server.exe, domovoi-server-launcher.exe -DestinationPath '../../../{{dist}}/windows/domovoi-server-{{version}}-windows-x64.zip'"
     @echo "{{dist}}/windows/domovoi-server-{{version}}-windows-x64.zip"
 
-# The full MSI (WinUI app, Iced app, server) in dist/windows (packaging/windows/package.ps1; `-NoSmoke` skips starting what it built)
+# The full MSI (Raven app, server) in dist/windows (packaging/windows/package.ps1; `-NoSmoke` skips starting what it built)
 [windows]
 windows-package *args: lfs-check
     pwsh -NoProfile -File packaging/windows/package.ps1 -Flavor full {{args}}

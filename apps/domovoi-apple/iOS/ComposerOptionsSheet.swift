@@ -39,11 +39,20 @@ struct ComposerOptionsSheet: View {
                         }
                         .id(ComposerOption.permissions)
                         ModelList(composer: composer, update: { core.update($0) }) {
-                            core.update(.selectModel(instanceId: $0.instanceId, model: $0.model))
+                            if let service = $0.modelServiceId, let revision = $0.modelServiceRevision {
+                                core.update(.selectModelService(instanceId: $0.instanceId, model: $0.model, serviceId: service, serviceRevision: revision))
+                            } else {
+                                core.update(.selectModel(instanceId: $0.instanceId, model: $0.model))
+                            }
                             // Opened from the model chip: picking one is the whole errand.
                             if focus == .model { dismiss() }
                         }
                             .id(ComposerOption.model)
+                        NavigationLink {
+                            ModelsSettingsScreen(core: core)
+                        } label: {
+                            Label("Manage Models…", systemImage: "square.stack.3d.up")
+                        }
                     }
                     .padding(.horizontal, Space.l)
                     .padding(.vertical, Space.m)

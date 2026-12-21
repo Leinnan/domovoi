@@ -1,10 +1,13 @@
 //! What the server knows about providers: their sessions, native threads and
 //! turns, and the requests they wait on.
 
-use super::common::{ApprovalDecision, ModelSelection, NativeRefStrength, ProviderRef, Timestamp, double_option};
+use super::common::{
+    ApprovalDecision, ModelSelection, NativeRefStrength, ProviderRef, Timestamp, double_option,
+};
 use super::ids::{
-    CheckpointId, ContextHandoffId, NodeId, ProviderDriverKind, ProviderInstanceId, ProviderSessionId, ProviderThreadId,
-    ProviderTurnId, RunAttemptId, RuntimeRequestId, ThreadId, TurnItemId,
+    CheckpointId, ContextHandoffId, NodeId, ProviderDriverKind, ProviderInstanceId,
+    ProviderSessionId, ProviderThreadId, ProviderTurnId, RunAttemptId, RuntimeRequestId, ThreadId,
+    TurnItemId,
 };
 use super::macros::string_enum;
 use serde::{Deserialize, Serialize};
@@ -231,6 +234,75 @@ string_enum! {
     }
 }
 
+/// The service a provider session gets its models from.
+///
+/// `native` is the agent's own service (OpenAI for Codex, Anthropic for
+/// Claude Code); other ids name a configured connection on the server. The
+/// revision makes an endpoint or credential change a new service identity, so
+/// a session is never continued against a destination it was not created on.
+pub const NATIVE_MODEL_SERVICE: &str = "native";
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelServiceRef {
+    pub id: String,
+    pub revision: u64,
+}
+
+impl ModelServiceRef {
+    pub fn native() -> Self {
+        Self {
+            id: NATIVE_MODEL_SERVICE.to_owned(),
+            revision: 1,
+        }
+    }
+
+    pub fn new(id: impl Into<String>, revision: u64) -> Self {
+        Self {
+            id: id.into(),
+            revision,
+        }
+    }
+
+    pub fn is_native(&self) -> bool {
+        self.id == NATIVE_MODEL_SERVICE
+    }
+}
+
+impl Default for ModelServiceRef {
+    fn default() -> Self {
+        Self::native()
+    }
+}
+
+/// The model backend a piece of work was created with.
+///
+/// It is captured once and travels with the work. Changing a server default
+/// never rewrites it. `definition_version` names the mapping of roles to
+/// models that the backend used, so updating a definition does not silently
+/// change an existing conversation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelBackendRef {
+    /// A backend the server knows, such as `anthropic` or `deepseek`.
+    pub id: String,
+    #[serde(default = "first_definition_version")]
+    pub definition_version: u64,
+}
+
+fn first_definition_version() -> u64 {
+    1
+}
+
+impl ModelBackendRef {
+    pub fn new(id: impl Into<String>, definition_version: u64) -> Self {
+        Self {
+            id: id.into(),
+            definition_version,
+        }
+    }
+}
+
 /// A provider's own conversation backing a thread (`OrchestrationV2ProviderThread`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -238,6 +310,11 @@ pub struct ProviderThread {
     pub id: ProviderThreadId,
     pub driver: ProviderDriverKind,
     pub provider_instance_id: ProviderInstanceId,
+    /// The service this native conversation runs on. It never changes: a
+    /// service switch starts another provider thread. Left out when it is
+    /// the agent's own, as records from before services are.
+    #[serde(default, skip_serializing_if = "ModelServiceRef::is_native")]
+    pub model_service: ModelServiceRef,
     pub provider_session_id: Option<ProviderSessionId>,
     pub app_thread_id: Option<ThreadId>,
     pub owner_node_id: Option<NodeId>,
@@ -250,11 +327,23 @@ pub struct ProviderThread {
     pub forked_from: Option<ProviderThreadFork>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_background_tasks: Option<Vec<PendingBackgroundTask>>,
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub context_usage: Option<Option<ContextUsage>>,
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub native_metadata: Option<Option<ProviderThreadNativeMetadata>>,
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub goal: Option<Option<ProviderGoal>>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
@@ -390,9 +479,17 @@ pub struct ProviderThreadNativeMetadata {
     pub cursor_store_cwd: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_selection: Option<ModelSelection>,
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub title: Option<Option<String>>,
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub updated_at: Option<Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item_identity_version: Option<u64>,
@@ -418,7 +515,11 @@ pub struct ProviderGoal {
     pub status: ProviderGoalStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokens_used: Option<u64>,
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub token_budget: Option<Option<u64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time_used_seconds: Option<u64>,
@@ -479,7 +580,11 @@ string_enum! {
 #[serde(rename_all = "camelCase")]
 pub struct ContextWindowUsage {
     pub used_tokens: u64,
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub max_tokens: Option<Option<u64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_tokens: Option<u64>,
@@ -598,7 +703,11 @@ string_enum! {
 
 /// How a runtime request can still be answered.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub enum ResponseCapability {
     /// The provider session that asked is still waiting.
     Live {

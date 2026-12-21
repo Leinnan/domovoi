@@ -33,6 +33,20 @@ macro_rules! string_enum {
             }
         }
 
+        impl From<String> for $name {
+            /// The value with this wire spelling: one of the known ones, or
+            /// `Other` keeping it.
+            fn from(value: String) -> Self {
+                Self::from(value.as_str())
+            }
+        }
+
+        impl From<&String> for $name {
+            fn from(value: &String) -> Self {
+                Self::from(value.as_str())
+            }
+        }
+
         impl serde::Serialize for $name {
             fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
                 serializer.serialize_str(self.as_str())

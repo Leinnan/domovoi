@@ -91,13 +91,17 @@ The destination continues in a new Git worktree with recent conversation history
 
 Ignored files, attachments stored on the source, and provider session files stay on the original machine. A move requires a single Git checkout with a commit and a recognized remote. Git LFS and submodules are unsupported, and bundles above 50 MiB require pushing the branch first. Finish queued work and disable thread-bound schedules before moving. If the connection drops during import, the source waits for the destination’s receipt and retries when the link is reachable. Use **Repair destination link** if the link needs a fresh pairing code.
 
+## Delegate work to another machine
+
+With a **full-access** link to another machine, an agent can run part of its work there: mention the machine with `@` in the composer, or ask for it in words. The agent starts the task in a new thread on that machine, in the project that is a checkout of the same repository (or the one it names), and gets the outcome back in your thread when it ends, even if this server restarted meanwhile. The other machine runs the task under its own sign-ins and billing settings, and it can read and stop only tasks this machine started. A read-only link cannot be used for this. The task runs in that machine's checkout, not in a new worktree. See [Orchestrating several models](orchestration.md).
+
 ## The app on the same machine
 
 A desktop app on the machine the server runs on signs in with no pairing code.
 
 While it listens on a loopback address, the server keeps
 `<home>/local/server.json`: where it listens and which server it is. No secret
-is in it. The app (the Mac app, the Iced app, the Windows app) finds the file
+is in it. The app (the Mac app or Domovoi Raven) finds the file
 in the default home (`~/.domovoi`), and proves it runs as your user by
 *writing* a file: `<home>/local/requests/<id>`, with a random secret in it.
 It posts the id to `POST /api/domovoi/local/session`; the server reads the
@@ -390,6 +394,10 @@ which distributor and host), refused or failed, each with what to do about it
 and a **Try again**. A distributor installed or removed later is noticed the
 next time the app comes to the front; with several installed, **Choose
 distributor** picks one.
+
+**Settings → Notifications** on the phone decides what is sent to it: each kind
+off, silent or with sound, a pause, the shortest turn worth a notice, and muted
+threads. The server applies them before it sends.
 
 The endpoint must be `https`. The message is encrypted either way, but over
 plain `http` the endpoint's address and the server's token would cross the

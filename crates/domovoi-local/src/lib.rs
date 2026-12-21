@@ -51,14 +51,22 @@ pub struct Descriptor {
 
 impl Descriptor {
     pub fn new(address: std::net::SocketAddr, environment_id: &str, label: &str) -> Self {
-        Descriptor { version: VERSION, url: format!("http://{address}"), environment_id: environment_id.to_owned(), label: label.to_owned() }
+        Descriptor {
+            version: VERSION,
+            url: format!("http://{address}"),
+            environment_id: environment_id.to_owned(),
+            label: label.to_owned(),
+        }
     }
 
     /// A descriptor of this version whose URL is a loopback address and
     /// nothing else; anything else is `None`.
     pub fn parse(text: &str) -> Option<Descriptor> {
         let descriptor: Descriptor = serde_json::from_str(text).ok()?;
-        (descriptor.version == VERSION && descriptor.address().is_some() && !descriptor.environment_id.trim().is_empty()).then_some(descriptor)
+        (descriptor.version == VERSION
+            && descriptor.address().is_some()
+            && !descriptor.environment_id.trim().is_empty())
+        .then_some(descriptor)
     }
 
     /// The loopback address in `url` (`http://<ip>:<port>`, an IP literal:
@@ -96,7 +104,9 @@ pub fn requests_beside(descriptor: &Path) -> Option<PathBuf> {
 /// The server's default home, `~/.domovoi`.
 pub fn default_home() -> Option<PathBuf> {
     let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-    std::env::var_os(var).filter(|v| !v.is_empty()).map(|home| PathBuf::from(home).join(".domovoi"))
+    std::env::var_os(var)
+        .filter(|v| !v.is_empty())
+        .map(|home| PathBuf::from(home).join(".domovoi"))
 }
 
 /// Where a client looks for the descriptor: the default home's, or what
@@ -146,7 +156,11 @@ pub fn read_descriptor(path: &Path) -> Option<String> {
         return None;
     }
     let mut text = String::new();
-    std::fs::File::open(path).ok()?.take(MAX_DESCRIPTOR_BYTES).read_to_string(&mut text).ok()?;
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_DESCRIPTOR_BYTES)
+        .read_to_string(&mut text)
+        .ok()?;
     Some(text)
 }
 
@@ -159,7 +173,10 @@ pub struct Request {
 
 /// An id is 32 lowercase hex characters: nothing that could leave the folder.
 pub fn valid_id(id: &str) -> bool {
-    id.len() == 32 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    id.len() == 32
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 fn random_hex<const N: usize>() -> std::io::Result<String> {
@@ -181,13 +198,21 @@ pub fn create_request(dir: &Path) -> std::io::Result<Request> {
     use std::io::Write;
     let meta = std::fs::symlink_metadata(dir)?;
     if !meta.is_dir() || !mine(&meta) {
-        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "the requests folder is not this user's alone"));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "the requests folder is not this user's alone",
+        ));
     }
-    let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut last = LAST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(old) = last.take() {
         let _ = std::fs::remove_file(old);
     }
-    let request = Request { id: random_hex::<16>()?, secret: random_hex::<32>()? };
+    let request = Request {
+        id: random_hex::<16>()?,
+        secret: random_hex::<32>()?,
+    };
     let path = dir.join(&request.id);
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -203,7 +228,11 @@ mod tests {
     use super::*;
 
     fn temp(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("domovoi-local-{tag}-{}-{}", std::process::id(), random_hex::<4>().unwrap()));
+        let dir = std::env::temp_dir().join(format!(
+            "domovoi-local-{tag}-{}-{}",
+            std::process::id(),
+            random_hex::<4>().unwrap()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -219,7 +248,12 @@ mod tests {
         let made = Descriptor::new("127.0.0.1:13773".parse().unwrap(), "env-1", "Studio");
         assert_eq!(made.url, "http://127.0.0.1:13773");
         assert_eq!(Descriptor::parse(&made.to_json()), Some(made.clone()));
-        assert_eq!(Descriptor::new("[::1]:9".parse().unwrap(), "e", "x").address().map(|a| a.port()), Some(9));
+        assert_eq!(
+            Descriptor::new("[::1]:9".parse().unwrap(), "e", "x")
+                .address()
+                .map(|a| a.port()),
+            Some(9)
+        );
 
         let with = |field: &str, value: serde_json::Value| {
             let mut json = serde_json::to_value(&made).unwrap();
@@ -228,7 +262,16 @@ mod tests {
         };
         assert_eq!(with("version", 2.into()), None, "another version");
         assert_eq!(with("environmentId", "".into()), None);
-        for url in ["http://localhost:13773", "http://192.168.1.5:13773", "https://127.0.0.1:13773", "http://127.0.0.1:13773/x", "http://127.0.0.1", "http://127.0.0.1:0", "http://evil.example@127.0.0.1:1", "127.0.0.1:1"] {
+        for url in [
+            "http://localhost:13773",
+            "http://192.168.1.5:13773",
+            "https://127.0.0.1:13773",
+            "http://127.0.0.1:13773/x",
+            "http://127.0.0.1",
+            "http://127.0.0.1:0",
+            "http://evil.example@127.0.0.1:1",
+            "127.0.0.1:1",
+        ] {
             assert_eq!(with("url", url.into()), None, "{url}");
         }
         assert_eq!(Descriptor::parse("not json"), None);
@@ -239,7 +282,14 @@ mod tests {
     #[test]
     fn ids_are_32_lowercase_hex_characters() {
         assert!(valid_id("0123456789abcdef0123456789abcdef"));
-        for bad in ["", "0123456789abcdef0123456789abcde", "0123456789abcdef0123456789abcdef0", "0123456789ABCDEF0123456789abcdef", "../../../../etc/passwd/aaaaaaaaaa", "0123456789abcdef0123456789abcde/"] {
+        for bad in [
+            "",
+            "0123456789abcdef0123456789abcde",
+            "0123456789abcdef0123456789abcdef0",
+            "0123456789ABCDEF0123456789abcdef",
+            "../../../../etc/passwd/aaaaaaaaaa",
+            "0123456789abcdef0123456789abcde/",
+        ] {
             assert!(!valid_id(bad), "{bad}");
         }
     }
@@ -249,10 +299,22 @@ mod tests {
         let os = |s: &'static str| Some(std::ffi::OsStr::new(s));
         assert_eq!(locate_with(os("off")), None);
         assert_eq!(locate_with(os("OFF")), None);
-        assert_eq!(locate_with(os("/tmp/x/server.json")), Some(PathBuf::from("/tmp/x/server.json")));
-        assert_eq!(locate_with(None), default_home().map(|home| home.join("local").join("server.json")));
-        assert_eq!(requests_beside(Path::new("/h/local/server.json")), Some(PathBuf::from("/h/local/requests")));
-        assert_eq!(requests_dir(Path::new("/h")), PathBuf::from("/h/local/requests"));
+        assert_eq!(
+            locate_with(os("/tmp/x/server.json")),
+            Some(PathBuf::from("/tmp/x/server.json"))
+        );
+        assert_eq!(
+            locate_with(None),
+            default_home().map(|home| home.join("local").join("server.json"))
+        );
+        assert_eq!(
+            requests_beside(Path::new("/h/local/server.json")),
+            Some(PathBuf::from("/h/local/requests"))
+        );
+        assert_eq!(
+            requests_dir(Path::new("/h")),
+            PathBuf::from("/h/local/requests")
+        );
     }
 
     #[test]
@@ -268,7 +330,10 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
         }
         let second = create_request(&dir).unwrap();
         assert_ne!((&first.id, &first.secret), (&second.id, &second.secret));
@@ -287,7 +352,10 @@ mod tests {
         chmod(&file, 0o600);
         assert_eq!(read_descriptor(&file).as_deref(), Some("{}"));
         chmod(&file, 0o644);
-        assert!(read_descriptor(&file).is_some(), "readable by others is the server's business, not a risk to the client");
+        assert!(
+            read_descriptor(&file).is_some(),
+            "readable by others is the server's business, not a risk to the client"
+        );
         chmod(&file, 0o666);
         assert_eq!(read_descriptor(&file), None, "writable by others");
         chmod(&file, 0o600);
@@ -300,7 +368,10 @@ mod tests {
         let requests = dir.join("requests");
         std::fs::create_dir(&requests).unwrap();
         chmod(&requests, 0o777);
-        assert!(create_request(&requests).is_err(), "a folder others can write");
+        assert!(
+            create_request(&requests).is_err(),
+            "a folder others can write"
+        );
         chmod(&requests, 0o700);
         assert!(create_request(&requests).is_ok());
         let _ = std::fs::remove_dir_all(&dir);

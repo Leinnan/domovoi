@@ -33,9 +33,22 @@ impl Entry {
     /// This executable, serving `home` on `host:port` with the icon.
     /// `carried` are further flags of this run that the login's must have
     /// too (`--allowed-host`: `main.rs` `carried_flags`).
-    pub fn current(home: &std::path::Path, host: &str, port: u16, relays: &[String], carried: &[String]) -> std::io::Result<Entry> {
+    pub fn current(
+        home: &std::path::Path,
+        host: &str,
+        port: u16,
+        relays: &[String],
+        carried: &[String],
+    ) -> std::io::Result<Entry> {
         let home = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
-        let mut args = vec!["--tray".to_owned(), "--no-startup-code".to_owned(), "--home-dir".to_owned(), home.to_string_lossy().into_owned(), "--port".to_owned(), port.to_string()];
+        let mut args = vec![
+            "--tray".to_owned(),
+            "--no-startup-code".to_owned(),
+            "--home-dir".to_owned(),
+            home.to_string_lossy().into_owned(),
+            "--port".to_owned(),
+            port.to_string(),
+        ];
         if host != "127.0.0.1" {
             args.extend(["--host".to_owned(), host.to_owned()]);
         }
@@ -63,8 +76,19 @@ impl Entry {
 
     fn guarded_folder(&self) -> Option<String> {
         let home = dirs::home_dir()?;
-        let guarded = ["Documents", "Desktop", "Downloads", "Library/Mobile Documents"].map(|d| home.join(d));
-        let home_dir = self.args.iter().position(|a| a == "--home-dir").and_then(|i| self.args.get(i + 1)).map(PathBuf::from);
+        let guarded = [
+            "Documents",
+            "Desktop",
+            "Downloads",
+            "Library/Mobile Documents",
+        ]
+        .map(|d| home.join(d));
+        let home_dir = self
+            .args
+            .iter()
+            .position(|a| a == "--home-dir")
+            .and_then(|i| self.args.get(i + 1))
+            .map(PathBuf::from);
         [Some(self.exe.clone()), home_dir].into_iter().flatten().find_map(|path| {
             let inside = guarded.iter().find(|g| path.starts_with(g))?;
             Some(format!(
@@ -84,8 +108,15 @@ impl Entry {
 /// icon needs one), not restarted when it quits.
 #[cfg(any(target_os = "macos", test))]
 fn launch_agent(entry: &Entry) -> String {
-    let escape = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
-    let args: String = entry.argv().map(|a| format!("        <string>{}</string>\n", escape(&a))).collect();
+    let escape = |s: &str| {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    };
+    let args: String = entry
+        .argv()
+        .map(|a| format!("        <string>{}</string>\n", escape(&a)))
+        .collect();
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -115,7 +146,11 @@ fn launch_agent(entry: &Entry) -> String {
 #[cfg(any(target_os = "linux", test))]
 fn desktop_entry(entry: &Entry) -> String {
     let quote = |arg: String| {
-        if !arg.is_empty() && arg.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:=@".contains(c)) {
+        if !arg.is_empty()
+            && arg
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_./:=@".contains(c))
+        {
             return arg;
         }
         let mut out = String::from("\"");
@@ -133,7 +168,10 @@ fn desktop_entry(entry: &Entry) -> String {
         out
     };
     let exec: Vec<String> = entry.argv().map(quote).collect();
-    format!("[Desktop Entry]\nType=Application\nName=Domovoi Server\nComment=Domovoi server with its status bar icon\nExec={}\nTerminal=false\nX-GNOME-Autostart-enabled=true\n", exec.join(" "))
+    format!(
+        "[Desktop Entry]\nType=Application\nName=Domovoi Server\nComment=Domovoi server with its status bar icon\nExec={}\nTerminal=false\nX-GNOME-Autostart-enabled=true\n",
+        exec.join(" ")
+    )
 }
 
 /// The Run value: a Windows command line (arguments with spaces quoted).
@@ -182,16 +220,29 @@ pub(crate) fn launcher_beside(server: &std::path::Path) -> Option<PathBuf> {
 #[cfg(not(windows))]
 fn file() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("DOMOVOI_AUTOSTART_DIR") {
-        let name = if cfg!(target_os = "macos") { format!("{LABEL}.plist") } else { format!("{LABEL}.desktop") };
+        let name = if cfg!(target_os = "macos") {
+            format!("{LABEL}.plist")
+        } else {
+            format!("{LABEL}.desktop")
+        };
         return Some(PathBuf::from(dir).join(name));
     }
     #[cfg(target_os = "macos")]
     {
-        Some(dirs::home_dir()?.join("Library").join("LaunchAgents").join(format!("{LABEL}.plist")))
+        Some(
+            dirs::home_dir()?
+                .join("Library")
+                .join("LaunchAgents")
+                .join(format!("{LABEL}.plist")),
+        )
     }
     #[cfg(not(target_os = "macos"))]
     {
-        Some(dirs::config_dir()?.join("autostart").join(format!("{LABEL}.desktop")))
+        Some(
+            dirs::config_dir()?
+                .join("autostart")
+                .join(format!("{LABEL}.desktop")),
+        )
     }
 }
 
@@ -236,13 +287,17 @@ fn plain_disable() -> Result<(), String> {
 /// executable moved).
 #[cfg(not(windows))]
 fn plain_is_current(entry: &Entry) -> bool {
-    file().and_then(|f| std::fs::read_to_string(f).ok()).is_some_and(|text| text == content(entry))
+    file()
+        .and_then(|f| std::fs::read_to_string(f).ok())
+        .is_some_and(|text| text == content(entry))
 }
 
 #[cfg(windows)]
 mod registry {
     use super::{Entry, windows_command};
-    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW};
+    use windows_sys::Win32::System::Registry::{
+        HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
+    };
 
     const KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
     const VALUE: &str = "Domovoi Server";
@@ -256,8 +311,19 @@ mod registry {
         let mut buf = vec![0u16; 4096];
         let mut size = (buf.len() * 2) as u32;
         // SAFETY: the strings are NUL-terminated; `buf` is valid for `size` bytes.
-        let status = unsafe { RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), value.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &raw mut size) };
-        (status == 0).then(|| String::from_utf16_lossy(&buf[..(size as usize / 2).saturating_sub(1)]))
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                value.as_ptr(),
+                RRF_RT_REG_SZ,
+                std::ptr::null_mut(),
+                buf.as_mut_ptr().cast(),
+                &raw mut size,
+            )
+        };
+        (status == 0)
+            .then(|| String::from_utf16_lossy(&buf[..(size as usize / 2).saturating_sub(1)]))
     }
 
     pub fn is_enabled() -> bool {
@@ -274,8 +340,21 @@ mod registry {
         }
         let (key, value, data) = (wide(KEY), wide(VALUE), wide(&windows_command(entry)));
         // SAFETY: the strings are NUL-terminated and `data` is valid for the size given.
-        let status = unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), value.as_ptr(), REG_SZ, data.as_ptr().cast(), (data.len() * 2) as u32) };
-        if status == 0 { Ok(()) } else { Err(std::io::Error::from_raw_os_error(status as i32).to_string()) }
+        let status = unsafe {
+            RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                value.as_ptr(),
+                REG_SZ,
+                data.as_ptr().cast(),
+                (data.len() * 2) as u32,
+            )
+        };
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::from_raw_os_error(status as i32).to_string())
+        }
     }
 
     pub fn disable() -> Result<(), String> {
@@ -283,12 +362,19 @@ mod registry {
         // SAFETY: the strings are NUL-terminated.
         let status = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), value.as_ptr()) };
         // 2: the value was not there.
-        if status == 0 || status == 2 { Ok(()) } else { Err(std::io::Error::from_raw_os_error(status as i32).to_string()) }
+        if status == 0 || status == 2 {
+            Ok(())
+        } else {
+            Err(std::io::Error::from_raw_os_error(status as i32).to_string())
+        }
     }
 }
 
 #[cfg(windows)]
-use registry::{disable as plain_disable, enable as plain_enable, is_current as plain_is_current, is_enabled as plain_is_enabled};
+use registry::{
+    disable as plain_disable, enable as plain_enable, is_current as plain_is_current,
+    is_enabled as plain_is_enabled,
+};
 
 /// This binary is the executable of an app bundle ("Domovoi Server.app" from
 /// `just tray-app`, started from Finder, `open` or Login Items): it runs as
@@ -299,18 +385,25 @@ use registry::{disable as plain_disable, enable as plain_enable, is_current as p
 /// off screen.
 #[cfg(target_os = "macos")]
 pub fn is_app_executable(exe: &std::path::Path) -> bool {
-    let Some(contents) = exe.parent().filter(|dir| dir.ends_with("MacOS")).and_then(std::path::Path::parent) else {
+    let Some(contents) = exe
+        .parent()
+        .filter(|dir| dir.ends_with("MacOS"))
+        .and_then(std::path::Path::parent)
+    else {
         return false;
     };
     contents.ends_with("Contents")
-        && contents.parent().is_some_and(|app| app.extension().is_some_and(|ext| ext == "app"))
+        && contents
+            .parent()
+            .is_some_and(|app| app.extension().is_some_and(|ext| ext == "app"))
         && contents.join("Info.plist").is_file()
 }
 
 /// Launch at login goes through a login item: this is "Domovoi Server.app".
 #[cfg(target_os = "macos")]
 fn uses_login_item() -> bool {
-    std::env::var_os("DOMOVOI_AUTOSTART_DIR").is_none() && std::env::current_exe().is_ok_and(|exe| is_app_executable(&exe))
+    std::env::var_os("DOMOVOI_AUTOSTART_DIR").is_none()
+        && std::env::current_exe().is_ok_and(|exe| is_app_executable(&exe))
 }
 
 /// The app bundle as a login item (System Settings › General › Login Items).
@@ -333,12 +426,15 @@ mod login_item {
     pub fn enable() -> Result<Option<String>, String> {
         if status() != SMAppServiceStatus::Enabled {
             // SAFETY: as in `status`; the error is returned, not thrown.
-            unsafe { SMAppService::mainAppService().registerAndReturnError() }.map_err(|e| e.localizedDescription().to_string())?;
+            unsafe { SMAppService::mainAppService().registerAndReturnError() }
+                .map_err(|e| e.localizedDescription().to_string())?;
         }
         if status() == SMAppServiceStatus::RequiresApproval {
             // SAFETY: takes no arguments; it opens System Settings.
             unsafe { SMAppService::openSystemSettingsLoginItems() };
-            return Ok(Some("allow Domovoi Server in System Settings › General › Login Items".into()));
+            return Ok(Some(
+                "allow Domovoi Server in System Settings › General › Login Items".into(),
+            ));
         }
         Ok(None)
     }
@@ -349,7 +445,8 @@ mod login_item {
             return Ok(());
         }
         // SAFETY: as in `status`; the error is returned, not thrown.
-        unsafe { SMAppService::mainAppService().unregisterAndReturnError() }.map_err(|e| e.localizedDescription().to_string())
+        unsafe { SMAppService::mainAppService().unregisterAndReturnError() }
+            .map_err(|e| e.localizedDescription().to_string())
     }
 }
 
@@ -388,7 +485,10 @@ pub fn ensure(entry: &Entry) {
     if uses_login_item() {
         if plain_is_enabled() {
             match login_item::enable().and_then(|note| plain_disable().map(|()| note)) {
-                Ok(note) => tracing::info!("Launch at login is now a login item{}", note.map(|n| format!(" ({n})")).unwrap_or_default()),
+                Ok(note) => tracing::info!(
+                    "Launch at login is now a login item{}",
+                    note.map(|n| format!(" ({n})")).unwrap_or_default()
+                ),
                 Err(e) => tracing::warn!("Launch at login could not become a login item: {e}"),
             }
         }
@@ -409,7 +509,13 @@ mod tests {
     fn entry() -> Entry {
         Entry {
             exe: PathBuf::from("/Applications/Domovoi Server.app/Contents/MacOS/domovoi-server"),
-            args: vec!["--tray".into(), "--home-dir".into(), "/Users/me/Domovoi & co".into(), "--port".into(), "13773".into()],
+            args: vec![
+                "--tray".into(),
+                "--home-dir".into(),
+                "/Users/me/Domovoi & co".into(),
+                "--port".into(),
+                "13773".into(),
+            ],
         }
     }
 
@@ -417,24 +523,69 @@ mod tests {
     fn the_launch_agent_runs_the_server_with_its_icon_at_login() {
         let plist = launch_agent(&entry());
         assert!(plist.contains("<string>com.crayen.domovoi.server</string>"));
-        assert!(plist.contains("<string>/Applications/Domovoi Server.app/Contents/MacOS/domovoi-server</string>"));
-        assert!(plist.contains("<string>/Users/me/Domovoi &amp; co</string>"), "XML-escaped: {plist}");
+        assert!(plist.contains(
+            "<string>/Applications/Domovoi Server.app/Contents/MacOS/domovoi-server</string>"
+        ));
+        assert!(
+            plist.contains("<string>/Users/me/Domovoi &amp; co</string>"),
+            "XML-escaped: {plist}"
+        );
         assert!(plist.contains("<key>RunAtLoad</key>\n    <true/>"));
-        assert!(plist.contains("<key>KeepAlive</key>\n    <false/>"), "Quit stays quit");
-        assert!(plist.contains("<string>Aqua</string>"), "only in a graphical session");
+        assert!(
+            plist.contains("<key>KeepAlive</key>\n    <false/>"),
+            "Quit stays quit"
+        );
+        assert!(
+            plist.contains("<string>Aqua</string>"),
+            "only in a graphical session"
+        );
     }
 
     #[cfg(target_os = "macos")]
     #[test]
     fn folders_macos_guards_from_login_items_are_refused() {
         let home = dirs::home_dir().unwrap();
-        let at = |exe: PathBuf, home_dir: PathBuf| Entry { exe, args: vec!["--tray".into(), "--home-dir".into(), home_dir.to_string_lossy().into_owned()] };
+        let at = |exe: PathBuf, home_dir: PathBuf| Entry {
+            exe,
+            args: vec![
+                "--tray".into(),
+                "--home-dir".into(),
+                home_dir.to_string_lossy().into_owned(),
+            ],
+        };
         let fine = home.join(".domovoi");
-        assert_eq!(at(PathBuf::from("/Applications/Domovoi Server.app/Contents/MacOS/domovoi-server"), fine.clone()).problem(), None);
-        let in_documents = at(home.join("Documents/code/domovoi/target/release/domovoi-server"), fine.clone()).problem().unwrap();
+        assert_eq!(
+            at(
+                PathBuf::from("/Applications/Domovoi Server.app/Contents/MacOS/domovoi-server"),
+                fine.clone()
+            )
+            .problem(),
+            None
+        );
+        let in_documents = at(
+            home.join("Documents/code/domovoi/target/release/domovoi-server"),
+            fine.clone(),
+        )
+        .problem()
+        .unwrap();
         assert!(in_documents.contains("~/Documents"), "{in_documents}");
-        assert!(at(PathBuf::from("/usr/local/bin/domovoi-server"), home.join("Desktop/domovoi")).problem().unwrap().contains("~/Desktop"));
-        assert!(at(PathBuf::from("/usr/local/bin/domovoi-server"), home.join("Library/Mobile Documents/x")).problem().is_some());
+        assert!(
+            at(
+                PathBuf::from("/usr/local/bin/domovoi-server"),
+                home.join("Desktop/domovoi")
+            )
+            .problem()
+            .unwrap()
+            .contains("~/Desktop")
+        );
+        assert!(
+            at(
+                PathBuf::from("/usr/local/bin/domovoi-server"),
+                home.join("Library/Mobile Documents/x")
+            )
+            .problem()
+            .is_some()
+        );
     }
 
     #[cfg(target_os = "macos")]
@@ -449,11 +600,15 @@ mod tests {
         std::fs::write(contents.join("Info.plist"), "<plist/>").unwrap();
         assert!(is_app_executable(&exe));
         assert!(!is_app_executable(&dir.join("domovoi-server")));
-        assert!(!is_app_executable(std::path::Path::new("/usr/local/bin/domovoi-server")));
+        assert!(!is_app_executable(std::path::Path::new(
+            "/usr/local/bin/domovoi-server"
+        )));
         let not_an_app = dir.join("Domovoi Server").join("Contents");
         std::fs::create_dir_all(not_an_app.join("MacOS")).unwrap();
         std::fs::write(not_an_app.join("Info.plist"), "<plist/>").unwrap();
-        assert!(!is_app_executable(&not_an_app.join("MacOS").join("domovoi-server")));
+        assert!(!is_app_executable(
+            &not_an_app.join("MacOS").join("domovoi-server")
+        ));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -462,29 +617,54 @@ mod tests {
         let text = desktop_entry(&entry());
         assert!(text.starts_with("[Desktop Entry]\nType=Application\n"));
         assert!(text.contains(r#"Exec="/Applications/Domovoi Server.app/Contents/MacOS/domovoi-server" --tray --home-dir "/Users/me/Domovoi & co" --port 13773"#), "{text}");
-        let odd = Entry { exe: PathBuf::from("/opt/domovoi"), args: vec![r#"a"b$c\d%e"#.into()] };
-        assert!(desktop_entry(&odd).contains(r#"Exec=/opt/domovoi "a\"b\$c\\d%%e""#), "{}", desktop_entry(&odd));
+        let odd = Entry {
+            exe: PathBuf::from("/opt/domovoi"),
+            args: vec![r#"a"b$c\d%e"#.into()],
+        };
+        assert!(
+            desktop_entry(&odd).contains(r#"Exec=/opt/domovoi "a\"b\$c\\d%%e""#),
+            "{}",
+            desktop_entry(&odd)
+        );
     }
 
     #[test]
     fn the_windows_command_follows_argv_quoting() {
-        let e = Entry { exe: PathBuf::from(r"C:\Program Files\Domovoi\domovoi-server.exe"), args: vec!["--tray".into(), "--home-dir".into(), r"C:\Users\me\domovoi home\".into(), r#"say "hi""#.into()] };
-        assert_eq!(windows_command(&e), r#""C:\Program Files\Domovoi\domovoi-server.exe" --tray --home-dir "C:\Users\me\domovoi home\\" "say \"hi\"""#);
+        let e = Entry {
+            exe: PathBuf::from(r"C:\Program Files\Domovoi\domovoi-server.exe"),
+            args: vec![
+                "--tray".into(),
+                "--home-dir".into(),
+                r"C:\Users\me\domovoi home\".into(),
+                r#"say "hi""#.into(),
+            ],
+        };
+        assert_eq!(
+            windows_command(&e),
+            r#""C:\Program Files\Domovoi\domovoi-server.exe" --tray --home-dir "C:\Users\me\domovoi home\\" "say \"hi\"""#
+        );
     }
 
     #[cfg(not(windows))]
     #[test]
     fn turning_it_on_and_off_writes_and_removes_the_entry() {
         // The directory override is process-wide: this is the only test using it.
-        let dir = std::env::temp_dir().join(format!("domovoi-autostart-{}", crate::util::new_uuid()));
+        let dir =
+            std::env::temp_dir().join(format!("domovoi-autostart-{}", crate::util::new_uuid()));
         // SAFETY: no other thread reads or writes this variable.
         unsafe { std::env::set_var("DOMOVOI_AUTOSTART_DIR", &dir) };
         assert!(!is_enabled());
-        let entry = || Entry { exe: PathBuf::from("/opt/domovoi/domovoi-server"), args: vec!["--tray".into(), "--home-dir".into(), "/var/domovoi".into()] };
+        let entry = || Entry {
+            exe: PathBuf::from("/opt/domovoi/domovoi-server"),
+            args: vec!["--tray".into(), "--home-dir".into(), "/var/domovoi".into()],
+        };
         enable(&entry()).unwrap();
         assert!(is_enabled() && plain_is_current(&entry()));
         // The executable moved: the entry is rewritten at start.
-        let moved = Entry { exe: PathBuf::from("/opt/domovoi-server"), ..entry() };
+        let moved = Entry {
+            exe: PathBuf::from("/opt/domovoi-server"),
+            ..entry()
+        };
         assert!(!plain_is_current(&moved));
         ensure(&moved);
         assert!(plain_is_current(&moved));

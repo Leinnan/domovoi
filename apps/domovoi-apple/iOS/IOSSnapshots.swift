@@ -44,6 +44,17 @@ enum IOSSnapshots {
         }
         #endif
         await wait(60) { core.view.connection.state == "connected" && !core.view.sidebar.projects.isEmpty }
+        if CommitWalk.wanted {
+            await CommitWalk.run(core) {
+                navigate.send([.newThread, .git])
+            } close: {
+                navigate.send([.newThread])
+            } show: { name in
+                step(name)
+                await settle(pause)
+            }
+            return
+        }
         if env["DOMOVOI_WALK_ISSUES"] == "1" {
             guard let project = core.view.sidebar.projects.first(where: { !$0.isScratch }) else { return }
             core.update(.newThread(projectId: project.id))
@@ -77,9 +88,10 @@ enum IOSSnapshots {
         navigate.send([.thread(thread.id)])
         step("thread")
         await settle(pause)
-        for screen in [Screen.diff, .terminal, .files, .git, .pullRequests, .usage, .settings, .serverSettings, .providers, .scheduledTasks, .access, .maintenance] {
+        for screen in [Screen.diff, .terminal, .files, .git, .hostTerminals, .pullRequests, .usage, .settings, .serverSettings, .providers, .scheduledTasks, .access, .maintenance] {
             navigate.send([.thread(thread.id), screen])
             step("\(screen)")
+            if screen == .hostTerminals { core.update(.workspaceNewTerminal) }
             if screen == .terminal {
                 await settle(1.5)
                 core.update(.terminalPaste(text: "echo domovoi-ios-$((40+2)) && pwd"))

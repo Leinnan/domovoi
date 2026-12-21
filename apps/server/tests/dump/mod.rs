@@ -46,7 +46,9 @@ struct Normalizer {
 }
 
 fn millis(time: &str) -> Option<i64> {
-    time.parse::<jiff::Timestamp>().ok().map(|t| t.as_millisecond())
+    time.parse::<jiff::Timestamp>()
+        .ok()
+        .map(|t| t.as_millisecond())
 }
 
 fn now_ms() -> i64 {
@@ -57,8 +59,22 @@ const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 
 /// What a process measures of itself or its machine: never the same twice.
 fn measured(key: &str) -> bool {
-    matches!(key, "pid" | "ppid" | "childPids" | "serverPid" | "cpuTimeMs" | "cpuUtilization" | "collectionDurationMicros" | "scannedProcessCount" | "runTimeMs" | "processes" | "processCount" | "processStarts" | "retainedProcessCount")
-        || (key.ends_with("Bytes") && key != "sizeBytes")
+    matches!(
+        key,
+        "pid"
+            | "ppid"
+            | "childPids"
+            | "serverPid"
+            | "cpuTimeMs"
+            | "cpuUtilization"
+            | "collectionDurationMicros"
+            | "scannedProcessCount"
+            | "runTimeMs"
+            | "processes"
+            | "processCount"
+            | "processStarts"
+            | "retainedProcessCount"
+    ) || (key.ends_with("Bytes") && key != "sizeBytes")
 }
 
 impl Normalizer {
@@ -73,11 +89,23 @@ impl Normalizer {
                 (pattern(r"--port \d+"), "--port <port>"),
                 // A generated branch name.
                 (pattern("t3([/-])[0-9a-f]{8}"), "t3$1<generated>"),
-                (pattern(r"t3_session_\d+_[0-9a-f]+"), "t3_session_<generated>"),
-                (pattern("/api/attachments/upload/[A-Za-z0-9_.-]+"), "/api/attachments/upload/<signed>"),
-                (pattern("/api/hooks/task-webhook/[A-Za-z0-9_-]+"), "/api/hooks/task-webhook/<secret>"),
+                (
+                    pattern(r"t3_session_\d+_[0-9a-f]+"),
+                    "t3_session_<generated>",
+                ),
+                (
+                    pattern("/api/attachments/upload/[A-Za-z0-9_.-]+"),
+                    "/api/attachments/upload/<signed>",
+                ),
+                (
+                    pattern("/api/hooks/task-webhook/[A-Za-z0-9_-]+"),
+                    "/api/hooks/task-webhook/<secret>",
+                ),
                 // A checkpoint's ref is named after its scope, a hash of the thread's id.
-                (pattern("refs/domovoi/checkpoints/[A-Za-z0-9_-]+/"), "refs/domovoi/checkpoints/<scope>/"),
+                (
+                    pattern("refs/domovoi/checkpoints/[A-Za-z0-9_-]+/"),
+                    "refs/domovoi/checkpoints/<scope>/",
+                ),
                 (pattern(r"\b[0-9a-f]{40}\b"), "<sha>"),
                 (pattern(r"\bCommit [0-9a-f]{7}\b"), "Commit <sha>"),
                 (pattern(r"\b[0-9a-f]{32}\b"), "<hex32>"),
@@ -122,16 +150,28 @@ impl Normalizer {
             rest = found.end();
         }
         out.push_str(&text[rest..]);
-        let out = self.time.replace_all(&out, |found: &regex::Captures| millis(&found[0]).and_then(|ms| self.time_of(ms)).map_or_else(|| found[0].to_owned(), str::to_owned));
+        let out = self.time.replace_all(&out, |found: &regex::Captures| {
+            millis(&found[0])
+                .and_then(|ms| self.time_of(ms))
+                .map_or_else(|| found[0].to_owned(), str::to_owned)
+        });
         let out = self.epoch_ms.replace_all(&out, |found: &regex::Captures| {
-            found[0].parse::<i64>().ok().and_then(|ms| self.time_of(ms)).map_or_else(|| found[0].to_owned(), str::to_owned)
+            found[0]
+                .parse::<i64>()
+                .ok()
+                .and_then(|ms| self.time_of(ms))
+                .map_or_else(|| found[0].to_owned(), str::to_owned)
         });
         let mut out = out.into_owned();
         for (pattern, stands_for) in &self.generated {
             out = pattern.replace_all(&out, *stands_for).into_owned();
         }
         // The worktree folder named after a branch.
-        if out.contains("/worktrees/") { self.folder_hash.replace_all(&out, "-<hash>").into_owned() } else { out }
+        if out.contains("/worktrees/") {
+            self.folder_hash.replace_all(&out, "-<hash>").into_owned()
+        } else {
+            out
+        }
     }
 
     fn value(&mut self, value: &Value) -> Value {
@@ -141,20 +181,30 @@ impl Normalizer {
                 Some(stands_for) => json!(stands_for),
                 None => value.clone(),
             },
-            Value::Array(items) => Value::Array(items.iter().map(|item| self.value(item)).collect()),
+            Value::Array(items) => {
+                Value::Array(items.iter().map(|item| self.value(item)).collect())
+            }
             // Keys in the order written: a thread's events are compared as JSON values, whatever the order.
             Value::Object(fields) => Value::Object(
                 fields
                     .iter()
                     .map(|(key, value)| {
-                        let mut kept = if measured(key) && !value.is_object() && !value.is_string() { json!("<measured>") } else { self.value(value) };
+                        let mut kept = if measured(key) && !value.is_object() && !value.is_string()
+                        {
+                            json!("<measured>")
+                        } else {
+                            self.value(value)
+                        };
                         // Scheduled tasks are listed by when they run next: by the clock.
                         if let ("tasks", Value::Array(tasks)) = (key.as_str(), &mut kept) {
                             tasks.sort_by_key(|task| task["id"].as_str().map(str::to_owned));
                         }
                         // Buckets of recent history begin before the test and end in it.
                         if key == "buckets" {
-                            kept = serde_json::from_str(&kept.to_string().replace("\"<now>\"", "\"<about now>\"")).expect("json");
+                            kept = serde_json::from_str(
+                                &kept.to_string().replace("\"<now>\"", "\"<about now>\""),
+                            )
+                            .expect("json");
                         }
                         (self.text(key), kept)
                     })
@@ -172,7 +222,9 @@ fn rows(db: &rusqlite::Connection, sql: &str, columns: usize) -> Vec<Vec<Value>>
             (0..columns)
                 .map(|i| {
                     let text: Option<String> = r.get(i)?;
-                    Ok(text.map_or(Value::Null, |text| serde_json::from_str(&text).unwrap_or(Value::String(text))))
+                    Ok(text.map_or(Value::Null, |text| {
+                        serde_json::from_str(&text).unwrap_or(Value::String(text))
+                    }))
                 })
                 .collect::<rusqlite::Result<Vec<Value>>>()
         })
@@ -181,18 +233,25 @@ fn rows(db: &rusqlite::Connection, sql: &str, columns: usize) -> Vec<Vec<Value>>
 }
 
 fn last_sequence(db: &rusqlite::Connection) -> i64 {
-    db.query_row("SELECT COALESCE(MAX(sequence), 0) FROM events", [], |r| r.get(0)).unwrap_or(0)
+    db.query_row("SELECT COALESCE(MAX(sequence), 0) FROM events", [], |r| {
+        r.get(0)
+    })
+    .unwrap_or(0)
 }
 
 /// Everything the server whose home is under `dir` has recorded, normalised.
 /// Waits first until it has written nothing for a moment.
 pub fn recorded(dir: &Path, started_ms: i64) -> Value {
     let path = dir.join("home").join("userdata").join("domovoi.sqlite");
-    let db = rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).expect("the server's database opens");
+    let db =
+        rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .expect("the server's database opens");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let mut seen = last_sequence(&db);
     let mut quiet_since = std::time::Instant::now();
-    while quiet_since.elapsed() < std::time::Duration::from_millis(700) && std::time::Instant::now() < deadline {
+    while quiet_since.elapsed() < std::time::Duration::from_millis(700)
+        && std::time::Instant::now() < deadline
+    {
         std::thread::sleep(std::time::Duration::from_millis(50));
         let now = last_sequence(&db);
         if now != seen {
@@ -202,19 +261,32 @@ pub fn recorded(dir: &Path, started_ms: i64) -> Value {
     }
 
     let folders = folders_of(dir);
-    let events = rows(&db, "SELECT aggregate_kind, aggregate_id, type, payload FROM events ORDER BY sequence", 4);
+    let events = rows(
+        &db,
+        "SELECT aggregate_kind, aggregate_id, type, payload FROM events ORDER BY sequence",
+        4,
+    );
     // Grouped by what they are about, in the order each first appeared.
     let mut order: Vec<String> = vec![];
     let mut by_aggregate: HashMap<String, Vec<(String, Value)>> = HashMap::new();
     for row in events {
-        let aggregate = format!("{}:{}", row[0].as_str().unwrap_or("?"), row[1].as_str().map(str::to_owned).unwrap_or_else(|| row[1].to_string()));
+        let aggregate = format!(
+            "{}:{}",
+            row[0].as_str().unwrap_or("?"),
+            row[1]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| row[1].to_string())
+        );
         if !by_aggregate.contains_key(&aggregate) {
             order.push(aggregate.clone());
         }
         let event_type = row[2].as_str().unwrap_or("?").to_owned();
         // A thread's event is stored whole: its record is the `payload` inside.
         let event = match &row[3] {
-            Value::Object(event) if event.contains_key("payload") && event.contains_key("occurredAt") => {
+            Value::Object(event)
+                if event.contains_key("payload") && event.contains_key("occurredAt") =>
+            {
                 let mut kept = Map::new();
                 for key in ["driver", "providerInstanceId", "runId", "nodeId", "payload"] {
                     if let Some(value) = event.get(key) {
@@ -225,7 +297,10 @@ pub fn recorded(dir: &Path, started_ms: i64) -> Value {
             }
             other => other.clone(),
         };
-        by_aggregate.entry(aggregate).or_default().push((event_type, event));
+        by_aggregate
+            .entry(aggregate)
+            .or_default()
+            .push((event_type, event));
     }
 
     let mut in_order = Normalizer::new(folders.clone(), started_ms, true);
@@ -238,7 +313,10 @@ pub fn recorded(dir: &Path, started_ms: i64) -> Value {
         let of_aggregate = records.entry(by_id.text(&aggregate)).or_default();
         for (event_type, event) in by_aggregate.remove(&aggregate).unwrap_or_default() {
             let plain = by_id.value(&event);
-            let record_id = plain["payload"]["id"].as_str().unwrap_or_default().to_owned();
+            let record_id = plain["payload"]["id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
             if event_type == "node.updated" {
                 if last_of_node.get(&record_id) == Some(&plain) {
                     continue;
@@ -246,16 +324,28 @@ pub fn recorded(dir: &Path, started_ms: i64) -> Value {
                 last_of_node.insert(record_id.clone(), plain.clone());
             }
             written.push(json!({ "type": event_type, "event": in_order.value(&event) }));
-            let kind = event_type.rsplit_once('.').map_or(event_type.as_str(), |(kind, _)| kind);
-            of_aggregate.entry(format!("{kind} {record_id}")).or_default().push(json!({ "type": event_type, "event": plain }));
+            let kind = event_type
+                .rsplit_once('.')
+                .map_or(event_type.as_str(), |(kind, _)| kind);
+            of_aggregate
+                .entry(format!("{kind} {record_id}"))
+                .or_default()
+                .push(json!({ "type": event_type, "event": plain }));
         }
         log.push(json!({ "of": in_order.text(&aggregate), "events": written }));
     }
 
     let threads = rows(&db, "SELECT id, record FROM threads ORDER BY rowid", 2);
-    let stored = rows(&db, "SELECT thread_id, kind, entity_id, record FROM thread_entities", 4);
+    let stored = rows(
+        &db,
+        "SELECT thread_id, kind, entity_id, record FROM thread_entities",
+        4,
+    );
     let projects = rows(&db, "SELECT id, shell FROM projects ORDER BY rowid", 2);
-    let mut stored: Vec<Value> = stored.into_iter().map(|row| by_id.value(&json!(row))).collect();
+    let mut stored: Vec<Value> = stored
+        .into_iter()
+        .map(|row| by_id.value(&json!(row)))
+        .collect();
     stored.sort_by_key(|row| (row[0].to_string(), row[1].to_string(), row[2].to_string()));
     let end = json!({ "threads": by_id.value(&json!(threads)), "records": stored, "projects": by_id.value(&json!(projects)) });
     json!({ "log": log, "records": records, "end": end })
@@ -264,7 +354,10 @@ pub fn recorded(dir: &Path, started_ms: i64) -> Value {
 /// The test's folder as it may be spelled, longest first.
 fn folders_of(dir: &Path) -> Vec<String> {
     let folder = dir.to_string_lossy().into_owned();
-    let canonical = dir.canonicalize().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| folder.clone());
+    let canonical = dir
+        .canonicalize()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| folder.clone());
     let mut folders = vec![canonical, folder];
     folders.sort_by_key(|f| std::cmp::Reverse(f.len()));
     folders
@@ -272,14 +365,22 @@ fn folders_of(dir: &Path) -> Vec<String> {
 
 /// With `DOMOVOI_TURNS_DUMP_DIR` set, writes what the server under `dir` recorded to `<that dir>/<name>.json`.
 pub fn write(dir: &Path, name: &str, started_ms: i64) {
-    let Ok(out) = std::env::var("DOMOVOI_TURNS_DUMP_DIR") else { return };
-    if !dir.join("home").join("userdata").join("domovoi.sqlite").exists() {
+    let Ok(out) = std::env::var("DOMOVOI_TURNS_DUMP_DIR") else {
+        return;
+    };
+    if !dir
+        .join("home")
+        .join("userdata")
+        .join("domovoi.sqlite")
+        .exists()
+    {
         return;
     }
     let _ = std::fs::create_dir_all(&out);
     let dump = recorded(dir, started_ms);
     let path = Path::new(&out).join(format!("{name}.json"));
-    std::fs::write(&path, serde_json::to_string_pretty(&dump).expect("json")).expect("the dump is written");
+    std::fs::write(&path, serde_json::to_string_pretty(&dump).expect("json"))
+        .expect("the dump is written");
 }
 
 pub fn started() -> i64 {
@@ -289,8 +390,14 @@ pub fn started() -> i64 {
 /// With `DOMOVOI_TURNS_DUMP_DIR` set, writes `value` (what a test was answered),
 /// normalised like a server's records, to `<that dir>/<name>.json`.
 pub fn write_value(dir: &Path, name: &str, value: &Value, started_ms: i64) {
-    let Ok(out) = std::env::var("DOMOVOI_TURNS_DUMP_DIR") else { return };
+    let Ok(out) = std::env::var("DOMOVOI_TURNS_DUMP_DIR") else {
+        return;
+    };
     let _ = std::fs::create_dir_all(&out);
     let normalised = Normalizer::new(folders_of(dir), started_ms, true).value(value);
-    std::fs::write(Path::new(&out).join(format!("{name}.json")), serde_json::to_string_pretty(&normalised).expect("json")).expect("the dump is written");
+    std::fs::write(
+        Path::new(&out).join(format!("{name}.json")),
+        serde_json::to_string_pretty(&normalised).expect("json"),
+    )
+    .expect("the dump is written");
 }

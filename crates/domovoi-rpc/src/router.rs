@@ -192,9 +192,14 @@ impl<C: Send + Sync + 'static> Router<C> {
     /// Starts the request's handler. Its payload is moved to the handler
     /// (left `null` in `request`).
     pub fn dispatch(&self, ctx: Arc<C>, request: &mut Request) -> Result<Reply, Failure> {
-        let meta = RequestMeta { tag: request.tag.clone() };
+        let meta = RequestMeta {
+            tag: request.tag.clone(),
+        };
         let Some(handler) = self.handlers.get(&request.tag) else {
-            return Err(Failure::die(format!("Unknown request tag: {}", request.tag)));
+            return Err(Failure::die(format!(
+                "Unknown request tag: {}",
+                request.tag
+            )));
         };
         if let Some(guard) = &self.guard {
             guard(&ctx, &meta, &request.payload)?;

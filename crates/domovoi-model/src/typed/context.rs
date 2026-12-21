@@ -2,7 +2,8 @@
 
 use super::common::{Actor, HandoffStrategy, ProviderRef, Timestamp, double_option};
 use super::ids::{
-    CheckpointId, ContextHandoffId, ContextTransferId, MessageId, ProviderInstanceId, ProviderThreadId, RunId, ThreadId, TurnItemId,
+    CheckpointId, ContextHandoffId, ContextTransferId, MessageId, ProviderInstanceId,
+    ProviderThreadId, RunId, ThreadId, TurnItemId,
 };
 use super::macros::string_enum;
 use super::provider::ContextWindowUsage;
@@ -14,7 +15,11 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "camelCase")]
 pub struct ContextHandoff {
     pub id: ContextHandoffId,
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub transfer_id: Option<Option<ContextTransferId>>,
     pub thread_id: ThreadId,
     pub target_run_id: RunId,
@@ -177,12 +182,24 @@ pub struct ContextSourcePoint {
 
 /// How a context transfer was carried out.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "strategy", rename_all = "snake_case", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "strategy",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub enum ContextTransferResolution {
     /// The provider forked its own conversation.
     NativeFork { provider_thread_ref: ProviderRef },
-    PortableContext { context_handoff_id: ContextHandoffId },
-    DeltaContext { context_handoff_id: ContextHandoffId },
-    ForkDeltaContext { context_handoff_id: ContextHandoffId },
-    CheckpointContext { context_handoff_id: ContextHandoffId },
+    PortableContext {
+        context_handoff_id: ContextHandoffId,
+    },
+    DeltaContext {
+        context_handoff_id: ContextHandoffId,
+    },
+    ForkDeltaContext {
+        context_handoff_id: ContextHandoffId,
+    },
+    CheckpointContext {
+        context_handoff_id: ContextHandoffId,
+    },
 }

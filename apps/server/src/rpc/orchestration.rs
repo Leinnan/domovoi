@@ -9,21 +9,23 @@
 //! - native child work exists only for Antigravity, which Domovoi does not run.
 
 use super::shell::text_or_empty;
-use crate::orchestration::failure::{Failure, ForceStopReason, StopWorkflowReason, WorkflowScriptReason};
+use crate::orchestration::failure::{
+    Failure, ForceStopReason, StopWorkflowReason, WorkflowScriptReason,
+};
 use crate::orchestration::projection;
 use crate::state::{AppState, ConnCtx};
+use crate::wire::shell::ProjectShell;
+use domovoi_model::typed::command::RunInterrupt;
+use domovoi_model::typed::{
+    AppThread, EventBody, MessageId, ProjectId, Run, RunId, RunStatus, Subagent, SubagentStatus,
+    ThreadId, ThreadShell, Timestamp, TurnItem, TurnItemStatus,
+};
 use domovoi_rpc::Router;
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use crate::wire::shell::ProjectShell;
-use domovoi_model::typed::command::RunInterrupt;
-use domovoi_model::typed::{
-    AppThread, EventBody, MessageId, ProjectId, Run, RunId, RunStatus, Subagent, SubagentStatus, ThreadId, ThreadShell, Timestamp, TurnItem,
-    TurnItemStatus,
-};
 use tokio::sync::broadcast::error::RecvError;
 
 /// What Domovoi has none of: the type of a list that is always empty, or of a
@@ -39,7 +41,13 @@ impl Serialize for Nothing {
 
 /// Live (not deleted) thread records.
 fn live_threads(state: &AppState) -> Result<Vec<AppThread>, Failure> {
-    Ok(state.store.app_threads().map_err(Failure::shell)?.into_iter().filter(|t| t.deleted_at.is_none()).collect())
+    Ok(state
+        .store
+        .app_threads()
+        .map_err(Failure::shell)?
+        .into_iter()
+        .filter(|t| t.deleted_at.is_none())
+        .collect())
 }
 
 /// Shells as of a sequence (`OrchestrationV2ThreadFamilySnapshot` and its like).
@@ -58,11 +66,16 @@ fn shell_rows(state: &AppState, keep: impl Fn(&AppThread) -> bool) -> Result<She
         if !keep(&record) {
             continue;
         }
-        if let Some(shell) = projection::thread_shell(&state.store, record.id.as_str()).map_err(Failure::shell)? {
+        if let Some(shell) =
+            projection::thread_shell(&state.store, record.id.as_str()).map_err(Failure::shell)?
+        {
             threads.push(shell);
         }
     }
-    Ok(ShellRows { snapshot_sequence, threads })
+    Ok(ShellRows {
+        snapshot_sequence,
+        threads,
+    })
 }
 
 #[derive(Deserialize)]
@@ -86,8 +99,16 @@ struct LinkMetadata {
 }
 
 /// The live threads among `ids`, each with what `of` takes from its record.
-fn of_threads<T>(state: &AppState, ids: &[String], of: impl Fn(AppThread) -> T) -> Result<BTreeMap<String, T>, Failure> {
-    Ok(live_threads(state)?.into_iter().filter(|t| ids.iter().any(|wanted| wanted == t.id.as_str())).map(|t| (t.id.as_str().to_owned(), of(t))).collect())
+fn of_threads<T>(
+    state: &AppState,
+    ids: &[String],
+    of: impl Fn(AppThread) -> T,
+) -> Result<BTreeMap<String, T>, Failure> {
+    Ok(live_threads(state)?
+        .into_iter()
+        .filter(|t| ids.iter().any(|wanted| wanted == t.id.as_str()))
+        .map(|t| (t.id.as_str().to_owned(), of(t)))
+        .collect())
 }
 
 fn get_thread_family(state: &AppState, thread_id: &str) -> Result<ShellRows, Failure> {
@@ -95,9 +116,14 @@ fn get_thread_family(state: &AppState, thread_id: &str) -> Result<ShellRows, Fai
     let member = state.store.app_thread(thread_id).map_err(Failure::shell)?;
     // The root of a thread's lineage: forks and subagents share it.
     let Some(root) = member.map(|member| member.lineage.root_thread_id) else {
-        return Ok(ShellRows { snapshot_sequence: state.store.latest_sequence().map_err(Failure::shell)?, threads: vec![] });
+        return Ok(ShellRows {
+            snapshot_sequence: state.store.latest_sequence().map_err(Failure::shell)?,
+            threads: vec![],
+        });
     };
-    shell_rows(state, |t| t.deleted_at.is_none() && t.lineage.root_thread_id == root)
+    shell_rows(state, |t| {
+        t.deleted_at.is_none() && t.lineage.root_thread_id == root
+    })
 }
 
 #[derive(Deserialize)]
@@ -115,8 +141,15 @@ struct TurnItemAnswer {
 
 /// The item as a client is sent it: the bytes of its tool result's images
 /// are loaded through their own URL (`tool-output-image`).
-fn turn_item(state: &AppState, thread_id: &str, item_id: &str) -> Result<Option<TurnItem>, Failure> {
-    let mut item = state.store.record::<TurnItem>(thread_id, item_id).map_err(|e| Failure::projection(thread_id, e))?;
+fn turn_item(
+    state: &AppState,
+    thread_id: &str,
+    item_id: &str,
+) -> Result<Option<TurnItem>, Failure> {
+    let mut item = state
+        .store
+        .record::<TurnItem>(thread_id, item_id)
+        .map_err(|e| Failure::projection(thread_id, e))?;
     if let Some(item) = &mut item {
         item.strip_inline_images();
     }
@@ -226,7 +259,8 @@ fn find_result(docs: &[Doc], input: &FindInput, seq: u64) -> FindResult {
     if input.index.is_none() {
         if let Some(start) = &input.start {
             if let Some(i) = docs.iter().position(|d| d.entry_id == start.entry_id) {
-                requested = docs[..i].iter().map(|d| d.count).sum::<i64>() + start.occurrence.min(docs[i].count);
+                requested = docs[..i].iter().map(|d| d.count).sum::<i64>()
+                    + start.occurrence.min(docs[i].count);
                 if requested >= total {
                     requested = 0;
                 }
@@ -251,18 +285,27 @@ fn find_result(docs: &[Doc], input: &FindInput, seq: u64) -> FindResult {
     let entries: Vec<FindEntry> = docs
         .iter()
         .filter_map(|d| {
-            let e = FindEntry { entry_id: d.entry_id.clone(), run_id: d.run_id.clone(), start_index: start, count: d.count };
+            let e = FindEntry {
+                entry_id: d.entry_id.clone(),
+                run_id: d.run_id.clone(),
+                start_index: start,
+                count: d.count,
+            };
             start += d.count;
             (d.count > 0).then_some(e)
         })
         .collect();
-    let sel = entries.iter().position(|e| Some(e.entry_id.as_str()) == selected.map(|d| d.entry_id.as_str()));
+    let sel = entries
+        .iter()
+        .position(|e| Some(e.entry_id.as_str()) == selected.map(|d| d.entry_id.as_str()));
     let navigation: Vec<FindEntry> = if entries.len() <= 17 {
         entries
     } else {
         let n = entries.len() as i64;
         let s = sel.map(|s| s as i64).unwrap_or(-1);
-        (0..17).map(|i| entries[((s + i - 8).rem_euclid(n)) as usize].clone()).collect()
+        (0..17)
+            .map(|i| entries[((s + i - 8).rem_euclid(n)) as usize].clone())
+            .collect()
     };
     FindResult {
         complete: true,
@@ -270,13 +313,20 @@ fn find_result(docs: &[Doc], input: &FindInput, seq: u64) -> FindResult {
         total_matches: total,
         active_index: active,
         navigation,
-        found: selected.map(|d| FindMatch { entry_id: d.entry_id.clone(), run_id: d.run_id.clone(), occurrence }),
+        found: selected.map(|d| FindMatch {
+            entry_id: d.entry_id.clone(),
+            run_id: d.run_id.clone(),
+            occurrence,
+        }),
     }
 }
 
 fn search_thread(state: &AppState, input: &FindInput) -> Result<FindResult, Failure> {
     let err = |cause: String| Failure::SearchThread { cause };
-    let seq = state.store.latest_sequence().map_err(|e| err(e.to_string()))?;
+    let seq = state
+        .store
+        .latest_sequence()
+        .map_err(|e| err(e.to_string()))?;
     let thread = projection::thread(&state.store, &input.thread_id)
         .map_err(|e| err(e.to_string()))?
         .filter(|t| t.record.deleted_at.is_none())
@@ -286,8 +336,15 @@ fn search_thread(state: &AppState, input: &FindInput) -> Result<FindResult, Fail
         .into_iter()
         .filter_map(|item| {
             let text = searchable_text(item)?;
-            let entry_id = item.message_id().map_or(item.id().as_str(), |id| id.as_str()).to_owned();
-            Some(Doc { entry_id, run_id: item.run_id().cloned(), count: occurrences(text, &input.query).len() as i64 })
+            let entry_id = item
+                .message_id()
+                .map_or(item.id().as_str(), |id| id.as_str())
+                .to_owned();
+            Some(Doc {
+                entry_id,
+                run_id: item.run_id().cloned(),
+                count: occurrences(text, &input.query).len() as i64,
+            })
         })
         .collect();
     Ok(find_result(&docs, input, seq))
@@ -315,18 +372,26 @@ fn snippet(text: &str, match_start: usize) -> String {
     let match_char = text[..match_start.min(text.len())].chars().count();
     let mut start = match_char.saturating_sub(SNIPPET_LEAD);
     if start > 0 {
-        if let Some(ws) = chars[start..match_char].iter().position(|c| c.is_whitespace()) {
+        if let Some(ws) = chars[start..match_char]
+            .iter()
+            .position(|c| c.is_whitespace())
+        {
             start += ws + 1;
         }
     }
-    let raw_end = chars.len().min(start + SNIPPET_LENGTH * 2);
-    let raw: String = chars[start..raw_end].iter().collect();
+    let from = chars[..start].iter().map(|c| c.len_utf8()).sum();
+    let rest = &text[crate::util::cluster_start(text, from)..];
+    let raw = crate::util::clip(rest, SNIPPET_LENGTH * 2);
     let cleaned = raw.replace("**", "").replace('`', "");
     let shown: String = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-    let shown_chars: Vec<char> = shown.chars().collect();
-    let end = shown_chars.len().min(SNIPPET_LENGTH - 2);
-    let cut = end < shown_chars.len() || raw_end < chars.len();
-    format!("{}{}{}", if start > 0 { "…" } else { "" }, shown_chars[..end].iter().collect::<String>(), if cut { "…" } else { "" })
+    let kept = crate::util::clip(&shown, SNIPPET_LENGTH - 2);
+    let cut = kept.len() < shown.len() || raw.len() < rest.len();
+    format!(
+        "{}{}{}",
+        if start > 0 { "…" } else { "" },
+        kept,
+        if cut { "…" } else { "" }
+    )
 }
 
 /// A thread with messages that match a search, shown by its newest one.
@@ -357,21 +422,45 @@ struct ThreadsFound {
 }
 
 /// The threads of one project whose messages match `query`, for the agent tools.
-pub(crate) fn search_in_project(state: &AppState, query: &str, project_id: &str, limit: usize) -> Result<Vec<ThreadMatch>, String> {
-    let input = SearchThreadsInput { query: query.to_owned(), limit: Some(limit), older_settled_before: None, project_ids: Some(vec![project_id.to_owned()]), titles_only: false };
-    search_threads(state, &input).map(|found| found.matches).map_err(|e| e.to_string())
+pub(crate) fn search_in_project(
+    state: &AppState,
+    query: &str,
+    project_id: &str,
+    limit: usize,
+) -> Result<Vec<ThreadMatch>, String> {
+    let input = SearchThreadsInput {
+        query: query.to_owned(),
+        limit: Some(limit),
+        older_settled_before: None,
+        project_ids: Some(vec![project_id.to_owned()]),
+        titles_only: false,
+    };
+    search_threads(state, &input)
+        .map(|found| found.matches)
+        .map_err(|e| e.to_string())
 }
 
 fn search_threads(state: &AppState, input: &SearchThreadsInput) -> Result<ThreadsFound, Failure> {
     let err = |message: String| Failure::SearchThreads { message };
-    let in_scope = |t: &AppThread| t.deleted_at.is_none() && t.lineage.side_chat != Some(true) && input.project_ids.as_ref().is_none_or(|ps| ps.iter().any(|p| t.project_id.as_str() == p));
+    let in_scope = |t: &AppThread| {
+        t.deleted_at.is_none()
+            && t.lineage.side_chat != Some(true)
+            && input
+                .project_ids
+                .as_ref()
+                .is_none_or(|ps| ps.iter().any(|p| t.project_id.as_str() == p))
+    };
     let mut matches = vec![];
     if !input.titles_only && !input.query.trim().is_empty() {
         for record in state.store.app_threads().map_err(|e| err(e.to_string()))? {
             if !in_scope(&record) || record.archived_at.is_some() {
                 continue;
             }
-            let Some(thread) = projection::thread(&state.store, record.id.as_str()).map_err(|e| err(e.to_string()))? else { continue };
+            let Some(thread) = projection::thread(&state.store, record.id.as_str())
+                .map_err(|e| err(e.to_string()))?
+            else {
+                continue;
+            };
             let mut best: Option<ThreadMatch> = None;
             let mut hits = 0usize;
             for item in thread.visible_turn_item_refs() {
@@ -402,17 +491,30 @@ fn search_threads(state: &AppState, input: &SearchThreadsInput) -> Result<Thread
                 matches.push(found);
             }
         }
-        matches.sort_by(|a, b| b.hits.cmp(&a.hits).then_with(|| b.message_created_at.as_str().cmp(a.message_created_at.as_str())));
+        matches.sort_by(|a, b| {
+            b.hits.cmp(&a.hits).then_with(|| {
+                b.message_created_at
+                    .as_str()
+                    .cmp(a.message_created_at.as_str())
+            })
+        });
         matches.truncate(input.limit.unwrap_or(50));
     }
-    let mut out = ThreadsFound { matches, snapshot_sequence: None, threads: None };
+    let mut out = ThreadsFound {
+        matches,
+        snapshot_sequence: None,
+        threads: None,
+    };
     if let Some(before) = &input.older_settled_before {
         // Older settled threads whose title matches: the rows a client's shell omits.
         let q = fold(&input.query);
         let rows = shell_rows(state, |t| {
             in_scope(t)
                 && t.archived_at.is_none()
-                && t.settled_at.as_ref().and_then(Option::as_ref).is_some_and(|settled| settled.as_str() < before.as_str())
+                && t.settled_at
+                    .as_ref()
+                    .and_then(Option::as_ref)
+                    .is_some_and(|settled| settled.as_str() < before.as_str())
                 && fold(&t.title).contains(&q)
         })?;
         out.snapshot_sequence = Some(rows.snapshot_sequence);
@@ -432,7 +534,10 @@ struct ForceStopInput {
 
 /// A run a force stop interrupts: under way, or about to be.
 fn is_active_run(run: &Run) -> bool {
-    matches!(run.status.as_str(), "starting" | "running" | "waiting" | "interrupting" | "pending")
+    matches!(
+        run.status.as_str(),
+        "starting" | "running" | "waiting" | "interrupting" | "pending"
+    )
 }
 
 /// `OrchestrationV2ForceStopThreadResult`.
@@ -453,11 +558,21 @@ enum ForceStopOutcome {
 }
 
 async fn force_stop(ctx: Arc<ConnCtx>, input: ForceStopInput) -> Result<ForceStopped, Failure> {
-    let err = |reason: Option<ForceStopReason>| Failure::ForceStopThread { thread_id: input.thread_id.clone(), reason };
+    let err = |reason: Option<ForceStopReason>| Failure::ForceStopThread {
+        thread_id: input.thread_id.clone(),
+        reason,
+    };
     let state = &ctx.state;
-    let runs = state.store.records::<Run>(&input.thread_id).map_err(|_| err(None))?;
+    let runs = state
+        .store
+        .records::<Run>(&input.thread_id)
+        .map_err(|_| err(None))?;
     // The active run, else the latest that started; queued follow-ups never ran.
-    let target = runs.iter().find(|run| is_active_run(run)).or_else(|| runs.iter().filter(|run| run.status != RunStatus::Queued).max_by_key(|run| run.ordinal));
+    let target = runs.iter().find(|run| is_active_run(run)).or_else(|| {
+        runs.iter()
+            .filter(|run| run.status != RunStatus::Queued)
+            .max_by_key(|run| run.ordinal)
+    });
     if let Some(wanted) = &input.run_id {
         if target.map(|run| run.id.as_str()) != Some(wanted.as_str()) {
             return Err(err(Some(ForceStopReason::Superseded)));
@@ -469,7 +584,12 @@ async fn force_stop(ctx: Arc<ConnCtx>, input: ForceStopInput) -> Result<ForceSto
     };
     if let Some(run) = target.filter(|run| is_active_run(run)) {
         let interrupt = RunInterrupt {
-            command_id: format!("server:force-stop:{}:{}", run.id, crate::time_fmt::now_millis()).into(),
+            command_id: format!(
+                "server:force-stop:{}:{}",
+                run.id,
+                crate::time_fmt::now_millis()
+            )
+            .into(),
             thread_id: input.thread_id.as_str().into(),
             run_id: Some(run.id.clone()),
             reason: Some("force-stop".into()),
@@ -477,7 +597,14 @@ async fn force_stop(ctx: Arc<ConnCtx>, input: ForceStopInput) -> Result<ForceSto
         };
         let _ = state.orchestrator.dispatch(interrupt.into()).await;
     }
-    Ok(ForceStopped { outcome: if killed { ForceStopOutcome::Killed } else { ForceStopOutcome::Released }, shared_with_thread_ids: [] })
+    Ok(ForceStopped {
+        outcome: if killed {
+            ForceStopOutcome::Killed
+        } else {
+            ForceStopOutcome::Released
+        },
+        shared_with_thread_ids: [],
+    })
 }
 
 #[derive(Deserialize)]
@@ -489,14 +616,30 @@ struct StopWorkflowInput {
 
 /// `orchestration.stopWorkflow`. Domovoi stops none: the answer is always why not.
 async fn stop_workflow(ctx: Arc<ConnCtx>, input: StopWorkflowInput) -> Result<Nothing, Failure> {
-    let err = |reason: StopWorkflowReason| Failure::StopWorkflow { thread_id: input.thread_id.clone(), subagent_id: input.subagent_id.clone(), reason };
-    let record = ctx.state.store.app_thread(&input.thread_id).map_err(|_| err(StopWorkflowReason::Unavailable))?;
+    let err = |reason: StopWorkflowReason| Failure::StopWorkflow {
+        thread_id: input.thread_id.clone(),
+        subagent_id: input.subagent_id.clone(),
+        reason,
+    };
+    let record = ctx
+        .state
+        .store
+        .app_thread(&input.thread_id)
+        .map_err(|_| err(StopWorkflowReason::Unavailable))?;
     if record.is_none_or(|t| t.deleted_at.is_some()) {
         return Err(err(StopWorkflowReason::Unavailable));
     }
-    let task = ctx.state.store.record::<Subagent>(&input.thread_id, &input.subagent_id).map_err(|_| err(StopWorkflowReason::Unavailable))?;
+    let task = ctx
+        .state
+        .store
+        .record::<Subagent>(&input.thread_id, &input.subagent_id)
+        .map_err(|_| err(StopWorkflowReason::Unavailable))?;
     match task {
-        Some(t) if t.thread_id.as_str() == input.thread_id && t.workflow.is_some() && t.status == SubagentStatus::Running => {
+        Some(t)
+            if t.thread_id.as_str() == input.thread_id
+                && t.workflow.is_some()
+                && t.status == SubagentStatus::Running =>
+        {
             // Only Claude's native workflows can be stopped, and Domovoi's Claude
             // adapter does not surface workflows as subagents.
             Err(err(StopWorkflowReason::Unsupported))
@@ -522,20 +665,30 @@ struct WorkflowScript {
     truncated: bool,
 }
 
-/// `readContainedWorkflowFile`: an absolute `.js` file under `~/.claude/projects`.
+/// `readContainedWorkflowFile`: an absolute `.js` file under a Claude account's `projects`.
 fn read_workflow_script(script_path: &str) -> Result<WorkflowScript, Failure> {
     use WorkflowScriptReason as Reason;
-    let err = |reason: Reason, path: &str| Failure::WorkflowScript { reason, script_path: path.to_owned() };
+    let err = |reason: Reason, path: &str| Failure::WorkflowScript {
+        reason,
+        script_path: path.to_owned(),
+    };
     let path = std::path::Path::new(script_path);
     if !path.is_absolute() || path.extension().and_then(|e| e.to_str()) != Some("js") {
         return Err(err(Reason::InvalidPath, script_path));
     }
-    let config_dir = std::env::var("CLAUDE_CONFIG_DIR").ok().filter(|s| !s.trim().is_empty());
-    let base = config_dir.map(std::path::PathBuf::from).unwrap_or_else(|| crate::util::home_dir().join(".claude"));
-    let root = std::fs::canonicalize(base.join("projects")).map_err(|_| err(Reason::RootUnavailable, script_path))?;
     let resolved = std::fs::canonicalize(path).map_err(|_| err(Reason::NotFound, script_path))?;
+    // Any account's: the script is one a thread of it ran.
+    let roots: Vec<_> = crate::claude_acp::instances()
+        .iter()
+        .filter_map(|id| {
+            std::fs::canonicalize(crate::claude_acp::config_dir(id).join("projects")).ok()
+        })
+        .collect();
+    if roots.is_empty() {
+        return Err(err(Reason::RootUnavailable, script_path));
+    }
     let shown = resolved.to_string_lossy().into_owned();
-    if !resolved.starts_with(&root) {
+    if !roots.iter().any(|root| resolved.starts_with(root)) {
         return Err(err(Reason::OutsideRoot, &shown));
     }
     if resolved.extension().and_then(|e| e.to_str()) != Some("js") {
@@ -552,7 +705,11 @@ fn read_workflow_script(script_path: &str) -> Result<WorkflowScript, Failure> {
     while end > 0 && std::str::from_utf8(&bytes[..end]).is_err() {
         end -= 1;
     }
-    Ok(WorkflowScript { script_path: shown, contents: String::from_utf8_lossy(&bytes[..end]).into_owned(), truncated })
+    Ok(WorkflowScript {
+        script_path: shown,
+        contents: String::from_utf8_lossy(&bytes[..end]).into_owned(),
+        truncated,
+    })
 }
 
 // ---- command output ----
@@ -566,7 +723,13 @@ struct CommandOutputInput {
 
 /// Whether work in this status may still produce output.
 fn is_work_active(status: &TurnItemStatus) -> bool {
-    matches!(status, TurnItemStatus::Idle | TurnItemStatus::Pending | TurnItemStatus::Running | TurnItemStatus::Waiting)
+    matches!(
+        status,
+        TurnItemStatus::Idle
+            | TurnItemStatus::Pending
+            | TurnItemStatus::Running
+            | TurnItemStatus::Waiting
+    )
 }
 
 /// What a command has printed, in place of whatever was sent before
@@ -592,16 +755,29 @@ fn output_frame(item: &TurnItem) -> OutputFrame {
             cut += 1;
         }
         let tail = &out[cut..];
-        (tail.split_once('\n').map(|(_, rest)| rest).unwrap_or(tail).to_owned(), true)
+        (
+            tail.split_once('\n')
+                .map(|(_, rest)| rest)
+                .unwrap_or(tail)
+                .to_owned(),
+            true,
+        )
     } else {
         (out.to_owned(), false)
     };
-    OutputFrame { text, truncated, running: is_work_active(item.status()) }
+    OutputFrame {
+        text,
+        truncated,
+        running: is_work_active(item.status()),
+    }
 }
 
 /// Output frames for one command item until it settles. Domovoi's adapters record
 /// output when a command finishes, so frames follow `turn-item.updated` events.
-fn command_output(ctx: Arc<ConnCtx>, input: CommandOutputInput) -> BoxStream<'static, Result<OutputFrame, Failure>> {
+fn command_output(
+    ctx: Arc<ConnCtx>,
+    input: CommandOutputInput,
+) -> BoxStream<'static, Result<OutputFrame, Failure>> {
     let store = ctx.state.store.clone();
     async_stream::stream! {
         let err = |m: &str| Failure::CommandOutput { thread_id: input.thread_id.clone(), message: m.to_owned() };
@@ -676,29 +852,78 @@ struct NativeChildWork {
 /// The children of the batch whose thread `child` is:
 /// a provider-native Antigravity subagent of its parent, read from the
 /// parent session's log with its sibling batches of that session.
-fn native_child_work(state: &crate::state::AppState, child: &str) -> Vec<crate::antigravity::child_work::Child> {
+fn native_child_work(
+    state: &crate::state::AppState,
+    child: &str,
+) -> Vec<crate::antigravity::child_work::Child> {
     use domovoi_model::typed::{ForkSource, ProviderThread, Run, Subagent, SubagentOrigin};
     let store = &state.store;
-    let Ok(Some(thread)) = store.app_thread(child) else { return vec![] };
-    let (Some(parent), Some(ForkSource::Node { node_id })) = (thread.lineage.parent_thread_id.clone(), thread.forked_from.clone()) else { return vec![] };
+    let Ok(Some(thread)) = store.app_thread(child) else {
+        return vec![];
+    };
+    let (Some(parent), Some(ForkSource::Node { node_id })) = (
+        thread.lineage.parent_thread_id.clone(),
+        thread.forked_from.clone(),
+    ) else {
+        return vec![];
+    };
     let parent = parent.as_str().to_owned();
-    let Ok(subagents) = store.records::<Subagent>(&parent) else { return vec![] };
-    let Some(sub) = subagents.iter().find(|s| s.id == node_id && s.child_thread_id.as_ref().is_some_and(|c| c.as_str() == child)) else { return vec![] };
+    let Ok(subagents) = store.records::<Subagent>(&parent) else {
+        return vec![];
+    };
+    let Some(sub) = subagents.iter().find(|s| {
+        s.id == node_id
+            && s.child_thread_id
+                .as_ref()
+                .is_some_and(|c| c.as_str() == child)
+    }) else {
+        return vec![];
+    };
     let native = |s: &Subagent| s.native_task_ref.as_ref().and_then(|r| r.native_id.clone());
-    if sub.driver.as_str() != crate::antigravity::DRIVER || sub.origin != SubagentOrigin::ProviderNative {
+    if sub.driver.as_str() != crate::antigravity::DRIVER
+        || sub.origin != SubagentOrigin::ProviderNative
+    {
         return vec![];
     }
-    let (Some(run_id), Some(task)) = (sub.run_id.clone(), native(sub)) else { return vec![] };
+    let (Some(run_id), Some(task)) = (sub.run_id.clone(), native(sub)) else {
+        return vec![];
+    };
     let session_of = |run: &str| {
         let run = store.record::<Run>(&parent, run).ok().flatten()?;
-        let pt = store.record::<ProviderThread>(&parent, run.provider_thread_id?.as_str()).ok().flatten()?;
-        (pt.provider_instance_id == sub.provider_instance_id).then_some(pt.native_thread_ref?.native_id).flatten()
+        if let Some(attempt_id) = &run.active_attempt_id
+            && let Some(attempt) = store
+                .record::<domovoi_model::typed::RunAttempt>(&parent, attempt_id.as_str())
+                .ok()
+                .flatten()
+            && attempt.provider_instance_id == sub.provider_instance_id
+            && let Some(native_id) = attempt.native_thread_id
+        {
+            return Some(native_id);
+        }
+        let pt = store
+            .record::<ProviderThread>(&parent, run.provider_thread_id?.as_str())
+            .ok()
+            .flatten()?;
+        (pt.provider_instance_id == sub.provider_instance_id)
+            .then_some(pt.native_thread_ref?.native_id)
+            .flatten()
     };
-    let Some(root) = session_of(run_id.as_str()) else { return vec![] };
-    let batch = |s: &Subagent, task: String| crate::antigravity::child_work::Batch { native_task_id: task, title: s.title.clone(), prompt: s.prompt.clone() };
+    let Some(root) = session_of(run_id.as_str()) else {
+        return vec![];
+    };
+    let batch = |s: &Subagent, task: String| crate::antigravity::child_work::Batch {
+        native_task_id: task,
+        title: s.title.clone(),
+        prompt: s.prompt.clone(),
+    };
     let siblings: Vec<_> = subagents
         .iter()
-        .filter(|o| o.id != sub.id && o.driver.as_str() == crate::antigravity::DRIVER && o.origin == SubagentOrigin::ProviderNative && o.provider_instance_id == sub.provider_instance_id)
+        .filter(|o| {
+            o.id != sub.id
+                && o.driver.as_str() == crate::antigravity::DRIVER
+                && o.origin == SubagentOrigin::ProviderNative
+                && o.provider_instance_id == sub.provider_instance_id
+        })
         .filter_map(|o| {
             let task = native(o)?;
             (session_of(o.run_id.as_ref()?.as_str())? == root).then(|| batch(o, task))
@@ -762,6 +987,11 @@ pub fn register(r: Router<ConnCtx>) -> Router<ConnCtx> {
         Ok::<_, Failure>(NativeChildWork { children })
     })
     .stream("orchestration.subscribeCommandOutput", |ctx, input: CommandOutputInput| command_output(ctx, input))
+    .stream("orchestration.subscribePromptSuggestion", |ctx, input: ThreadOnly| {
+        ctx.state
+            .prompt_suggestions
+            .subscribe(ctx.state.clone(), input.thread_id)
+    })
 }
 
 #[cfg(test)]
@@ -770,7 +1000,15 @@ mod tests {
     use serde_json::json;
 
     fn docs(counts: &[i64]) -> Vec<Doc> {
-        counts.iter().enumerate().map(|(i, c)| Doc { entry_id: format!("m{i}"), run_id: None, count: *c }).collect()
+        counts
+            .iter()
+            .enumerate()
+            .map(|(i, c)| Doc {
+                entry_id: format!("m{i}"),
+                run_id: None,
+                count: *c,
+            })
+            .collect()
     }
 
     fn input(index: Option<i64>, offset: Option<i64>, start: Option<(&str, i64)>) -> FindInput {
@@ -779,7 +1017,10 @@ mod tests {
             query: "q".into(),
             index,
             offset,
-            start: start.map(|(e, o)| FindStart { entry_id: e.into(), occurrence: o }),
+            start: start.map(|(e, o)| FindStart {
+                entry_id: e.into(),
+                occurrence: o,
+            }),
         }
     }
 
@@ -788,15 +1029,28 @@ mod tests {
         let d = docs(&[2, 0, 3]);
         let r = find_result(&d, &input(None, Some(-1), None), 7);
         assert_eq!((r.total_matches, r.active_index), (5, 4));
-        assert_eq!(json!(r.found), json!({ "entryId": "m2", "runId": null, "occurrence": 2 }));
+        assert_eq!(
+            json!(r.found),
+            json!({ "entryId": "m2", "runId": null, "occurrence": 2 })
+        );
         let r = find_result(&d, &input(None, Some(1), Some(("m2", 1))), 7);
         assert_eq!(r.active_index, 4);
-        assert_eq!(r.navigation.len(), 2, "entries without matches are left out");
+        assert_eq!(
+            r.navigation.len(),
+            2,
+            "entries without matches are left out"
+        );
         let r = find_result(&d, &input(Some(9), None, None), 7);
-        assert_eq!(r.active_index, 4, "an explicit index is clamped, not wrapped");
+        assert_eq!(
+            r.active_index, 4,
+            "an explicit index is clamped, not wrapped"
+        );
         let r = find_result(&docs(&[]), &input(None, None, None), 7);
         // As the client is sent it.
-        assert_eq!(json!(r), json!({ "complete": true, "snapshotSequence": 7, "totalMatches": 0, "activeIndex": 0, "navigation": [], "match": null }));
+        assert_eq!(
+            json!(r),
+            json!({ "complete": true, "snapshotSequence": 7, "totalMatches": 0, "activeIndex": 0, "navigation": [], "match": null })
+        );
     }
 
     #[test]
@@ -806,7 +1060,10 @@ mod tests {
         assert_eq!(r.navigation.len(), 17);
         assert_eq!(r.navigation[8].entry_id, "m0");
         assert_eq!(r.navigation[0].entry_id, "m22");
-        assert_eq!(json!(r.navigation[8]), json!({ "entryId": "m0", "runId": null, "startIndex": 0, "count": 1 }));
+        assert_eq!(
+            json!(r.navigation[8]),
+            json!({ "entryId": "m0", "runId": null, "startIndex": 0, "count": 1 })
+        );
     }
 
     #[test]
@@ -821,19 +1078,50 @@ mod tests {
     fn snippet_leads_with_a_word_boundary() {
         let text = format!("{} needle and **more** `code`", "word ".repeat(20));
         let s = snippet(&text, text.find("needle").unwrap());
-        assert!(s.starts_with('…') && s.contains("needle and more code"), "{s}");
+        assert!(
+            s.starts_with('…') && s.contains("needle and more code"),
+            "{s}"
+        );
         assert_eq!(snippet("short needle", 6), "short needle");
+        // No word to start at, and flags at both ends of what is shown.
+        let flags = "🇵🇱".repeat(200);
+        let s = snippet(&flags, 8 * 60 + 4);
+        let shown = s.trim_matches('…');
+        assert!(
+            !shown.is_empty() && shown == "🇵🇱".repeat(shown.chars().count() / 2),
+            "{s}"
+        );
     }
 
     #[test]
     fn answers_are_written_as_the_client_reads_them() {
-        let stopped = ForceStopped { outcome: ForceStopOutcome::Released, shared_with_thread_ids: [] };
-        assert_eq!(json!(stopped), json!({ "outcome": "released", "sharedWithThreadIds": [] }));
-        assert_eq!(json!(NativeChildWork { children: vec![] }), json!({ "children": [] }));
+        let stopped = ForceStopped {
+            outcome: ForceStopOutcome::Released,
+            shared_with_thread_ids: [],
+        };
+        assert_eq!(
+            json!(stopped),
+            json!({ "outcome": "released", "sharedWithThreadIds": [] })
+        );
+        assert_eq!(
+            json!(NativeChildWork { children: vec![] }),
+            json!({ "children": [] })
+        );
         assert_eq!(json!(None::<Nothing>), json!(null));
-        let frame = OutputFrame { text: "a".into(), truncated: false, running: true };
-        assert_eq!(json!(frame), json!({ "kind": "replace", "text": "a", "truncated": false, "running": true }));
-        let found = ThreadsFound { matches: vec![], snapshot_sequence: None, threads: None };
+        let frame = OutputFrame {
+            text: "a".into(),
+            truncated: false,
+            running: true,
+        };
+        assert_eq!(
+            json!(frame),
+            json!({ "kind": "replace", "text": "a", "truncated": false, "running": true })
+        );
+        let found = ThreadsFound {
+            matches: vec![],
+            snapshot_sequence: None,
+            threads: None,
+        };
         assert_eq!(json!(found), json!({ "matches": [] }));
     }
 }

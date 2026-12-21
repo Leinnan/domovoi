@@ -1,7 +1,9 @@
 //! Checkpoints: the workspace as it was after a run, and the scopes they are taken in.
 
 use super::common::Timestamp;
-use super::ids::{CheckpointId, CheckpointRef, CheckpointScopeId, NodeId, ProviderThreadId, RunId, ThreadId};
+use super::ids::{
+    CheckpointId, CheckpointRef, CheckpointScopeId, NodeId, ProviderThreadId, RunId, ThreadId,
+};
 use super::macros::string_enum;
 use serde::{Deserialize, Serialize};
 

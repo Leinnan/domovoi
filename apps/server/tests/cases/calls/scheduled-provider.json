@@ -49,7 +49,6 @@
   { "tag": "provider.auth.logout", "payload": { "instanceId": "claudeAgent" }, "expect": "failure", "error": "ProviderSetupError" },
   { "tag": "provider.auth.subscribe", "payload": { "instanceId": "codex" }, "expect": "failure", "error": "ProviderSetupError" },
   { "tag": "provider.install.start", "payload": { "instanceId": "codex" }, "expect": "failure", "error": "ProviderSetupError" },
-  { "tag": "provider.install.start", "payload": { "instanceId": "claudeAgent" }, "expect": "failure", "error": "ProviderSetupError" },
   { "tag": "provider.install.cancel", "payload": { "instanceId": "codex", "operationId": "op1" }, "expect": "failure", "error": "ProviderSetupError" },
   { "tag": "provider.install.subscribe", "payload": { "instanceId": "codex" }, "expect": "failure", "error": "ProviderSetupError" },
   { "tag": "provider.install.remove", "payload": { "instanceId": "codex" }, "expect": "failure", "error": "ProviderSetupError" },

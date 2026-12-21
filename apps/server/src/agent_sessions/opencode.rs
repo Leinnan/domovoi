@@ -1,17 +1,22 @@
 //! Discover terminal sessions through OpenCode's v2 API and import their visible history.
-#![expect(clippy::disallowed_types, reason = "OpenCode's projected session messages")]
+#![expect(
+    clippy::disallowed_types,
+    reason = "OpenCode's projected session messages"
+)]
 
 use super::{
-    Failure, Identity, ImportSource, MAX_IMPORT_HISTORY_BYTES, MAX_IMPORT_TRANSCRIPTS, MAX_IMPORTED_MESSAGES, MAX_TRANSCRIPTS_PER_SOURCE,
-    ParsedThread, RECENT_THREAD_WINDOW_MS, ScanEnv, Source, ThreadMessage, directory_identity, identified_message_events, normalize_for_comparison,
-    recorded_imports, resolve, session_project, write_thread,
+    Failure, Identity, ImportSource, MAX_IMPORT_HISTORY_BYTES, MAX_IMPORT_TRANSCRIPTS,
+    MAX_IMPORTED_MESSAGES, MAX_TRANSCRIPTS_PER_SOURCE, ParsedThread, RECENT_THREAD_WINDOW_MS,
+    ScanEnv, Source, ThreadMessage, directory_identity, identified_message_events,
+    normalize_for_comparison, recorded_imports, resolve, session_project, write_thread,
 };
 use crate::adapters::opencode::{NativeSession, OpenCodeServer, message_text};
 use crate::orchestration::events::Origin;
 use crate::settings::Settings;
 use crate::store::{Store, StoreError};
 use domovoi_model::typed::{
-    AgentSessionImportResult, AppThread, ConversationMessage, EventBody, OptionSelection, OptionValue, Run, RuntimeMode, ThreadChange, Timestamp,
+    AgentSessionImportResult, AppThread, ConversationMessage, EventBody, OptionSelection,
+    OptionValue, Run, RuntimeMode, ThreadChange, Timestamp,
 };
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -30,15 +35,25 @@ pub(crate) struct Snapshot {
 
 impl Snapshot {
     pub async fn read(settings: &Settings) -> Option<Self> {
-        if !crate::provider_switch::Switches::from_settings(settings).of(INSTANCE).import_sessions {
+        if !crate::provider_switch::Switches::from_settings(settings)
+            .of(INSTANCE)
+            .import_sessions
+        {
             return None;
         }
         crate::providers::executable(crate::adapters::opencode::OPENCODE_TOOL).ok()?;
         let host = crate::adapters::HOST.get()?;
         let server = host.opencode().await.ok()?;
         let now = crate::time_fmt::now_millis();
-        match server.terminal_sessions(now - RECENT_THREAD_WINDOW_MS, MAX_TRANSCRIPTS_PER_SOURCE).await {
-            Ok((sessions, truncated)) => Some(Self { server, sessions, truncated }),
+        match server
+            .terminal_sessions(now - RECENT_THREAD_WINDOW_MS, MAX_TRANSCRIPTS_PER_SOURCE)
+            .await
+        {
+            Ok((sessions, truncated)) => Some(Self {
+                server,
+                sessions,
+                truncated,
+            }),
             Err(error) => {
                 tracing::debug!(%error, "could not list OpenCode terminal sessions");
                 None
@@ -60,10 +75,17 @@ impl Snapshot {
         let sessions = self.sessions.clone();
         let project_id = project_id.map(str::to_owned);
         let expected_root = expected_root.map(str::to_owned);
-        let candidates =
-            tokio::task::spawn_blocking(move || import_candidates(&env, &reader, &sessions, project_id.as_deref(), expected_root.as_deref()))
-                .await
-                .map_err(Failure::read_projects)??;
+        let candidates = tokio::task::spawn_blocking(move || {
+            import_candidates(
+                &env,
+                &reader,
+                &sessions,
+                project_id.as_deref(),
+                expected_root.as_deref(),
+            )
+        })
+        .await
+        .map_err(Failure::read_projects)??;
         let mut result = AgentSessionImportResult {
             imported_count: 0,
             skipped_count: 0,
@@ -126,7 +148,10 @@ impl Snapshot {
         Ok(result)
     }
 
-    async fn transcript(&self, session: &NativeSession) -> Result<Option<(ParsedThread, TranscriptDetails)>, String> {
+    async fn transcript(
+        &self,
+        session: &NativeSession,
+    ) -> Result<Option<(ParsedThread, TranscriptDetails)>, String> {
         let mut messages = Vec::new();
         let mut bytes = 0;
         let mut cursor = None::<String>;
@@ -135,14 +160,21 @@ impl Snapshot {
         let mut more_history = false;
         // Most sessions need one page. Bound tool-only or unusually long histories too.
         for _ in 0..20 {
-            let (page, next) = self.server.messages(&session.id, cursor.as_deref(), None).await?;
+            let (page, next) = self
+                .server
+                .messages(&session.id, cursor.as_deref(), None)
+                .await?;
             more_history = next.is_some() && next != cursor;
             for entry in &page {
-                let Some((id, message)) = read_message(entry) else { continue };
+                let Some((id, message)) = read_message(entry) else {
+                    continue;
+                };
                 if !seen.insert(id.clone()) {
                     continue;
                 }
-                if messages.len() == MAX_IMPORTED_MESSAGES || bytes + message.text.len() > MAX_IMPORT_HISTORY_BYTES {
+                if messages.len() == MAX_IMPORTED_MESSAGES
+                    || bytes + message.text.len() > MAX_IMPORT_HISTORY_BYTES
+                {
                     omitted += 1;
                     break;
                 }
@@ -168,7 +200,11 @@ impl Snapshot {
             {
                 bytes -= omitted_message.text.len();
             }
-            let mut end = first.text.len().min(MAX_IMPORT_HISTORY_BYTES.saturating_sub(bytes)).min(16 * 1024);
+            let mut end = first
+                .text
+                .len()
+                .min(MAX_IMPORT_HISTORY_BYTES.saturating_sub(bytes))
+                .min(16 * 1024);
             while !first.text.is_char_boundary(end) {
                 end -= 1;
             }
@@ -188,7 +224,10 @@ impl Snapshot {
         let mut options = Vec::new();
         for (key, value) in [
             ("variant", model.and_then(|m| m.variant.as_deref())),
-            ("agent", agent.filter(|agent| !matches!(*agent, "build" | "plan"))),
+            (
+                "agent",
+                agent.filter(|agent| !matches!(*agent, "build" | "plan")),
+            ),
         ] {
             if let Some(value) = value.filter(|value| !value.is_empty()) {
                 options.push(OptionSelection {
@@ -231,18 +270,26 @@ fn import_candidates(
     let known_roots = projects
         .iter()
         .filter(|project| project_id.is_none_or(|id| id == project.id))
-        .map(|project| (directory_identity(&resolve(&project.workspace_root)), project))
+        .map(|project| {
+            (
+                directory_identity(&resolve(&project.workspace_root)),
+                project,
+            )
+        })
         .collect::<HashMap<_, _>>();
     let known_imports = recorded_imports(store)
         .map_err(Failure::read_projects)?
         .into_iter()
         .filter(|(_, _, source)| source.provider_instance_id == INSTANCE)
-        .fold(HashMap::<String, Option<i64>>::new(), |mut imports, (_, _, source)| {
-            let updated = source.identity.mtime_ms;
-            let recorded = imports.entry(source.provider_session_id).or_default();
-            *recorded = (*recorded).max(updated);
-            imports
-        });
+        .fold(
+            HashMap::<String, Option<i64>>::new(),
+            |mut imports, (_, _, source)| {
+                let updated = source.identity.mtime_ms;
+                let recorded = imports.entry(source.provider_session_id).or_default();
+                *recorded = (*recorded).max(updated);
+                imports
+            },
+        );
     let mut candidates = Vec::new();
     let mut counts = HashMap::<&str, usize>::new();
     let mut eligibility = HashMap::new();
@@ -253,17 +300,23 @@ fn import_candidates(
         {
             continue;
         }
-        let project = eligibility.entry(&session.location.directory).or_insert_with(|| {
-            let path = resolve(&session.location.directory);
-            if !Path::new(&session.location.directory).is_absolute() {
-                return None;
-            }
-            let (canonical_root, _, _) = session_project(env, &path)?;
-            let identity = directory_identity(&path);
-            (identity == canonical_root).then(|| known_roots.get(&identity).copied()).flatten()
-        });
+        let project = eligibility
+            .entry(&session.location.directory)
+            .or_insert_with(|| {
+                let path = resolve(&session.location.directory);
+                if !Path::new(&session.location.directory).is_absolute() {
+                    return None;
+                }
+                let (canonical_root, _, _) = session_project(env, &path)?;
+                let identity = directory_identity(&path);
+                (identity == canonical_root)
+                    .then(|| known_roots.get(&identity).copied())
+                    .flatten()
+            });
         let Some(project) = project else { continue };
-        if expected_root.is_some_and(|root| normalize_for_comparison(root) != normalize_for_comparison(&project.workspace_root)) {
+        if expected_root.is_some_and(|root| {
+            normalize_for_comparison(root) != normalize_for_comparison(&project.workspace_root)
+        }) {
             return Err(Failure::ProjectChanged {
                 project_id: project.id.clone(),
             });
@@ -274,7 +327,15 @@ fn import_candidates(
         }
         let id = format!("import:{INSTANCE}:{}", session.id);
         match store.app_thread(&id).map_err(Failure::read_projects)? {
-            Some(thread) if thread.deleted_at.is_some() || !store.records::<Run>(&id).map_err(Failure::read_projects)?.is_empty() => continue,
+            Some(thread)
+                if thread.deleted_at.is_some()
+                    || !store
+                        .records::<Run>(&id)
+                        .map_err(Failure::read_projects)?
+                        .is_empty() =>
+            {
+                continue;
+            }
             None if super::native_thread_owned(store, INSTANCE, &session.id) => continue,
             _ => {}
         }
@@ -307,13 +368,28 @@ fn read_message(entry: &Value) -> Option<(String, ThreadMessage)> {
     ))
 }
 
-pub(super) fn append_messages(store: &Store, id: &str, mut record: AppThread, thread: &ParsedThread, native_ids: &[String]) -> Result<bool, String> {
-    if !store.records::<Run>(id).map_err(|error| error.to_string())?.is_empty() {
+pub(super) fn append_messages(
+    store: &Store,
+    id: &str,
+    mut record: AppThread,
+    thread: &ParsedThread,
+    native_ids: &[String],
+) -> Result<bool, String> {
+    if !store
+        .records::<Run>(id)
+        .map_err(|error| error.to_string())?
+        .is_empty()
+    {
         return Ok(false);
     }
-    let known = store.records::<ConversationMessage>(id).map_err(|error| error.to_string())?;
+    let known = store
+        .records::<ConversationMessage>(id)
+        .map_err(|error| error.to_string())?;
     let prefix = format!("{id}:native:");
-    let imported: HashSet<&str> = known.iter().filter_map(|message| message.id.as_str().strip_prefix(&prefix)).collect();
+    let imported: HashSet<&str> = known
+        .iter()
+        .filter_map(|message| message.id.as_str().strip_prefix(&prefix))
+        .collect();
     let origin = Origin {
         driver: None,
         provider_instance_id: Some(INSTANCE.into()),
@@ -326,7 +402,9 @@ pub(super) fn append_messages(store: &Store, id: &str, mut record: AppThread, th
         .zip(native_ids)
         .filter(|(_, native)| !imported.contains(native.as_str()) && seen.insert(native.as_str()))
         .enumerate()
-        .flat_map(|(index, (message, native))| identified_message_events(id, known.len() + index, message, Some(native)))
+        .flat_map(|(index, (message, native))| {
+            identified_message_events(id, known.len() + index, message, Some(native))
+        })
         .map(|event| (event, origin.clone()))
         .collect::<Vec<_>>();
     if !events.is_empty() {
@@ -341,7 +419,9 @@ pub(super) fn append_messages(store: &Store, id: &str, mut record: AppThread, th
             },
             origin,
         ));
-        store.append_events(id, events).map_err(|error| error.to_string())?;
+        store
+            .append_events(id, events)
+            .map_err(|error| error.to_string())?;
     }
     Ok(true)
 }

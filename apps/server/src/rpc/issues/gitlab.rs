@@ -22,9 +22,11 @@ use crate::gh::lenient::{Fields, Loose, Rows, rows, trimmed};
 use crate::gh::{GhError, GhReason};
 use crate::glab::{self, Api};
 use domovoi_model::typed::{
-    IssueActor, IssueAssigneeCandidate, IssueCandidates, IssueCapabilities, IssueComment, IssueCommentsPage, IssueCreateResult, IssueEvent, IssueEventKind,
-    IssueInvolvement, IssueLabel, IssueLabelCandidate, IssueLinkedPullRequest, IssueListSort, IssueListState, IssueReaction, IssueReactionContent, IssueState,
-    IssueStateCategory, IssueSummary, IssueTemplate, IssueTemplateList, IssueViewerPermissions, PullRequestState,
+    IssueActor, IssueAssigneeCandidate, IssueCandidates, IssueCapabilities, IssueComment,
+    IssueCommentsPage, IssueCreateResult, IssueEvent, IssueEventKind, IssueInvolvement, IssueLabel,
+    IssueLabelCandidate, IssueLinkedPullRequest, IssueListSort, IssueListState, IssueReaction,
+    IssueReactionContent, IssueState, IssueStateCategory, IssueSummary, IssueTemplate,
+    IssueTemplateList, IssueViewerPermissions, PullRequestState,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -40,7 +42,13 @@ const MAX_ACTIVITY_PAGES: u64 = 20;
 /// How many of a scope's templates are read in full; each one is a request of its own.
 const TEMPLATE_LIMIT: usize = 20;
 
-const VIEWER_PERMISSIONS: IssueViewerPermissions = IssueViewerPermissions { set_state: true, comment: true, edit: true, labels: true, assignees: true };
+const VIEWER_PERMISSIONS: IssueViewerPermissions = IssueViewerPermissions {
+    set_state: true,
+    comment: true,
+    edit: true,
+    labels: true,
+    assignees: true,
+};
 
 /// Awards on every note of the issue: `mergeRequest` is an alias for the
 /// issue, so the merge request decoder's shape answers for both.
@@ -49,8 +57,16 @@ const ISSUE_AWARD_EMOJI_QUERY: &str = "query($fullPath: ID!, $iid: String!, $cur
 /// GitLab has exactly the two states and records no reason for a close.
 pub fn issue_states() -> Vec<IssueState> {
     vec![
-        IssueState { category: IssueStateCategory::Open, name: "Open".into(), close_reason: None },
-        IssueState { category: IssueStateCategory::Closed, name: "Closed".into(), close_reason: None },
+        IssueState {
+            category: IssueStateCategory::Open,
+            name: "Open".into(),
+            close_reason: None,
+        },
+        IssueState {
+            category: IssueStateCategory::Closed,
+            name: "Closed".into(),
+            close_reason: None,
+        },
     ]
 }
 
@@ -68,7 +84,12 @@ struct GlUser {
 }
 
 fn actor(raw: &GlUser) -> Option<IssueActor> {
-    Some(IssueActor { is_bot: None, login: trimmed(&raw.username)?, name: trimmed(&raw.name), avatar_url: trimmed(&raw.avatar_url) })
+    Some(IssueActor {
+        is_bot: None,
+        login: trimmed(&raw.username)?,
+        name: trimmed(&raw.name),
+        avatar_url: trimmed(&raw.avatar_url),
+    })
 }
 
 #[derive(Deserialize, Default)]
@@ -93,9 +114,17 @@ fn labels(raw: &Loose<Vec<GlLabelRef>>) -> Vec<IssueLabel> {
         .filter_map(|label| match label {
             GlLabelRef::Name(name) => {
                 let name = name.trim();
-                (!name.is_empty()).then(|| IssueLabel { name: name.to_owned(), color: None, description: None })
+                (!name.is_empty()).then(|| IssueLabel {
+                    name: name.to_owned(),
+                    color: None,
+                    description: None,
+                })
             }
-            GlLabelRef::Detail(l) => Some(IssueLabel { name: trimmed(&l.name)?, color: trimmed(&l.color), description: Some(trimmed(&l.description)) }),
+            GlLabelRef::Detail(l) => Some(IssueLabel {
+                name: trimmed(&l.name)?,
+                color: trimmed(&l.color),
+                description: Some(trimmed(&l.description)),
+            }),
         })
         .collect()
 }
@@ -123,7 +152,10 @@ fn summary(raw: &GlIssue, target: &Served) -> Option<IssueSummary> {
     let iid = raw.iid.0?;
     let states = issue_states();
     // GitLab calls the open one `opened`.
-    let closed = raw.state.as_deref().is_some_and(|s| s.trim().eq_ignore_ascii_case("closed"));
+    let closed = raw
+        .state
+        .as_deref()
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("closed"));
     Some(IssueSummary {
         tracker: KIND.into(),
         host: target.host.clone(),
@@ -158,7 +190,11 @@ struct GlNote {
 /// labellings come from `/resource_label_events` instead and are dropped here.
 fn system_event(body: &str) -> Option<(IssueEventKind, Option<String>)> {
     let text = body.trim();
-    let rest = |prefix: &str| text.strip_prefix(prefix).map(|r| r.trim_start_matches('@').trim().to_owned()).filter(|r| !r.is_empty());
+    let rest = |prefix: &str| {
+        text.strip_prefix(prefix)
+            .map(|r| r.trim_start_matches('@').trim().to_owned())
+            .filter(|r| !r.is_empty())
+    };
     match text {
         "closed" => return Some((IssueEventKind::Closed, None)),
         "reopened" => return Some((IssueEventKind::Reopened, None)),
@@ -171,11 +207,21 @@ fn system_event(body: &str) -> Option<(IssueEventKind, Option<String>)> {
         return Some((IssueEventKind::Unassigned, rest("unassigned ")));
     }
     if text.starts_with("mentioned in ") {
-        return Some((IssueEventKind::Referenced, text.strip_prefix("mentioned in ").map(str::trim).filter(|r| !r.is_empty()).map(str::to_owned)));
+        return Some((
+            IssueEventKind::Referenced,
+            text.strip_prefix("mentioned in ")
+                .map(str::trim)
+                .filter(|r| !r.is_empty())
+                .map(str::to_owned),
+        ));
     }
     if text.starts_with("changed title") {
         // GitLab marks the new title with its own inline-diff braces.
-        let title = text.split_once("{+").and_then(|(_, after)| after.rsplit_once("+}")).map(|(title, _)| title.trim().to_owned()).filter(|t| !t.is_empty());
+        let title = text
+            .split_once("{+")
+            .and_then(|(_, after)| after.rsplit_once("+}"))
+            .map(|(title, _)| title.trim().to_owned())
+            .filter(|t| !t.is_empty());
         return Some((IssueEventKind::Renamed, title));
     }
     None
@@ -193,21 +239,40 @@ fn notes_of(raw: &Rows<GlNote>, next: Option<Option<u64>>, page: u64) -> Notes {
     let mut comments = vec![];
     let mut events = vec![];
     for note in rows(raw) {
-        let (Some(id), Some(created_at)) = (note.id.0, note.created_at.0.clone()) else { continue };
+        let (Some(id), Some(created_at)) = (note.id.0, note.created_at.0.clone()) else {
+            continue;
+        };
         let body = note.body.as_deref().unwrap_or("");
         if note.system.0 == Some(true) {
             if let Some((kind, detail)) = system_event(body) {
                 // Notes and label events are numbered separately, so each carries where it came from.
-                events.push(IssueEvent { id: format!("note-{id}"), kind, actor: actor(&note.author), created_at: created_at.into(), detail });
+                events.push(IssueEvent {
+                    id: format!("note-{id}"),
+                    kind,
+                    actor: actor(&note.author),
+                    created_at: created_at.into(),
+                    detail,
+                });
             }
             continue;
         }
-        comments.push(IssueComment { id: id.to_string(), author: actor(&note.author), body: body.to_owned(), created_at: created_at.into(), url: None, reactions: None });
+        comments.push(IssueComment {
+            id: id.to_string(),
+            author: actor(&note.author),
+            body: body.to_owned(),
+            created_at: created_at.into(),
+            url: None,
+            reactions: None,
+        });
     }
     let count = raw.as_ref().map_or(0, Vec::len) as u64;
     // Without headers a full page is taken as the sign of more.
     let next = next.unwrap_or_else(|| (count >= PAGE_SIZE).then_some(page + 1));
-    Notes { comments, events, next }
+    Notes {
+        comments,
+        events,
+        next,
+    }
 }
 
 /// `splitPagedResponse`: `glab api --include` output as its body and GitLab's
@@ -216,13 +281,23 @@ fn split_paged(raw: &str) -> (&str, Option<Option<u64>>) {
     if !raw.starts_with("HTTP/") {
         return (raw, None);
     }
-    let (headers, body) = match raw.find("\r\n\r\n").map(|at| (at, 4)).or_else(|| raw.find("\n\n").map(|at| (at, 2))) {
+    let (headers, body) = match raw
+        .find("\r\n\r\n")
+        .map(|at| (at, 4))
+        .or_else(|| raw.find("\n\n").map(|at| (at, 2)))
+    {
         Some((at, gap)) => (&raw[..at], &raw[at + gap..]),
         None => (raw, ""),
     };
     let next = headers.lines().find_map(|line| {
         let (name, value) = line.split_once(':')?;
-        name.trim().eq_ignore_ascii_case("x-next-page").then(|| value.trim().parse::<u64>().ok().filter(|n| *n > 0 && *n < 10_000_000))
+        name.trim().eq_ignore_ascii_case("x-next-page").then(|| {
+            value
+                .trim()
+                .parse::<u64>()
+                .ok()
+                .filter(|n| *n > 0 && *n < 10_000_000)
+        })
     });
     (body, next)
 }
@@ -278,12 +353,29 @@ struct GlLinkedMergeRequest {
 }
 
 /// `decodeLinkedMergeRequestsJson`.
-fn linked_merge_requests(raw: &Rows<GlLinkedMergeRequest>, closes_issue: bool) -> Vec<IssueLinkedPullRequest> {
+fn linked_merge_requests(
+    raw: &Rows<GlLinkedMergeRequest>,
+    closes_issue: bool,
+) -> Vec<IssueLinkedPullRequest> {
     rows(raw)
         .filter_map(|mr| {
-            let repository = mr.references.full.as_deref()?.split('!').next()?.trim().to_owned();
+            let repository = mr
+                .references
+                .full
+                .as_deref()?
+                .split('!')
+                .next()?
+                .trim()
+                .to_owned();
             let number = mr.iid.0.filter(|n| *n > 0)?;
-            let state = match mr.state.as_deref().unwrap_or("").trim().to_lowercase().as_str() {
+            let state = match mr
+                .state
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .to_lowercase()
+                .as_str()
+            {
                 "merged" => PullRequestState::Merged,
                 "closed" => PullRequestState::Closed,
                 // `locked` is an open merge request whose discussion is locked.
@@ -316,7 +408,10 @@ const AWARDS: [(IssueReactionContent, &str); 8] = [
 ];
 
 fn award_name(content: &IssueReactionContent) -> Option<&'static str> {
-    AWARDS.iter().find(|(c, _)| c == content).map(|(_, name)| *name)
+    AWARDS
+        .iter()
+        .find(|(c, _)| c == content)
+        .map(|(_, name)| *name)
 }
 
 #[derive(Deserialize, Default)]
@@ -335,17 +430,33 @@ struct Award {
 
 /// `toReactions`: awards grouped by reaction, in the order first given; the
 /// viewer counts but is not named among the actors.
-fn reactions<'a>(awards: impl Iterator<Item = &'a Award>, viewer: Option<&str>) -> Vec<IssueReaction> {
+fn reactions<'a>(
+    awards: impl Iterator<Item = &'a Award>,
+    viewer: Option<&str>,
+) -> Vec<IssueReaction> {
     let viewer = viewer.map(str::to_lowercase);
     let mut groups: Vec<IssueReaction> = vec![];
     for award in awards {
         let name = award.name.as_deref().unwrap_or("").trim().to_lowercase();
-        let Some(content) = AWARDS.iter().find(|(_, n)| *n == name).map(|(c, _)| c.clone()) else { continue };
-        let Some(user) = trimmed(&award.user.username) else { continue };
+        let Some(content) = AWARDS
+            .iter()
+            .find(|(_, n)| *n == name)
+            .map(|(c, _)| c.clone())
+        else {
+            continue;
+        };
+        let Some(user) = trimmed(&award.user.username) else {
+            continue;
+        };
         let index = match groups.iter().position(|g| g.content == content) {
             Some(i) => i,
             None => {
-                groups.push(IssueReaction { content, count: 0, actors: vec![], viewer_has_reacted: false });
+                groups.push(IssueReaction {
+                    content,
+                    count: 0,
+                    actors: vec![],
+                    viewer_has_reacted: false,
+                });
                 groups.len() - 1
             }
         };
@@ -409,7 +520,9 @@ struct AwardData {
 /// One page of note awards: reactions by note id, and where the next page starts.
 fn note_awards(data: &AwardData) -> (HashMap<String, Vec<IssueReaction>>, Option<String>) {
     let viewer = trimmed(&data.current_user.username);
-    let Some(notes) = data.project.merge_request.as_ref().map(|i| &i.notes) else { return (HashMap::new(), None) };
+    let Some(notes) = data.project.merge_request.as_ref().map(|i| &i.notes) else {
+        return (HashMap::new(), None);
+    };
     let by_note = rows(&notes.nodes)
         .filter_map(|n| {
             let id = trimmed(&n.id)?.rsplit('/').next()?.to_owned();
@@ -417,7 +530,9 @@ fn note_awards(data: &AwardData) -> (HashMap<String, Vec<IssueReaction>>, Option
             (id.chars().all(|c| c.is_ascii_digit()) && !found.is_empty()).then_some((id, found))
         })
         .collect();
-    let next = (notes.page_info.has_next_page.0 == Some(true)).then(|| trimmed(&notes.page_info.end_cursor)).flatten();
+    let next = (notes.page_info.has_next_page.0 == Some(true))
+        .then(|| trimmed(&notes.page_info.end_cursor))
+        .flatten();
     (by_note, next)
 }
 
@@ -458,7 +573,12 @@ fn refused(operation: &str, detail: impl Into<String>) -> TrackerError {
 }
 
 fn not_found(operation: &str) -> TrackerError {
-    TrackerError::new(KIND, operation, TrackerReason::NotFound, "GitLab could not find the requested issue.")
+    TrackerError::new(
+        KIND,
+        operation,
+        TrackerReason::NotFound,
+        "GitLab could not find the requested issue.",
+    )
 }
 
 fn project(target: &Served) -> String {
@@ -468,7 +588,9 @@ fn project(target: &Served) -> String {
 /// An issue key is its iid; anything else names no GitLab issue (`parseNumber`).
 pub fn issue_number(key: &str) -> Option<u64> {
     let key = key.trim();
-    (!key.is_empty() && !key.starts_with('0') && key.chars().all(|c| c.is_ascii_digit())).then(|| key.parse().ok()).flatten()
+    (!key.is_empty() && !key.starts_with('0') && key.chars().all(|c| c.is_ascii_digit()))
+        .then(|| key.parse().ok())
+        .flatten()
 }
 
 fn issue_path(target: &Served, key: &str, operation: &str) -> Result<(u64, String), TrackerError> {
@@ -480,7 +602,12 @@ fn issue_path(target: &Served, key: &str, operation: &str) -> Result<(u64, Strin
 fn parse_page(cursor: Option<&str>) -> Option<u64> {
     match cursor {
         None => Some(1),
-        Some(c) => (!c.is_empty() && c.len() <= 7 && !c.starts_with('0') && c.chars().all(|ch| ch.is_ascii_digit())).then(|| c.parse().ok()).flatten(),
+        Some(c) => (!c.is_empty()
+            && c.len() <= 7
+            && !c.starts_with('0')
+            && c.chars().all(|ch| ch.is_ascii_digit()))
+        .then(|| c.parse().ok())
+        .flatten(),
     }
 }
 
@@ -488,7 +615,9 @@ fn parse_page(cursor: Option<&str>) -> Option<u64> {
 /// where GraphQL's awards for that page start.
 fn parse_comments_cursor(cursor: &str) -> Option<(u64, Option<String>)> {
     let (page, awards) = match cursor.split_once(':') {
-        Some((page, awards)) if !awards.is_empty() && awards.chars().count() <= 512 => (page, Some(awards.to_owned())),
+        Some((page, awards)) if !awards.is_empty() && awards.chars().count() <= 512 => {
+            (page, Some(awards.to_owned()))
+        }
         Some(_) => return None,
         None => (cursor, None),
     };
@@ -503,35 +632,82 @@ fn comments_cursor(notes_next: Option<u64>, awards_next: Option<String>) -> Opti
     })
 }
 
-async fn get<T: serde::de::DeserializeOwned>(target: &Served, operation: &str, path: &str) -> Result<T, TrackerError> {
-    let out = glab::api(Some(&target.workspace_root), &target.host, &Api::get(path)).await.map_err(fail(operation))?;
-    glab::read_json(&out).map_err(|_| refused(operation, format!("GitLab returned an unreadable {operation} response.")))
+async fn get<T: serde::de::DeserializeOwned>(
+    target: &Served,
+    operation: &str,
+    path: &str,
+) -> Result<T, TrackerError> {
+    let out = glab::api(Some(&target.workspace_root), &target.host, &Api::get(path))
+        .await
+        .map_err(fail(operation))?;
+    glab::read_json(&out).map_err(|_| {
+        refused(
+            operation,
+            format!("GitLab returned an unreadable {operation} response."),
+        )
+    })
 }
 
-async fn write<B: Serialize>(target: &Served, operation: &str, method: &str, path: &str, body: Option<&B>) -> Result<String, TrackerError> {
+async fn write<B: Serialize>(
+    target: &Served,
+    operation: &str,
+    method: &str,
+    path: &str,
+    body: Option<&B>,
+) -> Result<String, TrackerError> {
     let request = match body {
-        Some(body) => Api::send(method, path, body).map_err(|_| refused(operation, "The request could not be written."))?,
+        Some(body) => Api::send(method, path, body)
+            .map_err(|_| refused(operation, "The request could not be written."))?,
         None => Api::call(method, path),
     };
-    glab::api(Some(&target.workspace_root), &target.host, &request).await.map_err(fail(operation))
+    glab::api(Some(&target.workspace_root), &target.host, &request)
+        .await
+        .map_err(fail(operation))
 }
 
 fn paged(path: &str, page: u64) -> String {
     let page = page.to_string();
-    format!("{path}?{}", glab::query(&[("per_page", "100"), ("page", &page)]))
+    format!(
+        "{path}?{}",
+        glab::query(&[("per_page", "100"), ("page", &page)])
+    )
 }
 
 /// One page of an issue's notes, with the page GitLab says comes next.
-async fn notes_page(target: &Served, path: &str, page: u64, operation: &str, only_activity: bool) -> Result<Notes, TrackerError> {
+async fn notes_page(
+    target: &Served,
+    path: &str,
+    page: u64,
+    operation: &str,
+    only_activity: bool,
+) -> Result<Notes, TrackerError> {
     let page_text = page.to_string();
-    let mut params = vec![("per_page", "100"), ("page", page_text.as_str()), ("order_by", "created_at"), ("sort", "asc")];
+    let mut params = vec![
+        ("per_page", "100"),
+        ("page", page_text.as_str()),
+        ("order_by", "created_at"),
+        ("sort", "asc"),
+    ];
     if only_activity {
         params.push(("activity_filter", "only_activity"));
     }
     let endpoint = format!("{path}/notes?{}", glab::query(&params));
-    let out = glab::run(Some(&target.workspace_root), &target.host, &["api", &endpoint, "--include"], None, glab::SLOW_TIMEOUT).await.map_err(fail(operation))?;
+    let out = glab::run(
+        Some(&target.workspace_root),
+        &target.host,
+        &["api", &endpoint, "--include"],
+        None,
+        glab::SLOW_TIMEOUT,
+    )
+    .await
+    .map_err(fail(operation))?;
     let (body, next) = split_paged(&out);
-    let raw: Rows<GlNote> = glab::read_json(body).map_err(|_| refused(operation, format!("GitLab returned an unreadable {operation} response.")))?;
+    let raw: Rows<GlNote> = glab::read_json(body).map_err(|_| {
+        refused(
+            operation,
+            format!("GitLab returned an unreadable {operation} response."),
+        )
+    })?;
     Ok(notes_of(&raw, next, page))
 }
 
@@ -558,9 +734,25 @@ struct AwardVariables<'a> {
     cursor: Option<&'a str>,
 }
 
-async fn awards(target: &Served, number: u64, operation: &str, cursor: Option<&str>) -> Result<(HashMap<String, Vec<IssueReaction>>, Option<String>), TrackerError> {
-    let vars = AwardVariables { full_path: target.scope.trim(), iid: number.to_string(), cursor };
-    let data: AwardData = glab::graphql(Some(&target.workspace_root), &target.host, ISSUE_AWARD_EMOJI_QUERY, vars).await.map_err(fail(operation))?;
+async fn awards(
+    target: &Served,
+    number: u64,
+    operation: &str,
+    cursor: Option<&str>,
+) -> Result<(HashMap<String, Vec<IssueReaction>>, Option<String>), TrackerError> {
+    let vars = AwardVariables {
+        full_path: target.scope.trim(),
+        iid: number.to_string(),
+        cursor,
+    };
+    let data: AwardData = glab::graphql(
+        Some(&target.workspace_root),
+        &target.host,
+        ISSUE_AWARD_EMOJI_QUERY,
+        vars,
+    )
+    .await
+    .map_err(fail(operation))?;
     Ok(note_awards(&data))
 }
 
@@ -570,12 +762,20 @@ async fn awards(target: &Served, number: u64, operation: &str, cursor: Option<&s
 
 /// The signed-in account; an answer naming nobody is a failure, since every comparison needs a login.
 pub async fn viewer(target: &Served) -> Result<String, TrackerError> {
-    glab::read_identity(Some(&target.workspace_root), &target.host).await.map(|(_, login)| login).map_err(fail("getViewer"))
+    glab::read_identity(Some(&target.workspace_root), &target.host)
+        .await
+        .map(|(_, login)| login)
+        .map_err(fail("getViewer"))
 }
 
 /// `listIssues`.
-pub async fn list_issues(target: &Served, q: &ListQuery, viewer: Option<&str>) -> Result<IssuePage, TrackerError> {
-    let page = parse_page(q.cursor.as_deref()).ok_or_else(|| refused("listIssues", "The cursor was not one GitLab handed out."))?;
+pub async fn list_issues(
+    target: &Served,
+    q: &ListQuery,
+    viewer: Option<&str>,
+) -> Result<IssuePage, TrackerError> {
+    let page = parse_page(q.cursor.as_deref())
+        .ok_or_else(|| refused("listIssues", "The cursor was not one GitLab handed out."))?;
     let per_page = q.limit.clamp(1, PAGE_SIZE);
     let viewer = viewer.unwrap_or("");
     let mut params: Vec<(&str, String)> = vec![(
@@ -589,7 +789,9 @@ pub async fn list_issues(target: &Served, q: &ListQuery, viewer: Option<&str>) -
     match q.involvement {
         IssueInvolvement::Authored => params.push(("author_username", viewer.to_owned())),
         // A named assignee takes the one assignee parameter GitLab reads; the viewer is kept by dropping rows.
-        IssueInvolvement::Assigned if q.assignee.is_none() => params.push(("assignee_username", viewer.to_owned())),
+        IssueInvolvement::Assigned if q.assignee.is_none() => {
+            params.push(("assignee_username", viewer.to_owned()))
+        }
         _ => {}
     }
     if let Some(text) = q.query.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
@@ -602,21 +804,41 @@ pub async fn list_issues(target: &Served, q: &ListQuery, viewer: Option<&str>) -
         params.push(("assignee_username", assignee.clone()));
     }
     params.extend([
-        ("order_by", if q.sort == IssueListSort::Created { "created_at".into() } else { "updated_at".into() }),
+        (
+            "order_by",
+            if q.sort == IssueListSort::Created {
+                "created_at".into()
+            } else {
+                "updated_at".into()
+            },
+        ),
         ("sort", "desc".into()),
         ("with_labels_details", "true".into()),
         ("per_page", per_page.to_string()),
         ("page", page.to_string()),
     ]);
     let pairs: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    let raw: Rows<GlIssue> = get(target, "listIssues", &format!("{}/issues?{}", project(target), glab::query(&pairs))).await?;
-    let also_assigned_to = (q.involvement == IssueInvolvement::Assigned && q.assignee.is_some()).then(|| viewer.to_lowercase());
+    let raw: Rows<GlIssue> = get(
+        target,
+        "listIssues",
+        &format!("{}/issues?{}", project(target), glab::query(&pairs)),
+    )
+    .await?;
+    let also_assigned_to = (q.involvement == IssueInvolvement::Assigned && q.assignee.is_some())
+        .then(|| viewer.to_lowercase());
     let items = rows(&raw)
         .filter_map(|issue| summary(issue, target))
-        .filter(|issue| also_assigned_to.as_ref().is_none_or(|v| issue.assignees.iter().any(|a| a.login.to_lowercase() == *v)))
+        .filter(|issue| {
+            also_assigned_to
+                .as_ref()
+                .is_none_or(|v| issue.assignees.iter().any(|a| a.login.to_lowercase() == *v))
+        })
         .collect();
     let count = raw.as_ref().map_or(0, Vec::len) as u64;
-    Ok(IssuePage { items, next_cursor: (count >= per_page).then(|| (page + 1).to_string()) })
+    Ok(IssuePage {
+        items,
+        next_cursor: (count >= per_page).then(|| (page + 1).to_string()),
+    })
 }
 
 /// `getIssue`: the issue, its comments and timeline, the merge requests that
@@ -625,12 +847,30 @@ pub async fn get_issue(target: &Served, key: &str) -> Result<TrackerIssue, Track
     let operation = "getIssue";
     let (number, path) = issue_path(target, key, operation)?;
     let number_text = number.to_string();
-    let found_path = format!("{}/issues?{}", project(target), glab::query(&[("iids[]", &number_text), ("with_labels_details", "true"), ("per_page", "1")]));
+    let found_path = format!(
+        "{}/issues?{}",
+        project(target),
+        glab::query(&[
+            ("iids[]", &number_text),
+            ("with_labels_details", "true"),
+            ("per_page", "1")
+        ])
+    );
     let label_events_path = paged(&format!("{path}/resource_label_events"), 1);
     let closed_by_path = paged(&format!("{path}/closed_by"), 1);
     let related_path = paged(&format!("{path}/related_merge_requests"), 1);
     let awards_path = paged(&format!("{path}/award_emoji"), 1);
-    let (found, login, notes, system, label_events_read, closing, related, note_awards_read, issue_awards) = tokio::join!(
+    let (
+        found,
+        login,
+        notes,
+        system,
+        label_events_read,
+        closing,
+        related,
+        note_awards_read,
+        issue_awards,
+    ) = tokio::join!(
         get::<Rows<GlIssue>>(target, operation, &found_path),
         viewer(target),
         notes_page(target, &path, 1, operation, false),
@@ -643,9 +883,18 @@ pub async fn get_issue(target: &Served, key: &str) -> Result<TrackerIssue, Track
     );
     let found = found?;
     let issue = rows(&found).next().ok_or_else(|| not_found(operation))?;
-    let issue_summary = summary(issue, target).ok_or_else(|| refused(operation, "GitLab returned an unreadable getIssue response."))?;
-    let login = login.map_err(|e| TrackerError { operation: operation.into(), ..e })?;
-    let (notes, system, label_events_read, closing, related) = (notes?, system?, label_events_read?, closing?, related?);
+    let issue_summary = summary(issue, target).ok_or_else(|| {
+        refused(
+            operation,
+            "GitLab returned an unreadable getIssue response.",
+        )
+    })?;
+    let login = login.map_err(|e| TrackerError {
+        operation: operation.into(),
+        ..e
+    })?;
+    let (notes, system, label_events_read, closing, related) =
+        (notes?, system?, label_events_read?, closing?, related?);
     let (by_note, awards_next) = note_awards_read?;
     let issue_awards = issue_awards?;
     let mut events = system;
@@ -653,8 +902,15 @@ pub async fn get_issue(target: &Served, key: &str) -> Result<TrackerIssue, Track
     events.sort_by(|a, b| a.created_at.as_str().cmp(b.created_at.as_str()));
     // A merge request that closes the issue outranks its sighting as a mere mention.
     let mut linked = linked_merge_requests(&closing, true);
-    let closing_keys: HashSet<String> = linked.iter().map(|l| format!("{}!{}", l.repository, l.number)).collect();
-    linked.extend(linked_merge_requests(&related, false).into_iter().filter(|l| !closing_keys.contains(&format!("{}!{}", l.repository, l.number))));
+    let closing_keys: HashSet<String> = linked
+        .iter()
+        .map(|l| format!("{}!{}", l.repository, l.number))
+        .collect();
+    linked.extend(
+        linked_merge_requests(&related, false)
+            .into_iter()
+            .filter(|l| !closing_keys.contains(&format!("{}!{}", l.repository, l.number))),
+    );
     Ok(TrackerIssue {
         summary: issue_summary,
         body: issue.description.as_deref().unwrap_or("").to_owned(),
@@ -662,7 +918,14 @@ pub async fn get_issue(target: &Served, key: &str) -> Result<TrackerIssue, Track
         viewer: Some(login),
         viewer_permissions: VIEWER_PERMISSIONS,
         states: issue_states(),
-        comments: notes.comments.into_iter().map(|c| IssueComment { reactions: Some(by_note.get(&c.id).cloned().unwrap_or_default()), ..c }).collect(),
+        comments: notes
+            .comments
+            .into_iter()
+            .map(|c| IssueComment {
+                reactions: Some(by_note.get(&c.id).cloned().unwrap_or_default()),
+                ..c
+            })
+            .collect(),
         comments_cursor: comments_cursor(notes.next, awards_next),
         events,
         linked_pull_requests: linked,
@@ -670,33 +933,63 @@ pub async fn get_issue(target: &Served, key: &str) -> Result<TrackerIssue, Track
 }
 
 /// `getComments`: a later page of notes, joined with its own awards.
-pub async fn get_comments(target: &Served, key: &str, cursor: &str) -> Result<IssueCommentsPage, TrackerError> {
+pub async fn get_comments(
+    target: &Served,
+    key: &str,
+    cursor: &str,
+) -> Result<IssueCommentsPage, TrackerError> {
     let operation = "getComments";
-    let (page, awards_cursor) = parse_comments_cursor(cursor).ok_or_else(|| refused(operation, "The cursor was not one GitLab handed out."))?;
+    let (page, awards_cursor) = parse_comments_cursor(cursor)
+        .ok_or_else(|| refused(operation, "The cursor was not one GitLab handed out."))?;
     let (number, path) = issue_path(target, key, operation)?;
     // Without its awards cursor a later page's awards cannot be found.
     let read_awards = async {
-        if awards_cursor.is_none() && page > 1 { Ok((HashMap::new(), None)) } else { awards(target, number, operation, awards_cursor.as_deref()).await }
+        if awards_cursor.is_none() && page > 1 {
+            Ok((HashMap::new(), None))
+        } else {
+            awards(target, number, operation, awards_cursor.as_deref()).await
+        }
     };
-    let (notes, awarded) = tokio::join!(notes_page(target, &path, page, operation, false), read_awards);
+    let (notes, awarded) = tokio::join!(
+        notes_page(target, &path, page, operation, false),
+        read_awards
+    );
     let (notes, (by_note, awards_next)) = (notes?, awarded?);
     Ok(IssueCommentsPage {
-        comments: notes.comments.into_iter().map(|c| IssueComment { reactions: Some(by_note.get(&c.id).cloned().unwrap_or_default()), ..c }).collect(),
+        comments: notes
+            .comments
+            .into_iter()
+            .map(|c| IssueComment {
+                reactions: Some(by_note.get(&c.id).cloned().unwrap_or_default()),
+                ..c
+            })
+            .collect(),
         next_cursor: comments_cursor(notes.next, awards_next),
     })
 }
 
 /// GitLab writes assignees by numeric id, which is what the candidates carry
 /// as `id`; a username an issue names is looked up.
-async fn assignee_ids(target: &Served, operation: &str, assignees: &[String]) -> Result<Vec<u64>, TrackerError> {
+async fn assignee_ids(
+    target: &Served,
+    operation: &str,
+    assignees: &[String],
+) -> Result<Vec<u64>, TrackerError> {
     let mut ids = vec![];
     for assignee in assignees {
         if let Some(id) = issue_number(assignee) {
             ids.push(id);
             continue;
         }
-        let users: Rows<GlUser> = get(target, operation, &format!("users?{}", glab::query(&[("username", assignee)]))).await?;
-        let id = rows(&users).find_map(|u| u.id.0).ok_or_else(|| refused(operation, format!("GitLab has no user named {assignee}.")))?;
+        let users: Rows<GlUser> = get(
+            target,
+            operation,
+            &format!("users?{}", glab::query(&[("username", assignee)])),
+        )
+        .await?;
+        let id = rows(&users)
+            .find_map(|u| u.id.0)
+            .ok_or_else(|| refused(operation, format!("GitLab has no user named {assignee}.")))?;
         ids.push(id);
     }
     Ok(ids)
@@ -711,15 +1004,41 @@ struct CreateBody<'a> {
 }
 
 /// `create`.
-pub async fn create(target: &Served, title: &str, body: &str, labels: &[String], assignees: &[String]) -> Result<IssueCreateResult, TrackerError> {
+pub async fn create(
+    target: &Served,
+    title: &str,
+    body: &str,
+    labels: &[String],
+    assignees: &[String],
+) -> Result<IssueCreateResult, TrackerError> {
     let assignee_ids = assignee_ids(target, "create", assignees).await?;
-    let request = CreateBody { title, description: body, labels: labels.join(","), assignee_ids };
-    let out = write(target, "create", "POST", &format!("{}/issues", project(target)), Some(&request)).await?;
-    let created: Fields<GlIssue> = glab::read_json(&out).map_err(|_| refused("create", "GitLab returned an unreadable create response."))?;
-    let (Some(number), Some(url)) = (created.iid.0, created.web_url.0.clone()) else {
-        return Err(refused("create", "GitLab returned an unreadable create response."));
+    let request = CreateBody {
+        title,
+        description: body,
+        labels: labels.join(","),
+        assignee_ids,
     };
-    Ok(IssueCreateResult { key: number.to_string(), display_key: format!("#{number}"), url })
+    let out = write(
+        target,
+        "create",
+        "POST",
+        &format!("{}/issues", project(target)),
+        Some(&request),
+    )
+    .await?;
+    let created: Fields<GlIssue> = glab::read_json(&out)
+        .map_err(|_| refused("create", "GitLab returned an unreadable create response."))?;
+    let (Some(number), Some(url)) = (created.iid.0, created.web_url.0.clone()) else {
+        return Err(refused(
+            "create",
+            "GitLab returned an unreadable create response.",
+        ));
+    };
+    Ok(IssueCreateResult {
+        key: number.to_string(),
+        display_key: format!("#{number}"),
+        url,
+    })
 }
 
 #[derive(Serialize)]
@@ -730,7 +1049,15 @@ struct NoteBody<'a> {
 /// `comment`.
 pub async fn comment(target: &Served, key: &str, body: &str) -> Result<(), TrackerError> {
     let (_, path) = issue_path(target, key, "comment")?;
-    write(target, "comment", "POST", &format!("{path}/notes"), Some(&NoteBody { body })).await.map(|_| ())
+    write(
+        target,
+        "comment",
+        "POST",
+        &format!("{path}/notes"),
+        Some(&NoteBody { body }),
+    )
+    .await
+    .map(|_| ())
 }
 
 #[derive(Serialize)]
@@ -746,14 +1073,28 @@ struct UpdateBody<'a> {
 }
 
 /// `update`: only the fields given are written.
-pub async fn update(target: &Served, key: &str, title: Option<&str>, body: Option<&str>, labels: Option<&[String]>, assignees: Option<&[String]>) -> Result<(), TrackerError> {
+pub async fn update(
+    target: &Served,
+    key: &str,
+    title: Option<&str>,
+    body: Option<&str>,
+    labels: Option<&[String]>,
+    assignees: Option<&[String]>,
+) -> Result<(), TrackerError> {
     let (_, path) = issue_path(target, key, "update")?;
     let assignee_ids = match assignees {
         Some(assignees) => Some(assignee_ids(target, "update", assignees).await?),
         None => None,
     };
-    let change = UpdateBody { title, description: body, labels: labels.map(|l| l.join(",")), assignee_ids };
-    write(target, "update", "PUT", &path, Some(&change)).await.map(|_| ())
+    let change = UpdateBody {
+        title,
+        description: body,
+        labels: labels.map(|l| l.join(",")),
+        assignee_ids,
+    };
+    write(target, "update", "PUT", &path, Some(&change))
+        .await
+        .map(|_| ())
 }
 
 #[derive(Serialize)]
@@ -763,16 +1104,42 @@ struct StateBody {
 
 /// `setState`: one of the two states, by name.
 pub async fn set_state(target: &Served, key: &str, state: &str) -> Result<(), TrackerError> {
-    let wanted = issue_states().into_iter().find(|s| s.name == state).ok_or_else(|| refused("setState", format!("A GitLab issue has no \"{state}\" state.")))?;
+    let wanted = issue_states()
+        .into_iter()
+        .find(|s| s.name == state)
+        .ok_or_else(|| {
+            refused(
+                "setState",
+                format!("A GitLab issue has no \"{state}\" state."),
+            )
+        })?;
     let (_, path) = issue_path(target, key, "setState")?;
-    let state_event = if wanted.category == IssueStateCategory::Closed { "close" } else { "reopen" };
-    write(target, "setState", "PUT", &path, Some(&StateBody { state_event })).await.map(|_| ())
+    let state_event = if wanted.category == IssueStateCategory::Closed {
+        "close"
+    } else {
+        "reopen"
+    };
+    write(
+        target,
+        "setState",
+        "PUT",
+        &path,
+        Some(&StateBody { state_event }),
+    )
+    .await
+    .map(|_| ())
 }
 
 /// `setReaction`: an award on the issue or one of its notes. GitLab deletes
 /// an award by its id, so the reader's own award of that name is found first;
 /// nothing to delete is success.
-pub async fn set_reaction(target: &Served, key: &str, subject_id: Option<&str>, content: &IssueReactionContent, reacted: bool) -> Result<(), TrackerError> {
+pub async fn set_reaction(
+    target: &Served,
+    key: &str,
+    subject_id: Option<&str>,
+    content: &IssueReactionContent,
+    reacted: bool,
+) -> Result<(), TrackerError> {
     let operation = "setReaction";
     let (_, path) = issue_path(target, key, operation)?;
     if subject_id.is_some_and(|id| issue_number(id).is_none()) {
@@ -784,16 +1151,40 @@ pub async fn set_reaction(target: &Served, key: &str, subject_id: Option<&str>, 
         None => format!("{path}/award_emoji"),
     };
     if reacted {
-        return write::<()>(target, operation, "POST", &format!("{subject}?{}", glab::query(&[("name", award)])), None).await.map(|_| ());
+        return write::<()>(
+            target,
+            operation,
+            "POST",
+            &format!("{subject}?{}", glab::query(&[("name", award)])),
+            None,
+        )
+        .await
+        .map(|_| ());
     }
-    let login = viewer(target).await.map_err(|e| TrackerError { operation: operation.into(), ..e })?;
+    let login = viewer(target).await.map_err(|e| TrackerError {
+        operation: operation.into(),
+        ..e
+    })?;
     for page in 1.. {
         let listed: Rows<Award> = get(target, operation, &paged(&subject, page)).await?;
         let own = rows(&listed).find(|a| {
-            a.name.as_deref().map(|n| n.trim().to_lowercase()).as_deref() == Some(award) && trimmed(&a.user.username).as_deref() == Some(login.as_str())
+            a.name
+                .as_deref()
+                .map(|n| n.trim().to_lowercase())
+                .as_deref()
+                == Some(award)
+                && trimmed(&a.user.username).as_deref() == Some(login.as_str())
         });
         if let Some(id) = own.and_then(|a| a.id.0) {
-            return write::<()>(target, operation, "DELETE", &format!("{subject}/{id}"), None).await.map(|_| ());
+            return write::<()>(
+                target,
+                operation,
+                "DELETE",
+                &format!("{subject}/{id}"),
+                None,
+            )
+            .await
+            .map(|_| ());
         }
         // An empty raw page establishes exhaustion even when the host caps page size.
         if listed.as_ref().is_none_or(Vec::is_empty) {
@@ -811,12 +1202,27 @@ pub async fn list_templates(target: &Served) -> Result<IssueTemplateList, Tracke
     let entries: Rows<GlTemplateEntry> = get(target, operation, &base).await?;
     let mut templates = vec![];
     for entry in rows(&entries).take(TEMPLATE_LIMIT) {
-        let Some(key) = trimmed(&entry.key) else { continue };
+        let Some(key) = trimmed(&entry.key) else {
+            continue;
+        };
         let name = trimmed(&entry.name).unwrap_or_else(|| key.clone());
-        let template: Fields<GlTemplate> = get(target, operation, &format!("{base}/{}", glab::encode(&key))).await?;
-        templates.push(IssueTemplate { key, name, about: String::new(), title: String::new(), body: text(&template.content), labels: vec![], assignees: vec![] });
+        let template: Fields<GlTemplate> =
+            get(target, operation, &format!("{base}/{}", glab::encode(&key))).await?;
+        templates.push(IssueTemplate {
+            key,
+            name,
+            about: String::new(),
+            title: String::new(),
+            body: text(&template.content),
+            labels: vec![],
+            assignees: vec![],
+        });
     }
-    Ok(IssueTemplateList { templates, external_templates: None, blank_issues_enabled: true })
+    Ok(IssueTemplateList {
+        templates,
+        external_templates: None,
+        blank_issues_enabled: true,
+    })
 }
 
 fn text(value: &Loose<String>) -> String {
@@ -829,14 +1235,34 @@ pub async fn list_candidates(target: &Served) -> Result<IssueCandidates, Tracker
     let operation = "listCandidates";
     let labels_path = paged(&format!("{}/labels", project(target)), 1);
     let members_path = paged(&format!("{}/members/all", project(target)), 1);
-    let (labels_read, members) = tokio::join!(get::<Rows<GlLabel>>(target, operation, &labels_path), get::<Rows<GlUser>>(target, operation, &members_path));
+    let (labels_read, members) = tokio::join!(
+        get::<Rows<GlLabel>>(target, operation, &labels_path),
+        get::<Rows<GlUser>>(target, operation, &members_path)
+    );
     let (labels_read, members) = (labels_read?, members?);
     let labels: Vec<IssueLabelCandidate> = rows(&labels_read)
-        .filter_map(|l| Some(IssueLabelCandidate { name: trimmed(&l.name)?, color: trimmed(&l.color), description: l.description.0.clone() }))
+        .filter_map(|l| {
+            Some(IssueLabelCandidate {
+                name: trimmed(&l.name)?,
+                color: trimmed(&l.color),
+                description: l.description.0.clone(),
+            })
+        })
         .collect();
-    let assignees: Vec<IssueAssigneeCandidate> = rows(&members).filter_map(|u| Some(IssueAssigneeCandidate { id: u.id.0?.to_string(), actor: actor(u)? })).collect();
+    let assignees: Vec<IssueAssigneeCandidate> = rows(&members)
+        .filter_map(|u| {
+            Some(IssueAssigneeCandidate {
+                id: u.id.0?.to_string(),
+                actor: actor(u)?,
+            })
+        })
+        .collect();
     let truncated = labels.len() as u64 >= PAGE_SIZE || assignees.len() as u64 >= PAGE_SIZE;
-    Ok(IssueCandidates { labels, assignees, truncated })
+    Ok(IssueCandidates {
+        labels,
+        assignees,
+        truncated,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -897,14 +1323,27 @@ mod tests {
         .unwrap();
         let s = json!(summary(&raw, &served()).unwrap());
         assert_eq!(s["displayKey"], "#4");
-        assert_eq!(s["state"], json!({ "category": "closed", "name": "Closed" }));
-        assert_eq!(s["assignees"], json!([{ "login": "bob", "name": null, "avatarUrl": null }]));
-        assert_eq!(s["labels"], json!([{ "name": "bug", "color": null }, { "name": "ui", "color": "#f00", "description": null }]));
+        assert_eq!(
+            s["state"],
+            json!({ "category": "closed", "name": "Closed" })
+        );
+        assert_eq!(
+            s["assignees"],
+            json!([{ "login": "bob", "name": null, "avatarUrl": null }])
+        );
+        assert_eq!(
+            s["labels"],
+            json!([{ "name": "bug", "color": null }, { "name": "ui", "color": "#f00", "description": null }])
+        );
         assert_eq!(s["commentCount"], 2);
         let opened: Fields<GlIssue> = serde_json::from_value(json!({ "iid": 1, "title": "t", "web_url": "u", "state": "opened", "created_at": "1", "updated_at": "1" })).unwrap();
         assert_eq!(summary(&opened, &served()).unwrap().state.name, "Open");
-        let partial: Fields<GlIssue> = serde_json::from_value(json!({ "iid": 1, "title": "t" })).unwrap();
-        assert!(summary(&partial, &served()).is_none(), "a row without what the schema requires is skipped");
+        let partial: Fields<GlIssue> =
+            serde_json::from_value(json!({ "iid": 1, "title": "t" })).unwrap();
+        assert!(
+            summary(&partial, &served()).is_none(),
+            "a row without what the schema requires is skipped"
+        );
     }
 
     #[test]
@@ -920,10 +1359,28 @@ mod tests {
         ]))
         .unwrap();
         let notes = notes_of(&raw, None, 1);
-        assert_eq!(notes.comments.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["1"]);
         assert_eq!(
-            json!(notes.events.iter().map(|e| (e.id.clone(), e.kind.clone(), e.detail.clone())).collect::<Vec<_>>()),
-            json!([["note-2", "closed", null], ["note-3", "assigned", "bob"], ["note-4", "renamed", "New title"], ["note-6", "referenced", "merge request !3"]])
+            notes
+                .comments
+                .iter()
+                .map(|c| c.id.as_str())
+                .collect::<Vec<_>>(),
+            ["1"]
+        );
+        assert_eq!(
+            json!(
+                notes
+                    .events
+                    .iter()
+                    .map(|e| (e.id.clone(), e.kind.clone(), e.detail.clone()))
+                    .collect::<Vec<_>>()
+            ),
+            json!([
+                ["note-2", "closed", null],
+                ["note-3", "assigned", "bob"],
+                ["note-4", "renamed", "New title"],
+                ["note-6", "referenced", "merge request !3"]
+            ])
         );
         assert_eq!(notes.next, None, "a short page without headers is the last");
         assert_eq!(notes_of(&raw, Some(Some(3)), 1).next, Some(3));
@@ -933,7 +1390,10 @@ mod tests {
     fn paged_answers_carry_the_next_page() {
         let raw = "HTTP/2.0 200 OK\r\nX-Next-Page: 2\r\nX-Page: 1\r\n\r\n[{\"id\": 1}]";
         assert_eq!(split_paged(raw), ("[{\"id\": 1}]", Some(Some(2))));
-        assert_eq!(split_paged("HTTP/1.1 200 OK\nx-next-page: \n\n[]"), ("[]", Some(None)));
+        assert_eq!(
+            split_paged("HTTP/1.1 200 OK\nx-next-page: \n\n[]"),
+            ("[]", Some(None))
+        );
         assert_eq!(split_paged("HTTP/1.1 200 OK\n\n[]"), ("[]", None));
         assert_eq!(split_paged("[]"), ("[]", None));
     }
@@ -946,7 +1406,18 @@ mod tests {
             { "id": 3, "action": "rename", "created_at": "3" }
         ]))
         .unwrap();
-        assert_eq!(json!(label_events(&raw).iter().map(|e| (e.id.clone(), e.kind.clone(), e.detail.clone())).collect::<Vec<_>>()), json!([["label-1", "labeled", "bug"], ["label-2", "unlabeled", null]]));
+        assert_eq!(
+            json!(
+                label_events(&raw)
+                    .iter()
+                    .map(|e| (e.id.clone(), e.kind.clone(), e.detail.clone()))
+                    .collect::<Vec<_>>()
+            ),
+            json!([
+                ["label-1", "labeled", "bug"],
+                ["label-2", "unlabeled", null]
+            ])
+        );
         let linked: Rows<GlLinkedMergeRequest> = serde_json::from_value(json!([
             { "iid": 3, "title": "Fix", "web_url": "https://gitlab.com/group/one/-/merge_requests/3", "state": "locked", "draft": true, "references": { "full": "group/one!3" } },
             { "iid": 4, "title": "No reference", "web_url": "u" }
@@ -967,7 +1438,10 @@ mod tests {
         .unwrap()
         .0;
         let (by_note, next) = note_awards(&data);
-        assert_eq!(json!(by_note["1"]), json!([{ "content": "thumbs-up", "count": 2, "actors": ["bob"], "viewerHasReacted": true }]));
+        assert_eq!(
+            json!(by_note["1"]),
+            json!([{ "content": "thumbs-up", "count": 2, "actors": ["bob"], "viewerHasReacted": true }])
+        );
         assert_eq!(next.as_deref(), Some("abc"));
         assert_eq!(award_name(&IssueReactionContent::Laugh), Some("laughing"));
     }
@@ -979,19 +1453,41 @@ mod tests {
         for bad in ["0", "x", "12345678", "", "01"] {
             assert_eq!(parse_page(Some(bad)), None, "{bad}");
         }
-        assert_eq!(parse_comments_cursor("2:eyJ"), Some((2, Some("eyJ".into()))));
+        assert_eq!(
+            parse_comments_cursor("2:eyJ"),
+            Some((2, Some("eyJ".into())))
+        );
         assert_eq!(parse_comments_cursor("2"), Some((2, None)));
         assert_eq!(parse_comments_cursor("2:"), None);
-        assert_eq!(comments_cursor(Some(2), Some("a".into())).as_deref(), Some("2:a"));
+        assert_eq!(
+            comments_cursor(Some(2), Some("a".into())).as_deref(),
+            Some("2:a")
+        );
         assert_eq!(comments_cursor(None, Some("a".into())), None);
         assert_eq!(issue_number("12"), Some(12));
         assert_eq!(issue_number("012"), None);
         let read = |u: &str, known| parse_issue_url(&url::Url::parse(u).unwrap(), known);
-        assert_eq!(read("https://gitlab.com/Group/Sub/One/-/issues/7#note_1", false), Some(("gitlab.com".into(), "group/sub/one".into(), "7".into())));
-        assert_eq!(read("https://gitlab.example.com/g/p/-/work_items/3", false).map(|r| r.2), Some("3".into()));
+        assert_eq!(
+            read("https://gitlab.com/Group/Sub/One/-/issues/7#note_1", false),
+            Some(("gitlab.com".into(), "group/sub/one".into(), "7".into()))
+        );
+        assert_eq!(
+            read("https://gitlab.example.com/g/p/-/work_items/3", false).map(|r| r.2),
+            Some("3".into())
+        );
         assert_eq!(read("https://code.example.com/g/p/-/issues/3", false), None);
-        assert_eq!(read("https://code.example.com/g/p/-/issues/3", true).map(|r| r.0), Some("code.example.com".into()));
-        assert_eq!(read("https://gitlab.com/p/-/issues/3", false), None, "a project sits in a group");
-        assert_eq!(read("https://gitlab.com/g/p/-/merge_requests/3", false), None);
+        assert_eq!(
+            read("https://code.example.com/g/p/-/issues/3", true).map(|r| r.0),
+            Some("code.example.com".into())
+        );
+        assert_eq!(
+            read("https://gitlab.com/p/-/issues/3", false),
+            None,
+            "a project sits in a group"
+        );
+        assert_eq!(
+            read("https://gitlab.com/g/p/-/merge_requests/3", false),
+            None
+        );
     }
 }

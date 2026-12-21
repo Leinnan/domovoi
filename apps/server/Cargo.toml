@@ -61,6 +61,8 @@ image = { version = "0.25.10", default-features = false, features = ["bmp", "gif
 resvg = { version = "0.47.0", default-features = false, features = ["text", "system-fonts", "raster-images"] }
 roxmltree = "0.21.2"
 unicode-normalization = "0.1.26"
+unicode-segmentation = "1.12"
+encoding_rs = "0.8"
 url = "2.5.8"
 qrcode = { version = "0.14.1", default-features = false }
 # Mermaid diagrams drawn for the clients (`diagrams.rs`); bundled fonts, so a
@@ -93,6 +95,9 @@ lopdf = { version = "0.46.0", default-features = false }
 cdp-tungstenite = { package = "tokio-tungstenite", version = "0.29.0", default-features = false, features = ["handshake"], optional = true }
 # gzip and brotli for HTTP responses (`http::compression`), not the RPC socket.
 tower-http = { version = "0.6.11", default-features = false, features = ["compression-gzip", "compression-br"] }
+# Reads Codex's config.toml, for the MCP servers it names.
+toml = { version = "0.8.2", default-features = false, features = ["parse"] }
+jsonschema = { version = "0.66.1", default-features = false }
 
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 winit = { version = "0.30.13", optional = true }

@@ -101,6 +101,18 @@ enum Snapshots {
             NSApp.terminate(nil)
             return
         }
+        if CommitWalk.wanted {
+            await CommitWalk.run(core) {
+                core.update(.showPanel(tab: "git"))
+            } close: {
+                core.update(.showPanel(tab: "files"))
+            } show: { name in
+                await settle()
+                await capture(name, dir)
+            }
+            NSApp.terminate(nil)
+            return
+        }
         await wait(15) { core.view.composer.selectedModel != nil }
         await settle()
         await capture("01-new-thread", dir)
@@ -216,12 +228,42 @@ enum Snapshots {
         await wait(20) { !core.view.usage.loading }
         await settle(2)
         await capture("09c-usage-today", dir)
+        core.update(.showRoute(route: "host-terminals"))
+        await wait(10) { core.view.workspaceTerminals.available }
+        core.update(.workspaceNewTerminal)
+        await wait(10) { core.view.workspaceTerminals.screens.first?.lines.contains { !$0.spans.isEmpty } == true }
+        await settle(2)
+        core.update(.workspacePaste(text: "echo kept while away\n"))
+        await settle(1)
+        // Left and opened again: the shell is still there, under control.
+        core.update(.showRoute(route: "usage"))
+        await settle(1)
+        core.update(.showRoute(route: "host-terminals"))
+        await settle(2)
+        await capture("09d-terminals", dir)
+        if let id = core.view.workspaceTerminals.selected {
+            core.update(.workspaceWatch(terminalId: id))
+            await settle(1)
+            await capture("09e-terminals-watching", dir)
+            core.update(.workspaceStop(terminalId: id))
+            await wait(10) { core.view.workspaceTerminals.entries.first { $0.id == id }?.running == false }
+            await settle(1)
+            await capture("09f-terminals-ended", dir)
+            core.update(.workspaceRemove(terminalId: id))
+        }
         openSettings()
         await settle(2)
         await capture("10-settings", dir)
         SettingsTab.shared.selection = "providers"
         await settle(2)
         await capture("10b-providers", dir)
+        if let preset = core.view.settings.services.presets.first {
+            core.update(.startServiceDraft(presetId: preset.id, serviceId: ""))
+            await settle(1.5)
+            await capture("10c-service-editor", dir)
+            core.update(.cancelServiceDraft)
+            await settle(1)
+        }
         SettingsTab.shared.selection = "access"
         core.update(.createPairingLink)
         await wait(10) { !core.view.settings.remote.link.isEmpty || core.view.settings.remote.error != nil }
@@ -278,7 +320,7 @@ enum Snapshots {
         for index in 0..<(runs + 2) {
             if artifacts, index == 1 {
                 core.update(.showPanel(tab: "artifacts"))
-                await wait(5) { core.view.panelOpen && core.view.panel.tab == "artifacts" }
+                await wait(5) { core.view.panelOpen && core.view.panel.tab == .artifacts }
                 await settle(0.2)
             }
             let id = pair[index % pair.count]

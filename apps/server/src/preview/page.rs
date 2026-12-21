@@ -12,7 +12,11 @@
 //! of roles and names, not Playwright's aria snapshot; accessible names are
 //! approximated (label, aria-label, text, placeholder, title, alt).
 
-#![expect(clippy::disallowed_types, clippy::disallowed_macros, reason = "page scripts take and return JSON")]
+#![expect(
+    clippy::disallowed_types,
+    clippy::disallowed_macros,
+    reason = "page scripts take and return JSON"
+)]
 
 use serde_json::{Value, json};
 
@@ -37,7 +41,9 @@ impl Target {
     pub fn spec(&self) -> Value {
         match self {
             Target::Css(css) => json!({ "kind": "css", "value": css }),
-            Target::Text { text, exact } => json!({ "kind": "text", "value": text, "exact": exact }),
+            Target::Text { text, exact } => {
+                json!({ "kind": "text", "value": text, "exact": exact })
+            }
             Target::Role { role, name } => json!({ "kind": "role", "value": role, "name": name }),
         }
     }
@@ -57,21 +63,35 @@ fn unquote(s: &str) -> (String, bool) {
 pub fn parse_locator(locator: &str, refs: &[String]) -> Result<Target, LocatorError> {
     let l = locator.trim();
     if let Some(r) = l.strip_prefix("aria-ref=") {
-        let n: usize = r.trim().strip_prefix('e').and_then(|n| n.parse().ok()).ok_or(LocatorError::StaleRef)?;
-        return refs.get(n.wrapping_sub(1)).map(|css| Target::Css(css.clone())).ok_or(LocatorError::StaleRef);
+        let n: usize = r
+            .trim()
+            .strip_prefix('e')
+            .and_then(|n| n.parse().ok())
+            .ok_or(LocatorError::StaleRef)?;
+        return refs
+            .get(n.wrapping_sub(1))
+            .map(|css| Target::Css(css.clone()))
+            .ok_or(LocatorError::StaleRef);
     }
     if let Some(css) = l.strip_prefix("css=") {
         return Ok(Target::Css(css.trim().to_owned()));
     }
     if let Some(text) = l.strip_prefix("text=") {
         let (text, exact) = unquote(text);
-        return if text.is_empty() { Err(LocatorError::Invalid) } else { Ok(Target::Text { text, exact }) };
+        return if text.is_empty() {
+            Err(LocatorError::Invalid)
+        } else {
+            Ok(Target::Text { text, exact })
+        };
     }
     if let Some(rest) = l.strip_prefix("role=") {
         let (role, name) = match rest.split_once('[') {
             Some((role, attrs)) => {
                 let attrs = attrs.strip_suffix(']').ok_or(LocatorError::Invalid)?;
-                let value = attrs.trim().strip_prefix("name=").ok_or(LocatorError::Invalid)?;
+                let value = attrs
+                    .trim()
+                    .strip_prefix("name=")
+                    .ok_or(LocatorError::Invalid)?;
                 (role.trim(), Some(unquote(value).0))
             }
             None => (rest.trim(), None),
@@ -79,9 +99,16 @@ pub fn parse_locator(locator: &str, refs: &[String]) -> Result<Target, LocatorEr
         if role.is_empty() || !role.chars().all(|c| c.is_ascii_alphabetic()) {
             return Err(LocatorError::Invalid);
         }
-        return Ok(Target::Role { role: role.to_ascii_lowercase(), name });
+        return Ok(Target::Role {
+            role: role.to_ascii_lowercase(),
+            name,
+        });
     }
-    if l.is_empty() { Err(LocatorError::Invalid) } else { Ok(Target::Css(l.to_owned())) }
+    if l.is_empty() {
+        Err(LocatorError::Invalid)
+    } else {
+        Ok(Target::Css(l.to_owned()))
+    }
 }
 
 /// Helpers every element script starts with: `find(spec)` (an element, null,
@@ -156,7 +183,9 @@ const find = (spec) => {
 /// `body` run with the helpers in scope, `spec` (a target, or null) and `arg`.
 /// A selector the page cannot parse answers `{ invalid: true }`.
 pub fn element_script(body: &str, spec: &Value, arg: &Value) -> String {
-    format!("(() => {{ {HELPERS}\n const run = (spec, arg) => {{ {body} }};\n try {{ return run({spec}, {arg}); }} catch (e) {{ if (e === \"invalid\") return {{ invalid: true }}; throw e; }} }})()")
+    format!(
+        "(() => {{ {HELPERS}\n const run = (spec, arg) => {{ {body} }};\n try {{ return run({spec}, {arg}); }} catch (e) {{ if (e === \"invalid\") return {{ invalid: true }}; throw e; }} }})()"
+    )
 }
 
 /// Scrolls the element into view and answers its centre, in CSS pixels.
@@ -257,9 +286,15 @@ pub fn tree(elements: &[Value]) -> String {
         .iter()
         .enumerate()
         .map(|(i, e)| {
-            let role = e["role"].as_str().unwrap_or_else(|| e["tag"].as_str().unwrap_or("generic"));
+            let role = e["role"]
+                .as_str()
+                .unwrap_or_else(|| e["tag"].as_str().unwrap_or("generic"));
             let name = e["name"].as_str().unwrap_or_default();
-            if name.is_empty() { format!("- {role} [ref=e{}]", i + 1) } else { format!("- {role} {} [ref=e{}]", json!(name), i + 1) }
+            if name.is_empty() {
+                format!("- {role} [ref=e{}]", i + 1)
+            } else {
+                format!("- {role} {} [ref=e{}]", json!(name), i + 1)
+            }
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -267,7 +302,9 @@ pub fn tree(elements: &[Value]) -> String {
 
 /// `Input.dispatchKeyEvent` fields for a key Playwright names (`Enter`, `a`, `ArrowDown`).
 pub fn key_event(key: &str) -> (String, String, i64, Option<String>) {
-    let named = |code: &str, vk: i64, text: Option<&str>| (key.to_owned(), code.to_owned(), vk, text.map(str::to_owned));
+    let named = |code: &str, vk: i64, text: Option<&str>| {
+        (key.to_owned(), code.to_owned(), vk, text.map(str::to_owned))
+    };
     match key {
         "Enter" => named("Enter", 13, Some("\r")),
         "Tab" => named("Tab", 9, None),
@@ -288,7 +325,13 @@ pub fn key_event(key: &str) -> (String, String, i64, Option<String>) {
             match (chars.next(), chars.next()) {
                 (Some(c), None) => {
                     let upper = c.to_ascii_uppercase();
-                    let code = if c.is_ascii_alphabetic() { format!("Key{upper}") } else if c.is_ascii_digit() { format!("Digit{c}") } else { String::new() };
+                    let code = if c.is_ascii_alphabetic() {
+                        format!("Key{upper}")
+                    } else if c.is_ascii_digit() {
+                        format!("Digit{c}")
+                    } else {
+                        String::new()
+                    };
                     (key.to_owned(), code, upper as i64, Some(key.to_owned()))
                 }
                 _ => (key.to_owned(), key.to_owned(), 0, None),
@@ -299,13 +342,16 @@ pub fn key_event(key: &str) -> (String, String, i64, Option<String>) {
 
 /// CDP modifier bits for Playwright's names.
 pub fn modifier_bits(names: &[String]) -> i64 {
-    names.iter().map(|m| match m.as_str() {
-        "Alt" => 1,
-        "Control" => 2,
-        "Meta" => 4,
-        "Shift" => 8,
-        _ => 0,
-    }).sum()
+    names
+        .iter()
+        .map(|m| match m.as_str() {
+            "Alt" => 1,
+            "Control" => 2,
+            "Meta" => 4,
+            "Shift" => 8,
+            _ => 0,
+        })
+        .sum()
 }
 
 /// `withoutDataPayload`: a `data:` URL keeps only its media type.
@@ -317,7 +363,12 @@ pub fn without_data_payload(url: &str) -> String {
     let rest = &url.trim_start()[5..];
     let kind = rest.split([',', ';']).next().unwrap_or("").trim();
     let ok = kind.split_once('/').is_some_and(|(a, b)| {
-        let part = |s: &str| !s.is_empty() && s.len() <= 64 && s.chars().all(|c| c.is_ascii_alphanumeric() || "._+-".contains(c));
+        let part = |s: &str| {
+            !s.is_empty()
+                && s.len() <= 64
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "._+-".contains(c))
+        };
         part(a) && part(b)
     });
     format!("data:{},…", if ok { kind } else { "" })
@@ -325,7 +376,15 @@ pub fn without_data_payload(url: &str) -> String {
 
 /// `parseNetError`: a Chromium net error's name and number.
 pub fn net_error(error_text: &str) -> (String, i64) {
-    let name = error_text.find("ERR_").map(|i| error_text[i..].chars().take_while(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == '_').collect::<String>()).unwrap_or_else(|| error_text.to_owned());
+    let name = error_text
+        .find("ERR_")
+        .map(|i| {
+            error_text[i..]
+                .chars()
+                .take_while(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == '_')
+                .collect::<String>()
+        })
+        .unwrap_or_else(|| error_text.to_owned());
     let code = match name.as_str() {
         "ERR_FAILED" => -2,
         "ERR_ABORTED" => -3,
@@ -350,29 +409,83 @@ mod tests {
     #[test]
     fn locators_read_like_playwright_ones() {
         let refs = vec!["#go".to_owned(), "main > a:nth-of-type(2)".to_owned()];
-        assert_eq!(parse_locator("aria-ref=e2", &refs), Ok(Target::Css("main > a:nth-of-type(2)".into())));
-        assert_eq!(parse_locator("aria-ref=e3", &refs), Err(LocatorError::StaleRef));
-        assert_eq!(parse_locator("aria-ref=x", &refs), Err(LocatorError::StaleRef));
-        assert_eq!(parse_locator("text=\"Sign in\"", &refs), Ok(Target::Text { text: "Sign in".into(), exact: true }));
-        assert_eq!(parse_locator("text=Sign", &refs), Ok(Target::Text { text: "Sign".into(), exact: false }));
-        assert_eq!(parse_locator("role=button[name=\"Save\"]", &refs), Ok(Target::Role { role: "button".into(), name: Some("Save".into()) }));
-        assert_eq!(parse_locator("role=link", &refs), Ok(Target::Role { role: "link".into(), name: None }));
-        assert_eq!(parse_locator("role=but ton", &refs), Err(LocatorError::Invalid));
+        assert_eq!(
+            parse_locator("aria-ref=e2", &refs),
+            Ok(Target::Css("main > a:nth-of-type(2)".into()))
+        );
+        assert_eq!(
+            parse_locator("aria-ref=e3", &refs),
+            Err(LocatorError::StaleRef)
+        );
+        assert_eq!(
+            parse_locator("aria-ref=x", &refs),
+            Err(LocatorError::StaleRef)
+        );
+        assert_eq!(
+            parse_locator("text=\"Sign in\"", &refs),
+            Ok(Target::Text {
+                text: "Sign in".into(),
+                exact: true
+            })
+        );
+        assert_eq!(
+            parse_locator("text=Sign", &refs),
+            Ok(Target::Text {
+                text: "Sign".into(),
+                exact: false
+            })
+        );
+        assert_eq!(
+            parse_locator("role=button[name=\"Save\"]", &refs),
+            Ok(Target::Role {
+                role: "button".into(),
+                name: Some("Save".into())
+            })
+        );
+        assert_eq!(
+            parse_locator("role=link", &refs),
+            Ok(Target::Role {
+                role: "link".into(),
+                name: None
+            })
+        );
+        assert_eq!(
+            parse_locator("role=but ton", &refs),
+            Err(LocatorError::Invalid)
+        );
         assert_eq!(parse_locator("css=#a", &refs), Ok(Target::Css("#a".into())));
-        assert_eq!(parse_locator("form input", &refs), Ok(Target::Css("form input".into())));
+        assert_eq!(
+            parse_locator("form input", &refs),
+            Ok(Target::Css("form input".into()))
+        );
     }
 
     #[test]
     fn keys_urls_and_net_errors() {
-        assert_eq!(key_event("Enter"), ("Enter".into(), "Enter".into(), 13, Some("\r".into())));
-        assert_eq!(key_event("a"), ("a".into(), "KeyA".into(), 65, Some("a".into())));
+        assert_eq!(
+            key_event("Enter"),
+            ("Enter".into(), "Enter".into(), 13, Some("\r".into()))
+        );
+        assert_eq!(
+            key_event("a"),
+            ("a".into(), "KeyA".into(), 65, Some("a".into()))
+        );
         assert_eq!(modifier_bits(&["Control".into(), "Shift".into()]), 10);
-        assert_eq!(without_data_payload("data:text/html;base64,PGh0bWw+"), "data:text/html,…");
+        assert_eq!(
+            without_data_payload("data:text/html;base64,PGh0bWw+"),
+            "data:text/html,…"
+        );
         assert_eq!(without_data_payload("data:<x>,y"), "data:,…");
         assert_eq!(without_data_payload("http://a/"), "http://a/");
-        assert_eq!(net_error("net::ERR_CONNECTION_REFUSED"), ("ERR_CONNECTION_REFUSED".into(), -102));
+        assert_eq!(
+            net_error("net::ERR_CONNECTION_REFUSED"),
+            ("ERR_CONNECTION_REFUSED".into(), -102)
+        );
         assert_eq!(net_error("net::ERR_HTTP2_PROTOCOL_ERROR").1, -2);
-        let elements = vec![json!({ "tag": "button", "role": "button", "name": "Go" }), json!({ "tag": "div", "role": null, "name": "" })];
+        let elements = vec![
+            json!({ "tag": "button", "role": "button", "name": "Go" }),
+            json!({ "tag": "div", "role": null, "name": "" }),
+        ];
         assert_eq!(tree(&elements), "- button \"Go\" [ref=e1]\n- div [ref=e2]");
     }
 }

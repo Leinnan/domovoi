@@ -3,15 +3,18 @@
 //! (`secrets.answerRequest`): every lookup the answer makes before acting
 //! (unknown thread or item, already answered, stopped run).
 
-#![expect(clippy::disallowed_types, reason = "the `type` of an answer to a card, whatever its shape")]
+#![expect(
+    clippy::disallowed_types,
+    reason = "the `type` of an answer to a card, whatever its shape"
+)]
 
 use super::admin_failure::{Cause, Failure, SecretRequestReason};
 use crate::state::{AppState, ConnCtx};
+use domovoi_model::typed::{Run, SecretRequestItem, SecretRequestStatus, TurnItem};
 use domovoi_rpc::Router;
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use domovoi_model::typed::{Run, SecretRequestItem, SecretRequestStatus, TurnItem};
 
 // ---- relay client ----
 
@@ -37,20 +40,38 @@ struct UnlinkInput {
 }
 
 async fn list_links(state: &AppState) -> Result<PeerLinks, Failure> {
-    Ok(PeerLinks { links: crate::peer_links::links(state)?.list(state).await? })
+    Ok(PeerLinks {
+        links: crate::peer_links::links(state)?.list(state).await?,
+    })
 }
 
-async fn link(state: &AppState, input: crate::peer_links::CreateInput) -> Result<crate::peer_links::PeerLink, Failure> {
-    Ok(crate::peer_links::links(state)?.link(state, input, false).await?.0)
+async fn link(
+    state: &AppState,
+    input: crate::peer_links::CreateInput,
+) -> Result<crate::peer_links::PeerLink, Failure> {
+    Ok(crate::peer_links::links(state)?
+        .link(state, input, false)
+        .await?
+        .0)
 }
 
 async fn unlink(state: &AppState, input: UnlinkInput) -> Result<Unlinked, Failure> {
-    Ok(Unlinked { removed: crate::peer_links::links(state)?.unlink(state, &input.environment_id).await? })
+    Ok(Unlinked {
+        removed: crate::peer_links::links(state)?
+            .unlink(state, &input.environment_id)
+            .await?,
+    })
 }
 
 // ---- thread cards ----
 
-const TERMINAL_RUN_STATUSES: &[&str] = &["completed", "failed", "cancelled", "interrupted", "rolled_back"];
+const TERMINAL_RUN_STATUSES: &[&str] = &[
+    "completed",
+    "failed",
+    "cancelled",
+    "interrupted",
+    "rolled_back",
+];
 
 /// The answer to a secret request card. Its shape is read only once the card waits for it.
 #[derive(Deserialize)]
@@ -77,7 +98,11 @@ fn secret_answer<'de, D: serde::Deserializer<'de>>(answer: D) -> Result<SecretCh
     let answer = serde_json::Value::deserialize(answer)?;
     Ok(match answer["type"].as_str() {
         Some("decline") => SecretChoice::Decline,
-        Some("save") => match answer["secret"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        Some("save") => match answer["secret"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             Some(secret) => SecretChoice::Save(secret.to_owned()),
             None => SecretChoice::Unreadable,
         },
@@ -98,16 +123,27 @@ fn thread_items(state: &AppState, thread_id: &str) -> Result<Option<ThreadItems>
     if record.deleted_at.is_some() {
         return Ok(None);
     }
-    Ok(Some((store.records::<TurnItem>(thread_id).map_err(|e| e.to_string())?, store.records::<Run>(thread_id).map_err(|e| e.to_string())?)))
+    Ok(Some((
+        store
+            .records::<TurnItem>(thread_id)
+            .map_err(|e| e.to_string())?,
+        store.records::<Run>(thread_id).map_err(|e| e.to_string())?,
+    )))
 }
 
 fn secret_error(reason: SecretRequestReason, cause: Option<&str>) -> Failure {
-    Failure::SecretRequest { reason, cause: cause.map(Cause::of) }
+    Failure::SecretRequest {
+        reason,
+        cause: cause.map(Cause::of),
+    }
 }
 
 /// The card `turn_item_id` of a thread, if it waits for an answer
 /// (`SecretRequests.answer`'s checks, in its order).
-pub fn waiting_secret_card(threads: Result<Option<ThreadItems>, String>, turn_item_id: &str) -> Result<SecretRequestItem, Failure> {
+pub fn waiting_secret_card(
+    threads: Result<Option<ThreadItems>, String>,
+    turn_item_id: &str,
+) -> Result<SecretRequestItem, Failure> {
     let (items, runs) = match threads {
         Ok(Some(t)) => t,
         Ok(None) => return Err(secret_error(SecretRequestReason::NotFound, None)),
@@ -143,17 +179,40 @@ async fn answer_secret(state: &AppState, input: SecretAnswer) -> Result<(), Fail
         return Err(secret_error(SecretRequestReason::NotFound, None));
     };
     let userdata = &state.paths.userdata;
-    let project_id = state.store.app_thread(&input.thread_id).ok().flatten().map(|t| t.project_id.as_str().to_owned()).unwrap_or_default();
+    let project_id = state
+        .store
+        .app_thread(&input.thread_id)
+        .ok()
+        .flatten()
+        .map(|t| t.project_id.as_str().to_owned())
+        .unwrap_or_default();
     let secret = match input.answer {
         SecretChoice::Save(secret) => Some(secret),
         SecretChoice::Decline => None,
-        SecretChoice::Unreadable => return Err(secret_error(SecretRequestReason::ReferenceUnreadable, Some("This server reads no secret providers: enter the value."))),
+        SecretChoice::Unreadable => {
+            return Err(secret_error(
+                SecretRequestReason::ReferenceUnreadable,
+                Some("This server reads no secret providers: enter the value."),
+            ));
+        }
     };
     if let Some(secret) = &secret {
-        crate::secrets::requests::save(userdata, &input.thread_id, card.id.as_str(), &project_id, secret)
-            .map_err(|refused| secret_error(SecretRequestReason::StoreFailed, Some(refused.message())))?;
+        crate::secrets::requests::save(
+            userdata,
+            &input.thread_id,
+            card.id.as_str(),
+            &project_id,
+            secret,
+        )
+        .map_err(|refused| {
+            secret_error(SecretRequestReason::StoreFailed, Some(refused.message()))
+        })?;
     }
-    let status = if secret.is_some() { SecretRequestStatus::Saved } else { SecretRequestStatus::Declined };
+    let status = if secret.is_some() {
+        SecretRequestStatus::Saved
+    } else {
+        SecretRequestStatus::Declined
+    };
     let record = SecretRequestRecord {
         command_id: format!("secret-request:{}:{}", card.id.as_str(), status.as_str()).into(),
         thread_id: input.thread_id.as_str().into(),
@@ -170,14 +229,22 @@ async fn answer_secret(state: &AppState, input: SecretAnswer) -> Result<(), Fail
     if let Err(e) = state.orchestrator.dispatch(record.into()).await {
         // A pending card can be answered again: the failed save goes.
         crate::secrets::requests::forget(userdata, &input.thread_id, card.id.as_str());
-        return Err(secret_error(SecretRequestReason::RecordFailed, Some(&e.to_string())));
+        return Err(secret_error(
+            SecretRequestReason::RecordFailed,
+            Some(&e.to_string()),
+        ));
     }
     if secret.is_none() {
         return Ok(());
     }
     // The wait may have closed the card meanwhile: no one would get its ref.
-    let saved = state.store.record::<TurnItem>(&input.thread_id, card.id.as_str()).ok().flatten();
-    if !matches!(saved, Some(TurnItem::SecretRequest(card)) if card.secret_status == SecretRequestStatus::Saved) {
+    let saved = state
+        .store
+        .record::<TurnItem>(&input.thread_id, card.id.as_str())
+        .ok()
+        .flatten();
+    if !matches!(saved, Some(TurnItem::SecretRequest(card)) if card.secret_status == SecretRequestStatus::Saved)
+    {
         crate::secrets::requests::forget(userdata, &input.thread_id, card.id.as_str());
         return Err(secret_error(SecretRequestReason::AgentStopped, None));
     }
@@ -196,41 +263,90 @@ mod tests {
     use super::*;
     use serde_json::{Value, json};
 
-
     /// A turn item of the given type with the fields every item carries.
     fn item(own: Value) -> Value {
-        crate::test_records::with(json!({ "id": "i1", "threadId": "t1", "runId": "run-1", "nodeId": "n1", "providerThreadId": "p", "ordinal": 1,
-            "status": "running", "updatedAt": crate::test_records::AT }), own)
+        crate::test_records::with(
+            json!({ "id": "i1", "threadId": "t1", "runId": "run-1", "nodeId": "n1", "providerThreadId": "p", "ordinal": 1,
+            "status": "running", "updatedAt": crate::test_records::AT }),
+            own,
+        )
     }
 
     fn items(item: Value, run_status: &str) -> Result<Option<ThreadItems>, String> {
-        let run = serde_json::from_value(crate::test_records::run("t1", "run-1", run_status)).unwrap();
-        Ok(Some((vec![Arc::new(serde_json::from_value(item).unwrap())], vec![Arc::new(run)])))
+        let run =
+            serde_json::from_value(crate::test_records::run("t1", "run-1", run_status)).unwrap();
+        Ok(Some((
+            vec![Arc::new(serde_json::from_value(item).unwrap())],
+            vec![Arc::new(run)],
+        )))
     }
 
     #[test]
     fn secret_answers_check_the_card_first() {
-        let card = item(json!({ "type": "secret_request", "label": "Token", "reason": "To deploy", "secretStatus": "pending" }));
+        let card = item(
+            json!({ "type": "secret_request", "label": "Token", "reason": "To deploy", "secretStatus": "pending" }),
+        );
         let failed = |found: Result<SecretRequestItem, Failure>| json!(found.err().unwrap());
         let reason = |found: Result<SecretRequestItem, Failure>| failed(found)["reason"].clone();
-        assert_eq!(failed(waiting_secret_card(Err("gone".into()), "i1")), json!({ "_tag": "SecretRequestError", "reason": "load_failed", "cause": { "message": "gone" } }));
-        assert_eq!(failed(waiting_secret_card(Ok(None), "i1")), json!({ "_tag": "SecretRequestError", "reason": "not_found" }));
-        assert_eq!(reason(waiting_secret_card(items(card.clone(), "running"), "i2")), "not_found");
-        assert_eq!(reason(waiting_secret_card(items(card.clone(), "completed"), "i1")), "agent_stopped");
-        assert_eq!(waiting_secret_card(items(card.clone(), "running"), "i1").unwrap().label, "Token");
+        assert_eq!(
+            failed(waiting_secret_card(Err("gone".into()), "i1")),
+            json!({ "_tag": "SecretRequestError", "reason": "load_failed", "cause": { "message": "gone" } })
+        );
+        assert_eq!(
+            failed(waiting_secret_card(Ok(None), "i1")),
+            json!({ "_tag": "SecretRequestError", "reason": "not_found" })
+        );
+        assert_eq!(
+            reason(waiting_secret_card(items(card.clone(), "running"), "i2")),
+            "not_found"
+        );
+        assert_eq!(
+            reason(waiting_secret_card(items(card.clone(), "completed"), "i1")),
+            "agent_stopped"
+        );
+        assert_eq!(
+            waiting_secret_card(items(card.clone(), "running"), "i1")
+                .unwrap()
+                .label,
+            "Token"
+        );
         let mut saved = card;
         saved["secretStatus"] = json!("saved");
-        assert_eq!(reason(waiting_secret_card(items(saved, "running"), "i1")), "already_answered");
+        assert_eq!(
+            reason(waiting_secret_card(items(saved, "running"), "i1")),
+            "already_answered"
+        );
     }
 
     #[test]
     fn secret_answers_of_any_shape_are_taken() {
-        let choice = |answer: Value| serde_json::from_value::<SecretAnswer>(json!({ "threadId": "t", "turnItemId": "i", "answer": answer })).unwrap().answer;
+        let choice = |answer: Value| {
+            serde_json::from_value::<SecretAnswer>(
+                json!({ "threadId": "t", "turnItemId": "i", "answer": answer }),
+            )
+            .unwrap()
+            .answer
+        };
         assert_eq!(choice(json!({ "type": "decline" })), SecretChoice::Decline);
-        assert_eq!(choice(json!({ "type": "save", "secret": "  s3cret " })), SecretChoice::Save("s3cret".into()));
-        for other in [json!({ "type": "save", "secret": " " }), json!({ "type": "reference", "reference": { "provider": "op", "reference": "x" } }), json!({ "type": 5 }), json!({}), json!("decline"), json!(null), json!(["decline"])] {
+        assert_eq!(
+            choice(json!({ "type": "save", "secret": "  s3cret " })),
+            SecretChoice::Save("s3cret".into())
+        );
+        for other in [
+            json!({ "type": "save", "secret": " " }),
+            json!({ "type": "reference", "reference": { "provider": "op", "reference": "x" } }),
+            json!({ "type": 5 }),
+            json!({}),
+            json!("decline"),
+            json!(null),
+            json!(["decline"]),
+        ] {
             assert_eq!(choice(other.clone()), SecretChoice::Unreadable, "{other}");
         }
-        assert!(serde_json::from_value::<SecretAnswer>(json!({ "threadId": "t", "turnItemId": "i" })).is_err(), "an answer is required");
+        assert!(
+            serde_json::from_value::<SecretAnswer>(json!({ "threadId": "t", "turnItemId": "i" }))
+                .is_err(),
+            "an answer is required"
+        );
     }
 }

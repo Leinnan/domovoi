@@ -7,6 +7,7 @@ enum Screen: Hashable {
     case newThread
     case diff
     case terminal
+    case hostTerminals
     case files
     case git
     case issues
@@ -16,6 +17,7 @@ enum Screen: Hashable {
     case integrations
     case usage
     case settings
+    case notificationSettings
     case serverHub(String)
     case companion(String)
     case importSessions
@@ -24,6 +26,8 @@ enum Screen: Hashable {
     case serverProjects
     case archivedThreads
     case providers
+    case models
+    case agentTools
     case scheduledTasks
     case scheduledTask(String)
     case maintenance
@@ -89,6 +93,8 @@ struct MainStack: View {
     @ObservedObject var core: Core
     @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var path: [Screen] = []
+    /// Open the artifact sheet after the palette has finished dismissing.
+    @State private var paletteArtifactThread: String?
     /// A project was asked for (added folder, new project, no project): the
     /// composer opens once the server has made it.
     @State private var awaitingProject = false
@@ -112,13 +118,25 @@ struct MainStack: View {
             }
         }
         .background { ThreadPullRequestControls(core: core, showStatus: false) }
+        // While it is anywhere on the stack: a shell or a thread pushed over
+        // the list is not leaving it.
+        .onChange(of: path.contains(.hostTerminals)) { _, shown in
+            core.update(shown ? .openHostTerminals : .closeHostTerminals)
+        }
         .onReceive(IOSSnapshots.navigate) { screens in path = screens }
         .sheet(isPresented: Binding(
             get: { core.view.palette != nil },
             // Only a palette still open: a quick ⌘K twice must not have the
             // first sheet's dismissal close the second palette.
             set: { if !$0, core.view.palette != nil { core.update(.closePalette) } }
-        )) {
+        ), onDismiss: {
+            let thread = paletteArtifactThread
+            paletteArtifactThread = nil
+            if let thread, path.last == .thread(thread), core.view.threadId == thread,
+               core.view.thread?.artifactPresence == .present {
+                core.update(.showPanel(tab: "artifacts"))
+            }
+        }) {
             PaletteScreen(core: core, run: runPalette)
                 // Full height: it opens with the keyboard up, which leaves half a sheet no room for results.
                 .presentationDetents([.large]).presentationDragIndicator(.visible)
@@ -152,6 +170,7 @@ struct MainStack: View {
         // when the user switched servers from inside Settings.
         .onChange(of: core.view.connection.activeEnvironmentId) { _, newId in
             awaitingProject = false
+            ProjectIconStore.shared.reset()
             if path.first == .settings {
                 if path.count > 1 {
                     path = newId.isEmpty ? [.settings] : [.settings, .serverHub(newId)]
@@ -209,7 +228,17 @@ struct MainStack: View {
             "action:diff": .diff, "action:terminal": .terminal, "action:files": .files, "action:git": .git,
             "action:issues": .issues, "action:pull-requests": .pullRequests, "action:usage": .usage, "action:scheduled-tasks": .scheduledTasks,
         ]
-        if let screen = screens[id] {
+        if id == "action:artifacts" {
+            guard core.view.thread?.artifactPresence == .present else {
+                core.update(.closePalette)
+                return
+            }
+            if let thread = core.view.threadId {
+                paletteArtifactThread = thread
+                if path.last != .thread(thread) { open(.thread(thread)) }
+            }
+            core.update(.closePalette)
+        } else if let screen = screens[id] {
             core.update(.closePalette)
             open(screen)
         } else if id == "action:scratch" {
@@ -273,6 +302,7 @@ struct MainStack: View {
         })
         case .diff: DiffScreen(core: core)
         case .terminal: TerminalScreenIOS(core: core)
+        case .hostTerminals: HostTerminalsScreen(core: core, open: open)
         case .files: FilesScreen(core: core)
         case .git: GitScreen(core: core, openPullRequest: { open(.relatedPullRequest($0)) })
         case .issues:
@@ -287,6 +317,7 @@ struct MainStack: View {
             ProjectIntegrationPanel(core: core)
         case .usage: UsageScreen(core: core)
         case .settings: SettingsScreen(core: core)
+        case .notificationSettings: NotificationSettingsScreen(core: core)
         case .serverHub(let id): ServerHubScreen(core: core, environmentId: id, open: open)
         case .companion(let id):
             CompanionEditor(core: core, environmentId: id)
@@ -296,7 +327,9 @@ struct MainStack: View {
         case .serverSettings: ServerSettingsScreen(core: core)
         case .serverProjects: ServerProjectsScreen(core: core)
         case .archivedThreads: ArchivedThreadsScreen(core: core)
-        case .providers: ProvidersScreen(core: core)
+        case .providers: ProvidersScreen(core: core, openTerminals: { open(.hostTerminals) })
+        case .models: ModelsSettingsScreen(core: core)
+        case .agentTools: AgentToolsScreen(core: core)
         case .scheduledTasks: ScheduledTasksScreen(core: core, open: open)
         case .scheduledTask(let id): ScheduledTaskDetail(core: core, taskId: id, open: open)
         case .maintenance: MaintenanceScreen(core: core)
@@ -321,9 +354,11 @@ private struct StatusBars: View {
     var body: some View {
         VStack(spacing: Space.s) {
             ConnectionBanner(core: core)
+            MachineWarningBanner(core: core)
             ToastCapsule(core: core)
         }
-        .padding(.bottom, core.view.toast != nil || ConnectionBanner.showing(core) ? Space.s : 0)
+        .padding(.bottom, core.view.toast != nil || ConnectionBanner.showing(core) || MachineWarningBanner.showing(core) ? Space.s : 0)
+        .animation(.snappy, value: core.view.connection.machineWarning)
         .animation(.snappy, value: core.view.connection.state)
         .animation(.snappy, value: core.view.connection.offline)
     }

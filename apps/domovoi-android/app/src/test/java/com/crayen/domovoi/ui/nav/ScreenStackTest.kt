@@ -7,7 +7,7 @@ import org.junit.Test
 class ScreenStackTest {
     private val every = listOf(
         Screen.Threads, Screen.Thread("t-1"), Screen.NewThread, Screen.Diff, Screen.Artifacts, Screen.Terminal,
-        Screen.SideChat, Screen.Files, Screen.Git, Screen.ImportSessions, Screen.BrowseFolders, Screen.AddServer,
+        Screen.HostTerminals, Screen.SideChat, Screen.Files, Screen.Git, Screen.ImportSessions, Screen.BrowseFolders, Screen.AddServer,
         Screen.Integrations, Screen.Issues, Screen.PullRequests, Screen.RelatedPullRequest("owner/repo#12"),
         Screen.Usage, Screen.Settings, Screen.ServerHub("env:1"), Screen.ServerSettings, Screen.ServerProjects,
         Screen.ArchivedThreads, Screen.Providers, Screen.ScheduledTasks, Screen.Maintenance, Screen.Access,

@@ -4,8 +4,8 @@
 
 use crate::view::{TerminalLineView, TerminalScreenView, TerminalSpanView};
 
-use std::num::NonZeroU16;
 use domovoi_model::typed::TerminalAttachEvent;
+use std::num::NonZeroU16;
 
 pub const DEFAULT_ROWS: u16 = 24;
 pub const DEFAULT_COLS: u16 = 100;
@@ -39,6 +39,10 @@ pub struct Session {
     history: usize,
     /// A command to type once the terminal is up (a project script).
     pub pending_input: Option<String>,
+    /// The server's instance of the session: a replaced one has a new id.
+    pub instance_id: Option<String>,
+    /// The stream is down (a reconnect); input waits for the next snapshot.
+    pub reattaching: bool,
 }
 
 impl Session {
@@ -55,6 +59,8 @@ impl Session {
             requested_size: None,
             history: 0,
             pending_input: None,
+            instance_id: None,
+            reattaching: false,
         }
     }
 
@@ -63,15 +69,27 @@ impl Session {
         self.parser.screen()
     }
 
+    /// The server's instance and the last event of it this screen shows, to go
+    /// on from there; nothing for a screen whose stream failed or was closed.
+    pub fn resume(&self) -> Option<(&str, u64)> {
+        let instance = self.instance_id.as_deref()?;
+        let readable = !matches!(self.status.as_str(), "closed" | "error");
+        (readable && self.last_sequence > 0).then_some((instance, self.last_sequence))
+    }
+
     pub fn invalidate_view(&mut self) {
-        *self.drawn.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self
+            .drawn
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
     /// Applies one `terminal.attach` stream event.
     pub fn apply(&mut self, event: &TerminalAttachEvent) {
         self.invalidate_view();
         match event {
-            TerminalAttachEvent::Snapshot { snapshot } | TerminalAttachEvent::Restarted { snapshot, .. } => {
+            TerminalAttachEvent::Snapshot { snapshot }
+            | TerminalAttachEvent::Restarted { snapshot, .. } => {
                 // The server's size, held to what a resize allows: the
                 // emulator allocates every cell up front.
                 let rows = snapshot.rows.unwrap_or(DEFAULT_ROWS as u64).clamp(1, 500) as u16;
@@ -81,7 +99,12 @@ impl Session {
                 self.status = snapshot.status.as_str().to_owned();
                 self.cwd.clone_from(&snapshot.cwd);
                 self.last_sequence = snapshot.sequence.unwrap_or(0);
+                self.instance_id.clone_from(&snapshot.instance_id);
+                // The stream is back: typing goes through again.
+                self.reattaching = false;
             }
+            // The same screen goes on with what it missed.
+            TerminalAttachEvent::Resumed { .. } => self.reattaching = false,
             TerminalAttachEvent::Output { sequence, data, .. } => {
                 let seq = sequence.unwrap_or(0);
                 if seq == 0 || seq > self.last_sequence {
@@ -99,11 +122,16 @@ impl Session {
                 self.parser.process(b"\x1b[H\x1b[2J");
             }
             TerminalAttachEvent::Error { .. } => self.status = "error".into(),
-            TerminalAttachEvent::Activity { rows: Some(rows), cols: Some(cols), .. } => {
+            TerminalAttachEvent::Activity {
+                rows: Some(rows),
+                cols: Some(cols),
+                ..
+            } => {
                 self.resize((*rows).clamp(1, 500) as u16, (*cols).clamp(1, 1000) as u16);
             }
             TerminalAttachEvent::Activity { .. } | TerminalAttachEvent::Other(_) => {}
         }
+        self.last_sequence = self.last_sequence.max(event.sequence().unwrap_or(0));
         // Output while looking back doesn't pull the view down (a command
         // still printing would make reading impossible); a key or a paste
         // returns to the live screen.
@@ -136,7 +164,9 @@ impl Session {
 
     pub fn resize(&mut self, rows: u16, cols: u16) {
         self.invalidate_view();
-        self.parser.screen_mut().set_size(nz(rows.max(2)), nz(cols.max(10)));
+        self.parser
+            .screen_mut()
+            .set_size(nz(rows.max(2)), nz(cols.max(10)));
         self.measure_history();
     }
 
@@ -152,7 +182,10 @@ impl Session {
 
     /// The screen as styled runs, drawn again only after it changed.
     pub fn screen_view(&self) -> TerminalScreenView {
-        let mut drawn = self.drawn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut drawn = self
+            .drawn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         drawn.get_or_insert_with(|| self.draw()).clone()
     }
 
@@ -164,11 +197,17 @@ impl Session {
         for r in 0..rows {
             let mut spans: Vec<TerminalSpanView> = vec![];
             for c in 0..cols {
-                let Some(cell) = screen.cell(r, c) else { continue };
+                let Some(cell) = screen.cell(r, c) else {
+                    continue;
+                };
                 if cell.is_wide_continuation() {
                     continue;
                 }
-                let text = if cell.has_contents() { cell.contents().to_owned() } else { " ".into() };
+                let text = if cell.has_contents() {
+                    cell.contents().to_owned()
+                } else {
+                    " ".into()
+                };
                 let style = TerminalSpanView {
                     text: String::new(),
                     fg: color(cell.fgcolor()),
@@ -216,20 +255,33 @@ impl Session {
 }
 
 fn same_style(a: &TerminalSpanView, b: &TerminalSpanView) -> bool {
-    a.fg == b.fg && a.bg == b.bg && a.bold == b.bold && a.italic == b.italic && a.underline == b.underline && a.inverse == b.inverse
+    a.fg == b.fg
+        && a.bg == b.bg
+        && a.bold == b.bold
+        && a.italic == b.italic
+        && a.underline == b.underline
+        && a.inverse == b.inverse
 }
 
 fn color(c: vt100::Color) -> i32 {
     match c {
         vt100::Color::Default => -1,
         vt100::Color::Idx(i) => i as i32,
-        vt100::Color::Rgb(r, g, b) => 0x100_0000 | ((r as i32) << 16) | ((g as i32) << 8) | b as i32,
+        vt100::Color::Rgb(r, g, b) => {
+            0x100_0000 | ((r as i32) << 16) | ((g as i32) << 8) | b as i32
+        }
     }
 }
 
 /// The bytes a key sends, from the shell's key name and modifiers.
 pub fn key_bytes(key: &str, text: &str, ctrl: bool, alt: bool, app_cursor: bool) -> Vec<u8> {
-    let arrow = |c: u8| if app_cursor { vec![0x1b, b'O', c] } else { vec![0x1b, b'[', c] };
+    let arrow = |c: u8| {
+        if app_cursor {
+            vec![0x1b, b'O', c]
+        } else {
+            vec![0x1b, b'[', c]
+        }
+    };
     let mut out = match key {
         "enter" => vec![b'\r'],
         "tab" => vec![b'\t'],
@@ -247,7 +299,11 @@ pub fn key_bytes(key: &str, text: &str, ctrl: bool, alt: bool, app_cursor: bool)
         "delete" => b"\x1b[3~".to_vec(),
         _ if ctrl && text.len() == 1 => {
             let c = text.as_bytes()[0].to_ascii_lowercase();
-            if c.is_ascii_lowercase() { vec![c - b'a' + 1] } else { text.as_bytes().to_vec() }
+            if c.is_ascii_lowercase() {
+                vec![c - b'a' + 1]
+            } else {
+                text.as_bytes().to_vec()
+            }
         }
         _ => text.as_bytes().to_vec(),
     };
@@ -268,8 +324,21 @@ mod tests {
         let fields = given.as_object_mut().expect("an event");
         fields.entry("threadId").or_insert(json!("t1"));
         fields.entry("terminalId").or_insert(json!("t"));
-        if let Some(snapshot) = fields.get_mut("snapshot").and_then(serde_json::Value::as_object_mut) {
-            for (key, value) in [("threadId", json!("t1")), ("terminalId", json!("t")), ("cwd", json!("/w")), ("worktreePath", json!(null)), ("pid", json!(1)), ("exitCode", json!(null)), ("exitSignal", json!(null)), ("label", json!("Terminal")), ("updatedAt", json!("1"))] {
+        if let Some(snapshot) = fields
+            .get_mut("snapshot")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            for (key, value) in [
+                ("threadId", json!("t1")),
+                ("terminalId", json!("t")),
+                ("cwd", json!("/w")),
+                ("worktreePath", json!(null)),
+                ("pid", json!(1)),
+                ("exitCode", json!(null)),
+                ("exitSignal", json!(null)),
+                ("label", json!("Terminal")),
+                ("updatedAt", json!("1")),
+            ] {
                 snapshot.entry(key).or_insert(value);
             }
         }
@@ -280,14 +349,32 @@ mod tests {
     fn renders_colored_output_and_tracks_status() {
         let mut s = Session::new("t1", "Terminal 1");
         s.apply(&event(json!({ "type": "snapshot", "snapshot": { "rows": 4, "cols": 20, "history": "$ ls\r\n", "status": "running", "sequence": 3 } })));
-        s.apply(&event(json!({ "type": "output", "sequence": 2, "data": "stale" })));
-        s.apply(&event(json!({ "type": "output", "sequence": 4, "data": "\x1b[31mred\x1b[0m ok" })));
+        s.apply(&event(
+            json!({ "type": "output", "sequence": 2, "data": "stale" }),
+        ));
+        s.apply(&event(
+            json!({ "type": "output", "sequence": 4, "data": "\x1b[31mred\x1b[0m ok" }),
+        ));
         let v = s.screen_view();
         assert_eq!(v.lines[0].spans[0].text, "$ ls");
-        assert_eq!(v.lines[1].spans.iter().map(|s| s.text.as_str()).collect::<Vec<_>>(), ["red", " ok"]);
+        assert_eq!(
+            v.lines[1]
+                .spans
+                .iter()
+                .map(|s| s.text.as_str())
+                .collect::<Vec<_>>(),
+            ["red", " ok"]
+        );
         assert_eq!(v.lines[1].spans[0].fg, 1);
-        assert!(!v.lines.iter().any(|l| l.spans.iter().any(|s| s.text.contains("stale"))), "older sequences are ignored");
-        s.apply(&event(json!({ "type": "exited", "exitCode": 0, "exitSignal": null })));
+        assert!(
+            !v.lines
+                .iter()
+                .any(|l| l.spans.iter().any(|s| s.text.contains("stale"))),
+            "older sequences are ignored"
+        );
+        s.apply(&event(
+            json!({ "type": "exited", "exitCode": 0, "exitSignal": null }),
+        ));
         assert!(s.screen_view().exited);
     }
 
@@ -305,26 +392,44 @@ mod tests {
         let mut s = Session::new("t1", "Terminal 1");
         s.apply(&event(json!({ "type": "snapshot", "snapshot": { "rows": 10, "cols": 20, "history": "", "status": "running", "sequence": 1 } })));
         let lines: String = (1..=200).map(|i| format!("line {i}\r\n")).collect();
-        s.apply(&event(json!({ "type": "output", "sequence": 2, "data": lines })));
+        s.apply(&event(
+            json!({ "type": "output", "sequence": 2, "data": lines }),
+        ));
         let live = s.screen_view();
         assert_eq!(live.scrollback_offset, 0);
-        assert!(live.scrollback_max >= 190, "history above the screen: {}", live.scrollback_max);
+        assert!(
+            live.scrollback_max >= 190,
+            "history above the screen: {}",
+            live.scrollback_max
+        );
         assert!(live.cursor_visible);
 
         s.scroll(i32::MAX);
         let top = s.screen_view();
-        assert_eq!(top.scrollback_offset, top.scrollback_max, "clamped to the history");
+        assert_eq!(
+            top.scrollback_offset, top.scrollback_max,
+            "clamped to the history"
+        );
         assert_eq!(top.lines[0].spans[0].text, "line 1");
         assert!(!top.cursor_visible, "no cursor while looking back");
 
         s.scroll(-5);
         assert_eq!(s.screen_view().scrollback_offset, top.scrollback_max - 5);
         s.scroll(-1_000);
-        assert_eq!(s.screen_view().scrollback_offset, 0, "never below the live screen");
+        assert_eq!(
+            s.screen_view().scrollback_offset,
+            0,
+            "never below the live screen"
+        );
 
         s.scroll(20);
-        s.apply(&event(json!({ "type": "output", "sequence": 3, "data": "more\r\n" })));
-        assert!(s.screen_view().scrollback_offset > 0, "output doesn't pull the view down");
+        s.apply(&event(
+            json!({ "type": "output", "sequence": 3, "data": "more\r\n" }),
+        ));
+        assert!(
+            s.screen_view().scrollback_offset > 0,
+            "output doesn't pull the view down"
+        );
         s.scroll_to_bottom();
         assert_eq!(s.screen_view().scrollback_offset, 0);
     }

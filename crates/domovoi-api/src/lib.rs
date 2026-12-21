@@ -39,7 +39,10 @@ pub struct Method {
 
 /// The method called `name`.
 pub fn method(name: &str) -> Option<&'static Method> {
-    METHODS.binary_search_by(|method| method.name.cmp(name)).ok().map(|at| &METHODS[at])
+    METHODS
+        .binary_search_by(|method| method.name.cmp(name))
+        .ok()
+        .map(|at| &METHODS[at])
 }
 
 /// What a session may be allowed to do.
@@ -69,19 +72,24 @@ pub mod kept {
     pub const RESOURCE_TELEMETRY: &str = "resource telemetry over time, and signalling a process";
     pub const TRACE_DIAGNOSTICS: &str = "the trace file's diagnostics";
     pub const LINKED_SERVERS: &str = "linked servers (the agent tools list them)";
-    pub const ACP_REGISTRY: &str = "the ACP registry: search, install, uninstall, and an agent's sign-in by URL";
+    pub const ACP_REGISTRY: &str =
+        "the ACP registry: search, install, uninstall, and an agent's sign-in by URL";
     pub const WORKFLOWS: &str = "workflows, native child work and a command's live output";
     pub const THREAD_READS: &str = "reading parts of a thread without subscribing to it";
     pub const ARTIFACTS: &str = "a thread's artifacts";
     pub const WORKTREE_SETUP: &str = "a worktree's setup script";
-    pub const FILES: &str = "files: ignored files, a path's metadata, and deleting an upload no message took";
-    pub const INLINE_UPLOADS: &str = "images sent inline as base64 data URLs, as apps did before they uploaded over HTTP";
+    pub const FILES: &str =
+        "files: ignored files, a path's metadata, and deleting an upload no message took";
+    pub const INLINE_UPLOADS: &str =
+        "images sent inline as base64 data URLs, as apps did before they uploaded over HTTP";
     pub const VERSION_CONTROL: &str = "version control: a new repository, the branch alone, a branch's commits, a diff's files, a pull request by its URL";
     pub const ADMINISTRATION: &str = "administration: the configuration read once (the API cases read it back after a change), a keybinding added, text generator models, issue triage, usage rates, a provider CLI's update, a secret source checked";
-    pub const SINGLE_CALLS: &str = "a terminal opened by itself, one webhook delivery, signing a provider instance out";
+    pub const SINGLE_CALLS: &str =
+        "a terminal opened by itself, one webhook delivery";
     pub const CODEBASE_INDEX: &str = "local SQLite codebase index status and reindex";
     pub const FAILOVER: &str = "multi-instance provider failover pool status";
     pub const AI_REVIEWS: &str = "evidence-checked AI pull request reviews";
+    pub const HOST_TERMINALS: &str = "standalone shells: a catalog of the host's terminals with create, attach, watch, write, resize, rename, stop, reopen and remove, and an existing-only attach for a thread's terminal";
 }
 
 macro_rules! methods {
@@ -99,17 +107,33 @@ methods! {
     "agentSessions.import" => Unary, ORCHESTRATION_OPERATE, Client;
     "agentSessions.removeImported" => Unary, ORCHESTRATION_OPERATE, Client;
     "agentSessions.scan" => Unary, ORCHESTRATION_READ, Client;
+    "artifacts.gallery" => Unary, ORCHESTRATION_READ, Client;
+    "artifacts.galleryVersion" => Unary, ORCHESTRATION_READ, Client;
     "artifacts.list" => Unary, ORCHESTRATION_READ, Kept(kept::ARTIFACTS);
+    "artifacts.presence" => Unary, ORCHESTRATION_READ, Client;
     "artifacts.read" => Unary, ORCHESTRATION_READ, Kept(kept::ARTIFACTS);
     "assets.createUrl" => Unary, ORCHESTRATION_READ, Client;
     "assets.persistChatAttachments" => Unary, ORCHESTRATION_OPERATE, Kept(kept::INLINE_UPLOADS);
     "attachments.createUploadUrl" => Unary, ORCHESTRATION_OPERATE, Client;
     "attachments.delete" => Unary, ORCHESTRATION_OPERATE, Kept(kept::FILES);
+    "domovoi.claude.continueInTerminal" => Unary, TERMINAL_OPERATE, Client;
+    "domovoi.terminals.attach" => Stream, TERMINAL_OPERATE, Client;
+    "domovoi.terminals.host.attach" => Stream, TERMINAL_OPERATE, Client;
+    "domovoi.terminals.host.catalog" => Stream, TERMINAL_READ, Client;
+    "domovoi.terminals.host.create" => Unary, TERMINAL_OPERATE, Client;
+    "domovoi.terminals.host.observe" => Stream, TERMINAL_READ, Client;
+    "domovoi.terminals.host.remove" => Unary, TERMINAL_OPERATE, Client;
+    "domovoi.terminals.host.rename" => Unary, TERMINAL_OPERATE, Client;
+    "domovoi.terminals.host.reopen" => Unary, TERMINAL_OPERATE, Client;
+    "domovoi.terminals.host.resize" => Unary, TERMINAL_OPERATE, Client;
+    "domovoi.terminals.host.stop" => Unary, TERMINAL_OPERATE, Client;
+    "domovoi.terminals.host.write" => Unary, TERMINAL_OPERATE, Client;
     "domovoi.terminals.rename" => Unary, TERMINAL_OPERATE, Client;
     "domovoi.terminals.reopen" => Unary, TERMINAL_OPERATE, Client;
     "domovoi.terminals.subscribe" => Stream, TERMINAL_READ, Client;
     "filesystem.browse" => Unary, FILESYSTEM_READ, Client;
     "filesystem.getMetadata" => Unary, FILESYSTEM_READ, Kept(kept::FILES);
+    "git.generateCommitMessage" => Unary, ORCHESTRATION_OPERATE, Client;
     "git.preparePullRequest" => Unary, ORCHESTRATION_OPERATE, Client;
     "git.preparePullRequestThread" => Unary, SOURCE_CONTROL_WRITE, Client;
     "git.resolvePullRequest" => Unary, ORCHESTRATION_READ, Client;
@@ -129,14 +153,23 @@ methods! {
     "issues.setState" => Unary, SOURCE_CONTROL_WRITE, Kept(kept::ISSUES);
     "issues.templates" => Unary, ORCHESTRATION_READ, Kept(kept::ISSUES);
     "issues.update" => Unary, SOURCE_CONTROL_WRITE, Kept(kept::ISSUES);
+    "modelServices.balance.refresh" => Unary, PROVIDERS_MANAGE, Client;
+    "modelServices.discoverModels" => Unary, PROVIDERS_MANAGE, Client;
+    "modelServices.list" => Unary, PROVIDERS_MANAGE, Client;
+    "modelServices.presets" => Unary, PROVIDERS_MANAGE, Client;
+    "modelServices.remove" => Unary, PROVIDERS_MANAGE, Client;
+    "modelServices.save" => Unary, PROVIDERS_MANAGE, Client;
+    "modelServices.setDefault" => Unary, PROVIDERS_MANAGE, Client;
+    "modelServices.test" => Unary, PROVIDERS_MANAGE, Client;
+    "modelServices.usage.refresh" => Unary, PROVIDERS_MANAGE, Client;
     "orchestration.dispatchCommand" => Unary, ORCHESTRATION_OPERATE, Client;
     "orchestration.forceStopThread" => Unary, ORCHESTRATION_OPERATE, Client;
     "orchestration.forgetThreadPermissions" => Unary, ORCHESTRATION_OPERATE, Client;
     "orchestration.getArchivedShellSnapshot" => Unary, ORCHESTRATION_READ, Client;
     "orchestration.getFullThreadDiff" => Unary, ORCHESTRATION_READ, Client;
-    "orchestration.getNativeChildWork" => Unary, ORCHESTRATION_READ, Kept(kept::WORKFLOWS);
+    "orchestration.getNativeChildWork" => Unary, ORCHESTRATION_READ, Client;
     "orchestration.getOpenCodeContext" => Unary, ORCHESTRATION_READ, Client;
-    "orchestration.getThreadFamily" => Unary, ORCHESTRATION_READ, Kept(kept::THREAD_READS);
+    "orchestration.getThreadFamily" => Unary, ORCHESTRATION_READ, Client;
     "orchestration.getThreadHistory" => Unary, ORCHESTRATION_READ, Client;
     "orchestration.getThreadLinkMetadata" => Unary, ORCHESTRATION_READ, Kept(kept::THREAD_READS);
     "orchestration.getThreadProjection" => Unary, ORCHESTRATION_READ, Kept(kept::THREAD_READS);
@@ -150,11 +183,12 @@ methods! {
     "orchestration.searchThreads" => Unary, ORCHESTRATION_READ, Client;
     "orchestration.stopWorkflow" => Unary, ORCHESTRATION_OPERATE, Kept(kept::WORKFLOWS);
     "orchestration.subscribeCommandOutput" => Stream, ORCHESTRATION_READ, Kept(kept::WORKFLOWS);
+    "orchestration.subscribePromptSuggestion" => Stream, ORCHESTRATION_READ, Client;
     "orchestration.subscribeShell" => Stream, ORCHESTRATION_READ, Client;
     "orchestration.subscribeThread" => Stream, ORCHESTRATION_READ, Client;
     "orchestration.subscribeThreadWindow" => Stream, ORCHESTRATION_READ, Client;
     "peerLinks.link" => Unary, ACCESS_WRITE, Client;
-    "peerLinks.list" => Unary, ACCESS_READ, Kept(kept::LINKED_SERVERS);
+    "peerLinks.list" => Unary, ACCESS_READ, Client;
     "peerLinks.unlink" => Unary, ACCESS_WRITE, Kept(kept::LINKED_SERVERS);
     "preview.adjust" => Unary, PREVIEW_OPERATE, Kept(kept::PREVIEW);
     "preview.clearProfile" => Unary, PREVIEW_OPERATE, Kept(kept::PREVIEW);
@@ -183,7 +217,7 @@ methods! {
     "projects.writeFile" => Unary, FILESYSTEM_WRITE, Client;
     "provider.auth.cancel" => Unary, PROVIDERS_MANAGE, Client;
     "provider.auth.complete" => Unary, PROVIDERS_MANAGE, Client;
-    "provider.auth.logout" => Unary, PROVIDERS_MANAGE, Kept(kept::SINGLE_CALLS);
+    "provider.auth.logout" => Unary, PROVIDERS_MANAGE, Client;
     "provider.auth.start" => Unary, PROVIDERS_MANAGE, Client;
     "provider.auth.subscribe" => Stream, PROVIDERS_MANAGE, Client;
     "provider.getOpenCodeAgents" => Unary, ORCHESTRATION_READ, Client;
@@ -308,6 +342,13 @@ methods! {
     "threads.handoff.cloneProject" => Unary, SOURCE_CONTROL_WRITE, Client;
     "threads.handoff.options" => Unary, ORCHESTRATION_READ, Client;
     "threads.handoff.start" => Unary, ORCHESTRATION_OPERATE, Client;
+    "threads.moveWorkspace" => Unary, ORCHESTRATION_OPERATE, Client;
+    "tools.agentMcpServers" => Unary, PROVIDERS_MANAGE, Client;
+    "tools.list" => Unary, ORCHESTRATION_READ, Client;
+    "tools.removeServer" => Unary, PROVIDERS_MANAGE, Client;
+    "tools.saveServer" => Unary, PROVIDERS_MANAGE, Client;
+    "tools.setSkill" => Unary, PROVIDERS_MANAGE, Client;
+    "tools.settings" => Unary, PROVIDERS_MANAGE, Client;
     "vcs.createRef" => Unary, SOURCE_CONTROL_WRITE, Client;
     "vcs.createWorktree" => Unary, SOURCE_CONTROL_WRITE, Client;
     "vcs.init" => Unary, SOURCE_CONTROL_WRITE, Kept(kept::VERSION_CONTROL);
@@ -325,7 +366,10 @@ mod tests {
 
     #[test]
     fn methods_are_in_order_and_found_by_name() {
-        assert!(METHODS.windows(2).all(|pair| pair[0].name < pair[1].name), "the list is sorted by name, each name once");
+        assert!(
+            METHODS.windows(2).all(|pair| pair[0].name < pair[1].name),
+            "the list is sorted by name, each name once"
+        );
         for listed in METHODS {
             assert_eq!(method(listed.name), Some(listed));
         }

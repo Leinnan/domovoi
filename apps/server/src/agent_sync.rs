@@ -43,7 +43,11 @@ pub fn spawn(state: SharedState) {
             let result = tokio::task::spawn_blocking(move || {
                 let mut seen = moved;
                 let report = if full {
-                    if let Some(snapshot) = &open_code { auto_import_with_opencode(&env, &store, Some(snapshot)) } else { auto_import(&env, &store) }
+                    if let Some(snapshot) = &open_code {
+                        auto_import_with_opencode(&env, &store, Some(snapshot))
+                    } else {
+                        auto_import(&env, &store)
+                    }
                 } else {
                     Report::default()
                 };
@@ -55,7 +59,11 @@ pub fn spawn(state: SharedState) {
                 Ok((s, report, synced, env, open_code)) => {
                     seen = s;
                     if report.projects > 0 || report.sessions > 0 {
-                        tracing::info!("imported {} project(s) and {} terminal session(s)", report.projects, report.sessions);
+                        tracing::info!(
+                            "imported {} project(s) and {} terminal session(s)",
+                            report.projects,
+                            report.sessions
+                        );
                     }
                     if let Some(e) = report.error {
                         tracing::warn!("session import: {e}");
@@ -69,7 +77,10 @@ pub fn spawn(state: SharedState) {
                             imported = snapshot.import(&env, &state.store, None, None) => imported,
                         };
                         match imported {
-                            Ok(result) if result.imported_count > 0 => tracing::info!(count = result.imported_count, "synced OpenCode terminal sessions"),
+                            Ok(result) if result.imported_count > 0 => tracing::info!(
+                                count = result.imported_count,
+                                "synced OpenCode terminal sessions"
+                            ),
                             Err(error) => tracing::warn!(%error, "OpenCode session sync failed"),
                             _ => {}
                         }
@@ -100,7 +111,10 @@ fn now_iso() -> String {
 /// Records which roots have a project now and which lost theirs. Returns the
 /// roots marked removed.
 fn reconcile_roots(store: &Store) -> rusqlite::Result<HashSet<String>> {
-    let present: HashSet<String> = store.list_projects().map(|ps| ps.into_iter().map(|p| norm(&p.workspace_root)).collect()).unwrap_or_default();
+    let present: HashSet<String> = store
+        .list_projects()
+        .map(|ps| ps.into_iter().map(|p| norm(&p.workspace_root)).collect())
+        .unwrap_or_default();
     store.db().with(|c| {
         let tx = c.savepoint()?;
         let known: Vec<(String, String)> = {
@@ -137,7 +151,11 @@ fn reconcile_roots(store: &Store) -> rusqlite::Result<HashSet<String>> {
 fn norm(path: &str) -> String {
     let t = path.trim();
     let trimmed = t.trim_end_matches('/');
-    if trimmed.is_empty() { t.to_owned() } else { trimmed.to_owned() }
+    if trimmed.is_empty() {
+        t.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
 }
 
 /// Rounds of a full pass: a big Claude folder cuts the scan short (it reads a
@@ -150,7 +168,11 @@ pub fn auto_import(env: &ScanEnv, store: &Store) -> Report {
     auto_import_with_opencode(env, store, None)
 }
 
-fn auto_import_with_opencode(env: &ScanEnv, store: &Store, open_code: Option<&agent_sessions::opencode::Snapshot>) -> Report {
+fn auto_import_with_opencode(
+    env: &ScanEnv,
+    store: &Store,
+    open_code: Option<&agent_sessions::opencode::Snapshot>,
+) -> Report {
     let mut total = Report::default();
     for _ in 0..MAX_ROUNDS {
         let (round, truncated) = auto_import_round(env, store, open_code);
@@ -166,7 +188,11 @@ fn auto_import_with_opencode(env: &ScanEnv, store: &Store, open_code: Option<&ag
 }
 
 /// One scan's worth; also says whether the scan was cut short.
-fn auto_import_round(env: &ScanEnv, store: &Store, open_code: Option<&agent_sessions::opencode::Snapshot>) -> (Report, bool) {
+fn auto_import_round(
+    env: &ScanEnv,
+    store: &Store,
+    open_code: Option<&agent_sessions::opencode::Snapshot>,
+) -> (Report, bool) {
     let mut report = Report::default();
     let removed = match reconcile_roots(store) {
         Ok(r) => r,
@@ -175,7 +201,10 @@ fn auto_import_round(env: &ScanEnv, store: &Store, open_code: Option<&agent_sess
             return (report, false);
         }
     };
-    let scanned = match open_code.map_or_else(|| agent_sessions::scan(env, store), |snapshot| agent_sessions::scan_with_opencode(env, store, Some(snapshot))) {
+    let scanned = match open_code.map_or_else(
+        || agent_sessions::scan(env, store),
+        |snapshot| agent_sessions::scan_with_opencode(env, store, Some(snapshot)),
+    ) {
         Ok(s) => s,
         Err(e) => {
             report.error = Some(match e {
@@ -187,10 +216,16 @@ fn auto_import_round(env: &ScanEnv, store: &Store, open_code: Option<&agent_sess
     };
     // Same format on both sides, so the strings compare as times.
     let cutoff = crate::time_fmt::iso_from_millis(crate::time_fmt::now_millis() - AUTO_WINDOW_MS);
-    let with_imports: HashSet<String> = imported_roots(store).into_iter().map(|(_, r)| norm(&r)).collect();
+    let with_imports: HashSet<String> = imported_roots(store)
+        .into_iter()
+        .map(|(_, r)| norm(&r))
+        .collect();
     for c in &scanned.candidates {
         let path = c.path.as_str();
-        let recent = c.last_active_at.as_ref().is_some_and(|t| t.as_str() >= cutoff.as_str());
+        let recent = c
+            .last_active_at
+            .as_ref()
+            .is_some_and(|t| t.as_str() >= cutoff.as_str());
         if !recent || c.thread_count == 0 || removed.contains(&norm(path)) {
             continue;
         }
@@ -208,7 +243,12 @@ fn auto_import_round(env: &ScanEnv, store: &Store, open_code: Option<&agent_sess
             continue;
         }
         let title = c.title.as_str();
-        let project_id = match crate::rpc::projects::bootstrap_in(store, &format!("agent-session-auto-import:{}", crate::util::new_uuid()), title, path) {
+        let project_id = match crate::rpc::projects::bootstrap_in(
+            store,
+            &format!("agent-session-auto-import:{}", crate::util::new_uuid()),
+            title,
+            path,
+        ) {
             Ok((id, created)) => {
                 if created {
                     report.projects += 1;
@@ -240,23 +280,40 @@ pub struct Seen {
 /// Claude Code's folder name for a project root: every character other than
 /// a letter or digit becomes `-`.
 fn claude_folder(root: &str) -> String {
-    root.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
+    root.chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect()
 }
 
 /// The folder pi keeps a cwd's sessions in: `--<path>--`, the leading
 /// separator dropped and `/`, `\\`, `:` as `-`.
 fn pi_folder(root: &str) -> String {
     let path = root.trim_start_matches(['/', '\\']);
-    format!("--{}--", path.chars().map(|c| if matches!(c, '/' | '\\' | ':') { '-' } else { c }).collect::<String>())
+    format!(
+        "--{}--",
+        path.chars()
+            .map(|c| if matches!(c, '/' | '\\' | ':') {
+                '-'
+            } else {
+                c
+            })
+            .collect::<String>()
+    )
 }
 
 fn jsonl_files(dir: &Path, out: &mut Vec<(PathBuf, u64, SystemTime)>) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
     for e in entries.flatten() {
         let path = e.path();
         if path.extension().is_some_and(|x| x == "jsonl") {
             if let Ok(m) = e.metadata() {
-                out.push((path, m.len(), m.modified().unwrap_or(SystemTime::UNIX_EPOCH)));
+                out.push((
+                    path,
+                    m.len(),
+                    m.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+                ));
             }
         }
     }
@@ -285,7 +342,8 @@ fn imported_roots(store: &Store) -> Vec<(String, String)> {
         .db()
         .with(|c| {
             let mut st = c.prepare("SELECT DISTINCT cwd FROM agent_session_imports")?;
-            st.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<HashSet<_>>>()
+            st.query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<HashSet<_>>>()
         })
         .unwrap_or_default()
         .into_iter()
@@ -343,7 +401,11 @@ pub fn sync(env: &ScanEnv, store: &Store, seen: &mut Seen) -> usize {
         let changed = seen.files.get(&path) != Some(&(size, mtime));
         // A session this server runs (its transcript is named by the session
         // id) grows with every turn, and import never writes into its thread.
-        let ours = || path.file_stem().and_then(|s| s.to_str()).is_some_and(|id| agent_sessions::native_thread_owned(store, "claudeAgent", id));
+        let ours = || {
+            path.file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|id| agent_sessions::native_thread_owned(store, "claudeAgent", id))
+        };
         if changed && seen.primed && !ours() {
             match path.parent().and_then(|p| claude_by_dir.get(p)) {
                 Some(&i) => {
@@ -382,13 +444,19 @@ mod tests {
 
     #[test]
     fn claude_folder_names_match_claude_code() {
-        assert_eq!(claude_folder("/Users/me/Documents/IDEAS/t5code"), "-Users-me-Documents-IDEAS-t5code");
+        assert_eq!(
+            claude_folder("/Users/me/Documents/IDEAS/t5code"),
+            "-Users-me-Documents-IDEAS-t5code"
+        );
         assert_eq!(claude_folder("/Users/me/my_app.v2"), "-Users-me-my-app-v2");
     }
 
     #[test]
     fn pi_folder_names_match_pi() {
-        assert_eq!(pi_folder("/Users/me/Documents/IDEAS/t5code"), "--Users-me-Documents-IDEAS-t5code--");
+        assert_eq!(
+            pi_folder("/Users/me/Documents/IDEAS/t5code"),
+            "--Users-me-Documents-IDEAS-t5code--"
+        );
         assert_eq!(pi_folder("/Users/me/my_app.v2"), "--Users-me-my_app.v2--");
     }
 

@@ -6,7 +6,11 @@
 //! If it adds, drops, or rewrites any finding's title, detail, action, or severity,
 //! the repair is rejected.
 
-#![expect(clippy::disallowed_types, clippy::disallowed_macros, reason = "structural JSON invariance comparison across model outputs")]
+#![expect(
+    clippy::disallowed_types,
+    clippy::disallowed_macros,
+    reason = "structural JSON invariance comparison across model outputs"
+)]
 
 use serde_json::{Value, json};
 
@@ -46,12 +50,17 @@ pub fn preserves_report(original: &Value, repaired: &Value) -> bool {
     let before = normalize_for_identity(original.clone());
     let mut after = normalize_for_identity(repaired.clone());
     for field in ["findings", "suggestions", "questions"] {
-        if let (Some(b_arr), Some(a_arr)) = (before.get(field).and_then(Value::as_array), after.get_mut(field).and_then(Value::as_array_mut)) {
+        if let (Some(b_arr), Some(a_arr)) = (
+            before.get(field).and_then(Value::as_array),
+            after.get_mut(field).and_then(Value::as_array_mut),
+        ) {
             if b_arr.len() != a_arr.len() {
                 return false;
             }
             for (b, a) in b_arr.iter().zip(a_arr.iter_mut()) {
-                if b.get("counterEvidence").and_then(Value::as_array).is_some_and(Vec::is_empty)
+                if b.get("counterEvidence")
+                    .and_then(Value::as_array)
+                    .is_some_and(Vec::is_empty)
                     && let Some(cev) = a.get_mut("counterEvidence").and_then(Value::as_array_mut)
                 {
                     cev.clear();
@@ -70,11 +79,16 @@ pub fn apply_mechanical_fixes(original: &Value, repaired: &Value) -> Option<Valu
     }
     let mut merged = original.clone();
     for field in ["findings", "suggestions", "questions"] {
-        let (Some(m_arr), Some(r_arr)) = (merged.get_mut(field).and_then(Value::as_array_mut), repaired.get(field).and_then(Value::as_array)) else {
+        let (Some(m_arr), Some(r_arr)) = (
+            merged.get_mut(field).and_then(Value::as_array_mut),
+            repaired.get(field).and_then(Value::as_array),
+        ) else {
             continue;
         };
         for (m, r) in m_arr.iter_mut().zip(r_arr.iter()) {
-            let (Some(m_obj), Some(r_obj)) = (m.as_object_mut(), r.as_object()) else { continue };
+            let (Some(m_obj), Some(r_obj)) = (m.as_object_mut(), r.as_object()) else {
+                continue;
+            };
             if let Some(line) = r_obj.get("line") {
                 m_obj.insert("line".into(), line.clone());
             }

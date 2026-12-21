@@ -8,13 +8,17 @@
 //! limited thread (not for a reset more than a day past). The worker looks
 //! every 30 seconds.
 
-#![expect(clippy::disallowed_types, clippy::disallowed_macros, reason = "commands sent as their wire JSON, and turn items read as the projection writes them")]
+#![expect(
+    clippy::disallowed_types,
+    clippy::disallowed_macros,
+    reason = "commands sent as their wire JSON, and turn items read as the projection writes them"
+)]
 
 use crate::state::SharedState;
 use crate::store::Store;
+use domovoi_model::typed::{Run, RunStatus, Timestamp, TurnItem};
 use serde_json::{Value, json};
 use std::time::Duration;
-use domovoi_model::typed::{Run, RunStatus, Timestamp, TurnItem};
 
 const LOOK_EVERY: Duration = Duration::from_secs(30);
 /// A reset longer ago than this is not acted on by itself.
@@ -30,13 +34,23 @@ pub fn usage_limit_reset(store: &Store, thread_id: &str, run: &Run) -> Option<Ti
     items
         .iter()
         .filter_map(|i| serde_json::to_value(&**i).ok())
-        .filter(|i| i["type"] == "error" && i["runId"] == json!(run.id) && i["failure"]["class"] == "usage_limit")
-        .filter_map(|i| i["failure"]["resetAt"].as_str().map(|r| Timestamp::from(r.to_owned())))
+        .filter(|i| {
+            i["type"] == "error"
+                && i["runId"] == json!(run.id)
+                && i["failure"]["class"] == "usage_limit"
+        })
+        .filter_map(|i| {
+            i["failure"]["resetAt"]
+                .as_str()
+                .map(|r| Timestamp::from(r.to_owned()))
+        })
         .last()
 }
 
 fn millis(t: &str) -> Option<i64> {
-    t.parse::<jiff::Timestamp>().ok().map(|t| t.as_millisecond())
+    t.parse::<jiff::Timestamp>()
+        .ok()
+        .map(|t| t.as_millisecond())
 }
 
 pub fn start(state: SharedState) {
@@ -44,7 +58,10 @@ pub fn start(state: SharedState) {
         loop {
             look(&state).await;
             // `DOMOVOI_USAGE_RECOVERY_EVERY_MS` looks more often (for tests).
-            let every = std::env::var("DOMOVOI_USAGE_RECOVERY_EVERY_MS").ok().and_then(|v| v.parse().ok()).map_or(LOOK_EVERY, Duration::from_millis);
+            let every = std::env::var("DOMOVOI_USAGE_RECOVERY_EVERY_MS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .map_or(LOOK_EVERY, Duration::from_millis);
             tokio::time::sleep(every).await;
         }
     });
@@ -69,34 +86,89 @@ pub async fn look(state: &SharedState) {
             (**s).clone(),
         )
     };
-    let providers_snapshot = if failover_threads { state.providers.snapshot().await } else { Vec::new() };
+    let providers_snapshot = if failover_threads {
+        state.providers.snapshot().await
+    } else {
+        Vec::new()
+    };
     let now = crate::time_fmt::now_millis();
-    let Ok(threads) = state.store.app_threads() else { return };
-    for t in threads.into_iter().filter(|t| t.deleted_at.is_none() && t.archived_at.is_none()) {
+    let Ok(threads) = state.store.app_threads() else {
+        return;
+    };
+    for t in threads
+        .into_iter()
+        .filter(|t| t.deleted_at.is_none() && t.archived_at.is_none())
+    {
         let tid = t.id.as_str().to_owned();
-        let Ok(runs) = state.store.records::<Run>(&tid) else { continue };
-        let Some(latest) = runs.iter().max_by_key(|r| r.ordinal) else { continue };
-        let Some(reset) = usage_limit_reset(&state.store, &tid, latest) else { continue };
+        let Ok(runs) = state.store.records::<Run>(&tid) else {
+            continue;
+        };
+        let Some(latest) = runs.iter().max_by_key(|r| r.ordinal) else {
+            continue;
+        };
+        let Some(reset) = usage_limit_reset(&state.store, &tid, latest) else {
+            continue;
+        };
         let reset_ms = millis(reset.as_str()).unwrap_or(now);
         // Feed the rate-limit window into the global failover coordinator.
         let primary_instance = t.model_selection.instance_id.as_str().to_owned();
         if reset_ms > now {
-            crate::failover::global().mark_limited(&primary_instance, Some(reset.as_str()), "Thread run hit usage limit.");
+            crate::failover::global().mark_limited(
+                &primary_instance,
+                Some(reset.as_str()),
+                "Thread run hit usage limit.",
+            );
         }
         let recovery = t.limit_recovery.clone().flatten();
         // Opt-in interactive thread failover: switch to a healthy fallback instance instead of waiting.
         if failover_threads && recovery.is_none() && reset_ms > now {
-            let candidates = crate::failover::global().candidates(&primary_instance, &t.model_selection.model, &settings_snapshot, &providers_snapshot);
+            let candidates = crate::failover::global().candidates(
+                &primary_instance,
+                &t.model_selection.model,
+                &settings_snapshot,
+                &providers_snapshot,
+            );
             // A handoff is the server's own doing, attended by no one: Claude
-            // takes it only on an account that may pay for such work.
-            let claude_refuses = candidates.iter().any(|c| c.driver == crate::providers::CLAUDE && c.instance_id != primary_instance)
-                && crate::claude_acp::active()
-                && crate::claude_acp::account::allows(false).await.is_err();
+            // takes it only on an account that may pay for such work, unless
+            // this thread is pinned to a direct API (a model service), which
+            // bills its own key.
+            let thread_direct_api = crate::model_services::claude::is_direct_api(
+                &crate::model_services::claude::binding_for_thread(
+                    t.id.as_str(),
+                    t.model_backend.as_ref(),
+                    t.active_provider_thread_id.is_some(),
+                ),
+            ) || t
+                .model_selection
+                .model_service
+                .as_ref()
+                .is_some_and(|service| !service.is_native());
+            let mut claude_refuses = vec![];
+            if !thread_direct_api {
+                for c in candidates.iter().filter(|c| {
+                    c.driver == crate::providers::CLAUDE && c.instance_id != primary_instance
+                }) {
+                    if crate::claude_acp::account::allows(&c.instance_id, false)
+                        .await
+                        .is_err()
+                    {
+                        claude_refuses.push(c.instance_id.clone());
+                    }
+                }
+            }
             // The same for a Codex on a ChatGPT plan.
-            let codex_refuses = candidates.iter().any(|c| c.driver == crate::providers::CODEX && c.instance_id != primary_instance)
+            let codex_refuses = candidates
+                .iter()
+                .any(|c| c.driver == crate::providers::CODEX && c.instance_id != primary_instance)
                 && crate::codex_account::allows_now(false).await.is_err();
-            let refused = |c: &crate::failover::FailoverCandidate| (claude_refuses && c.driver == crate::providers::CLAUDE) || (codex_refuses && c.driver == crate::providers::CODEX);
-            if let Some(fallback) = candidates.into_iter().find(|c| c.instance_id != primary_instance && !refused(c)) {
+            let refused = |c: &crate::failover::FailoverCandidate| {
+                claude_refuses.contains(&c.instance_id)
+                    || (codex_refuses && c.driver == crate::providers::CODEX)
+            };
+            if let Some(fallback) = candidates
+                .into_iter()
+                .find(|c| c.instance_id != primary_instance && !refused(c))
+            {
                 let command_id = format!("usage-limit-failover:{}", latest.id);
                 let msg = format!(
                     "Continue where you left off. (Automatically failed over from `{primary_instance}` to `{}` after hitting a usage limit.)",
@@ -125,8 +197,17 @@ pub async fn look(state: &SharedState) {
                     "limitRecovery": { "runId": latest.id, "resetAt": reset, "autoResume": auto_resume, "snooze": auto_snooze } }))
                 .await;
             }
-            Some(r) if r.run_id == latest.id && r.auto_resume && millis(r.reset_at.as_str()).is_some_and(|at| at <= now) => {
-                let snoozed = t.snoozed_until.clone().flatten().and_then(|s| millis(s.as_str())).is_some_and(|until| until > now);
+            Some(r)
+                if r.run_id == latest.id
+                    && r.auto_resume
+                    && millis(r.reset_at.as_str()).is_some_and(|at| at <= now) =>
+            {
+                let snoozed = t
+                    .snoozed_until
+                    .clone()
+                    .flatten()
+                    .and_then(|s| millis(s.as_str()))
+                    .is_some_and(|until| until > now);
                 if snoozed {
                     continue;
                 }

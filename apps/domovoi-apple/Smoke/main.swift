@@ -3,6 +3,7 @@
 // through the features that need no provider turn.
 // Usage: DomovoiSmoke <server-url> <pairing-code>
 //        DomovoiSmoke <domovoi://connect?… link>   (remote, over iroh)
+//        DomovoiSmoke --transcript-deltas <fixture folder>
 // DOMOVOI_SMOKE_THREAD=<thread id> opens that thread instead of the newest finished one.
 // DOMOVOI_SMOKE_MAX_STALL_MS=<ms> fails the run if the main thread stalls longer.
 import App
@@ -26,9 +27,40 @@ func check(_ name: String, _ seconds: Double = 10, _ condition: () -> Bool) asyn
     return ok
 }
 
+func checkTranscriptDeltas(at path: String) throws -> Int32 {
+    let dir = URL(fileURLWithPath: path, isDirectory: true)
+    let expected = try String(contentsOf: dir.appendingPathComponent("expected.txt"), encoding: .utf8)
+    var state = ThreadPageState()
+    for (index, summary) in expected.split(separator: "\n").enumerated() {
+        let bytes = try Data(contentsOf: dir.appendingPathComponent("\(index).bin"))
+        let delta = try ViewDelta.bincodeDeserialize(input: [UInt8](bytes))
+        if let change = delta.thread {
+            _ = state.apply(change)
+        }
+        let actual = state.page.map { page in
+            let rows = page.items.map { "\($0.id):\($0.text)" }.joined(separator: ",")
+            return "\(page.id)|\(page.title)|\(rows)"
+        } ?? "-"
+        guard actual == String(summary) else {
+            print("FAIL transcript delta \(index): \(actual), expected \(summary)")
+            return 1
+        }
+    }
+    print("ok   transcript deltas")
+    return 0
+}
+
 @MainActor
 func run() async -> Int32 {
     let args = CommandLine.arguments
+    if args.count == 3 && args[1] == "--transcript-deltas" {
+        do {
+            return try checkTranscriptDeltas(at: args[2])
+        } catch {
+            print("FAIL transcript deltas: \(error)")
+            return 1
+        }
+    }
     let remote = args.count >= 2 && args[1].hasPrefix("domovoi://")
     guard args.count >= 3 || remote else {
         print("usage: DomovoiSmoke <server-url> <pairing-code> | DomovoiSmoke <domovoi://connect?… link>")
@@ -68,12 +100,26 @@ func run() async -> Int32 {
     // A favorite the server keeps (then taken back off, as it was).
     if let row = core.view.composer.modelGroups.flatMap(\.models).first(where: { !$0.favorite && !$0.hidden }) {
         let key = row.option
-        let isFavorite = { core.view.composer.favoriteModels.contains { $0.option.instanceId == key.instanceId && $0.option.model == key.model } }
-        core.update(.setModelFavorite(instanceId: key.instanceId, model: key.model, favorite: true))
+        let isFavorite = { core.view.composer.favoriteModels.contains {
+            $0.option.instanceId == key.instanceId
+                && $0.option.sectionServiceId == key.sectionServiceId
+                && $0.option.model == key.model
+        } }
+        core.update(.setModelFavorite(
+            instanceId: key.instanceId,
+            serviceId: key.sectionServiceId,
+            model: key.model,
+            favorite: true
+        ))
         expect(await check("a model marked favorite is listed first", 5, { isFavorite() }))
         try? await Task.sleep(for: .seconds(1))
         expect(await check("the server keeps the favorite", 1, { isFavorite() }))
-        core.update(.setModelFavorite(instanceId: key.instanceId, model: key.model, favorite: false))
+        core.update(.setModelFavorite(
+            instanceId: key.instanceId,
+            serviceId: key.sectionServiceId,
+            model: key.model,
+            favorite: false
+        ))
         expect(await check("and unmarked", 5, { !isFavorite() }))
     }
 
@@ -89,13 +135,13 @@ func run() async -> Int32 {
     core.update(.selectThread(threadId: thread.id))
     expect(await check("thread transcript loads with message text", 10, {
         guard let t = core.view.thread, !t.loading, let first = t.items.first else { return false }
-        return first.kind == "user" && !first.text.isEmpty
+        return first.kind == .user && !first.text.isEmpty
     }))
     stalled("loading a thread of \(core.view.thread?.items.count ?? 0) item(s)")
     if let t = core.view.thread {
         print("  \"\(t.title)\": \(t.items.count) item(s), \(t.checkpoints.count) checkpoint(s)")
         for item in t.items.prefix(12) {
-            print("    [\(item.kind)/\(item.status)] \((item.text.isEmpty ? item.title : item.text).prefix(70).replacingOccurrences(of: "\n", with: " "))")
+            print("    [\(item.kind.wire)/\(item.status)] \((item.text.isEmpty ? item.title : item.text).prefix(70).replacingOccurrences(of: "\n", with: " "))")
         }
     }
 
@@ -111,7 +157,7 @@ func run() async -> Int32 {
     }
     // Images when the workspace is this repository: an SVG (drawn as PNG by
     // the server) and a PNG kept in Git LFS.
-    for image in ["apps/domovoi-apple/Common/AppIcon.icon/Assets/eyes.svg", "apps/domovoi-iced/assets/app-icon-256.png"] {
+    for image in ["apps/domovoi-apple/Common/AppIcon.icon/Assets/eyes.svg", "apps/domovoi-raven/assets/app-icon-256.png"] {
         core.update(.openFile(path: image))
         _ = await waitFor(10, { core.view.panel.files.preview.map { $0.path == image && !$0.loading } ?? false })
         guard let preview = core.view.panel.files.preview, preview.path == image, preview.error == nil else {
@@ -148,7 +194,7 @@ func run() async -> Int32 {
     if let id = core.view.panel.terminal.active?.id { core.update(.closeTerminal(terminalId: id)) }
 
     core.update(.setDraft(text: "look at @"))
-    expect(await check("@ mention suggests files", 10, { !(core.view.composer.mention?.suggestions.isEmpty ?? true) }))
+    expect(await check("@ mention suggests files", 10, { !(core.view.composer.mention?.items.isEmpty ?? true) }))
     core.update(.setDraft(text: ""))
 
     core.update(.findInThread(query: "the"))
@@ -187,12 +233,12 @@ func run() async -> Int32 {
         expect(await check("the launched thread opens", 15, { core.view.route == "thread" && core.view.thread != nil }))
         expect(await check("the turn completes with one assistant reply", 120, {
             guard let t = core.view.thread, !t.working, !t.loading else { return false }
-            let replies = t.items.filter { $0.kind == "assistant" }
+            let replies = t.items.filter { $0.kind == .assistant }
             return replies.count == 1 && !replies[0].streaming && (ProcessInfo.processInfo.environment["DOMOVOI_SMOKE_PROMPT"] != nil || replies[0].text.lowercased().contains("pong"))
         }))
         stalled("a reply streamed")
         if let t = core.view.thread {
-            for item in t.items { print("    [\(item.kind)/\(item.status)\(item.streaming ? "/streaming" : "")] \((item.text.isEmpty ? item.title : item.text).prefix(60))") }
+            for item in t.items { print("    [\(item.kind.wire)/\(item.status)\(item.streaming ? "/streaming" : "")] \((item.text.isEmpty ? item.title : item.text).prefix(60))") }
             core.update(.deleteThread(threadId: t.id))
         }
     }

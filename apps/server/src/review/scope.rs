@@ -35,7 +35,8 @@ pub struct ScopePlan {
 pub fn git_capture(repo: &Path, args: &[&str]) -> Result<String, String> {
     let mut cmd = crate::process::blocking_command("git");
     cmd.current_dir(repo).args(args);
-    let out = crate::process::output_blocking(&mut cmd, crate::process::QUICK).map_err(|e| format!("git {}: {e}", args.join(" ")))?;
+    let out = crate::process::output_blocking(&mut cmd, crate::process::QUICK)
+        .map_err(|e| format!("git {}: {e}", args.join(" ")))?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {
@@ -44,7 +45,9 @@ pub fn git_capture(repo: &Path, args: &[&str]) -> Result<String, String> {
 }
 
 pub fn merge_base(repo: &Path, base: &str, head: &str) -> Result<String, String> {
-    let sha = git_capture(repo, &["merge-base", base, head])?.trim().to_owned();
+    let sha = git_capture(repo, &["merge-base", base, head])?
+        .trim()
+        .to_owned();
     if sha.is_empty() {
         return Err("Could not compute merge-base for pull request.".into());
     }
@@ -53,8 +56,10 @@ pub fn merge_base(repo: &Path, base: &str, head: &str) -> Result<String, String>
 
 pub fn is_ancestor(repo: &Path, ancestor: &str, descendant: &str) -> bool {
     let mut cmd = crate::process::blocking_command("git");
-    cmd.current_dir(repo).args(["merge-base", "--is-ancestor", ancestor, descendant]);
-    crate::process::output_blocking(&mut cmd, crate::process::QUICK).is_ok_and(|o| o.status.success())
+    cmd.current_dir(repo)
+        .args(["merge-base", "--is-ancestor", ancestor, descendant]);
+    crate::process::output_blocking(&mut cmd, crate::process::QUICK)
+        .is_ok_and(|o| o.status.success())
 }
 
 /// Returns `true` when two scopes cover the exact same PR commit and merge-base.
@@ -72,7 +77,11 @@ pub fn equivalent(repo: &Path, previous: &ReviewScope, current: &ReviewScope) ->
 }
 
 /// Returns `true` when `current` is a clean forward push on top of `previous` with unchanged base.
-pub fn can_review_incrementally(repo: &Path, previous: &ReviewScope, current: &ReviewScope) -> bool {
+pub fn can_review_incrementally(
+    repo: &Path,
+    previous: &ReviewScope,
+    current: &ReviewScope,
+) -> bool {
     if previous.head_sha == current.head_sha || previous.base_ref != current.base_ref {
         return false;
     }
@@ -88,14 +97,31 @@ pub fn can_review_incrementally(repo: &Path, previous: &ReviewScope, current: &R
 /// Excludes lockfiles, generated artifacts, minified bundles, and vendored paths.
 pub fn policy_exclusion(path: &str) -> Option<&'static str> {
     let lower = path.to_ascii_lowercase();
-    let name = Path::new(&lower).file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let name = Path::new(&lower)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
     if matches!(
         name,
-        "cargo.lock" | "pnpm-lock.yaml" | "package-lock.json" | "yarn.lock" | "bun.lock" | "bun.lockb" | "go.sum" | "poetry.lock" | "gemfile.lock" | "podfile.lock"
+        "cargo.lock"
+            | "pnpm-lock.yaml"
+            | "package-lock.json"
+            | "yarn.lock"
+            | "bun.lock"
+            | "bun.lockb"
+            | "go.sum"
+            | "poetry.lock"
+            | "gemfile.lock"
+            | "podfile.lock"
     ) {
         return Some("lockfile");
     }
-    if lower.ends_with(".min.js") || lower.ends_with(".min.css") || lower.ends_with(".pb.go") || lower.ends_with(".g.dart") || lower.ends_with(".snap") {
+    if lower.ends_with(".min.js")
+        || lower.ends_with(".min.css")
+        || lower.ends_with(".pb.go")
+        || lower.ends_with(".g.dart")
+        || lower.ends_with(".snap")
+    {
         return Some("generated");
     }
     if lower.ends_with(".png")
@@ -109,15 +135,26 @@ pub fn policy_exclusion(path: &str) -> Option<&'static str> {
     {
         return Some("binary_asset");
     }
-    if lower.starts_with("vendor/") || lower.contains("/vendor/") || lower.starts_with("node_modules/") || lower.contains("/node_modules/") {
+    if lower.starts_with("vendor/")
+        || lower.contains("/vendor/")
+        || lower.starts_with("node_modules/")
+        || lower.contains("/node_modules/")
+    {
         return Some("vendored");
     }
     None
 }
 
 pub fn changed_files_between(repo: &Path, base: &str, head: &str) -> Result<Vec<String>, String> {
-    let raw = git_capture(repo, &["diff", "--name-only", "-z", &format!("{base}..{head}")])?;
-    Ok(raw.split('\0').filter(|s| !s.is_empty()).map(str::to_owned).collect())
+    let raw = git_capture(
+        repo,
+        &["diff", "--name-only", "-z", &format!("{base}..{head}")],
+    )?;
+    Ok(raw
+        .split('\0')
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect())
 }
 
 /// Plans the diff scope and reused findings for a review run.
@@ -139,9 +176,20 @@ pub fn plan_scope(
             base_sha: prev_run.base_sha.clone(),
         };
         if can_review_incrementally(repo, &prev_scope, current) {
-            ("incremental".to_owned(), Some(prev_run.id.clone()), prev_run.head_sha.clone(), prev.findings.clone())
-        } else if prev_scope.base_ref == current.base_ref && prev_scope.base_sha != current.base_sha {
-            ("base_sync".to_owned(), Some(prev_run.id.clone()), mb.clone(), Vec::new())
+            (
+                "incremental".to_owned(),
+                Some(prev_run.id.clone()),
+                prev_run.head_sha.clone(),
+                prev.findings.clone(),
+            )
+        } else if prev_scope.base_ref == current.base_ref && prev_scope.base_sha != current.base_sha
+        {
+            (
+                "base_sync".to_owned(),
+                Some(prev_run.id.clone()),
+                mb.clone(),
+                Vec::new(),
+            )
         } else if is_stacked_base {
             ("stacked".to_owned(), None, mb.clone(), Vec::new())
         } else {
@@ -158,7 +206,10 @@ pub fn plan_scope(
     let mut excluded_files = Vec::new();
     for path in &all_changed_files {
         if let Some(reason) = policy_exclusion(path) {
-            excluded_files.push(ExcludedFile { path: path.clone(), reason });
+            excluded_files.push(ExcludedFile {
+                path: path.clone(),
+                reason,
+            });
         } else {
             reviewable_files.push(path.clone());
         }
@@ -204,7 +255,12 @@ mod tests {
             .env("GIT_COMMITTER_EMAIL", "t@e")
             .args(args);
         let out = crate::process::output_blocking(&mut cmd, crate::process::QUICK).unwrap();
-        assert!(out.status.success(), "git {:?}: {}", args, String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "git {:?}: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
         String::from_utf8_lossy(&out.stdout).trim().to_owned()
     }
 
@@ -225,7 +281,11 @@ mod tests {
         git(&dir, &["commit", "-m", "c1"]);
         let head1 = git(&dir, &["rev-parse", "HEAD"]);
 
-        let scope1 = ReviewScope { head_sha: head1.clone(), base_ref: "main".into(), base_sha: base_sha.clone() };
+        let scope1 = ReviewScope {
+            head_sha: head1.clone(),
+            base_ref: "main".into(),
+            base_sha: base_sha.clone(),
+        };
         let plan1 = plan_scope(&dir, &scope1, None, false, false).unwrap();
         assert_eq!(plan1.mode, "full");
         assert_eq!(plan1.reviewable_files, vec!["a.rs"]);
@@ -256,7 +316,11 @@ mod tests {
             }],
             current_head_sha: None,
         };
-        let scope2 = ReviewScope { head_sha: head2, base_ref: "main".into(), base_sha };
+        let scope2 = ReviewScope {
+            head_sha: head2,
+            base_ref: "main".into(),
+            base_sha,
+        };
         let plan2 = plan_scope(&dir, &scope2, Some(&prev), false, false).unwrap();
         assert_eq!(plan2.mode, "incremental");
         assert_eq!(plan2.reviewable_files, vec!["b.rs"]);

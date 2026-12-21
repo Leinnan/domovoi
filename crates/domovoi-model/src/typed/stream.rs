@@ -9,11 +9,11 @@ use super::checkpoint::{Checkpoint, CheckpointScope};
 use super::common::Timestamp;
 use super::context::{ContextHandoff, ContextTransfer};
 use super::event::DomainEvent;
+use super::ids::{ThreadId, TurnItemId};
 use super::message::ConversationMessage;
 use super::plan::PlanArtifact;
 use super::provider::{ProviderSession, ProviderThread, ProviderTurn, RuntimeRequest};
 use super::run::{ExecutionNode, Run, RunAttempt, Subagent};
-use super::ids::{ThreadId, TurnItemId};
 use super::thread::AppThread;
 use super::turn_item::TurnItem;
 use super::wire::required;
@@ -55,11 +55,7 @@ impl ThreadProjection {
     /// Images inside tool results are left out too: a client loads them
     /// through their own URL (`tool-output-image`).
     pub fn for_client(mut self) -> Self {
-        for item in &mut self.turn_items {
-            if item.has_inline_images() {
-                Arc::make_mut(item).strip_inline_images();
-            }
-        }
+        self.strip_inline_images();
         self.attempts = Vec::new();
         self.nodes = Vec::new();
         self.provider_sessions = Vec::new();
@@ -68,6 +64,11 @@ impl ThreadProjection {
         self.context_handoffs = Vec::new();
         self.context_transfers = Vec::new();
         self
+    }
+
+    /// Removes legacy inline image bytes while keeping their asset descriptors.
+    pub fn strip_inline_images(&mut self) {
+        strip_inline_images(&mut self.turn_items);
     }
 }
 
@@ -89,7 +90,9 @@ impl ThreadSnapshot {
         Ok(Self {
             snapshot_sequence: required(&mut fields, "snapshotSequence")?,
             projection: required(&mut fields, "projection")?,
-            history_before: fields.remove("historyBefore").and_then(|value| value.as_str().map(str::to_owned)),
+            history_before: fields
+                .remove("historyBefore")
+                .and_then(|value| value.as_str().map(str::to_owned)),
         })
     }
 }
@@ -103,6 +106,20 @@ pub struct ThreadHistory {
     pub items: Vec<Arc<TurnItem>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subagents: Vec<Arc<Subagent>>,
+}
+
+impl ThreadHistory {
+    pub fn strip_inline_images(&mut self) {
+        strip_inline_images(&mut self.items);
+    }
+}
+
+fn strip_inline_images(items: &mut [Arc<TurnItem>]) {
+    for item in items {
+        if item.has_inline_images() {
+            Arc::make_mut(item).strip_inline_images();
+        }
+    }
 }
 
 impl<'de> Deserialize<'de> for ThreadSnapshot {
@@ -119,7 +136,10 @@ pub enum ThreadStreamItem {
     Synchronized,
     Snapshot(Box<ThreadSnapshot>),
     /// An event, with its place in the server's log.
-    Event { sequence: u64, event: Box<DomainEvent> },
+    Event {
+        sequence: u64,
+        event: Box<DomainEvent>,
+    },
     /// The event at `sequence` gave the turn item `item_id` a new version
     /// that is its last one with more text, and this is the text added: the
     /// item's growing text ([`TurnItem::growing_text`]) was `at` bytes long.
@@ -127,7 +147,14 @@ pub enum ThreadStreamItem {
     /// each flush costs what it adds, not the whole reply so far. A replay of
     /// the log sends the events themselves.
     #[serde(rename_all = "camelCase")]
-    Append { sequence: u64, thread_id: ThreadId, item_id: TurnItemId, at: u64, text: String, updated_at: Timestamp },
+    Append {
+        sequence: u64,
+        thread_id: ThreadId,
+        item_id: TurnItemId,
+        at: u64,
+        text: String,
+        updated_at: Timestamp,
+    },
 }
 
 impl ThreadStreamItem {
@@ -136,7 +163,9 @@ impl ThreadStreamItem {
     pub fn from_value(item: Value) -> serde_json::Result<Self> {
         match item {
             Value::Object(fields) => Self::from_fields(fields),
-            _ => Err(serde_json::Error::custom("a thread stream item is an object")),
+            _ => Err(serde_json::Error::custom(
+                "a thread stream item is an object",
+            )),
         }
     }
 
@@ -149,11 +178,16 @@ impl ThreadStreamItem {
         };
         match kind.as_str() {
             "synchronized" => Ok(Self::Synchronized),
-            "snapshot" => ThreadSnapshot::decode(fields).map(|snapshot| Self::Snapshot(Box::new(snapshot))),
+            "snapshot" => {
+                ThreadSnapshot::decode(fields).map(|snapshot| Self::Snapshot(Box::new(snapshot)))
+            }
             "event" => {
                 let sequence = required(&mut fields, "sequence")?;
                 match fields.remove("event") {
-                    Some(Value::Object(event)) => Ok(Self::Event { sequence, event: Box::new(DomainEvent::from_fields(event)?) }),
+                    Some(Value::Object(event)) => Ok(Self::Event {
+                        sequence,
+                        event: Box::new(DomainEvent::from_fields(event)?),
+                    }),
                     Some(_) => Err(E::custom("`event` is not an object")),
                     None => Err(E::missing_field("event")),
                 }
@@ -166,7 +200,9 @@ impl ThreadStreamItem {
                 text: required(&mut fields, "text")?,
                 updated_at: required(&mut fields, "updatedAt")?,
             }),
-            other => Err(E::custom(format_args!("unknown thread stream item kind `{other}`"))),
+            other => Err(E::custom(format_args!(
+                "unknown thread stream item kind `{other}`"
+            ))),
         }
     }
 }

@@ -40,6 +40,7 @@ import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.Key
+import androidx.compose.material.icons.outlined.Layers
 import androidx.compose.material.icons.outlined.Memory
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.Notifications
@@ -194,7 +195,7 @@ private fun Nav(
 }
 
 @Composable
-private fun ScopeCaption(text: String) {
+internal fun ScopeCaption(text: String) {
     Text(
         text,
         style = MaterialTheme.typography.bodySmall,
@@ -225,7 +226,7 @@ private fun StatusPill(label: String, tint: Color) {
  * iPhone app's does.
  */
 @Composable
-private fun Refreshable(top: Dp, onRefresh: () -> Unit, content: @Composable BoxScope.() -> Unit) {
+internal fun Refreshable(top: Dp, onRefresh: () -> Unit, content: @Composable BoxScope.() -> Unit) {
     var refreshing by remember { mutableStateOf(false) }
     LaunchedEffect(refreshing) {
         if (refreshing) {
@@ -243,7 +244,7 @@ private fun Refreshable(top: Dp, onRefresh: () -> Unit, content: @Composable Box
 
 /** Subtle header card at the top of every server-specific settings screen. */
 @Composable
-private fun ServerContextBanner(connection: ConnectionView) {
+internal fun ServerContextBanner(connection: ConnectionView) {
     val tints = LocalTints.current
     val name = connection.environmentLabel.ifEmpty { "This server" }
     val connected = connection.state == "connected"
@@ -416,6 +417,9 @@ fun SettingsScreen(core: Core, nav: Navigator) {
                     modifier = Modifier.clickable(role = Role.Button, onClickLabel = "Open notification settings") { openNotificationSettings(context) },
                 )
             }
+            item("notification-prefs") {
+                Nav("What to notify about", Icons.Outlined.Tune, "How loud each kind of news is, muted threads and a pause.") { nav.open(Screen.Notifications) }
+            }
             // What reaches the phone while the app is closed, and why it may not.
             item("push") { PushStatusRow() }
         }
@@ -562,6 +566,8 @@ fun ServerHubScreen(core: Core, environmentId: String, nav: Navigator) {
                             badge = if (isConnected && settings.providers.isNotEmpty()) "$readyProviders/${settings.providers.size}" else null,
                             enabled = isConnected,
                         ) { nav.open(Screen.Providers) }
+                        Nav("Models", Icons.Outlined.Layers, enabled = isConnected) { nav.open(Screen.Models) }
+                        Nav("Tools", Icons.Outlined.Build, enabled = isConnected) { nav.open(Screen.AgentTools) }
                         Nav(
                             "Projects",
                             Icons.Outlined.Folder,
@@ -898,20 +904,45 @@ fun ServerSettingsScreen(core: Core, onBack: () -> Unit) {
                 item("g/${group.title}") { SectionHeader(group.title, Modifier.sectionHeading()) }
                 items(group.fields, key = { "f/${it.key}" }) { SettingField(core, it) }
             }
+            item("g/subagents") { SectionHeader("Subagents & Side Chats", Modifier.sectionHeading()) }
+            item("f/sideThreadOpenTarget") {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = Space.m, vertical = Space.s),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(Space.s),
+                ) {
+                    Text("Open in", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+                    val current = if (settings.sideThreadOpenTarget == "main") "main" else "panel"
+                    FilterChip(
+                        selected = current == "panel",
+                        onClick = { core.update(Event.SetSideThreadOpenTarget("panel")) },
+                        label = { Text("Side panel") },
+                    )
+                    FilterChip(
+                        selected = current == "main",
+                        onClick = { core.update(Event.SetSideThreadOpenTarget("main")) },
+                        label = { Text("Main view") },
+                    )
+                }
+            }
         }
     }
 }
 
 @Composable
-fun ProvidersScreen(core: Core, onBack: () -> Unit) {
+fun ProvidersScreen(core: Core, onBack: () -> Unit, openTerminals: () -> Unit) {
     val connection by core.view.connection.watch()
     val settings by core.view.settings.watch()
     val tints = LocalTints.current
     var editing by remember { mutableStateOf<ProviderEditing?>(null) }
     LaunchedEffect(connection.activeEnvironmentId, connection.state) {
-        if (connection.state == "connected") core.update(Event.LoadSettings("providers"))
+        if (connection.state == "connected") {
+            core.update(Event.LoadSettings("providers"))
+            core.update(Event.LoadModelServices)
+        }
     }
     editing?.let { ProviderEditorSheet(it, { e -> core.update(e) }) { editing = null } }
+    settings.services.editor?.let { ServiceEditorSheet(it, connection.state == "connected") { e -> core.update(e) } }
     ToolScaffold(
         "Providers",
         onBack,
@@ -921,6 +952,7 @@ fun ProvidersScreen(core: Core, onBack: () -> Unit) {
         Refreshable(padding.calculateTopPadding(), { core.update(Event.RefreshProviders) }) {
             LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = Space.xxl)) {
                 item("ctx") { ServerContextBanner(connection) }
+                modelServicesItems(settings.services, connection.state == "connected") { core.update(it) }
                 if (settings.providers.isEmpty()) item("none") { EmptyState(Icons.Outlined.Memory, "No providers yet") }
                 items(settings.providers, key = { it.instanceId }) { p ->
                     val ok = p.status == "ready"
@@ -935,13 +967,16 @@ fun ProvidersScreen(core: Core, onBack: () -> Unit) {
                         // The provider with its status, read together.
                         modifier = OneElement,
                     )
-                    ProviderSetup(p, { core.update(it) }) { editing = it }
+                    ProviderSetup(p, { core.update(it) }, openTerminals) { editing = it }
+                }
+                if (settings.canAddClaude) item("add-claude") {
+                    TextButton(onClick = { editing = newClaude() }, modifier = Modifier.padding(horizontal = Space.l)) { Text("Add Claude account") }
                 }
                 if (settings.canAddAntigravity) item("add") {
                     TextButton(onClick = { editing = newAntigravity() }, modifier = Modifier.padding(horizontal = Space.l)) { Text("Add Antigravity account") }
                 }
                 item("where") {
-                    ScopeCaption("Other agents sign in and install on the server itself, in their command-line tools. Antigravity signs in here: Google returns to the server's machine, so from this device paste the address the browser ended on.")
+                    ScopeCaption("Other agents sign in and install on the server itself, in their command-line tools. Claude signs in here in a terminal on the server. Antigravity signs in here too: Google returns to the server's machine, so from this device paste the address the browser ended on.")
                 }
                 item("failover-h") { SectionHeader("Failover pools & availability", Modifier.sectionHeading()) }
                 if (settings.failoverInstances.isEmpty()) {

@@ -111,6 +111,10 @@ Domovoi has peer links (`peer_links.rs`, `mcp/environments.rs`). Upstream added
 reading a linked machine's threads before pairing (#39406), connecting from a
 read-only thread (#39439), linking through a machine that is already linked
 (#40036), batch linking (#39426), links that renew as they are used (#39399).
+Domovoi now delegates a task to a linked machine (`peer_delegation.rs`, after
+`peer/RemoteDelegation.ts`) and has the composer's `@` mentions of models,
+threads and machines (`domovoi-model/src/mentions.rs`, after
+`composerModelMentions.ts`); see [Orchestrating several models](orchestration.md).
 
 ### MCP: management, gateway, per-thread servers (medium)
 
@@ -122,15 +126,18 @@ user registered (#46510), sign-in from a thread's warning (#39921), MCP Apps
 rendered from tool calls (#29803), milestones streamed to outside agents
 (#40774, #41141).
 
-Domovoi serves its own MCP server (`apps/server/src/mcp/`) and has no client
-for other servers, no registry of them, and no MCP Apps.
+Since 2026-12-20 Domovoi keeps a registry of the user's MCP servers
+(`apps/server/src/agent_tools/`), imports the ones Claude, Codex and OpenCode
+have, and gives them to every agent, switched per project and thread. Still
+missing: sign-in (OAuth), the gateway, servers an agent adds, MCP Apps and
+milestones.
 
 ### Typed turn results and background waits (small)
 
 A turn that returns a validated structured result (#38874, #43460), and
 `t3_background_wait` so a waiting turn can be told when its work needs a person
-(#47243, #51045). Domovoi's `thread_wait` waits on a thread, not on a
-background task, and its turns return text.
+(#47243, #51045). Done on 2026-12-20, as `outputSchema` with `submit_output`,
+and as `background_wait` with "Input needed" on the thread that waits.
 
 ### Thread groups, native goals, feedback (small, mixed)
 
@@ -256,45 +263,58 @@ and is checked by parsing only.
 | #43541 | checking a secret source — which reads a secret store — needed only `settings:write` | `server.checkSecretSource` requires `providers:manage` (`domovoi-api` table, `permissions.rs`) | `payload_dependent_rules` |
 | #41979 | a settings patch naming project scripts the host runs needed only `settings:write` | `permissions.rs`: `defaultProjectScripts` also requires `orchestration:operate`, as `projects.mutate` already did | `payload_dependent_rules` |
 
+### Open findings closed later
+
+Closed on 2026-12-19, with the tests named here.
+
+| Upstream | What changed | Test |
+|---|---|---|
+| #47553 #47532 #47526 #47617 | commit, push, feature branch and pull request steps act on the branch the action started on, and stop if another one is checked out. The pull request step's check has no test of its own: it needs a signed-in `gh` | `a_commit_stops_when_another_branch_is_checked_out_meanwhile`, `a_push_sends_the_branch_the_action_started_on`, `a_feature_branch_is_cut_from_the_branch_the_action_started_on` |
+| #50993 #47444 | a rejected commit leaves the index as it was; a commit Git recorded is reported as made | `a_rejected_commit_leaves_the_index_as_it_was`, `a_commit_git_recorded_is_reported_as_made` |
+| #49294 | the `vcs.switchRef` and `vcs.createRef` requests refuse a checkout a thread is working in, and name the thread | `a_checkout_is_not_switched_while_a_thread_works_in_it` |
+| #49223 #49417 #47732 #47722 | a run that was never sent is sent after a restart, a sent one is followed again, and a clock that steps back does not run a slot twice | `a_one_time_run_that_was_never_sent_runs_after_a_restart`, `a_fixed_time_slot_that_was_never_sent_is_kept_for_ten_minutes`, `a_sent_run_is_followed_again_after_a_restart`, `a_clock_that_steps_back_does_not_run_a_slot_twice` |
+| #46583 #45031 | an edit keeps a task's pending run and its creation source | `an_edit_keeps_the_pending_run_of_a_floored_interval_and_the_source` |
+| #45560 #44799 | a worktree asked for in a folder without Git works in the folder | `a_worktree_launch_outside_git_works_in_the_folder` |
+| #45963 #44542 #44491 | deleting a thread deletes its subagent threads, `thread_read` has the answers to questions, and the settle script waits while another thread uses the worktree | `deleting_a_thread_deletes_the_subagents_below_it_but_no_fork`, `answers_to_questions_are_read_with_the_thread`, `a_worktree_is_in_use_while_another_thread_works_in_it` |
+| #49131 #48781 | a review of a sparse checkout has its untracked files; ignored files are marked in folders named like patterns | `a_review_of_a_sparse_checkout_has_its_untracked_files`, `ignored_files_are_marked_in_folders_named_like_patterns` |
+| #46581 | a usage transcript another file replaced is read from its start. On Windows this is only compiled, not run | `a_log_another_file_replaced_is_read_from_its_start` |
+
+Closed on 2026-12-20:
+
+| Upstream | What changed | Test |
+|---|---|---|
+| #41884 | a pairing code is used up and its session written in one step, and "revoke all others" ends sessions in one statement | `a_code_whose_session_cannot_be_written_stays_unused` |
+| #46662 | an unlinked pull request stays unlinked when a later git action only finds it | `pull_requests_link_once_unlink_to_a_tombstone_in_a_stack_and_watch` |
+| #44481 #44769 #46740 #47038 #47027 | titles, notifications and search snippets are cut between shown characters | `text_is_cut_between_shown_characters` |
+| #49260 #45908 #43633 #46145 #46500 | searches compare composed text with final sigmas folded; branch and file names keep their spaces | `searches_compare_folded_text` |
+| #50673 | Korean (CP949) and Chinese (GB18030) lines in diffs are decoded | `legacy_korean_and_chinese_output_is_read` |
+| #50419 | nothing: a relative `.git` pointer under a symlinked folder did not reproduce | `a_relative_git_pointer_is_read_under_a_linked_folder` |
+| #49490 | a scheduled fresh-session task is skipped, and its history says why, while the last run still waits for background work | `a_fresh_session_waits_for_the_last_runs_background_work` |
+| #48077 | on Linux, agent processes get SIGTERM when the server dies, even from SIGKILL; a thread that lives as long as the server starts them. macOS has no such request | `an_agent_ends_with_a_killed_server_but_not_with_the_thread_that_asked` (Linux only: type-checked from the Mac, not run yet) |
+| #41495 | `service install` and `uninstall` give `-.slice` the system manager's out-of-memory policy back after each reload. Not tried on a system with systemd-oomd | `the_oom_watch_copies_the_system_managers_kill_policy` |
+| #45725 #44845 #49309 | a remote's changed default branch is followed, and a remote with a space has one key | none of its own |
+| #48780 | a Windows folder is one project in any letter case | `a_windows_folder_is_the_same_in_any_letter_case` |
+| #50285 | an imported Claude title has no project preamble | `a_claude_project_ahead_of_the_request_is_no_title` |
+| #49231 #49391 #50423 | a file's matches past 100 count as cut, a cancelled new project leaves no folder, and "1 day" reads so | none of its own |
+| #48286 et al. | OpenCode tool names fit its limit and `apply_patch` shows its files; musl hosts get musl agents; an Antigravity choice named `_t3/empty` is its own | `every_tool_of_a_thread_fits_the_name_opencode_offers_it_under`, `a_patch_shows_the_files_it_changes`, `a_musl_linux_gets_the_build_made_for_it`, `an_empty_choice_and_one_named_like_it_stay_apart` |
+
+And, from the toolkit and provider slices:
+
+| What changed | Test |
+|---|---|
+| a rollback supersedes the undone turns' plans and tasks | `the_plans_of_undone_runs_are_superseded` |
+| a fork rewound to its start is told again what it inherited | `a_fork_rewound_to_its_start_hands_over_what_it_inherited_again` |
+| a follow-up in a schedule-launched thread continues its latest run | `a_follow_up_continues_the_latest_run_of_a_schedule_that_launched_the_thread` |
+| `link_issue` refuses a project that only lends its access | `a_project_that_only_lends_its_tracker_is_not_linked` |
+| an `until: checks` watch lasts until every check has finished | `a_watch_for_the_checks_lasts_until_every_check_has_finished` |
+| a slash command sent mid-turn runs as a turn of its own | `a_slash_command_runs_as_a_turn_of_its_own` |
+| a non-zero Antigravity shell exit shows as failed | `a_command_that_exits_non_zero_failed_though_agy_says_completed` |
+| OpenCode's accept-for-session stays with the session | `a_session_grant_stays_with_the_opencode_session` |
+| an over-large document part is cut instead of dropped | `a_part_past_the_limits_is_cut_where_it_can_be_read` |
+
 ### Open findings
 
-These were confirmed against the code and are not fixed yet; each needs either
-a larger change than this pass could test safely, a live provider, or a
-decision. They are the top of the list, not all of it: the full per-commit
-tables are in the audit's reports.
-
-| Upstream | Finding | Where |
-|---|---|---|
-| #49294, #49260 | a branch switch is allowed in a checkout a thread is working in, and branch search misses a Greek final sigma | `vcs_ops.rs:156`, `vcs.rs:330` |
-| #47553, #47532, #47526, #47617 | a push, commit or new branch acts on whatever branch the checkout is on when the step runs, not the one read before it | `git_workflow.rs:1316, 1345, 728, 1165` |
-| #50993, #47444 | a commit rejected by a hook leaves files staged; a commit that Git recorded is reported as a failure | `git_workflow.rs:1345` |
-| #49131, #48781 | the review diff drops untracked files in a sparse checkout; `check-ignore` reads file names as globs | `vcs_ops.rs:414`, `workspace.rs:549` |
-| #49231 | a file's match count never says it was capped at 100 | `workspace.rs:470-474` |
-| #50673, #50419, #45725 | CP949 diffs are decoded as UTF-8; a relative `.git` pointer is resolved beside the symlink; a remote's changed default branch is not noticed | `vcs_ops.rs:112`, `vcs.rs:88, 141` |
-| #50285, #48780, #49391, #50423 | imported Claude titles keep their preamble; Windows path case makes a duplicate project; a cancelled scaffold leaves its folder; a cleanup says "1 days" | `agent_sessions.rs:568`, `store.rs:237`, `rpc/projects.rs:191`, `server_admin.rs:330` |
-| #44845, #49309 | a repository path containing a space is keyed differently, or not at all | `agent_sessions.rs:1506, 1525` |
-| #46583, #45031 | editing a one-minute-interval task moves its pending run; an edit rewrites its creation source to `web` | `scheduled_tasks.rs:116, 767` |
-| #49223, #49417, #47732, #47722, #49490 | a restart loses a one-time run it never sent, skips a fixed-time slot, stops watching the run's turn, and a clock that steps back re-arms a fired slot | `scheduled_tasks.rs:1098, 1118, 1444` |
-| #46581 | a usage transcript replaced by an atomic rename is resumed at the old offset | `usage.rs:459` |
-| #45560 | a scheduled worktree task in a project that is not a Git repository tries to provision a worktree | `scheduled_tasks.rs:624` |
-| #45908, #43633, #46145, #46500 | search and review reads lowercase without folding a final sigma, do not normalise to NFC, and trim a branch or file name's real spaces | `pull_requests.rs:811`, `github.rs:441`, `gitlab.rs:1149, 1475` |
-| #44481, #44769, #46740, #47038, #47027 | a title or search snippet is cut by code point, splitting a flag, a joined emoji or a combining mark | `mcp/tasks.rs:343`, `mcp/threads.rs:327`, `rpc/orchestration.rs:316-329` |
-| #45963, #44542, #44491, #44799, #46662 | the toolkit: a deleted thread leaves its subagent threads, `thread_read` drops question answers, forks and side chats share a worktree's settle script, a worktree request in a plain folder fails, an unlinked pull request comes back | `commands/thread.rs:304`, `mcp/threads.rs:180`, `project_scripts.rs:176`, `commands/launch.rs:89` |
-| #48286 et al. | provider details: an OpenCode MCP tool name over 64 characters, `apply_patch` rendering as a generic tool, musl hosts fetching glibc agents, an Antigravity choice colliding with `_t3/empty` | `opencode.rs:177, 2536`, `acp_registry.rs:75`, `antigravity/mod.rs:890` |
-| #48077 | a SIGKILLed server leaves its Unix children running (no `pdeathsig`) | `process.rs:77` |
-| #41884, #41495 | "revoke all other sessions" can miss a session created by an exchange still in flight; `service install`/`uninstall` does not restore `-.slice`'s oomd watch | `auth.rs:305, 518`, `service.rs:204, 223` |
-
-Also confirmed and not fixed, from the toolkit and provider slices: a rollback
-leaves the discarded turn's plan active (`rollback.rs:36`); a rewound fork
-loses its inherited conversation (`message.rs:441`); a schedule-launched
-thread's follow-ups go to its first run's session (`message.rs:167`);
-`link_issue` can store a link under another project (`issues.rs:256`); an
-`until: checks` pull-request watch ends on the first failing check
-(`pr_watcher.rs:124`); a slash command sent mid-turn is steered into the turn
-and replaces its task; a non-zero Antigravity shell exit is recorded as
-completed (`acp.rs:2824`); OpenCode's accept-for-session grants project-wide
-(`opencode.rs:1959`); and an over-large document part is dropped whole
-(`document_text.rs:363`).
+None: the last three are closed above.
 
 ### Failures that predated this work, both now resolved
 

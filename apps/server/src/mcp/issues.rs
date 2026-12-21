@@ -11,18 +11,30 @@
 //! not a structured error; a thread other than the caller's must be of the
 //! caller's project, as for every thread tool here.
 
-#![expect(clippy::disallowed_types, clippy::disallowed_macros, reason = "the MCP wire: tool schemas, tool arguments and tool results")]
+#![expect(
+    clippy::disallowed_types,
+    clippy::disallowed_macros,
+    reason = "the MCP wire: tool schemas, tool arguments and tool results"
+)]
 
 use super::{Call, n, object, one_of, s, tool};
 use crate::rpc::issues::{self, IssueFailure};
 use domovoi_model::typed::{
-    IssueCommentInput, IssueCreateInput, IssueDetail, IssueListInput, IssueListState, IssueRef, IssueScopeRef, IssueSetStateInput, ThreadIssueKey,
+    IssueCommentInput, IssueCreateInput, IssueDetail, IssueListInput, IssueListState, IssueRef,
+    IssueScopeRef, IssueSetStateInput, ThreadIssueKey,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 /// A tool's description with t3code's hints: `destructive` apart from `read_only`.
-fn issue_tool(name: &str, description: &str, properties: Value, required: &[&str], read_only: bool, destructive: bool) -> Value {
+fn issue_tool(
+    name: &str,
+    description: &str,
+    properties: Value,
+    required: &[&str],
+    read_only: bool,
+    destructive: bool,
+) -> Value {
     let mut t = tool(name, description, properties, required, read_only);
     t["annotations"]["destructiveHint"] = json!(destructive);
     t
@@ -50,31 +62,82 @@ fn with_target(extra: Value) -> Value {
 pub fn tools() -> Vec<Value> {
     let thread = json!({ "threadId": s("Thread to act on. Omit for this thread.") });
     vec![
-        issue_tool("list_issues", "List issues in a project's tracker, newest updated first. Pass the returned nextCursors as cursors for the next page.",
+        issue_tool(
+            "list_issues",
+            "List issues in a project's tracker, newest updated first. Pass the returned nextCursors as cursors for the next page.",
             json!({
                 "projectId": s("Defaults to this thread's project."),
                 "state": one_of(&["all", "open", "closed"], "Defaults to open."),
                 "query": s("Free text the tracker matches itself."),
                 "limit": n("At most this many per scope (1 to 100)."),
                 "cursors": object("nextCursors from an earlier call."),
-            }), &[], true, false),
-        issue_tool("read_issue", "Read an issue: body, state, labels, assignees, recent comments and linked pull requests. Pass its url, or its key.",
-            with_target(json!({})), &[], true, false),
-        issue_tool("create_issue", "File an issue in a project's tracker.",
+            }),
+            &[],
+            true,
+            false,
+        ),
+        issue_tool(
+            "read_issue",
+            "Read an issue: body, state, labels, assignees, recent comments and linked pull requests. Pass its url, or its key.",
+            with_target(json!({})),
+            &[],
+            true,
+            false,
+        ),
+        issue_tool(
+            "create_issue",
+            "File an issue in a project's tracker.",
             json!({
                 "projectId": s("Defaults to this thread's project."),
                 "title": s("The issue's title."),
                 "body": s("Its description (markdown)."),
                 "labels": { "type": "array", "items": { "type": "string" }, "description": "Label names." },
                 "assignees": { "type": "array", "items": { "type": "string" }, "description": "Logins to assign." },
-            }), &["title"], false, false),
-        issue_tool("comment_on_issue", "Post a comment on an issue.", with_target(json!({ "body": s("The comment (markdown).") })), &["body"], false, false),
-        issue_tool("set_issue_state", "Move an issue to one of its states. read_issue lists them under states.",
-            with_target(json!({ "state": s("A state name from read_issue's states.") })), &["state"], false, false),
-        issue_tool("link_issue", "Link an issue to a thread so Domovoi shows it beside the thread. Link every issue you work on or file.",
-            with_target(thread.clone()), &[], false, false),
-        issue_tool("unlink_issue", "Remove an issue link from a thread. The issue itself is not changed.", with_target(thread.clone()), &[], false, true),
-        issue_tool("list_thread_issues", "List the issues linked to a thread.", thread, &[], true, false),
+            }),
+            &["title"],
+            false,
+            false,
+        ),
+        issue_tool(
+            "comment_on_issue",
+            "Post a comment on an issue.",
+            with_target(json!({ "body": s("The comment (markdown).") })),
+            &["body"],
+            false,
+            false,
+        ),
+        issue_tool(
+            "set_issue_state",
+            "Move an issue to one of its states. read_issue lists them under states.",
+            with_target(json!({ "state": s("A state name from read_issue's states.") })),
+            &["state"],
+            false,
+            false,
+        ),
+        issue_tool(
+            "link_issue",
+            "Link an issue to a thread so Domovoi shows it beside the thread. Link every issue you work on or file.",
+            with_target(thread.clone()),
+            &[],
+            false,
+            false,
+        ),
+        issue_tool(
+            "unlink_issue",
+            "Remove an issue link from a thread. The issue itself is not changed.",
+            with_target(thread.clone()),
+            &[],
+            false,
+            true,
+        ),
+        issue_tool(
+            "list_thread_issues",
+            "List the issues linked to a thread.",
+            thread,
+            &[],
+            true,
+            false,
+        ),
     ]
 }
 
@@ -105,6 +168,8 @@ fn failed(e: IssueFailure) -> String {
 struct Target {
     r: IssueRef,
     url: Option<String>,
+    /// Whether the issue is in its project's own tracker, not only readable through it.
+    own: bool,
     /// Present when resolving the URL read the issue already.
     issue: Option<IssueDetail>,
 }
@@ -119,14 +184,32 @@ async fn project_scope(c: &Call<'_>, requested: Option<String>) -> Result<IssueS
 async fn resolve_target(c: &Call<'_>, project_id: Option<String>) -> Result<Target, String> {
     if let Some(url) = c.str("url") {
         let preferred = project_id.unwrap_or_else(|| c.caller.project_id.clone());
-        let resolved = issues::resolve_url(c.state, &url, Some(&preferred)).await.map_err(failed)?;
-        return Ok(Target { r: resolved.r, url: Some(url), issue: resolved.issue });
+        let resolved = issues::resolve_url(c.state, &url, Some(&preferred))
+            .await
+            .map_err(failed)?;
+        return Ok(Target {
+            r: resolved.r,
+            url: Some(url),
+            own: resolved.own,
+            issue: resolved.issue,
+        });
     }
     let Some(key) = c.str("key") else {
         return Err("IssueTargetIncompleteError: Pass either url, or key (with projectId when not running inside a Domovoi thread).".into());
     };
     let scope = project_scope(c, project_id).await?;
-    Ok(Target { r: IssueRef { project_id: scope.project_id, tracker: scope.tracker, host: scope.host, scope: scope.scope, key }, url: None, issue: None })
+    Ok(Target {
+        r: IssueRef {
+            project_id: scope.project_id,
+            tracker: scope.tracker,
+            host: scope.host,
+            scope: scope.scope,
+            key,
+        },
+        url: None,
+        own: true,
+        issue: None,
+    })
 }
 
 /// How a tool names an issue back: enough to pass to any other issue tool.
@@ -152,10 +235,18 @@ async fn list_issues(c: &Call<'_>) -> Result<Value, String> {
         Some(state @ ("all" | "open" | "closed")) => IssueListState::from(state),
         Some(other) => return Err(format!("state must be all, open or closed, not {other}.")),
     };
-    let cursors: Option<BTreeMap<String, String>> = c.args["cursors"].as_object().map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned()))).collect());
+    let cursors: Option<BTreeMap<String, String>> = c.args["cursors"].as_object().map(|m| {
+        m.iter()
+            .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
+            .collect()
+    });
     let limit = match c.args.get("limit") {
         None | Some(Value::Null) => None,
-        Some(v) => Some(v.as_u64().filter(|n| (1..=100).contains(n)).ok_or("limit must be a whole number from 1 to 100.")?),
+        Some(v) => Some(
+            v.as_u64()
+                .filter(|n| (1..=100).contains(n))
+                .ok_or("limit must be a whole number from 1 to 100.")?,
+        ),
     };
     let input = IssueListInput {
         state,
@@ -185,7 +276,11 @@ async fn list_issues(c: &Call<'_>) -> Result<Value, String> {
             })
         })
         .collect();
-    let errors: Vec<Value> = result.errors.iter().map(|e| json!({ "projectId": e.project_id, "message": e.message })).collect();
+    let errors: Vec<Value> = result
+        .errors
+        .iter()
+        .map(|e| json!({ "projectId": e.project_id, "message": e.message }))
+        .collect();
     Ok(json!({ "issues": entries, "nextCursors": result.next_cursors, "errors": errors }))
 }
 
@@ -211,7 +306,14 @@ async fn read_issue(c: &Call<'_>) -> Result<Value, String> {
 }
 
 fn strings(v: &Value) -> Vec<String> {
-    v.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect()
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 async fn create_issue(c: &Call<'_>) -> Result<Value, String> {
@@ -225,47 +327,105 @@ async fn create_issue(c: &Call<'_>) -> Result<Value, String> {
         assignees: strings(&c.args["assignees"]),
     };
     let created = issues::create(c.state, &input).await.map_err(failed)?;
-    Ok(json!({ "projectId": scope.project_id, "tracker": scope.tracker, "host": scope.host, "scope": scope.scope, "key": created.key, "url": created.url, "displayKey": created.display_key }))
+    Ok(
+        json!({ "projectId": scope.project_id, "tracker": scope.tracker, "host": scope.host, "scope": scope.scope, "key": created.key, "url": created.url, "displayKey": created.display_key }),
+    )
 }
 
 async fn comment_on_issue(c: &Call<'_>) -> Result<Value, String> {
-    let body = c.args["body"].as_str().filter(|b| !b.is_empty()).ok_or("body is required.")?.to_owned();
+    let body = c.args["body"]
+        .as_str()
+        .filter(|b| !b.is_empty())
+        .ok_or("body is required.")?
+        .to_owned();
     let target = resolve_target(c, c.str("projectId")).await?;
-    issues::comment(c.state, &IssueCommentInput { issue: target.r.clone(), body }).await.map_err(failed)?;
+    issues::comment(
+        c.state,
+        &IssueCommentInput {
+            issue: target.r.clone(),
+            body,
+        },
+    )
+    .await
+    .map_err(failed)?;
     Ok(identity(&target))
 }
 
 async fn set_issue_state(c: &Call<'_>) -> Result<Value, String> {
     let state = c.required("state")?;
     let target = resolve_target(c, c.str("projectId")).await?;
-    issues::set_state(c.state, &IssueSetStateInput { issue: target.r.clone(), state }).await.map_err(failed)?;
+    issues::set_state(
+        c.state,
+        &IssueSetStateInput {
+            issue: target.r.clone(),
+            state,
+        },
+    )
+    .await
+    .map_err(failed)?;
     Ok(identity(&target))
 }
 
 /// The thread a link tool changes: `threadId`, or the caller's own.
 fn require_thread(c: &Call<'_>) -> Result<(String, domovoi_model::typed::AppThread), String> {
-    c.thread().map_err(|_| format!("IssueThreadNotFoundError: Thread {} was not found.", c.str("threadId").unwrap_or_default()))
+    c.thread().map_err(|_| {
+        format!(
+            "IssueThreadNotFoundError: Thread {} was not found.",
+            c.str("threadId").unwrap_or_default()
+        )
+    })
 }
 
 fn key_of(r: &IssueRef) -> ThreadIssueKey {
-    ThreadIssueKey { tracker: r.tracker.clone(), host: r.host.clone().unwrap_or_default(), scope: r.scope.clone(), key: r.key.clone() }
+    ThreadIssueKey {
+        tracker: r.tracker.clone(),
+        host: r.host.clone().unwrap_or_default(),
+        scope: r.scope.clone(),
+        key: r.key.clone(),
+    }
+}
+
+/// A link names the issue's own project: one that only lends its access to
+/// read the issue (another repository on the same host) is refused.
+fn may_link(target: &Target, project_id: &str) -> Result<(), String> {
+    if target.own || target.r.project_id.as_str() == project_id {
+        return Ok(());
+    }
+    Err(format!(
+        "IssueOperationError: Project {project_id} has no {} issue tracker for {}.",
+        target.r.host.as_deref().unwrap_or_default(),
+        target.r.scope
+    ))
 }
 
 async fn link_issue(c: &Call<'_>) -> Result<Value, String> {
     let (thread_id, thread) = require_thread(c)?;
-    let target = resolve_target(c, Some(c.str("projectId").unwrap_or_else(|| thread.project_id.as_str().to_owned()))).await?;
+    let project_id = c
+        .str("projectId")
+        .unwrap_or_else(|| thread.project_id.as_str().to_owned());
+    let target = resolve_target(c, Some(project_id.clone())).await?;
+    may_link(&target, &project_id)?;
     // Reading the issue proves it exists and names it for the thread's row.
     let detail = read(c, &target).await?;
-    let url = target.url.clone().unwrap_or_else(|| detail.summary.url.clone());
+    let url = target
+        .url
+        .clone()
+        .unwrap_or_else(|| detail.summary.url.clone());
     let key = key_of(&target.r);
-    let already = thread.issues.iter().flatten().any(|link| link.key.same_issue(&key));
+    let already = thread
+        .issues
+        .iter()
+        .flatten()
+        .any(|link| link.key.same_issue(&key));
     if !already {
         let command = json!({
             "type": "thread.issue.link", "commandId": c.command_id("issue-link"), "threadId": thread_id,
             "tracker": key.tracker, "host": key.host, "scope": key.scope, "key": key.key, "projectId": target.r.project_id,
             "url": url, "displayKey": detail.summary.display_key, "title": detail.summary.title, "source": "agent",
         });
-        c.dispatch(command).await.map_err(|_| "IssueLinkFailedError: Could not change the issue link.".to_owned())?;
+        c.dispatch(command)
+            .await
+            .map_err(|_| "IssueLinkFailedError: Could not change the issue link.".to_owned())?;
     }
     let mut out = identity(&target);
     out["url"] = json!(url);
@@ -275,9 +435,21 @@ async fn link_issue(c: &Call<'_>) -> Result<Value, String> {
 
 async fn unlink_issue(c: &Call<'_>) -> Result<Value, String> {
     let (thread_id, thread) = require_thread(c)?;
-    let target = resolve_target(c, Some(c.str("projectId").unwrap_or_else(|| thread.project_id.as_str().to_owned()))).await?;
+    let target = resolve_target(
+        c,
+        Some(
+            c.str("projectId")
+                .unwrap_or_else(|| thread.project_id.as_str().to_owned()),
+        ),
+    )
+    .await?;
     let key = key_of(&target.r);
-    let Some(existing) = thread.issues.iter().flatten().find(|link| link.key.same_issue(&key)) else {
+    let Some(existing) = thread
+        .issues
+        .iter()
+        .flatten()
+        .find(|link| link.key.same_issue(&key))
+    else {
         let mut out = identity(&target);
         out["wasLinked"] = json!(false);
         return Ok(out);
@@ -286,7 +458,9 @@ async fn unlink_issue(c: &Call<'_>) -> Result<Value, String> {
         "type": "thread.issue.unlink", "commandId": c.command_id("issue-unlink"), "threadId": thread_id,
         "tracker": existing.key.tracker, "host": existing.key.host, "scope": existing.key.scope, "key": existing.key.key,
     });
-    c.dispatch(command).await.map_err(|_| "IssueLinkFailedError: Could not change the issue link.".to_owned())?;
+    c.dispatch(command)
+        .await
+        .map_err(|_| "IssueLinkFailedError: Could not change the issue link.".to_owned())?;
     let mut out = identity(&target);
     out["url"] = json!(existing.url);
     out["wasLinked"] = json!(true);
@@ -312,21 +486,78 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_project_that_only_lends_its_tracker_is_not_linked() {
+        let target = |own: bool| Target {
+            r: IssueRef {
+                project_id: "other".into(),
+                tracker: "github".into(),
+                host: Some("github.com".into()),
+                scope: "acme/api".into(),
+                key: "5".into(),
+            },
+            url: None,
+            own,
+            issue: None,
+        };
+        assert!(may_link(&target(true), "p1").is_ok());
+        assert!(may_link(&target(false), "other").is_ok());
+        assert_eq!(
+            may_link(&target(false), "p1").unwrap_err(),
+            "IssueOperationError: Project p1 has no github.com issue tracker for acme/api."
+        );
+    }
+
+    #[test]
     fn the_toolkit_has_its_names_and_hints() {
         let tools = tools();
         let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
-        assert_eq!(names, ["list_issues", "read_issue", "create_issue", "comment_on_issue", "set_issue_state", "link_issue", "unlink_issue", "list_thread_issues"]);
-        let hint = |name: &str, hint: &str| tools.iter().find(|t| t["name"] == name).map(|t| t["annotations"][hint] == true).unwrap_or_default();
+        assert_eq!(
+            names,
+            [
+                "list_issues",
+                "read_issue",
+                "create_issue",
+                "comment_on_issue",
+                "set_issue_state",
+                "link_issue",
+                "unlink_issue",
+                "list_thread_issues"
+            ]
+        );
+        let hint = |name: &str, hint: &str| {
+            tools
+                .iter()
+                .find(|t| t["name"] == name)
+                .map(|t| t["annotations"][hint] == true)
+                .unwrap_or_default()
+        };
         assert!(hint("read_issue", "readOnlyHint") && !hint("read_issue", "destructiveHint"));
         assert!(!hint("create_issue", "readOnlyHint") && !hint("create_issue", "destructiveHint"));
         assert!(hint("unlink_issue", "destructiveHint"));
-        let read = tools.iter().find(|t| t["name"] == "read_issue").map(|t| t["inputSchema"]["properties"].clone()).unwrap_or_default();
-        assert!(read.get("url").is_some() && read.get("key").is_some() && read.get("projectId").is_some());
+        let read = tools
+            .iter()
+            .find(|t| t["name"] == "read_issue")
+            .map(|t| t["inputSchema"]["properties"].clone())
+            .unwrap_or_default();
+        assert!(
+            read.get("url").is_some()
+                && read.get("key").is_some()
+                && read.get("projectId").is_some()
+        );
     }
 
     #[test]
     fn failures_name_their_tag() {
-        assert_eq!(failed(IssueFailure::unsupported()), "IssueUnavailableError: Issues cannot be browsed for this project yet.");
-        assert_eq!(failed(IssueFailure::operation("comment", "A comment needs some text.")), "IssueOperationError: Issue operation comment failed: A comment needs some text.");
+        assert_eq!(
+            failed(IssueFailure::unsupported()),
+            "IssueUnavailableError: Issues cannot be browsed for this project yet."
+        );
+        assert_eq!(
+            failed(IssueFailure::operation(
+                "comment",
+                "A comment needs some text."
+            )),
+            "IssueOperationError: Issue operation comment failed: A comment needs some text."
+        );
     }
 }

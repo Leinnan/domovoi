@@ -76,16 +76,18 @@ struct DomovoiApp: App {
             CommandGroup(after: .sidebar) {
                 Button("Toggle Side Panel") { core.update(.togglePanel) }
                     .keyboardShortcut("j")
-                Button("Show Diff") { core.update(.showPanel(tab: "diff")) }
+                Button("Show Changes") { core.update(.showPanel(tab: "diff")) }
                     .keyboardShortcut("d", modifiers: [.command, .shift])
-                Button("Show Artifacts") { core.update(.showPanel(tab: "artifacts")) }
-                    .keyboardShortcut("a", modifiers: [.command, .shift])
+                if core.view.thread?.artifactPresence == .present {
+                    Button("Show Artifacts") { core.update(.showPanel(tab: "artifacts")) }
+                        .keyboardShortcut("a", modifiers: [.command, .shift])
+                }
                 Button("Show Terminal") {
                     TerminalFocus.requested = true
                     core.update(.showPanel(tab: "terminal"))
                 }
                 .keyboardShortcut("t", modifiers: [.command, .shift])
-                Button("Show Files") { core.update(.showPanel(tab: "files")) }
+                Button("Show All Files") { core.update(.showPanel(tab: "files")) }
                     .keyboardShortcut("e", modifiers: [.command, .shift])
                 // ⇧⌘G is Find Previous, as everywhere on the Mac.
                 Button("Show Git") { core.update(.showPanel(tab: "git")) }
@@ -109,6 +111,7 @@ struct DomovoiApp: App {
                 Button("Issues") { core.update(.showRoute(route: "issues")) }
                 Button("Pull Requests") { core.update(.showRoute(route: "pull-requests")) }
                 Button("Usage") { core.update(.showRoute(route: "usage")) }
+                Button("Terminals") { core.update(.showRoute(route: "host-terminals")) }
                 Divider()
                 RemoteAccessMenuItem()
             }
@@ -149,7 +152,7 @@ struct ComposerCommandItems: View {
     /// The composer is on screen (a thread or a new thread).
     private var available: Bool {
         let c = core.view.connection.state
-        return (c == "connected" || c == "reconnecting") && !["issues", "pull-requests", "usage"].contains(core.view.route)
+        return (c == "connected" || c == "reconnecting") && !Core.pageRoutes.contains(core.view.route)
     }
 
     var body: some View {

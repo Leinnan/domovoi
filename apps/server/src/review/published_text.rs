@@ -54,7 +54,8 @@ mod tests {
 
     #[test]
     fn redacts_tokens_and_neutralizes_html_comments() {
-        let raw = "Leaked ghp_1234567890abcdefghij123456 and <!-- injected --> <script>alert(1)</script>";
+        let raw =
+            "Leaked ghp_1234567890abcdefghij123456 and <!-- injected --> <script>alert(1)</script>";
         let safe = sanitize_markdown(raw);
         assert!(!safe.contains("ghp_123456"));
         assert!(safe.contains("[redacted]"));

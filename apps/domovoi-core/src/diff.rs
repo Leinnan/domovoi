@@ -1,135 +1,555 @@
 //! Unified diffs (as `git diff` and the server print them) into files, hunks
 //! and numbered lines; plus a small line diff for edits that arrive as
 //! old/new strings.
+//!
+//! A folded row and an opened one are built by the same parser: the summary
+//! walks the patch without collecting its lines, so a path, a rename's old
+//! path, a change kind and the line counts cannot disagree with what the row
+//! shows when it is opened.
 
-use crate::view::{DiffFileView, DiffHunkView, DiffLineView};
+use crate::client::DiffChangeKind;
+use crate::view::{DiffFileView, DiffHunkView, DiffLineKind, DiffLineView};
+
+/// Above this many pairs of lines, a line diff is printed as every old line
+/// removed and every new one added: the table would cost more than the reply
+/// is worth. A summary applies the same cut, so its counts agree with the
+/// lines the opened row builds.
+const LCS_LIMIT: usize = 4_000_000;
 
 fn strip_prefix(p: &str) -> String {
-    p.strip_prefix("a/").or_else(|| p.strip_prefix("b/")).unwrap_or(p).to_owned()
+    p.strip_prefix("a/")
+        .or_else(|| p.strip_prefix("b/"))
+        .unwrap_or(p)
+        .to_owned()
 }
 
-/// `@@ -a,b +c,d @@` -> (a, c)
-fn hunk_start(header: &str) -> (u32, u32) {
-    let mut parts = header.split_whitespace().skip(1);
-    // `get`, not `[1..]`: the token may start with a character wider than a byte.
-    let num = |s: Option<&str>| s.and_then(|s| s.get(1..)?.split(',').next()?.parse().ok()).unwrap_or(1);
-    (num(parts.next()), num(parts.next()))
+/// Parses the start and length of a unified hunk range.
+fn hunk_range(token: Option<&str>, sign: char) -> Option<(u32, u32)> {
+    let range = token?.strip_prefix(sign)?;
+    match range.split_once(',') {
+        Some((start, len)) => Some((start.parse().ok()?, len.parse().ok()?)),
+        None => Some((range.parse().ok()?, 1)),
+    }
+}
+
+/// One file being read. `with_hunks` decides whether its lines are kept;
+/// the counts, path and change kind are worked out either way.
+struct FileParser {
+    view: DiffFileView,
+    has_hunks: bool,
+    /// The path on the `---` line, waiting for `+++` to say whether it moved.
+    old_hint: Option<String>,
+    /// The file began at a `diff --git` header, so its paths are already known.
+    from_git: bool,
+    /// A binary patch's payload lines are not additions or deletions.
+    binary: bool,
+    in_hunk: bool,
+    remaining: Option<(u32, u32)>,
+    old_no: u32,
+    new_no: u32,
+    with_hunks: bool,
+}
+
+impl FileParser {
+    fn new(with_hunks: bool) -> Self {
+        Self {
+            view: DiffFileView::default(),
+            has_hunks: false,
+            old_hint: None,
+            from_git: false,
+            binary: false,
+            in_hunk: false,
+            remaining: None,
+            old_no: 0,
+            new_no: 0,
+            with_hunks,
+        }
+    }
+
+    fn git_header(&mut self, rest: &str) {
+        let (old, new) = match rest.split_once(" b/") {
+            Some((a, b)) => (strip_prefix(a), b.to_owned()),
+            None => (String::new(), rest.to_owned()),
+        };
+        // The old side of a rename is the path before `b/`; for a plain
+        // modification it is the same path and not worth carrying.
+        if !old.is_empty() && old != new {
+            self.view.old_path = Some(old);
+        }
+        self.view.path = new;
+        self.from_git = true;
+    }
+
+    fn hunk_has_data_left(&self) -> bool {
+        self.in_hunk && self.remaining.is_some_and(|remaining| remaining != (0, 0))
+    }
+
+    /// Reads one line, distinguishing metadata from hunk content.
+    fn line(&mut self, line: &str) {
+        if self.binary {
+            return;
+        }
+        if self.hunk_has_data_left() && line.starts_with(['+', '-', ' ', '\\']) {
+            self.hunk_line(line);
+        } else if line.starts_with("new file mode") {
+            self.view.change = DiffChangeKind::Added;
+            self.view.old_path = None;
+            self.old_hint = None;
+        } else if line.starts_with("deleted file mode") {
+            self.view.change = DiffChangeKind::Deleted;
+        } else if let Some(path) = line.strip_prefix("rename from ") {
+            self.view.change = DiffChangeKind::Renamed;
+            self.view.old_path = Some(path.to_owned());
+        } else if let Some(path) = line.strip_prefix("rename to ") {
+            self.view.change = DiffChangeKind::Renamed;
+            self.view.path = path.to_owned();
+        } else if let Some(path) = line.strip_prefix("copy from ") {
+            self.view.old_path = Some(path.to_owned());
+        } else if let Some(path) = line.strip_prefix("copy to ") {
+            self.view.path = path.to_owned();
+        } else if line.starts_with("Binary files ")
+            || line == "GIT binary patch"
+            || line.starts_with("Binary files differ")
+        {
+            self.view.change = DiffChangeKind::Binary;
+            self.binary = true;
+            self.in_hunk = false;
+        } else if let Some(p) = line.strip_prefix("--- ") {
+            self.in_hunk = false;
+            if p == "/dev/null" {
+                self.view.change = DiffChangeKind::Added;
+                self.view.old_path = None;
+                self.old_hint = None;
+            } else {
+                let old = strip_prefix(p);
+                if !self.from_git && self.view.path.is_empty() {
+                    self.view.path = old.clone();
+                }
+                self.old_hint = Some(old);
+            }
+        } else if let Some(p) = line.strip_prefix("+++ ") {
+            self.in_hunk = false;
+            if p == "/dev/null" {
+                self.view.change = DiffChangeKind::Deleted;
+            } else {
+                let new = strip_prefix(p);
+                if self.from_git {
+                    if self.view.path.is_empty() {
+                        self.view.path = new;
+                    }
+                } else {
+                    if let Some(old) = self.old_hint.take()
+                        && old != new
+                    {
+                        self.view.old_path = Some(old);
+                    }
+                    self.view.path = new;
+                }
+            }
+        } else if line.starts_with("@@") {
+            let mut fields = line.split_whitespace().skip(1);
+            let old = hunk_range(fields.next(), '-');
+            let new = hunk_range(fields.next(), '+');
+            self.old_no = old.map_or(1, |(start, _)| start);
+            self.new_no = new.map_or(1, |(start, _)| start);
+            self.remaining = old.zip(new).map(|((_, old), (_, new))| (old, new));
+            self.in_hunk = true;
+            self.has_hunks = true;
+            if self.with_hunks {
+                self.view.hunks.push(DiffHunkView {
+                    header: line.to_owned(),
+                    lines: vec![],
+                });
+            }
+        } else if self.in_hunk {
+            self.hunk_line(line);
+        }
+    }
+
+    fn hunk_line(&mut self, line: &str) {
+        let (kind, text, old, new) = match line.as_bytes().first() {
+            Some(b'+') => (DiffLineKind::Add, &line[1..], None, Some(self.new_no)),
+            Some(b'-') => (DiffLineKind::Del, &line[1..], Some(self.old_no), None),
+            Some(b'\\') => (DiffLineKind::Note, line, None, None),
+            _ => (
+                DiffLineKind::Ctx,
+                line.strip_prefix(' ').unwrap_or(line),
+                Some(self.old_no),
+                Some(self.new_no),
+            ),
+        };
+        match kind {
+            DiffLineKind::Add => {
+                self.new_no = self.new_no.saturating_add(1);
+                self.view.additions += 1;
+            }
+            DiffLineKind::Del => {
+                self.old_no = self.old_no.saturating_add(1);
+                self.view.deletions += 1;
+            }
+            DiffLineKind::Ctx => {
+                self.old_no = self.old_no.saturating_add(1);
+                self.new_no = self.new_no.saturating_add(1);
+            }
+            DiffLineKind::Note => {}
+        }
+        if let Some((old_left, new_left)) = &mut self.remaining {
+            *old_left = old_left.saturating_sub(u32::from(old.is_some()));
+            *new_left = new_left.saturating_sub(u32::from(new.is_some()));
+        }
+        if self.with_hunks
+            && let Some(h) = self.view.hunks.last_mut()
+        {
+            h.lines.push(DiffLineView {
+                kind,
+                old_line: old,
+                new_line: new,
+                text: text.into(),
+            });
+        }
+    }
+
+    fn finish(self) -> ParsedFile {
+        ParsedFile {
+            view: self.view,
+            has_hunks: self.has_hunks,
+        }
+    }
+}
+
+/// One file a patch parser read, and whether it had a hunk (a summary needs
+/// that even when it did not collect the lines).
+struct ParsedFile {
+    view: DiffFileView,
+    has_hunks: bool,
+}
+
+/// The one patch parser: every file when `first_only` is false, its lines
+/// only when `with_hunks` is true.
+fn parse_patch(patch: &str, with_hunks: bool, first_only: bool) -> Vec<ParsedFile> {
+    let mut files: Vec<ParsedFile> = vec![];
+    let mut current: Option<FileParser> = None;
+    for line in patch.lines() {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            if current.is_some() && first_only {
+                break;
+            }
+            if let Some(file) = current.take() {
+                files.push(file.finish());
+            }
+            let mut file = FileParser::new(with_hunks);
+            file.git_header(rest);
+            current = Some(file);
+            continue;
+        }
+        if current.is_none() {
+            if line.starts_with("--- ") {
+                current = Some(FileParser::new(with_hunks));
+            } else {
+                continue;
+            }
+        }
+        let Some(file) = current.as_mut() else {
+            continue;
+        };
+        // A plain `diff -u` starts a second file at its `---` line; a git
+        // patch's `---` belongs to the file its `diff --git` began.
+        if !file.from_git
+            && line.starts_with("--- ")
+            && file.has_hunks
+            && !file.hunk_has_data_left()
+        {
+            if first_only {
+                break;
+            }
+            let old = current.take();
+            if let Some(file) = old {
+                files.push(file.finish());
+            }
+            let mut next = FileParser::new(with_hunks);
+            next.line(line);
+            current = Some(next);
+            continue;
+        }
+        file.line(line);
+    }
+    if let Some(file) = current {
+        files.push(file.finish());
+    }
+    files
 }
 
 pub fn parse_unified(diff: &str) -> Vec<DiffFileView> {
-    let mut files: Vec<DiffFileView> = vec![];
-    let (mut old_no, mut new_no) = (0u32, 0u32);
-    for line in diff.lines() {
-        if let Some(rest) = line.strip_prefix("diff --git ") {
-            let mut f = DiffFileView { change: "modified".into(), ..Default::default() };
-            if let Some((a, b)) = rest.split_once(" b/") {
-                f.path = b.to_owned();
-                let a = strip_prefix(a);
-                if a != f.path {
-                    f.old_path = Some(a);
-                }
-            }
-            files.push(f);
-            continue;
-        }
-        let Some(f) = files.last_mut() else {
-            // A diff without `diff --git` headers (e.g. plain `diff -u`).
-            if line.starts_with("--- ") {
-                files.push(DiffFileView { change: "modified".into(), ..Default::default() });
-            }
-            continue;
-        };
-        if line.starts_with("new file mode") {
-            f.change = "added".into();
-        } else if line.starts_with("deleted file mode") {
-            f.change = "deleted".into();
-        } else if line.starts_with("rename from ") {
-            f.change = "renamed".into();
-        } else if line.starts_with("Binary files ") {
-            f.change = "binary".into();
-        } else if let Some(p) = line.strip_prefix("+++ ") {
-            if p != "/dev/null" && f.path.is_empty() {
-                f.path = strip_prefix(p);
-            }
-        } else if let Some(p) = line.strip_prefix("--- ") {
-            if p == "/dev/null" {
-                f.change = "added".into();
-            } else if f.path.is_empty() {
-                f.path = strip_prefix(p);
-            }
-        } else if line.starts_with("@@") {
-            let (o, n) = hunk_start(line);
-            old_no = o;
-            new_no = n;
-            f.hunks.push(DiffHunkView { header: line.to_owned(), lines: vec![] });
-        } else if let Some(h) = f.hunks.last_mut() {
-            let (kind, text, old, new) = match line.as_bytes().first() {
-                Some(b'+') => ("add", &line[1..], None, Some(new_no)),
-                Some(b'-') => ("del", &line[1..], Some(old_no), None),
-                Some(b'\\') => ("note", line, None, None),
-                _ => ("ctx", line.strip_prefix(' ').unwrap_or(line), Some(old_no), Some(new_no)),
-            };
-            match kind {
-                "add" => {
-                    new_no = new_no.saturating_add(1);
-                    f.additions += 1;
-                }
-                "del" => {
-                    old_no = old_no.saturating_add(1);
-                    f.deletions += 1;
-                }
-                "ctx" => {
-                    old_no = old_no.saturating_add(1);
-                    new_no = new_no.saturating_add(1);
-                }
-                _ => {}
-            }
-            h.lines.push(DiffLineView { kind: kind.into(), old_line: old, new_line: new, text: text.to_owned() });
+    parse_patch(diff, true, false)
+        .into_iter()
+        .map(|file| file.view)
+        .collect()
+}
+
+/// A file change as a row shows it before its lines are opened: what kind of
+/// change it is, on which file (and on which it was, for a rename), how many
+/// lines it adds and removes, and whether there is anything to open. Building
+/// a diff's lines costs about a tenth of a millisecond for a large edit and
+/// kilobytes to keep, so a row folded over it keeps this instead.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiffSummary {
+    pub path: String,
+    pub old_path: Option<String>,
+    pub change: DiffChangeKind,
+    pub additions: u32,
+    pub deletions: u32,
+    pub has_hunks: bool,
+}
+
+impl DiffSummary {
+    /// The file as a folded row carries it: its paths and counts, no lines.
+    pub fn folded(&self) -> DiffFileView {
+        DiffFileView {
+            path: self.path.clone(),
+            old_path: self.old_path.clone(),
+            change: self.change,
+            additions: self.additions,
+            deletions: self.deletions,
+            ..Default::default()
         }
     }
-    files
+
+    fn of(file: ParsedFile) -> Self {
+        let ParsedFile { view, has_hunks } = file;
+        Self {
+            path: view.path,
+            old_path: view.old_path,
+            change: view.change,
+            additions: view.additions,
+            deletions: view.deletions,
+            has_hunks,
+        }
+    }
+}
+
+/// The common prefix and suffix two texts share, and what is left in between.
+fn trimmed(a: &[&str], b: &[&str]) -> (usize, usize, usize, usize) {
+    let mut prefix = 0;
+    while prefix < a.len() && prefix < b.len() && a[prefix] == b[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while suffix < a.len() - prefix
+        && suffix < b.len() - prefix
+        && a[a.len() - 1 - suffix] == b[b.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    (prefix, a.len() - suffix, prefix, b.len() - suffix)
+}
+
+/// Whether every line of `short` appears in `long` in the same order.
+fn is_subsequence(short: &[&str], long: &[&str]) -> bool {
+    let mut at = 0;
+    for line in long {
+        if at < short.len() && *line == short[at] {
+            at += 1;
+            if at == short.len() {
+                return true;
+            }
+        }
+    }
+    at == short.len()
+}
+
+/// The length of the longest common subsequence of two slices, with one
+/// rolling row: O(min(n, m)) memory instead of a cell for every pair.
+fn lcs_len(a: &[&str], b: &[&str]) -> usize {
+    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    let mut previous = vec![0u32; short.len() + 1];
+    let mut current = vec![0u32; short.len() + 1];
+    for line in long {
+        for (x, other) in short.iter().enumerate() {
+            current[x + 1] = if line == other {
+                previous[x] + 1
+            } else {
+                previous[x + 1].max(current[x])
+            };
+        }
+        std::mem::swap(&mut previous, &mut current);
+        current.fill(0);
+    }
+    previous[short.len()] as usize
+}
+
+/// How many lines two slices have in common, counting duplicates: a line
+/// that appears twice in both counts twice. This is the most an LCS can be,
+/// and matches the LCS when one side is a subsequence of the other.
+fn common_lines(a: &[&str], b: &[&str]) -> usize {
+    let (small, large) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    let mut counts: rustc_hash::FxHashMap<&str, u32> = rustc_hash::FxHashMap::default();
+    for line in small {
+        *counts.entry(line).or_insert(0) += 1;
+    }
+    let mut common = 0;
+    for line in large {
+        if let Some(left) = counts.get_mut(line)
+            && *left > 0
+        {
+            *left -= 1;
+            common += 1;
+        }
+    }
+    common
+}
+
+/// What an old/new edit adds and removes, exactly as `diff_texts` prints it,
+/// without building a line. A moved block counts as removed and added again,
+/// because that is what the opened diff shows.
+fn text_counts(a: &[&str], b: &[&str]) -> (u32, u32) {
+    if a.len().saturating_mul(b.len()) > LCS_LIMIT {
+        return (b.len() as u32, a.len() as u32);
+    }
+    let (a_start, a_end, b_start, b_end) = trimmed(a, b);
+    let (a_mid, b_mid) = (&a[a_start..a_end], &b[b_start..b_end]);
+    // Disjoint sides and entire subsequences can be counted without a table.
+    let common = common_lines(a_mid, b_mid);
+    let lcs = if common == 0 {
+        0
+    } else if is_subsequence(a_mid, b_mid) || is_subsequence(b_mid, a_mid) {
+        a_mid.len().min(b_mid.len())
+    } else {
+        lcs_len(a_mid, b_mid)
+    };
+    let (removed, added) = (a_mid.len() - lcs, b_mid.len() - lcs);
+    (added as u32, removed as u32)
+}
+
+/// What a row says of an edit before its lines are opened: its path, how many
+/// lines it adds and removes, and whether it can be opened. It applies the
+/// same cutoff and LCS count as the opened row.
+pub fn diff_texts_summary(path: String, old: &str, new: &str) -> DiffSummary {
+    let a: Vec<&str> = old.lines().collect();
+    let b: Vec<&str> = new.lines().collect();
+    let (additions, deletions) = text_counts(&a, &b);
+    DiffSummary {
+        path,
+        old_path: None,
+        change: if old.is_empty() {
+            DiffChangeKind::Added
+        } else {
+            DiffChangeKind::Modified
+        },
+        additions,
+        deletions,
+        // `diff_texts` always gives its file one hunk, so a row can open it.
+        has_hunks: true,
+    }
+}
+
+/// The first file of a unified patch, as `parse_unified` would summarize it,
+/// without building its lines.
+pub fn patch_summary(patch: &str) -> DiffSummary {
+    parse_patch(patch, false, true)
+        .into_iter()
+        .next()
+        .map(DiffSummary::of)
+        .unwrap_or(DiffSummary {
+            path: String::new(),
+            old_path: None,
+            change: DiffChangeKind::Modified,
+            additions: 0,
+            deletions: 0,
+            has_hunks: false,
+        })
 }
 
 /// A one-hunk diff of two texts (longest-common-subsequence on lines).
 pub fn diff_texts(path: &str, old: &str, new: &str) -> DiffFileView {
     let a: Vec<&str> = old.lines().collect();
     let b: Vec<&str> = new.lines().collect();
-    // LCS table; edits are small (tool calls), so O(n*m) is fine with a cap.
-    let mut lines = vec![];
-    if a.len() * b.len() > 4_000_000 {
-        lines.extend(a.iter().enumerate().map(|(i, t)| DiffLineView { kind: "del".into(), old_line: Some(i as u32 + 1), new_line: None, text: (*t).into() }));
-        lines.extend(b.iter().enumerate().map(|(i, t)| DiffLineView { kind: "add".into(), old_line: None, new_line: Some(i as u32 + 1), text: (*t).into() }));
+    let over_limit = a.len().saturating_mul(b.len()) > LCS_LIMIT;
+    // The full edit determines the cutoff. Below it, the original traceback
+    // always matches the shared prefix, and can match duplicate suffix lines earlier.
+    let prefix = if over_limit {
+        0
     } else {
-        let mut t = vec![vec![0u32; b.len() + 1]; a.len() + 1];
-        for i in (0..a.len()).rev() {
-            for j in (0..b.len()).rev() {
-                t[i][j] = if a[i] == b[j] { t[i + 1][j + 1] + 1 } else { t[i + 1][j].max(t[i][j + 1]) };
+        a.iter().zip(&b).take_while(|(old, new)| old == new).count()
+    };
+    let (a_mid, b_mid) = (&a[prefix..], &b[prefix..]);
+    let mut lines = vec![];
+    lines.extend(a[..prefix].iter().enumerate().map(|(i, t)| DiffLineView {
+        kind: DiffLineKind::Ctx,
+        old_line: Some(i as u32 + 1),
+        new_line: Some(i as u32 + 1),
+        text: (*t).into(),
+    }));
+    if over_limit {
+        lines.extend(a_mid.iter().enumerate().map(|(i, t)| DiffLineView {
+            kind: DiffLineKind::Del,
+            old_line: Some((prefix + i) as u32 + 1),
+            new_line: None,
+            text: (*t).into(),
+        }));
+        lines.extend(b_mid.iter().enumerate().map(|(i, t)| DiffLineView {
+            kind: DiffLineKind::Add,
+            old_line: None,
+            new_line: Some((prefix + i) as u32 + 1),
+            text: (*t).into(),
+        }));
+    } else {
+        let mut t = vec![vec![0u32; b_mid.len() + 1]; a_mid.len() + 1];
+        for i in (0..a_mid.len()).rev() {
+            for j in (0..b_mid.len()).rev() {
+                t[i][j] = if a_mid[i] == b_mid[j] {
+                    t[i + 1][j + 1] + 1
+                } else {
+                    t[i + 1][j].max(t[i][j + 1])
+                };
             }
         }
         let (mut i, mut j) = (0, 0);
-        while i < a.len() || j < b.len() {
-            if i < a.len() && j < b.len() && a[i] == b[j] {
-                lines.push(DiffLineView { kind: "ctx".into(), old_line: Some(i as u32 + 1), new_line: Some(j as u32 + 1), text: a[i].into() });
+        while i < a_mid.len() || j < b_mid.len() {
+            if i < a_mid.len() && j < b_mid.len() && a_mid[i] == b_mid[j] {
+                lines.push(DiffLineView {
+                    kind: DiffLineKind::Ctx,
+                    old_line: Some((prefix + i) as u32 + 1),
+                    new_line: Some((prefix + j) as u32 + 1),
+                    text: a_mid[i].into(),
+                });
                 i += 1;
                 j += 1;
-            } else if i < a.len() && (j == b.len() || t[i + 1][j] >= t[i][j + 1]) {
+            } else if i < a_mid.len() && (j == b_mid.len() || t[i + 1][j] >= t[i][j + 1]) {
                 // Deletions before additions, as git prints them.
-                lines.push(DiffLineView { kind: "del".into(), old_line: Some(i as u32 + 1), new_line: None, text: a[i].into() });
+                lines.push(DiffLineView {
+                    kind: DiffLineKind::Del,
+                    old_line: Some((prefix + i) as u32 + 1),
+                    new_line: None,
+                    text: a_mid[i].into(),
+                });
                 i += 1;
             } else {
-                lines.push(DiffLineView { kind: "add".into(), old_line: None, new_line: Some(j as u32 + 1), text: b[j].into() });
+                lines.push(DiffLineView {
+                    kind: DiffLineKind::Add,
+                    old_line: None,
+                    new_line: Some((prefix + j) as u32 + 1),
+                    text: b_mid[j].into(),
+                });
                 j += 1;
             }
         }
     }
-    let additions = lines.iter().filter(|l| l.kind == "add").count() as u32;
-    let deletions = lines.iter().filter(|l| l.kind == "del").count() as u32;
+    let additions = lines.iter().filter(|l| l.kind == DiffLineKind::Add).count() as u32;
+    let deletions = lines.iter().filter(|l| l.kind == DiffLineKind::Del).count() as u32;
+    debug_assert_eq!((additions, deletions), text_counts(&a, &b));
     DiffFileView {
         path: path.into(),
-        change: if old.is_empty() { "added".into() } else { "modified".into() },
+        change: if old.is_empty() {
+            DiffChangeKind::Added
+        } else {
+            DiffChangeKind::Modified
+        },
         additions,
         deletions,
-        hunks: vec![DiffHunkView { header: String::new(), lines }],
+        hunks: vec![DiffHunkView {
+            header: String::new(),
+            lines,
+        }],
         ..Default::default()
     }
 }
@@ -143,13 +563,19 @@ mod tests {
         let d = "diff --git a/src/a.rs b/src/a.rs\nindex 1..2 100644\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -3,3 +3,4 @@ fn x\n ctx\n-old\n+new\n+more\n ctx2\ndiff --git a/new.txt b/new.txt\nnew file mode 100644\n--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1 @@\n+hi\n\\ No newline at end of file\n";
         let f = parse_unified(d);
         assert_eq!(f.len(), 2);
-        assert_eq!((f[0].path.as_str(), f[0].additions, f[0].deletions), ("src/a.rs", 2, 1));
+        assert_eq!(
+            (f[0].path.as_str(), f[0].additions, f[0].deletions),
+            ("src/a.rs", 2, 1)
+        );
         let l = &f[0].hunks[0].lines;
         assert_eq!((l[0].old_line, l[0].new_line), (Some(3), Some(3)));
         assert_eq!((l[1].kind.as_str(), l[1].old_line), ("del", Some(4)));
         assert_eq!((l[2].kind.as_str(), l[2].new_line), ("add", Some(4)));
         assert_eq!((l[4].old_line, l[4].new_line), (Some(5), Some(6)));
-        assert_eq!((f[1].change.as_str(), f[1].hunks[0].lines[1].kind.as_str()), ("added", "note"));
+        assert_eq!(
+            (f[1].change.as_str(), f[1].hunks[0].lines[1].kind.as_str()),
+            ("added", "note")
+        );
     }
 
     #[test]
@@ -159,8 +585,139 @@ mod tests {
         let d = "--- a/x\n+++ b/x\n@@ 函数 @@\n+a\n@@ -1 +4294967295 @@\n+b\n c\n";
         let f = parse_unified(d);
         assert_eq!(f[0].hunks.len(), 2);
-        assert_eq!(f[0].hunks[0].lines[0].new_line, Some(1), "an unreadable start counts from 1");
-        assert_eq!(f[0].hunks[1].lines[1].new_line, Some(u32::MAX), "held at the largest line number");
+        assert_eq!(
+            f[0].hunks[0].lines[0].new_line,
+            Some(1),
+            "an unreadable start counts from 1"
+        );
+        assert_eq!(
+            f[0].hunks[1].lines[1].new_line,
+            Some(u32::MAX),
+            "held at the largest line number"
+        );
+    }
+
+    /// A folded row's counts are the opened diff's, for the edits that change
+    /// lines rather than move them (a moved block counts as removed and added
+    /// again, exactly as the opened row prints it).
+    #[test]
+    fn a_folded_summary_counts_what_the_opened_diff_counts() {
+        for (old, new) in [
+            ("a\nb\nc\n", "a\nB\nc\n"),
+            ("", "x\ny\n"),
+            ("x\ny\n", ""),
+            ("a\nb\n", "a\nb\n"),
+            ("", ""),
+            ("a\nb\nc\nd\n", "c\nd\na\nb\n"),
+            ("same\nsame\nsame\nlast\n", "same\nsame\nsame\nchanged\n"),
+        ] {
+            let opened = diff_texts("f.rs", old, new);
+            let folded = diff_texts_summary("f.rs".into(), old, new);
+            assert_eq!(
+                (folded.additions, folded.deletions),
+                (opened.additions, opened.deletions),
+                "{old:?} -> {new:?}"
+            );
+            assert_eq!(folded.path, opened.path);
+            assert_eq!(folded.change, opened.change);
+            assert_eq!(folded.has_hunks, !opened.hunks.is_empty());
+        }
+    }
+
+    /// A folded patch says what the first file of the patch says.
+    #[test]
+    fn a_folded_patch_summary_says_what_the_opened_file_says() {
+        let patch = "diff --git a/x.rs b/x.rs\n--- a/x.rs\n+++ b/x.rs\n@@ -1,2 +1,3 @@\n-one\n+uno\n+extra\n two\n";
+        let opened = parse_unified(patch).into_iter().next().expect("a file");
+        let folded = patch_summary(patch);
+        assert_eq!(
+            (
+                folded.path.as_str(),
+                folded.change,
+                folded.additions,
+                folded.deletions,
+                folded.has_hunks
+            ),
+            (
+                opened.path.as_str(),
+                opened.change,
+                opened.additions,
+                opened.deletions,
+                !opened.hunks.is_empty()
+            )
+        );
+        assert_eq!(
+            (folded.additions, folded.deletions),
+            (2, 1),
+            "one line replaced, one added"
+        );
+    }
+
+    /// Renames, deletions, additions and binary patches agree on the path,
+    /// the old path, the change kind and the counts.
+    #[test]
+    fn folded_and_opened_agree_on_every_change_kind() {
+        let patches = [
+            "diff --git a/src/old.rs b/src/new.rs\nsimilarity index 90%\nrename from src/old.rs\nrename to src/new.rs\nindex 1..2 100644\n--- a/src/old.rs\n+++ b/src/new.rs\n@@ -1,2 +1,2 @@\n same\n-old\n+new\n",
+            "diff --git a/gone.txt b/gone.txt\ndeleted file mode 100644\n--- a/gone.txt\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-one\n-two\n",
+            "diff --git a/fresh.txt b/fresh.txt\nnew file mode 100644\n--- /dev/null\n+++ b/fresh.txt\n@@ -0,0 +1,2 @@\n+one\n+two\n",
+            "diff --git a/logo.png b/logo.png\nindex 1..2 100644\nBinary files a/logo.png and b/logo.png differ\n",
+            "diff --git a/old.bin b/new.bin\nsimilarity index 100%\nrename from old.bin\nrename to new.bin\n",
+            "--- deleted.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\n",
+            "--- /dev/null\n+++ added.txt\n@@ -0,0 +1 @@\n+there\n",
+        ];
+        for patch in patches {
+            let opened = parse_unified(patch).into_iter().next().expect("a file");
+            let folded = patch_summary(patch);
+            assert_eq!(
+                (
+                    folded.path.as_str(),
+                    folded.old_path.as_deref(),
+                    folded.change,
+                    folded.additions,
+                    folded.deletions,
+                    folded.has_hunks
+                ),
+                (
+                    opened.path.as_str(),
+                    opened.old_path.as_deref(),
+                    opened.change,
+                    opened.additions,
+                    opened.deletions,
+                    !opened.hunks.is_empty()
+                ),
+                "{patch}"
+            );
+        }
+    }
+
+    #[test]
+    fn header_like_edits_are_content_and_plain_files_share_boundaries() {
+        let patch = "--- old.txt\n+++ new.txt\n@@ -1,2 +1,2 @@\n--- old text\n+++ new text\n tail\n--- second.txt\n+++ second.txt\n@@ -1 +1 @@\n-a\n+b\n";
+        let files = parse_unified(patch);
+        assert_eq!(files.len(), 2);
+        let first = &files[0];
+        let lines: Vec<_> = first.hunks[0]
+            .lines
+            .iter()
+            .map(|line| line.text.as_ref())
+            .collect();
+        assert_eq!(lines, ["-- old text", "++ new text", "tail"]);
+        let folded = patch_summary(patch);
+        assert_eq!((folded.additions, folded.deletions), (1, 1));
+        assert_eq!(folded.path, first.path);
+    }
+
+    #[test]
+    fn duplicate_suffix_keeps_the_parent_traceback() {
+        let diff = diff_texts("f.txt", "a\nx\n", "x\nx\n");
+        let matches: Vec<_> = diff.hunks[0]
+            .lines
+            .iter()
+            .filter(|line| line.kind == DiffLineKind::Ctx)
+            .map(|line| (line.old_line, line.new_line))
+            .collect();
+        assert_eq!(matches, [(Some(2), Some(1))]);
     }
 
     #[test]
@@ -169,5 +726,18 @@ mod tests {
         let kinds: Vec<&str> = f.hunks[0].lines.iter().map(|l| l.kind.as_str()).collect();
         assert_eq!(kinds, ["ctx", "del", "add", "ctx", "add"]);
         assert_eq!((f.additions, f.deletions), (2, 1));
+    }
+
+    #[test]
+    fn a_large_edit_keeps_the_existing_cut() {
+        let old = "same\n".repeat(3000);
+        let new = format!("{old}different\n");
+        let opened = diff_texts("big.txt", &old, &new);
+        let folded = diff_texts_summary("big.txt".into(), &old, &new);
+        assert_eq!(
+            (folded.additions, folded.deletions),
+            (opened.additions, opened.deletions)
+        );
+        assert_eq!((folded.additions, folded.deletions), (3001, 3000));
     }
 }

@@ -18,15 +18,25 @@ pub struct GitError {
 
 async fn git_env(cwd: &str, args: &[&str], env: &[(&str, &str)]) -> Result<String, GitError> {
     let mut cmd = crate::process::command("git");
-    cmd.args(args).current_dir(cwd).env("GIT_OPTIONAL_LOCKS", "0");
+    cmd.args(args)
+        .current_dir(cwd)
+        .env("GIT_OPTIONAL_LOCKS", "0");
     for (k, v) in env {
         cmd.env(k, v);
     }
-    let out = crate::process::output(cmd, crate::process::SLOW).await.map_err(|e| GitError { command: args.join(" "), stderr: e.to_string() })?;
+    let out = crate::process::output(cmd, crate::process::SLOW)
+        .await
+        .map_err(|e| GitError {
+            command: args.join(" "),
+            stderr: e.to_string(),
+        })?;
     if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        Ok(crate::util::decode_output(&out.stdout))
     } else {
-        Err(GitError { command: args.join(" "), stderr: String::from_utf8_lossy(&out.stderr).trim().to_owned() })
+        Err(GitError {
+            command: args.join(" "),
+            stderr: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+        })
     }
 }
 
@@ -42,15 +52,26 @@ pub fn checkpoint_ref(scope_id: &str, ordinal: u64) -> String {
 }
 
 pub async fn is_git_repository(cwd: &str) -> bool {
-    Path::new(cwd).is_dir() && git(cwd, &["rev-parse", "--is-inside-work-tree"]).await.is_ok_and(|s| s.trim() == "true")
+    Path::new(cwd).is_dir()
+        && git(cwd, &["rev-parse", "--is-inside-work-tree"])
+            .await
+            .is_ok_and(|s| s.trim() == "true")
 }
 
 /// Captures the working tree into `checkpoint_ref`; returns the commit id.
 pub async fn capture(cwd: &str, checkpoint_ref: &str) -> Result<String, GitError> {
-    let git_dir = crate::util::without_line_ending(&git(cwd, &["rev-parse", "--absolute-git-dir"]).await?).to_owned();
-    let tmp_index = format!("{git_dir}/domovoi-checkpoint-{}.index", crate::util::new_uuid());
+    let git_dir =
+        crate::util::without_line_ending(&git(cwd, &["rev-parse", "--absolute-git-dir"]).await?)
+            .to_owned();
+    let tmp_index = format!(
+        "{git_dir}/domovoi-checkpoint-{}.index",
+        crate::util::new_uuid()
+    );
     let env = [("GIT_INDEX_FILE", tmp_index.as_str())];
-    let head = git(cwd, &["rev-parse", "--verify", "--quiet", "HEAD"]).await.ok().map(|s| s.trim().to_owned());
+    let head = git(cwd, &["rev-parse", "--verify", "--quiet", "HEAD"])
+        .await
+        .ok()
+        .map(|s| s.trim().to_owned());
     let result = async {
         if head.is_some() {
             git_env(cwd, &["read-tree", "--reset", "HEAD"], &env).await?;
@@ -64,8 +85,12 @@ pub async fn capture(cwd: &str, checkpoint_ref: &str) -> Result<String, GitError
         let commit = git_env(
             cwd,
             &args,
-            &[("GIT_AUTHOR_NAME", "Domovoi"), ("GIT_AUTHOR_EMAIL", "checkpoints@domovoi.invalid"),
-              ("GIT_COMMITTER_NAME", "Domovoi"), ("GIT_COMMITTER_EMAIL", "checkpoints@domovoi.invalid")],
+            &[
+                ("GIT_AUTHOR_NAME", "Domovoi"),
+                ("GIT_AUTHOR_EMAIL", "checkpoints@domovoi.invalid"),
+                ("GIT_COMMITTER_NAME", "Domovoi"),
+                ("GIT_COMMITTER_EMAIL", "checkpoints@domovoi.invalid"),
+            ],
         )
         .await?
         .trim()
@@ -80,14 +105,45 @@ pub async fn capture(cwd: &str, checkpoint_ref: &str) -> Result<String, GitError
 
 #[cfg_attr(not(test), allow(dead_code))]
 pub async fn has_ref(cwd: &str, checkpoint_ref: &str) -> bool {
-    git(cwd, &["rev-parse", "--verify", "--quiet", &format!("{checkpoint_ref}^{{commit}}")]).await.is_ok()
+    git(
+        cwd,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{checkpoint_ref}^{{commit}}"),
+        ],
+    )
+    .await
+    .is_ok()
 }
 
 /// Restores the working tree to the checkpoint. Files created after it are
 /// removed; ignored files are left alone. The index ends up matching HEAD.
 pub async fn restore(cwd: &str, checkpoint_ref: &str) -> Result<(), GitError> {
-    let commit = git(cwd, &["rev-parse", "--verify", &format!("{checkpoint_ref}^{{commit}}")]).await?.trim().to_owned();
-    git(cwd, &["restore", &format!("--source={commit}"), "--staged", "--worktree", "--", "."]).await?;
+    let commit = git(
+        cwd,
+        &[
+            "rev-parse",
+            "--verify",
+            &format!("{checkpoint_ref}^{{commit}}"),
+        ],
+    )
+    .await?
+    .trim()
+    .to_owned();
+    git(
+        cwd,
+        &[
+            "restore",
+            &format!("--source={commit}"),
+            "--staged",
+            "--worktree",
+            "--",
+            ".",
+        ],
+    )
+    .await?;
     // Removing a new .gitignore exposes the files it hid; clean until stable.
     for _ in 0..4 {
         let out = git(cwd, &["clean", "-fd", "--", "."]).await?;
@@ -95,17 +151,40 @@ pub async fn restore(cwd: &str, checkpoint_ref: &str) -> Result<(), GitError> {
             break;
         }
     }
-    if git(cwd, &["rev-parse", "--verify", "--quiet", "HEAD"]).await.is_ok() {
+    if git(cwd, &["rev-parse", "--verify", "--quiet", "HEAD"])
+        .await
+        .is_ok()
+    {
         git(cwd, &["reset", "--quiet", "--", "."]).await?;
     } else {
-        git(cwd, &["rm", "-r", "--cached", "--quiet", "--ignore-unmatch", "--", "."]).await?;
+        git(
+            cwd,
+            &[
+                "rm",
+                "-r",
+                "--cached",
+                "--quiet",
+                "--ignore-unmatch",
+                "--",
+                ".",
+            ],
+        )
+        .await?;
     }
     Ok(())
 }
 
 /// Per-file `(path, insertions, deletions)` between two checkpoints.
-pub async fn diff_numstat(cwd: &str, from_ref: &str, to_ref: &str) -> Result<Vec<(String, u64, u64)>, GitError> {
-    let out = git(cwd, &["diff", "--numstat", "--no-renames", from_ref, to_ref]).await?;
+pub async fn diff_numstat(
+    cwd: &str,
+    from_ref: &str,
+    to_ref: &str,
+) -> Result<Vec<(String, u64, u64)>, GitError> {
+    let out = git(
+        cwd,
+        &["diff", "--numstat", "--no-renames", from_ref, to_ref],
+    )
+    .await?;
     Ok(out
         .lines()
         .filter_map(|l| {
@@ -118,8 +197,16 @@ pub async fn diff_numstat(cwd: &str, from_ref: &str, to_ref: &str) -> Result<Vec
 }
 
 /// Per-file `(path, kind, additions, deletions)` with kind `added` / `modified` / `deleted`.
-pub async fn diff_files(cwd: &str, from_ref: &str, to_ref: &str) -> Result<Vec<(String, String, u64, u64)>, GitError> {
-    let status = git(cwd, &["diff", "--name-status", "--no-renames", from_ref, to_ref]).await?;
+pub async fn diff_files(
+    cwd: &str,
+    from_ref: &str,
+    to_ref: &str,
+) -> Result<Vec<(String, String, u64, u64)>, GitError> {
+    let status = git(
+        cwd,
+        &["diff", "--name-status", "--no-renames", from_ref, to_ref],
+    )
+    .await?;
     let stats = diff_numstat(cwd, from_ref, to_ref).await?;
     Ok(status
         .lines()
@@ -130,14 +217,22 @@ pub async fn diff_files(cwd: &str, from_ref: &str, to_ref: &str) -> Result<Vec<(
                 'D' => "deleted",
                 _ => "modified",
             };
-            let (a, d) = stats.iter().find(|s| s.0 == path).map(|s| (s.1, s.2)).unwrap_or((0, 0));
+            let (a, d) = stats
+                .iter()
+                .find(|s| s.0 == path)
+                .map(|s| (s.1, s.2))
+                .unwrap_or((0, 0));
             Some((path.to_owned(), kind.to_owned(), a, d))
         })
         .collect())
 }
 
 pub async fn diff_patch(cwd: &str, from_ref: &str, to_ref: &str) -> Result<String, GitError> {
-    git(cwd, &["diff", "--no-renames", "--no-color", from_ref, to_ref]).await
+    git(
+        cwd,
+        &["diff", "--no-renames", "--no-color", from_ref, to_ref],
+    )
+    .await
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -160,7 +255,18 @@ mod tests {
         fs::write(format!("{p}/a.txt"), "one\n").unwrap();
         fs::write(format!("{p}/.gitignore"), "ignored.log\n").unwrap();
         git(p, &["add", "-A"]).await.unwrap();
-        git_env(p, &["commit", "-qm", "init"], &[("GIT_AUTHOR_NAME", "t"), ("GIT_AUTHOR_EMAIL", "t@t"), ("GIT_COMMITTER_NAME", "t"), ("GIT_COMMITTER_EMAIL", "t@t")]).await.unwrap();
+        git_env(
+            p,
+            &["commit", "-qm", "init"],
+            &[
+                ("GIT_AUTHOR_NAME", "t"),
+                ("GIT_AUTHOR_EMAIL", "t@t"),
+                ("GIT_COMMITTER_NAME", "t"),
+                ("GIT_COMMITTER_EMAIL", "t@t"),
+            ],
+        )
+        .await
+        .unwrap();
         d
     }
 
@@ -168,7 +274,8 @@ mod tests {
         pub struct Dir(std::path::PathBuf);
         impl Dir {
             pub fn new() -> Self {
-                let p = std::env::temp_dir().join(format!("domovoi-ckpt-{}", crate::util::new_uuid()));
+                let p =
+                    std::env::temp_dir().join(format!("domovoi-ckpt-{}", crate::util::new_uuid()));
                 std::fs::create_dir_all(&p).unwrap();
                 Dir(p)
             }
@@ -193,7 +300,11 @@ mod tests {
         let r0 = checkpoint_ref("scope-x", 0);
         capture(p, &r0).await.unwrap();
         assert!(has_ref(p, &r0).await);
-        assert_eq!(git(p, &["diff", "--cached", "--name-only"]).await.unwrap(), "", "index untouched");
+        assert_eq!(
+            git(p, &["diff", "--cached", "--name-only"]).await.unwrap(),
+            "",
+            "index untouched"
+        );
 
         // The agent edits, creates and deletes files.
         fs::write(format!("{p}/a.txt"), "changed\n").unwrap();
@@ -207,12 +318,34 @@ mod tests {
         assert_eq!(paths, vec!["a.txt", "new.rs", "notes.md"]);
 
         restore(p, &r0).await.unwrap();
-        assert_eq!(fs::read_to_string(format!("{p}/a.txt")).unwrap(), "one\ntwo\n");
-        assert_eq!(fs::read_to_string(format!("{p}/notes.md")).unwrap(), "draft\n");
-        assert!(!Path::new(&format!("{p}/new.rs")).exists(), "post-checkpoint file removed");
-        assert!(Path::new(&format!("{p}/ignored.log")).exists(), "ignored files left alone");
-        assert_eq!(git(p, &["diff", "--cached", "--name-only"]).await.unwrap(), "", "index matches HEAD");
-        assert_eq!(git(p, &["rev-parse", "--abbrev-ref", "HEAD"]).await.unwrap().trim(), "main");
+        assert_eq!(
+            fs::read_to_string(format!("{p}/a.txt")).unwrap(),
+            "one\ntwo\n"
+        );
+        assert_eq!(
+            fs::read_to_string(format!("{p}/notes.md")).unwrap(),
+            "draft\n"
+        );
+        assert!(
+            !Path::new(&format!("{p}/new.rs")).exists(),
+            "post-checkpoint file removed"
+        );
+        assert!(
+            Path::new(&format!("{p}/ignored.log")).exists(),
+            "ignored files left alone"
+        );
+        assert_eq!(
+            git(p, &["diff", "--cached", "--name-only"]).await.unwrap(),
+            "",
+            "index matches HEAD"
+        );
+        assert_eq!(
+            git(p, &["rev-parse", "--abbrev-ref", "HEAD"])
+                .await
+                .unwrap()
+                .trim(),
+            "main"
+        );
         delete_refs(p, &[r0.clone(), r1]).await.unwrap();
         assert!(!has_ref(p, &r0).await);
     }

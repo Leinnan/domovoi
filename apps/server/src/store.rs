@@ -3,10 +3,12 @@
 //! t3code's EventSink), then the event is broadcast to live subscribers.
 
 use crate::db::Db;
+use crate::wire::shell::ProjectShell;
+use domovoi_model::typed::{
+    DomainEvent, LastUsedModelSelection, ModelSelection, ProviderInstanceId, ThreadShell,
+};
 use rusqlite::{OptionalExtension, params};
 use std::sync::Arc;
-use crate::wire::shell::ProjectShell;
-use domovoi_model::typed::{DomainEvent, LastUsedModelSelection, ModelSelection, ProviderInstanceId, ThreadShell};
 use tokio::sync::{broadcast, watch};
 
 /// An event as the log holds it: its place in the log, what it changed, and
@@ -68,7 +70,14 @@ pub enum StoreError {
 impl Store {
     pub fn new(db: Db) -> Self {
         let (tx, _) = broadcast::channel(4096);
-        Store { db, tx, model_selection_updates: watch::channel(()).0, threads: Arc::default(), snapshot_shells: Arc::default(), blobs: None }
+        Store {
+            db,
+            tx,
+            model_selection_updates: watch::channel(()).0,
+            threads: Arc::default(),
+            snapshot_shells: Arc::default(),
+            blobs: None,
+        }
     }
 
     /// The store, moving tool results' images into `userdata`'s image store.
@@ -80,7 +89,8 @@ impl Store {
     /// Moves the bytes of the images in a turn item's tool result into the
     /// image store, when the store has one.
     pub(crate) fn externalize_images(&self, body: &mut domovoi_model::typed::EventBody) {
-        if let (Some(userdata), domovoi_model::typed::EventBody::TurnItemUpdated(item)) = (&self.blobs, body)
+        if let (Some(userdata), domovoi_model::typed::EventBody::TurnItemUpdated(item)) =
+            (&self.blobs, body)
             && item.has_inline_images()
         {
             crate::blobs::externalize(userdata, item);
@@ -108,8 +118,13 @@ impl Store {
     }
 
     /// Written in the same batch as the message and its command receipt.
-    pub fn remember_model_selection(&self, sequence: u64, selection: &ModelSelection) -> Result<(), StoreError> {
-        let encoded = serde_json::to_string(selection).map_err(|error| StoreError::Invalid(error.to_string()))?;
+    pub fn remember_model_selection(
+        &self,
+        sequence: u64,
+        selection: &ModelSelection,
+    ) -> Result<(), StoreError> {
+        let encoded = serde_json::to_string(selection)
+            .map_err(|error| StoreError::Invalid(error.to_string()))?;
         let changed = self.db.with(|conn| conn.execute(
             "INSERT INTO last_used_model_selections (provider_instance_id, model, sequence, selection) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT (provider_instance_id, model) DO UPDATE SET sequence = excluded.sequence, selection = excluded.selection
@@ -118,17 +133,25 @@ impl Store {
         ))?;
         if changed != 0 {
             let updates = self.model_selection_updates.clone();
-            self.db.after_commit_notify(move || { updates.send_replace(()); });
+            self.db.after_commit_notify(move || {
+                updates.send_replace(());
+            });
         }
         Ok(())
     }
 
-    pub fn has_last_used_model_selections(&self, instance: &ProviderInstanceId) -> Result<bool, StoreError> {
+    pub fn has_last_used_model_selections(
+        &self,
+        instance: &ProviderInstanceId,
+    ) -> Result<bool, StoreError> {
         Ok(self.db.read(|conn| conn.prepare_cached("SELECT EXISTS (SELECT 1 FROM last_used_model_selections WHERE provider_instance_id = ?1)")?
             .query_row([instance.as_str()], |row| row.get(0)))?)
     }
 
-    pub fn last_used_model_selections(&self, instance: Option<&ProviderInstanceId>) -> Result<Vec<LastUsedModelSelection>, StoreError> {
+    pub fn last_used_model_selections(
+        &self,
+        instance: Option<&ProviderInstanceId>,
+    ) -> Result<Vec<LastUsedModelSelection>, StoreError> {
         let rows = self.db.read(|conn| {
             let sql = if instance.is_some() {
                 "SELECT sequence, selection FROM last_used_model_selections WHERE provider_instance_id = ?1 ORDER BY model"
@@ -139,17 +162,26 @@ impl Store {
             let args = instance.map(ProviderInstanceId::as_str);
             query.query_map(rusqlite::params_from_iter(args), |row| Ok((row.get::<_, i64>(0)? as u64, row.get::<_, String>(1)?)))?.collect::<Result<Vec<_>, _>>()
         })?;
-        rows.into_iter().map(|(sequence, selection)| {
-            let selection = serde_json::from_str(&selection).map_err(|error| StoreError::Invalid(error.to_string()))?;
-            Ok(LastUsedModelSelection { sequence, selection })
-        }).collect()
+        rows.into_iter()
+            .map(|(sequence, selection)| {
+                let selection = serde_json::from_str(&selection)
+                    .map_err(|error| StoreError::Invalid(error.to_string()))?;
+                Ok(LastUsedModelSelection {
+                    sequence,
+                    selection,
+                })
+            })
+            .collect()
     }
 
     /// The newest event's sequence (0 with none). An error is an error: a
     /// 0 read as "nothing yet" would send clients a snapshot or a resume
     /// point that is not the log's.
     pub fn latest_sequence(&self) -> Result<u64, StoreError> {
-        Ok(self.db.read(|c| c.prepare_cached("SELECT COALESCE(MAX(sequence), 0) FROM events")?.query_row([], |r| r.get::<_, i64>(0)))? as u64)
+        Ok(self.db.read(|c| {
+            c.prepare_cached("SELECT COALESCE(MAX(sequence), 0) FROM events")?
+                .query_row([], |r| r.get::<_, i64>(0))
+        })? as u64)
     }
 
     /// Which records the events in `(after, through]` changed, in order.
@@ -160,7 +192,12 @@ impl Store {
                  WHERE sequence > ?1 AND sequence <= ?2 ORDER BY sequence",
             )?;
             let rows = st.query_map(params![after as i64, through as i64], |r| {
-                Ok(EventHead { sequence: r.get::<_, i64>(0)? as u64, aggregate_kind: r.get(1)?, aggregate_id: r.get(2)?, event_type: r.get(3)? })
+                Ok(EventHead {
+                    sequence: r.get::<_, i64>(0)? as u64,
+                    aggregate_kind: r.get(1)?,
+                    aggregate_id: r.get(2)?,
+                    event_type: r.get(3)?,
+                })
             })?;
             rows.collect()
         })?)
@@ -179,7 +216,15 @@ impl Store {
     ) -> Result<Arc<StoredEvent>, StoreError> {
         let stored = self.db.with(|c| {
             let tx = c.savepoint()?;
-            let sequence = insert_event(&tx, aggregate_kind, aggregate_id, event_type, payload, &crate::time_fmt::iso_now(), command_id)?;
+            let sequence = insert_event(
+                &tx,
+                aggregate_kind,
+                aggregate_id,
+                event_type,
+                payload,
+                &crate::time_fmt::iso_now(),
+                command_id,
+            )?;
             project(&tx)?;
             tx.commit()?;
             let stored = Arc::new(StoredEvent {
@@ -218,23 +263,35 @@ impl Store {
 
     pub fn list_projects(&self) -> Result<Vec<ProjectShell>, StoreError> {
         Ok(self.db.read(|c| {
-            let mut st = c.prepare_cached("SELECT shell FROM projects WHERE deleted = 0 ORDER BY rowid")?;
+            let mut st =
+                c.prepare_cached("SELECT shell FROM projects WHERE deleted = 0 ORDER BY rowid")?;
             let rows = st.query_map([], |r| r.get::<_, String>(0))?;
-            rows.filter_map(|r| r.map(|s| decode_project(&s)).transpose()).collect()
+            rows.filter_map(|r| r.map(|s| decode_project(&s)).transpose())
+                .collect()
         })?)
     }
 
     pub fn get_project(&self, id: &str) -> Result<Option<ProjectShell>, StoreError> {
-        Ok(self.db.read(|c| {
-            c.prepare_cached("SELECT shell FROM projects WHERE id = ?1 AND deleted = 0")?
-                .query_row(params![id], |r| r.get::<_, String>(0))
-                .optional()
-        })?
-        .and_then(|s| decode_project(&s)))
+        Ok(self
+            .db
+            .read(|c| {
+                c.prepare_cached("SELECT shell FROM projects WHERE id = ?1 AND deleted = 0")?
+                    .query_row(params![id], |r| r.get::<_, String>(0))
+                    .optional()
+            })?
+            .and_then(|s| decode_project(&s)))
     }
 
-    pub fn create_project(&self, shell: ProjectShell, command_id: Option<&str>) -> Result<Arc<StoredEvent>, StoreError> {
-        if self.list_projects()?.iter().any(|p| p.workspace_root == shell.workspace_root) {
+    pub fn create_project(
+        &self,
+        shell: ProjectShell,
+        command_id: Option<&str>,
+    ) -> Result<Arc<StoredEvent>, StoreError> {
+        if self
+            .list_projects()?
+            .iter()
+            .any(|p| crate::util::same_folder(&p.workspace_root, &shell.workspace_root))
+        {
             return Err(StoreError::Invalid(format!(
                 "A project already exists for {}",
                 shell.workspace_root
@@ -253,26 +310,51 @@ impl Store {
     }
 
     /// Replaces a live project's shell (`project.meta-updated`).
-    pub fn update_project(&self, shell: ProjectShell, command_id: Option<&str>) -> Result<Arc<StoredEvent>, StoreError> {
+    pub fn update_project(
+        &self,
+        shell: ProjectShell,
+        command_id: Option<&str>,
+    ) -> Result<Arc<StoredEvent>, StoreError> {
         if self.get_project(&shell.id)?.is_none() {
             return Err(StoreError::Invalid(format!("Unknown project {}", shell.id)));
         }
-        if self.list_projects()?.iter().any(|p| p.id != shell.id && p.workspace_root == shell.workspace_root) {
-            return Err(StoreError::Invalid(format!("A project already exists for {}", shell.workspace_root)));
+        if self.list_projects()?.iter().any(|p| {
+            p.id != shell.id && crate::util::same_folder(&p.workspace_root, &shell.workspace_root)
+        }) {
+            return Err(StoreError::Invalid(format!(
+                "A project already exists for {}",
+                shell.workspace_root
+            )));
         }
         let json = serde_json::to_string(&shell).expect("plain data serializes");
         let id = shell.id.clone();
-        self.append("project", &id, "project.meta-updated", &json, command_id, |tx| {
-            tx.execute("UPDATE projects SET shell = ?2 WHERE id = ?1", params![id, json]).map(|_| ())
-        })
+        self.append(
+            "project",
+            &id,
+            "project.meta-updated",
+            &json,
+            command_id,
+            |tx| {
+                tx.execute(
+                    "UPDATE projects SET shell = ?2 WHERE id = ?1",
+                    params![id, json],
+                )
+                .map(|_| ())
+            },
+        )
     }
 
-    pub fn delete_project(&self, id: &str, command_id: Option<&str>) -> Result<Arc<StoredEvent>, StoreError> {
+    pub fn delete_project(
+        &self,
+        id: &str,
+        command_id: Option<&str>,
+    ) -> Result<Arc<StoredEvent>, StoreError> {
         if self.get_project(id)?.is_none() {
             return Err(StoreError::Invalid(format!("Unknown project {id}")));
         }
         self.append("project", id, "project.deleted", "null", command_id, |tx| {
-            tx.execute("UPDATE projects SET deleted = 1 WHERE id = ?1", params![id]).map(|_| ())
+            tx.execute("UPDATE projects SET deleted = 1 WHERE id = ?1", params![id])
+                .map(|_| ())
         })
     }
 }
@@ -305,7 +387,14 @@ pub(crate) fn insert_event(
         "INSERT INTO events (aggregate_kind, aggregate_id, type, payload, occurred_at, command_id)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
     )?
-        .execute(params![aggregate_kind, aggregate_id, event_type, payload, occurred_at, command_id])?;
+    .execute(params![
+        aggregate_kind,
+        aggregate_id,
+        event_type,
+        payload,
+        occurred_at,
+        command_id
+    ])?;
     Ok(tx.last_insert_rowid() as u64)
 }
 
@@ -324,10 +413,21 @@ mod tests {
 
     fn shell(id: &str, root: &str) -> ProjectShell {
         ProjectShell {
-            id: id.into(), title: "p".into(), has_custom_title: false, workspace_root: root.into(),
-            repository_identity: None, default_model_selection: None, default_thread_env_mode: None,
-            auto_pull: false, favicon_path: None, project_icon: None, scripts: vec![], pinned_at: None,
-            archived_at: None, created_at: "t".into(), updated_at: "t".into(),
+            id: id.into(),
+            title: "p".into(),
+            has_custom_title: false,
+            workspace_root: root.into(),
+            repository_identity: None,
+            default_model_selection: None,
+            default_thread_env_mode: None,
+            auto_pull: false,
+            favicon_path: None,
+            project_icon: None,
+            scripts: vec![],
+            pinned_at: None,
+            archived_at: None,
+            created_at: "t".into(),
+            updated_at: "t".into(),
         }
     }
 
@@ -341,7 +441,10 @@ mod tests {
         assert_eq!(rx.recv().await.unwrap().sequence, 1);
         assert_eq!(store.list_projects().unwrap().len(), 2);
         assert_eq!(store.events_after(1, 2).unwrap().len(), 1);
-        assert!(matches!(store.create_project(shell("c", "/a"), None), Err(StoreError::Invalid(_))));
+        assert!(matches!(
+            store.create_project(shell("c", "/a"), None),
+            Err(StoreError::Invalid(_))
+        ));
         store.delete_project("a", None).unwrap();
         assert_eq!(store.list_projects().unwrap().len(), 1);
         assert_eq!(store.latest_sequence().unwrap(), 3);
@@ -351,9 +454,20 @@ mod tests {
     fn a_project_row_that_does_not_decode_is_skipped() {
         let store = Store::new(Db::open_in_memory().unwrap());
         store.create_project(shell("a", "/a"), None).unwrap();
-        store.db().with(|c| c.execute("INSERT INTO projects (id, shell) VALUES ('bad', '{\"id\": 7}')", [])).unwrap();
+        store
+            .db()
+            .with(|c| {
+                c.execute(
+                    "INSERT INTO projects (id, shell) VALUES ('bad', '{\"id\": 7}')",
+                    [],
+                )
+            })
+            .unwrap();
         let listed = store.list_projects().unwrap();
-        assert_eq!(listed.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["a"]);
+        assert_eq!(
+            listed.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            ["a"]
+        );
         assert!(store.get_project("bad").unwrap().is_none());
         assert!(store.get_project("a").unwrap().is_some());
     }

@@ -11,7 +11,10 @@ use std::sync::LazyLock;
 /// The recorded session. `DOMOVOI_FIXTURES` names another `fixtures` folder: a
 /// build kept by `tools/perf.py` reads the recording it was saved with.
 fn recording() -> std::path::PathBuf {
-    let fixtures = std::env::var_os("DOMOVOI_FIXTURES").map_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures"), Into::into);
+    let fixtures = std::env::var_os("DOMOVOI_FIXTURES").map_or_else(
+        || std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures"),
+        Into::into,
+    );
     fixtures.join("native/session1/wire.ndjson")
 }
 
@@ -32,7 +35,13 @@ struct Frames {
 fn msgpack(message: &FromServer) -> Vec<u8> {
     use serde::Serialize;
     let mut out = Vec::new();
-    message.serialize(&mut rmp_serde::Serializer::new(&mut out).with_struct_map().with_human_readable()).expect("a message is plain data");
+    message
+        .serialize(
+            &mut rmp_serde::Serializer::new(&mut out)
+                .with_struct_map()
+                .with_human_readable(),
+        )
+        .expect("a message is plain data");
     out
 }
 
@@ -69,7 +78,12 @@ static FRAMES: LazyLock<Frames> = LazyLock::new(|| {
     }
     let server_text = server.iter().map(encode_server_message).collect();
     let server_msgpack = server.iter().map(msgpack).collect();
-    Frames { client, server, server_text, server_msgpack }
+    Frames {
+        client,
+        server,
+        server_text,
+        server_msgpack,
+    }
 });
 
 fn main() {
@@ -85,35 +99,80 @@ fn main() {
     // (`tools/perf.py` reads these lines). Small frames are sent as they are:
     // compressing them costs more than it saves.
     let whole = |frames: &mut dyn Iterator<Item = &[u8]>, compress: bool| -> usize {
-        frames.map(|frame| if compress && frame.len() >= 1024 { compressed(frame).len().min(frame.len()) } else { frame.len() }).sum()
+        frames
+            .map(|frame| {
+                if compress && frame.len() >= 1024 {
+                    compressed(frame).len().min(frame.len())
+                } else {
+                    frame.len()
+                }
+            })
+            .sum()
     };
     let json = || f.server_text.iter().map(String::as_bytes);
     let binary = || f.server_msgpack.iter().map(Vec::as_slice);
-    eprintln!("PERF frames.session_bytes.json {} bytes", whole(&mut json(), false));
-    eprintln!("PERF frames.session_bytes.json_zstd {} bytes", whole(&mut json(), true));
-    eprintln!("PERF frames.session_bytes.packed {} bytes", f.server_text.iter().map(|frame| domovoi_rpc::packed::pack(frame.clone()).len()).sum::<usize>());
-    eprintln!("PERF frames.session_bytes.msgpack {} bytes", whole(&mut binary(), false));
-    eprintln!("PERF frames.session_bytes.msgpack_zstd {} bytes", whole(&mut binary(), true));
-    assert!(f.server_msgpack.iter().zip(&f.server).all(|(bytes, message)| from_msgpack(bytes).as_ref() == Some(message)), "every message reads back from MessagePack as it was");
+    eprintln!(
+        "PERF frames.session_bytes.json {} bytes",
+        whole(&mut json(), false)
+    );
+    eprintln!(
+        "PERF frames.session_bytes.json_zstd {} bytes",
+        whole(&mut json(), true)
+    );
+    eprintln!(
+        "PERF frames.session_bytes.packed {} bytes",
+        f.server_text
+            .iter()
+            .map(|frame| domovoi_rpc::packed::pack(frame.clone()).len())
+            .sum::<usize>()
+    );
+    eprintln!(
+        "PERF frames.session_bytes.msgpack {} bytes",
+        whole(&mut binary(), false)
+    );
+    eprintln!(
+        "PERF frames.session_bytes.msgpack_zstd {} bytes",
+        whole(&mut binary(), true)
+    );
+    assert!(
+        f.server_msgpack
+            .iter()
+            .zip(&f.server)
+            .all(|(bytes, message)| from_msgpack(bytes).as_ref() == Some(message)),
+        "every message reads back from MessagePack as it was"
+    );
     divan::main();
 }
 
 /// Every client frame of the session, decoded.
 #[divan::bench]
 fn decode_client_session() -> usize {
-    FRAMES.client.iter().map(|f| decode_client_frame(divan::black_box(f)).map_or(0, |m| m.len())).sum()
+    FRAMES
+        .client
+        .iter()
+        .map(|f| decode_client_frame(divan::black_box(f)).map_or(0, |m| m.len()))
+        .sum()
 }
 
 /// Every server message of the session, encoded.
 #[divan::bench]
 fn encode_server_session() -> usize {
-    FRAMES.server.iter().map(|m| encode_server_message(divan::black_box(m)).len()).sum()
+    FRAMES
+        .server
+        .iter()
+        .map(|m| encode_server_message(divan::black_box(m)).len())
+        .sum()
 }
 
 /// The largest server message alone (a config chunk), encoded.
 #[divan::bench]
 fn largest_server_message() -> usize {
-    let (i, _) = FRAMES.server_text.iter().enumerate().max_by_key(|(_, t)| t.len()).expect("frames");
+    let (i, _) = FRAMES
+        .server_text
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, t)| t.len())
+        .expect("frames");
     encode_server_message(divan::black_box(&FRAMES.server[i])).len()
 }
 
@@ -121,43 +180,83 @@ fn largest_server_message() -> usize {
 /// reads a frame into the message it is.
 #[divan::bench]
 fn decode_server_session() -> usize {
-    FRAMES.server_text.iter().filter(|t| serde_json::from_str::<FromServer>(divan::black_box(t)).is_ok()).count()
+    FRAMES
+        .server_text
+        .iter()
+        .filter(|t| serde_json::from_str::<FromServer>(divan::black_box(t)).is_ok())
+        .count()
 }
 
 /// Every server frame of the session as a client that asked for packed
 /// frames is sent it: the large ones deflated.
 #[divan::bench]
 fn pack_server_session(bencher: divan::Bencher) {
-    bencher.with_inputs(|| FRAMES.server_text.clone()).bench_values(|frames| frames.into_iter().map(|frame| domovoi_rpc::packed::pack(frame).len()).sum::<usize>());
+    bencher
+        .with_inputs(|| FRAMES.server_text.clone())
+        .bench_values(|frames| {
+            frames
+                .into_iter()
+                .map(|frame| domovoi_rpc::packed::pack(frame).len())
+                .sum::<usize>()
+        });
 }
 
 /// And read back by that client.
 #[divan::bench]
 fn unpack_server_session(bencher: divan::Bencher) {
-    let packed: Vec<String> = FRAMES.server_text.iter().map(|frame| domovoi_rpc::packed::pack(frame.clone())).collect();
-    bencher.bench(|| packed.iter().map(|frame| domovoi_rpc::packed::unpack(divan::black_box(frame)).map_or(0, |text| text.len())).sum::<usize>());
+    let packed: Vec<String> = FRAMES
+        .server_text
+        .iter()
+        .map(|frame| domovoi_rpc::packed::pack(frame.clone()))
+        .collect();
+    bencher.bench(|| {
+        packed
+            .iter()
+            .map(|frame| {
+                domovoi_rpc::packed::unpack(divan::black_box(frame)).map_or(0, |text| text.len())
+            })
+            .sum::<usize>()
+    });
 }
 
 /// Every server message of the session, encoded as MessagePack.
 #[divan::bench]
 fn encode_server_session_msgpack() -> usize {
-    FRAMES.server.iter().map(|m| msgpack(divan::black_box(m)).len()).sum()
+    FRAMES
+        .server
+        .iter()
+        .map(|m| msgpack(divan::black_box(m)).len())
+        .sum()
 }
 
 /// Every server message of the session read back from MessagePack.
 #[divan::bench]
 fn decode_server_session_msgpack() -> usize {
-    FRAMES.server_msgpack.iter().filter(|b| from_msgpack(divan::black_box(b)).is_some()).count()
+    FRAMES
+        .server_msgpack
+        .iter()
+        .filter(|b| from_msgpack(divan::black_box(b)).is_some())
+        .count()
 }
 
 /// Every server frame of a kilobyte or more compressed, from its JSON and
 /// from its MessagePack: what compression would add to each message's cost.
 #[divan::bench]
 fn compress_server_session_json() -> usize {
-    FRAMES.server_text.iter().filter(|t| t.len() >= 1024).map(|t| compressed(divan::black_box(t.as_bytes())).len()).sum()
+    FRAMES
+        .server_text
+        .iter()
+        .filter(|t| t.len() >= 1024)
+        .map(|t| compressed(divan::black_box(t.as_bytes())).len())
+        .sum()
 }
 
 #[divan::bench]
 fn compress_server_session_msgpack() -> usize {
-    FRAMES.server_msgpack.iter().filter(|b| b.len() >= 1024).map(|b| compressed(divan::black_box(b)).len()).sum()
+    FRAMES
+        .server_msgpack
+        .iter()
+        .filter(|b| b.len() >= 1024)
+        .map(|b| compressed(divan::black_box(b)).len())
+        .sum()
 }

@@ -93,11 +93,23 @@ pub struct PullRequestSnapshot {
     pub is_draft: bool,
     pub updated_at: Option<Timestamp>,
     pub synced_at: Timestamp,
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub closed_at: Option<Option<Timestamp>>,
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub merged_at: Option<Option<Timestamp>>,
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub author: Option<Option<PullRequestActor>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub additions: Option<u64>,
@@ -105,9 +117,17 @@ pub struct PullRequestSnapshot {
     pub deletions: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changed_files: Option<u64>,
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub review_decision: Option<Option<PullRequestReviewDecision>>,
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub checks_state: Option<Option<PullRequestChecksState>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mergeability: Option<PullRequestMergeability>,
@@ -178,12 +198,20 @@ pub struct PullRequestWatch {
     pub conflicting: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rebase_required: Option<bool>,
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub merge_queue_removal_id: Option<Option<String>>,
     pub wakes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub awaiting_baseline: Option<WatchBaseline>,
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub checks_awaited_since: Option<Option<Timestamp>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checks_pending: Option<bool>,
@@ -219,7 +247,12 @@ impl PullRequestWatchPolicy {
     /// The watch of a pull request a person made from a thread: the agent is
     /// woken only to fix what failed, at most `max_fix_attempts` times.
     pub fn following(wake_on_failed_checks: bool, max_fix_attempts: u64) -> Self {
-        PullRequestWatchPolicy { wake_on_failed_checks, wake_on_passed: false, wake_on_merged: false, max_fix_attempts }
+        PullRequestWatchPolicy {
+            wake_on_failed_checks,
+            wake_on_passed: false,
+            wake_on_merged: false,
+            max_fix_attempts,
+        }
     }
 }
 

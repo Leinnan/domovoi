@@ -1,7 +1,10 @@
 //! Turn liveness for `agy`. It can wait silently on a native shell command
 //! while the command writes to its task log.
 
-#![expect(clippy::disallowed_types, reason = "Antigravity's native ACP tool-call fields")]
+#![expect(
+    clippy::disallowed_types,
+    reason = "Antigravity's native ACP tool-call fields"
+)]
 
 use super::child_work;
 use serde_json::Value;
@@ -18,7 +21,9 @@ pub fn inactivity_limit() -> Duration {
     std::env::var("DOMOVOI_ANTIGRAVITY_INACTIVITY_MS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
-        .map_or(INACTIVITY_LIMIT, |ms| Duration::from_millis(ms.max(50)).min(INACTIVITY_LIMIT))
+        .map_or(INACTIVITY_LIMIT, |ms| {
+            Duration::from_millis(ms.max(50)).min(INACTIVITY_LIMIT)
+        })
 }
 
 #[derive(Default)]
@@ -53,7 +58,11 @@ fn is_command(call: &Value) -> bool {
 fn notification_wait(call: &Value) -> Option<Duration> {
     ["rawInput", "args"]
         .into_iter()
-        .find_map(|source| call[source]["NotificationTimeoutSeconds"].as_u64().filter(|n| *n > 0))
+        .find_map(|source| {
+            call[source]["NotificationTimeoutSeconds"]
+                .as_u64()
+                .filter(|n| *n > 0)
+        })
         .map(|seconds| Duration::from_secs(seconds).min(MAX_COMMAND_WAIT))
 }
 
@@ -72,7 +81,10 @@ impl Activity {
     }
 
     pub fn running_commands(&self) -> usize {
-        self.commands.values().filter(|command| command.started.is_some()).count()
+        self.commands
+            .values()
+            .filter(|command| command.started.is_some())
+            .count()
     }
 
     pub fn tool_update(&mut self, id: &str, call: &Value, changed: bool) {
@@ -136,16 +148,28 @@ impl Activity {
 
         let now = Instant::now();
         let wall_time = SystemTime::now();
-        for command in self.commands.values_mut().filter(|command| command.started.is_some()) {
-            let Some(stamp) = command.step.and_then(|idx| child_work::command_log_stamp(profile, session, idx)) else {
+        for command in self
+            .commands
+            .values_mut()
+            .filter(|command| command.started.is_some())
+        {
+            let Some(stamp) = command
+                .step
+                .and_then(|idx| child_work::command_log_stamp(profile, session, idx))
+            else {
                 continue;
             };
             let (len, modified) = stamp;
             let progress = match command.log_stamp.replace(stamp) {
-                Some((old_len, old_modified)) if len > old_len || modified > old_modified => Some(now),
+                Some((old_len, old_modified)) if len > old_len || modified > old_modified => {
+                    Some(now)
+                }
                 // A late first read can discover old output. Use the write's
                 // time so discovery alone cannot buy another inactivity window.
-                None if len > 0 => wall_time.duration_since(modified).ok().and_then(|age| now.checked_sub(age)),
+                None if len > 0 => wall_time
+                    .duration_since(modified)
+                    .ok()
+                    .and_then(|age| now.checked_sub(age)),
                 _ => None,
             };
             if let Some(at) = progress.filter(|at| *at > self.last_progress) {
@@ -190,15 +214,25 @@ mod tests {
 
         activity.permission_requested("call", &running);
         activity.tool_update("call", &running, false);
-        assert_eq!(activity.deadline(INACTIVITY_LIMIT), activity.last_progress + INACTIVITY_LIMIT);
+        assert_eq!(
+            activity.deadline(INACTIVITY_LIMIT),
+            activity.last_progress + INACTIVITY_LIMIT
+        );
 
         activity.permission_answered("call", true);
         let approved_deadline = activity.deadline(INACTIVITY_LIMIT);
         activity.tool_update("call", &running, false);
         assert_eq!(activity.deadline(INACTIVITY_LIMIT), approved_deadline);
 
-        activity.tool_update("call", &json!({"name": "run_command", "status": "completed"}), true);
+        activity.tool_update(
+            "call",
+            &json!({"name": "run_command", "status": "completed"}),
+            true,
+        );
         assert_eq!(activity.running_commands(), 0);
-        assert_eq!(activity.deadline(INACTIVITY_LIMIT), activity.last_progress + INACTIVITY_LIMIT);
+        assert_eq!(
+            activity.deadline(INACTIVITY_LIMIT),
+            activity.last_progress + INACTIVITY_LIMIT
+        );
     }
 }

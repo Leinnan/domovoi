@@ -81,7 +81,11 @@ pub struct VcsStatusChangeRequest {
     pub state: VcsChangeRequestState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_draft: Option<bool>,
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub updated_at: Option<Option<String>>,
 }
 
@@ -475,6 +479,28 @@ pub struct StackedPullRequest {
     pub draft: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_branch: Option<String>,
+}
+
+/// Asks for a commit message for what a commit would hold
+/// (`git.generateCommitMessage`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitGenerateCommitMessageInput {
+    pub cwd: String,
+    /// The paths the commit would be limited to; every change without them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_paths: Option<Vec<String>>,
+}
+
+/// The commit message written by `git.generateCommitMessage`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitGenerateCommitMessageResult {
+    /// One line, never empty.
+    pub subject: String,
+    /// Empty when the model wrote none.
+    #[serde(default)]
+    pub description: String,
 }
 
 /// The git action a toast's button runs next (`GitRunStackedActionToastRunAction`).

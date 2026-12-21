@@ -92,7 +92,8 @@ fn slots() -> &'static tokio::sync::Semaphore {
 
 /// Documents being extracted, so a second ask waits for the first.
 fn inflight() -> &'static Mutex<HashMap<PathBuf, std::sync::Arc<tokio::sync::Mutex<()>>>> {
-    static INFLIGHT: OnceLock<Mutex<HashMap<PathBuf, std::sync::Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+    static INFLIGHT: OnceLock<Mutex<HashMap<PathBuf, std::sync::Arc<tokio::sync::Mutex<()>>>>> =
+        OnceLock::new();
     INFLIGHT.get_or_init(Default::default)
 }
 
@@ -120,7 +121,10 @@ pub async fn ensure_with(exe: &Path, path: &Path) -> Option<PathBuf> {
     if out.is_file() {
         return Some(out);
     }
-    let one = crate::util::locked(inflight()).entry(path.to_path_buf()).or_default().clone();
+    let one = crate::util::locked(inflight())
+        .entry(path.to_path_buf())
+        .or_default()
+        .clone();
     let _one = one.lock().await;
     let result = extract(exe, path, &ext, &out).await;
     crate::util::locked(inflight()).remove(path);
@@ -142,8 +146,13 @@ async fn extract(exe: &Path, path: &Path, ext: &str, out: &Path) -> Option<PathB
     let _slot = slots().acquire().await.ok()?;
     match run_worker(exe, path, ext).await {
         Ok(text) => {
-            let pending = PathBuf::from(format!("{}.{}.part", out.display(), crate::util::new_uuid()));
-            let written = std::fs::write(&pending, text).and_then(|()| std::fs::rename(&pending, out));
+            let pending = PathBuf::from(format!(
+                "{}.{}.part",
+                out.display(),
+                crate::util::new_uuid()
+            ));
+            let written =
+                std::fs::write(&pending, text).and_then(|()| std::fs::rename(&pending, out));
             let _ = std::fs::remove_file(&pending);
             written.ok().map(|()| out.to_path_buf())
         }
@@ -154,7 +163,10 @@ async fn extract(exe: &Path, path: &Path, ext: &str, out: &Path) -> Option<PathB
             {
                 f.remove(&k);
             }
-            f.insert(path.to_path_buf(), (!rejected).then(|| Instant::now() + Duration::from_secs(1)));
+            f.insert(
+                path.to_path_buf(),
+                (!rejected).then(|| Instant::now() + Duration::from_secs(1)),
+            );
             tracing::warn!(extension = ext, "Document text extraction failed.");
             None
         }
@@ -165,12 +177,21 @@ async fn extract(exe: &Path, path: &Path, ext: &str, out: &Path) -> Option<PathB
 async fn run_worker(exe: &Path, path: &Path, ext: &str) -> Result<String, bool> {
     use tokio::io::AsyncReadExt;
     let mut cmd = crate::process::command(exe);
-    cmd.arg(WORKER_COMMAND).arg(path).arg(format!(".{ext}")).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
+    cmd.arg(WORKER_COMMAND)
+        .arg(path)
+        .arg(format!(".{ext}"))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
     let mut child = cmd.spawn().map_err(|_| false)?;
     let mut stdout = child.stdout.take().ok_or(false)?;
     let run = async {
         let mut bytes = Vec::new();
-        (&mut stdout).take(MAX_STDOUT as u64 + 1).read_to_end(&mut bytes).await.map_err(|_| false)?;
+        (&mut stdout)
+            .take(MAX_STDOUT as u64 + 1)
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|_| false)?;
         if bytes.len() > MAX_STDOUT {
             return Err(false);
         }
@@ -182,7 +203,9 @@ async fn run_worker(exe: &Path, path: &Path, ext: &str) -> Result<String, bool> 
         }
     };
     // Dropping the child on a timeout kills it (`crate::process::command`).
-    tokio::time::timeout(TIMEOUT, run).await.unwrap_or(Err(false))
+    tokio::time::timeout(TIMEOUT, run)
+        .await
+        .unwrap_or(Err(false))
 }
 
 // ---- the worker ----
@@ -207,7 +230,11 @@ pub fn worker_main(path: &Path, extension: &str) -> i32 {
     match extract_document_text(path, extension) {
         Ok(text) => {
             let mut out = std::io::stdout().lock();
-            if out.write_all(text.as_bytes()).and_then(|()| out.flush()).is_err() {
+            if out
+                .write_all(text.as_bytes())
+                .and_then(|()| out.flush())
+                .is_err()
+            {
                 return 1;
             }
             0
@@ -229,7 +256,8 @@ impl Out {
     fn push(&mut self, s: &str) -> Result<(), Truncation> {
         let n = s.chars().count();
         if n >= self.remaining {
-            self.text.extend(s.chars().take(self.remaining).filter(|c| *c != '\0'));
+            self.text
+                .extend(s.chars().take(self.remaining).filter(|c| *c != '\0'));
             self.remaining = 0;
             return Err(Truncation);
         }
@@ -244,21 +272,26 @@ pub fn extract_document_text(path: &Path, extension: &str) -> Result<String, Rej
     if std::fs::metadata(path)?.len() > MAX_INPUT {
         return Ok(finish(String::new(), true));
     }
-    let mut out = Out { text: String::new(), remaining: MAX_OUTPUT };
-    let done = match extension.trim_start_matches('.').to_ascii_lowercase().as_str() {
+    let mut out = Out {
+        text: String::new(),
+        remaining: MAX_OUTPUT,
+    };
+    let done = match extension
+        .trim_start_matches('.')
+        .to_ascii_lowercase()
+        .as_str()
+    {
         "pdf" => pdf(path, &mut out)?,
         "docx" | "xlsx" | "pptx" => {
             let ext = extension.trim_start_matches('.').to_ascii_lowercase();
             let (files, truncated) = archive(path)?;
-            if truncated {
-                Err(Truncation)
-            } else {
-                match ext.as_str() {
-                    "docx" => docx(&files, &mut out)?,
-                    "xlsx" => xlsx(&files, &mut out)?,
-                    _ => pptx(&files, &mut out)?,
-                }
-            }
+            let done = match ext.as_str() {
+                _ if files.is_empty() && truncated => Err(Truncation),
+                "docx" => docx(&files, &mut out)?,
+                "xlsx" => xlsx(&files, &mut out)?,
+                _ => pptx(&files, &mut out)?,
+            };
+            if truncated { Err(Truncation) } else { done }
         }
         other => return Err(Rejected(format!("Unsupported document .{other}"))),
     };
@@ -296,13 +329,18 @@ fn finish(text: String, truncated: bool) -> String {
 
 fn pdf(path: &Path, out: &mut Out) -> Result<Result<(), Truncation>, Rejected> {
     let bytes = std::fs::read(path)?;
-    let doc = lopdf::Document::load_mem(&bytes).map_err(|e| Rejected(format!("Invalid PDF: {e}")))?;
+    let doc =
+        lopdf::Document::load_mem(&bytes).map_err(|e| Rejected(format!("Invalid PDF: {e}")))?;
     let pages: Vec<u32> = doc.get_pages().keys().copied().collect();
     let mut budget = MAX_EXPANDED as usize;
     for page in pages {
-        let text = doc.extract_text_with_limit(&[page], budget).unwrap_or_default();
+        let text = doc
+            .extract_text_with_limit(&[page], budget)
+            .unwrap_or_default();
         budget = budget.saturating_sub(text.len());
-        let step = out.push(&format!("\n\n## Page {page}\n")).and_then(|()| out.push(&text));
+        let step = out
+            .push(&format!("\n\n## Page {page}\n"))
+            .and_then(|()| out.push(&text));
         if step.is_err() || budget == 0 {
             return Ok(Err(Truncation));
         }
@@ -310,41 +348,129 @@ fn pdf(path: &Path, out: &mut Out) -> Result<Result<(), Truncation>, Rejected> {
     Ok(Ok(()))
 }
 
-/// The XML parts of an OOXML archive by name, and whether a limit was reached.
+/// `xml` up to its last whole tag before `max_nodes`, with what is open there
+/// closed; `None` when it has fewer and is `whole`, as it can be read as it is.
+fn cut_xml(xml: &str, max_nodes: usize, whole: bool) -> Option<String> {
+    let (mut open, mut nodes, mut at): (Vec<&str>, usize, usize) = (vec![], 0, 0);
+    // Where the text can end, and how many tags are open there.
+    let mut end = 0;
+    while nodes < max_nodes {
+        let Some(start) = xml[at..].find('<').map(|found| at + found) else {
+            if whole {
+                return None;
+            }
+            break;
+        };
+        nodes += 1 + usize::from(start > at);
+        let tag = &xml[start..];
+        let close = |mark: &str| tag.find(mark).map(|found| start + found + mark.len());
+        let after = if tag.starts_with("<!--") {
+            close("-->")
+        } else if tag.starts_with("<![CDATA[") {
+            close("]]>")
+        } else if tag.starts_with("<?") {
+            close("?>")
+        } else {
+            // A `>` inside an attribute's value ends nothing.
+            let mut quote = None;
+            tag.char_indices()
+                .find(|(_, c)| {
+                    match quote {
+                        Some(q) if q == *c => quote = None,
+                        None if matches!(c, '"' | '\'') => quote = Some(*c),
+                        _ => {}
+                    }
+                    *c == '>' && quote.is_none()
+                })
+                .map(|(found, _)| start + found + 1)
+        };
+        let Some(after) = after else {
+            break;
+        };
+        let tag = &xml[start..after];
+        if tag.starts_with("</") {
+            open.pop();
+        } else if !tag.starts_with("<?") && !tag.starts_with("<!") && !tag.ends_with("/>") {
+            let name = tag[1..tag.len() - 1]
+                .split(char::is_whitespace)
+                .next()
+                .unwrap_or_default();
+            open.push(name);
+        }
+        (at, end) = (after, after);
+    }
+    let mut cut = xml[..end].to_owned();
+    for name in open.iter().rev() {
+        cut.push_str("</");
+        cut.push_str(name);
+        cut.push('>');
+    }
+    Some(cut)
+}
+
+/// The XML parts of an OOXML archive by name, and whether a limit was
+/// reached: a part past it is cut there.
 fn archive(path: &Path) -> Result<(HashMap<String, String>, bool), Rejected> {
     let file = std::fs::File::open(path)?;
-    let mut zip = zip::ZipArchive::new(file).map_err(|e| Rejected(format!("Invalid archive: {e}")))?;
+    let mut zip =
+        zip::ZipArchive::new(file).map_err(|e| Rejected(format!("Invalid archive: {e}")))?;
     if zip.len() > MAX_ENTRIES {
         return Ok((HashMap::new(), true));
     }
     let mut files = HashMap::new();
-    let mut expanded = 0u64;
+    let (mut expanded, mut truncated) = (0u64, false);
     for i in 0..zip.len() {
-        let mut entry = zip.by_index(i).map_err(|e| Rejected(format!("Unreadable archive entry: {e}")))?;
-        let Ok(name) = entry.name().map(|n| n.into_owned()) else { continue };
-        let wanted = [".xml", ".rels"].iter().any(|s| name.to_ascii_lowercase().ends_with(s));
+        let mut entry = zip
+            .by_index(i)
+            .map_err(|e| Rejected(format!("Unreadable archive entry: {e}")))?;
+        let Ok(name) = entry.name().map(|n| n.into_owned()) else {
+            continue;
+        };
+        let wanted = [".xml", ".rels"]
+            .iter()
+            .any(|s| name.to_ascii_lowercase().ends_with(s));
         if !wanted {
             continue;
         }
         let size = entry.size();
-        if size > MAX_EXPANDED || size > (entry.compressed_size() * 200).max(1024) || expanded + size > MAX_EXPANDED {
-            return Ok((files, true));
+        // One that expands this much is no document's: nothing of the file is read.
+        if size > (entry.compressed_size() * 200).max(1024) {
+            return Ok((HashMap::new(), true));
         }
-        let mut data = Vec::with_capacity(size as usize);
-        (&mut entry).take(size + 1).read_to_end(&mut data).map_err(|e| Rejected(format!("Unreadable archive entry: {e}")))?;
-        if data.len() as u64 > size {
-            return Ok((files, true));
-        }
+        let room = size.min(MAX_EXPANDED - expanded);
+        let mut data = Vec::with_capacity(room as usize);
+        (&mut entry)
+            .take(room)
+            .read_to_end(&mut data)
+            .map_err(|e| Rejected(format!("Unreadable archive entry: {e}")))?;
         expanded += data.len() as u64;
-        files.insert(name, decode(&data));
+        let text = decode(&data);
+        match cut_xml(&text, MAX_NODES as usize / 2, room == size) {
+            Some(cut) => {
+                truncated = true;
+                files.insert(name, cut);
+            }
+            None => {
+                files.insert(name, text);
+            }
+        }
     }
-    Ok((files, false))
+    Ok((files, truncated))
 }
 
 /// An XML part's text: UTF-16 by its byte order mark or first character, else UTF-8.
 fn decode(data: &[u8]) -> String {
     let utf16 = |le: bool, body: &[u8]| {
-        let units: Vec<u16> = body.chunks_exact(2).map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) }).collect();
+        let units: Vec<u16> = body
+            .chunks_exact(2)
+            .map(|c| {
+                if le {
+                    u16::from_le_bytes([c[0], c[1]])
+                } else {
+                    u16::from_be_bytes([c[0], c[1]])
+                }
+            })
+            .collect();
         String::from_utf16_lossy(&units)
     };
     match data {
@@ -360,11 +486,32 @@ fn decode(data: &[u8]) -> String {
 type Node<'a, 'b> = roxmltree::Node<'a, 'b>;
 
 fn parse(text: &str) -> Option<roxmltree::Document<'_>> {
-    roxmltree::Document::parse_with_options(text, roxmltree::ParsingOptions { allow_dtd: false, nodes_limit: MAX_NODES, ..Default::default() }).ok()
+    roxmltree::Document::parse_with_options(
+        text,
+        roxmltree::ParsingOptions {
+            allow_dtd: false,
+            nodes_limit: MAX_NODES,
+            ..Default::default()
+        },
+    )
+    .ok()
 }
 
 /// Parts the document never shows.
-const HIDDEN: [&str; 12] = ["rPh", "delText", "moveFrom", "instrText", "delInstrText", "pPr", "positionH", "positionV", "sizeRelH", "sizeRelV", "fldData", "del"];
+const HIDDEN: [&str; 12] = [
+    "rPh",
+    "delText",
+    "moveFrom",
+    "instrText",
+    "delInstrText",
+    "pPr",
+    "positionH",
+    "positionV",
+    "sizeRelH",
+    "sizeRelV",
+    "fldData",
+    "del",
+];
 
 fn name<'a>(n: &Node<'a, '_>) -> &'a str {
     n.tag_name().name()
@@ -372,19 +519,30 @@ fn name<'a>(n: &Node<'a, '_>) -> &'a str {
 
 /// An `mc:Fallback` whose sibling `mc:Choice` already has the text.
 fn redundant_fallback(n: &Node) -> bool {
-    name(n) == "Fallback" && n.parent().is_some_and(|p| p.children().any(|c| name(&c) == "Choice" && has_text(&c, 0)))
+    name(n) == "Fallback"
+        && n.parent().is_some_and(|p| {
+            p.children()
+                .any(|c| name(&c) == "Choice" && has_text(&c, 0))
+        })
 }
 
 fn has_text(n: &Node, depth: usize) -> bool {
     if depth > MAX_DEPTH || HIDDEN.contains(&name(n)) {
         return false;
     }
-    n.children().any(|c| if c.is_text() { c.text().is_some_and(|t| !t.trim().is_empty()) && is_text_run(&c) } else { has_text(&c, depth + 1) })
+    n.children().any(|c| {
+        if c.is_text() {
+            c.text().is_some_and(|t| !t.trim().is_empty()) && is_text_run(&c)
+        } else {
+            has_text(&c, depth + 1)
+        }
+    })
 }
 
 /// Character data that is shown: inside `w:t`, `a:t`, `t` (sheets) or `v`, not between elements.
 fn is_text_run(text: &Node) -> bool {
-    text.parent().is_some_and(|p| matches!(name(&p), "t" | "v" | "f"))
+    text.parent()
+        .is_some_and(|p| matches!(name(&p), "t" | "v" | "f"))
 }
 
 /// t3code's `text`: a run's characters, tabs and breaks.
@@ -425,8 +583,20 @@ fn paragraphs(n: &Node, depth: usize, out: &mut Out) -> Result<(), Truncation> {
             "br" | "cr" => out.push("\n")?,
             "tbl" => table(&c, depth + 1, out)?,
             "p" => {
-                let style = c.descendants().find(|d| name(d) == "pStyle").and_then(|d| d.attributes().find(|a| a.name() == "val").map(|a| a.value().to_owned())).unwrap_or_default();
-                let level = style.strip_prefix("Heading").or_else(|| style.strip_prefix("heading")).and_then(|l| l.parse::<usize>().ok()).filter(|l| (1..=6).contains(l));
+                let style = c
+                    .descendants()
+                    .find(|d| name(d) == "pStyle")
+                    .and_then(|d| {
+                        d.attributes()
+                            .find(|a| a.name() == "val")
+                            .map(|a| a.value().to_owned())
+                    })
+                    .unwrap_or_default();
+                let level = style
+                    .strip_prefix("Heading")
+                    .or_else(|| style.strip_prefix("heading"))
+                    .and_then(|l| l.parse::<usize>().ok())
+                    .filter(|l| (1..=6).contains(l));
                 if let Some(level) = level {
                     out.push(&format!("{} ", "#".repeat(level)))?;
                 }
@@ -448,7 +618,10 @@ fn one_line(s: &str) -> String {
 
 /// A cell's text as paragraphs would write it, then on one line.
 fn cell_text(cell: &Node, depth: usize) -> Result<String, Truncation> {
-    let mut inner = Out { text: String::new(), remaining: MAX_OUTPUT };
+    let mut inner = Out {
+        text: String::new(),
+        remaining: MAX_OUTPUT,
+    };
     paragraphs(cell, depth, &mut inner)?;
     Ok(one_line(&inner.text))
 }
@@ -482,10 +655,17 @@ fn table(n: &Node, depth: usize, out: &mut Out) -> Result<(), Truncation> {
 
 /// A missing or broken part is noted, as t3code notes it.
 fn skipped(notes: &mut Vec<String>, part: &str) {
-    notes.push(format!("\n[Skipped document part: {part} (missing or invalid XML).]\n"));
+    notes.push(format!(
+        "\n[Skipped document part: {part} (missing or invalid XML).]\n"
+    ));
 }
 
-fn with_part<T>(files: &HashMap<String, String>, part: &str, notes: &mut Vec<String>, f: impl FnOnce(&roxmltree::Document) -> T) -> Option<T> {
+fn with_part<T>(
+    files: &HashMap<String, String>,
+    part: &str,
+    notes: &mut Vec<String>,
+    f: impl FnOnce(&roxmltree::Document) -> T,
+) -> Option<T> {
     match files.get(part).and_then(|t| parse(t)) {
         Some(doc) => Some(f(&doc)),
         None => {
@@ -502,18 +682,37 @@ fn finish_notes(notes: Vec<String>, out: &mut Out) -> Result<(), Truncation> {
     Ok(())
 }
 
-fn docx(files: &HashMap<String, String>, out: &mut Out) -> Result<Result<(), Truncation>, Rejected> {
+fn docx(
+    files: &HashMap<String, String>,
+    out: &mut Out,
+) -> Result<Result<(), Truncation>, Rejected> {
     let mut notes = vec![];
-    let r = with_part(files, "word/document.xml", &mut notes, |doc| paragraphs(&doc.root_element(), 0, out)).unwrap_or(Ok(()));
+    let r = with_part(files, "word/document.xml", &mut notes, |doc| {
+        paragraphs(&doc.root_element(), 0, out)
+    })
+    .unwrap_or(Ok(()));
     Ok(r.and_then(|()| finish_notes(notes, out)))
 }
 
 /// A part's relationships: id to target.
-fn relations(files: &HashMap<String, String>, part: &str, notes: &mut Vec<String>) -> HashMap<String, (String, String, bool)> {
+fn relations(
+    files: &HashMap<String, String>,
+    part: &str,
+    notes: &mut Vec<String>,
+) -> HashMap<String, (String, String, bool)> {
     with_part(files, part, notes, |doc| {
         doc.descendants()
             .filter(|n| name(n) == "Relationship")
-            .filter_map(|n| Some((n.attribute("Id")?.to_owned(), (n.attribute("Target")?.to_owned(), n.attribute("Type").unwrap_or_default().to_owned(), n.attribute("TargetMode") == Some("External")))))
+            .filter_map(|n| {
+                Some((
+                    n.attribute("Id")?.to_owned(),
+                    (
+                        n.attribute("Target")?.to_owned(),
+                        n.attribute("Type").unwrap_or_default().to_owned(),
+                        n.attribute("TargetMode") == Some("External"),
+                    ),
+                ))
+            })
             .collect()
     })
     .unwrap_or_default()
@@ -543,13 +742,25 @@ fn resolve(dir: &str, target: &str) -> String {
 
 /// The `r:id` attribute of a sheet or slide.
 fn rel_id(n: &Node) -> Option<String> {
-    n.attributes().find(|a| a.name() == "id" && a.namespace().is_some_and(|ns| ns.contains("relationships"))).or_else(|| n.attributes().find(|a| a.name() == "id")).map(|a| a.value().to_owned())
+    n.attributes()
+        .find(|a| a.name() == "id" && a.namespace().is_some_and(|ns| ns.contains("relationships")))
+        .or_else(|| n.attributes().find(|a| a.name() == "id"))
+        .map(|a| a.value().to_owned())
 }
 
-fn pptx(files: &HashMap<String, String>, out: &mut Out) -> Result<Result<(), Truncation>, Rejected> {
+fn pptx(
+    files: &HashMap<String, String>,
+    out: &mut Out,
+) -> Result<Result<(), Truncation>, Rejected> {
     let mut notes = vec![];
     let rels = relations(files, "ppt/_rels/presentation.xml.rels", &mut notes);
-    let slides: Vec<Option<String>> = with_part(files, "ppt/presentation.xml", &mut notes, |doc| doc.descendants().filter(|n| name(n) == "sldId").map(|n| rel_id(&n)).collect()).unwrap_or_default();
+    let slides: Vec<Option<String>> = with_part(files, "ppt/presentation.xml", &mut notes, |doc| {
+        doc.descendants()
+            .filter(|n| name(n) == "sldId")
+            .map(|n| rel_id(&n))
+            .collect()
+    })
+    .unwrap_or_default();
     let run = (|| -> Result<(), Truncation> {
         for (i, id) in slides.iter().enumerate() {
             let index = i + 1;
@@ -559,7 +770,9 @@ fn pptx(files: &HashMap<String, String>, out: &mut Out) -> Result<Result<(), Tru
                 continue;
             };
             let part = resolve("ppt", target);
-            if let Some(r) = with_part(files, &part, &mut notes, |doc| paragraphs(&doc.root_element(), 0, out)) {
+            if let Some(r) = with_part(files, &part, &mut notes, |doc| {
+                paragraphs(&doc.root_element(), 0, out)
+            }) {
                 r?;
             }
             let (dir, base) = part.rsplit_once('/').unwrap_or(("", &part));
@@ -569,11 +782,16 @@ fn pptx(files: &HashMap<String, String>, out: &mut Out) -> Result<Result<(), Tru
             }
             let mut slide_notes = vec![];
             let rels = relations(files, &slide_rels, &mut slide_notes);
-            let mut targets: Vec<&(String, String, bool)> = rels.values().filter(|(_, ty, external)| ty.ends_with("/notesSlide") && !external).collect();
+            let mut targets: Vec<&(String, String, bool)> = rels
+                .values()
+                .filter(|(_, ty, external)| ty.ends_with("/notesSlide") && !external)
+                .collect();
             targets.sort();
             for (target, _, _) in targets {
                 out.push("Notes:\n")?;
-                if let Some(r) = with_part(files, &resolve(dir, target), &mut notes, |doc| paragraphs(&doc.root_element(), 0, out)) {
+                if let Some(r) = with_part(files, &resolve(dir, target), &mut notes, |doc| {
+                    paragraphs(&doc.root_element(), 0, out)
+                }) {
                     r?;
                 }
             }
@@ -587,24 +805,45 @@ fn pptx(files: &HashMap<String, String>, out: &mut Out) -> Result<Result<(), Tru
 /// t3code's `xstringText`: the `t`/`v` text of a shared or inline string, `_xHHHH_` escapes decoded.
 fn xstring(n: &Node) -> String {
     let mut raw = String::new();
-    for d in n.descendants().filter(|d| matches!(name(d), "t" | "v") && !d.ancestors().any(|a| a != *n && HIDDEN.contains(&name(&a)))) {
-        raw.push_str(&d.children().filter(|c| c.is_text()).filter_map(|c| c.text()).collect::<String>());
+    for d in n.descendants().filter(|d| {
+        matches!(name(d), "t" | "v")
+            && !d.ancestors().any(|a| a != *n && HIDDEN.contains(&name(&a)))
+    }) {
+        raw.push_str(
+            &d.children()
+                .filter(|c| c.is_text())
+                .filter_map(|c| c.text())
+                .collect::<String>(),
+        );
     }
     let mut out = String::with_capacity(raw.len());
     let mut rest = raw.as_str();
     while let Some(i) = rest.find("_x") {
         out.push_str(&rest[..i]);
         let tail = &rest[i..];
-        let hex = tail.get(2..6).filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit()));
+        let hex = tail
+            .get(2..6)
+            .filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit()));
         match hex {
             Some(h) if tail.as_bytes().get(6) == Some(&b'_') => {
-                if h.eq_ignore_ascii_case("005f") && tail.get(7..13).is_some_and(|x| x.starts_with('x') && x[1..5].bytes().all(|b| b.is_ascii_hexdigit()) && x.ends_with('_')) {
+                if h.eq_ignore_ascii_case("005f")
+                    && tail.get(7..13).is_some_and(|x| {
+                        x.starts_with('x')
+                            && x[1..5].bytes().all(|b| b.is_ascii_hexdigit())
+                            && x.ends_with('_')
+                    })
+                {
                     // `_x005F_` escapes a literal `_xHHHH_`.
                     out.push('_');
                     out.push_str(&tail[7..13]);
                     rest = &tail[13..];
                 } else {
-                    out.push(u32::from_str_radix(h, 16).ok().and_then(char::from_u32).unwrap_or('\u{fffd}'));
+                    out.push(
+                        u32::from_str_radix(h, 16)
+                            .ok()
+                            .and_then(char::from_u32)
+                            .unwrap_or('\u{fffd}'),
+                    );
                     rest = &tail[7..];
                 }
             }
@@ -620,31 +859,82 @@ fn xstring(n: &Node) -> String {
 
 /// A cell's column from its reference (`C7` is 2).
 fn column_of(reference: &str) -> Option<usize> {
-    let letters: String = reference.chars().take_while(char::is_ascii_uppercase).collect();
-    (!letters.is_empty()).then(|| letters.bytes().fold(0usize, |n, b| n.saturating_mul(26).saturating_add((b - b'A' + 1) as usize)) - 1)
+    let letters: String = reference
+        .chars()
+        .take_while(char::is_ascii_uppercase)
+        .collect();
+    (!letters.is_empty()).then(|| {
+        letters.bytes().fold(0usize, |n, b| {
+            n.saturating_mul(26).saturating_add((b - b'A' + 1) as usize)
+        }) - 1
+    })
 }
 
-fn xlsx(files: &HashMap<String, String>, out: &mut Out) -> Result<Result<(), Truncation>, Rejected> {
+fn xlsx(
+    files: &HashMap<String, String>,
+    out: &mut Out,
+) -> Result<Result<(), Truncation>, Rejected> {
     let mut notes = vec![];
     struct Sheet {
         name: String,
         id: Option<String>,
     }
     let (sheets, date_system) = with_part(files, "xl/workbook.xml", &mut notes, |doc| {
-        let sheets: Vec<Sheet> = doc.descendants().filter(|n| name(n) == "sheet").map(|n| Sheet { name: n.attribute("name").unwrap_or_default().to_owned(), id: rel_id(&n) }).collect();
-        let d1904 = doc.descendants().find(|n| name(n) == "workbookPr").and_then(|n| n.attribute("date1904")).is_some_and(|v| v == "1" || v == "true");
+        let sheets: Vec<Sheet> = doc
+            .descendants()
+            .filter(|n| name(n) == "sheet")
+            .map(|n| Sheet {
+                name: n.attribute("name").unwrap_or_default().to_owned(),
+                id: rel_id(&n),
+            })
+            .collect();
+        let d1904 = doc
+            .descendants()
+            .find(|n| name(n) == "workbookPr")
+            .and_then(|n| n.attribute("date1904"))
+            .is_some_and(|v| v == "1" || v == "true");
         (sheets, if d1904 { "1904" } else { "1900" })
     })
     .unwrap_or((vec![], "1900"));
     let (custom, cell_formats): (HashMap<String, String>, Vec<Option<String>>) = files
         .get("xl/styles.xml")
-        .and_then(|t| parse(t).map(|doc| {
-            let custom = doc.descendants().filter(|n| name(n) == "numFmt").filter_map(|n| Some((n.attribute("numFmtId")?.to_owned(), n.attribute("formatCode").unwrap_or_default().to_owned()))).collect();
-            let xfs = doc.descendants().find(|n| name(n) == "cellXfs").map(|x| x.children().filter(|c| c.is_element()).map(|c| c.attribute("numFmtId").map(str::to_owned)).collect()).unwrap_or_default();
-            (custom, xfs)
-        }))
+        .and_then(|t| {
+            parse(t).map(|doc| {
+                let custom = doc
+                    .descendants()
+                    .filter(|n| name(n) == "numFmt")
+                    .filter_map(|n| {
+                        Some((
+                            n.attribute("numFmtId")?.to_owned(),
+                            n.attribute("formatCode").unwrap_or_default().to_owned(),
+                        ))
+                    })
+                    .collect();
+                let xfs = doc
+                    .descendants()
+                    .find(|n| name(n) == "cellXfs")
+                    .map(|x| {
+                        x.children()
+                            .filter(|c| c.is_element())
+                            .map(|c| c.attribute("numFmtId").map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                (custom, xfs)
+            })
+        })
         .unwrap_or_default();
-    let strings: Vec<String> = files.get("xl/sharedStrings.xml").and_then(|t| parse(t).map(|doc| doc.descendants().filter(|n| name(n) == "si").map(|n| xstring(&n)).collect())).unwrap_or_default();
+    let strings: Vec<String> = files
+        .get("xl/sharedStrings.xml")
+        .and_then(|t| {
+            parse(t).map(|doc| {
+                doc.descendants()
+                    .filter(|n| name(n) == "si")
+                    .map(|n| xstring(&n))
+                    .collect()
+            })
+        })
+        .unwrap_or_default();
     let rels = relations(files, "xl/_rels/workbook.xml.rels", &mut notes);
     let run = (|| -> Result<(), Truncation> {
         let mut rows = 0;
@@ -671,22 +961,49 @@ fn xlsx(files: &HashMap<String, String>, out: &mut Out) -> Result<Result<(), Tru
                     let column = cell.attribute("r").and_then(column_of).unwrap_or(next);
                     next = column + 1;
                     let value = cell.children().find(|c| name(c) == "v");
-                    let raw = value.map(|v| v.text().unwrap_or_default().to_owned()).unwrap_or_default();
+                    let raw = value
+                        .map(|v| v.text().unwrap_or_default().to_owned())
+                        .unwrap_or_default();
                     let text = match cell.attribute("t") {
-                        Some("s") => raw.trim().parse::<usize>().ok().and_then(|i| strings.get(i)).cloned().unwrap_or_default(),
+                        Some("s") => raw
+                            .trim()
+                            .parse::<usize>()
+                            .ok()
+                            .and_then(|i| strings.get(i))
+                            .cloned()
+                            .unwrap_or_default(),
                         Some("inlineStr") => xstring(&cell),
-                        Some("b") if matches!(raw.trim(), "0" | "1") => (if raw.trim() == "1" { "true" } else { "false" }).to_owned(),
+                        Some("b") if matches!(raw.trim(), "0" | "1") => {
+                            (if raw.trim() == "1" { "true" } else { "false" }).to_owned()
+                        }
                         t => {
                             let shown = if !raw.trim().is_empty() {
                                 raw.clone()
                             } else {
-                                cell.children().filter(|c| name(c) == "f").map(|f| f.text().unwrap_or_default().to_owned()).collect()
+                                cell.children()
+                                    .filter(|c| name(c) == "f")
+                                    .map(|f| f.text().unwrap_or_default().to_owned())
+                                    .collect()
                             };
-                            let format = cell.attribute("s").unwrap_or("0").parse::<usize>().ok().and_then(|i| cell_formats.get(i).cloned().flatten());
+                            let format = cell
+                                .attribute("s")
+                                .unwrap_or("0")
+                                .parse::<usize>()
+                                .ok()
+                                .and_then(|i| cell_formats.get(i).cloned().flatten());
                             match format {
-                                Some(id) if matches!(t, None | Some("n")) && !raw.trim().is_empty() && id != "0" => {
-                                    let code = custom.get(&id).map(|c| format!("; format={c}")).unwrap_or_default();
-                                    format!("{shown} [Excel numFmtId={id}{code}; date system {date_system}]")
+                                Some(id)
+                                    if matches!(t, None | Some("n"))
+                                        && !raw.trim().is_empty()
+                                        && id != "0" =>
+                                {
+                                    let code = custom
+                                        .get(&id)
+                                        .map(|c| format!("; format={c}"))
+                                        .unwrap_or_default();
+                                    format!(
+                                        "{shown} [Excel numFmtId={id}{code}; date system {date_system}]"
+                                    )
                                 }
                                 _ => shown,
                             }
@@ -729,26 +1046,59 @@ fn xlsx(files: &HashMap<String, String>, out: &mut Out) -> Result<Result<(), Tru
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_part_past_the_limits_is_cut_where_it_can_be_read() {
+        let body: String = (0..50)
+            .map(|n| format!("<w:p a=\"x>y\"><w:t>{n}</w:t><w:br/></w:p>"))
+            .collect();
+        let xml =
+            format!("<?xml version=\"1.0\"?><w:d xmlns:w=\"u\"><!-- > --><w:b>{body}</w:b></w:d>");
+        assert_eq!(cut_xml(&xml, 10_000, true), None);
+        for nodes in [1, 5, 17, 40, 41, 42] {
+            let cut = cut_xml(&xml, nodes, true).unwrap();
+            assert!(nodes < 3 || parse(&cut).is_some(), "{cut}");
+        }
+        // Half of it came out of the archive.
+        let cut = cut_xml(&xml[..xml.len() / 2], 10_000, false).unwrap();
+        let read = parse(&cut).expect("readable");
+        assert!(
+            read.root_element()
+                .descendants()
+                .any(|n| n.text() == Some("10"))
+        );
+    }
+
     fn fixture(name: &str) -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/documents").join(name)
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/documents")
+            .join(name)
     }
 
     #[test]
     fn extracts_docx_with_headings_tables_and_no_deletions() {
         let text = extract_document_text(&fixture("report.docx"), ".docx").unwrap();
-        assert_eq!(text, "# Quarterly report\nRevenue grew\tby 12%.\nRegion\tSales\nNorth\t1 200\nSouth\t900\nThe end.");
+        assert_eq!(
+            text,
+            "# Quarterly report\nRevenue grew\tby 12%.\nRegion\tSales\nNorth\t1 200\nSouth\t900\nThe end."
+        );
     }
 
     #[test]
     fn extracts_xlsx_sheets_rows_and_formats() {
         let text = extract_document_text(&fixture("budget.xlsx"), ".xlsx").unwrap();
-        assert_eq!(text, "## Sheet: Budget\nItem\tCost\tPaid\nRent\t1200\ttrue\nTotal\t1200\nDue\t46000 [Excel numFmtId=14; date system 1900]\n\n## Sheet: Notes\n\tSee_x_ A");
+        assert_eq!(
+            text,
+            "## Sheet: Budget\nItem\tCost\tPaid\nRent\t1200\ttrue\nTotal\t1200\nDue\t46000 [Excel numFmtId=14; date system 1900]\n\n## Sheet: Notes\n\tSee_x_ A"
+        );
     }
 
     #[test]
     fn extracts_pptx_slides_with_notes() {
         let text = extract_document_text(&fixture("deck.pptx"), ".pptx").unwrap();
-        assert_eq!(text, "## Slide 1\nWelcome\nAgenda for today\nNotes:\nSay hello first\n\n## Slide 2\nThanks");
+        assert_eq!(
+            text,
+            "## Slide 1\nWelcome\nAgenda for today\nNotes:\nSay hello first\n\n## Slide 2\nThanks"
+        );
     }
 
     #[test]
@@ -756,7 +1106,10 @@ mod tests {
         let text = extract_document_text(&fixture("letter.pdf"), ".pdf").unwrap();
         assert!(text.starts_with("## Page 1\n"), "{text:?}");
         assert!(text.contains("Hello from a PDF"), "{text:?}");
-        assert!(text.contains("## Page 2") && text.contains("Second page"), "{text:?}");
+        assert!(
+            text.contains("## Page 2") && text.contains("Second page"),
+            "{text:?}"
+        );
     }
 
     #[test]
@@ -775,7 +1128,10 @@ mod tests {
 
     #[test]
     fn output_is_cut_at_the_budget() {
-        let mut out = Out { text: String::new(), remaining: 5 };
+        let mut out = Out {
+            text: String::new(),
+            remaining: 5,
+        };
         assert!(out.push("abc").is_ok());
         assert!(out.push("defg").is_err());
         assert_eq!(finish(out.text, true), format!("abcde{TRUNCATED}"));
@@ -784,11 +1140,21 @@ mod tests {
 
     #[test]
     fn decodes_escapes_and_columns() {
-        let doc = roxmltree::Document::parse("<si><t>a_x0041_b_x005F_x0041_c_xZZ</t></si>").unwrap();
+        let doc =
+            roxmltree::Document::parse("<si><t>a_x0041_b_x005F_x0041_c_xZZ</t></si>").unwrap();
         assert_eq!(xstring(&doc.root_element()), "aAb_x0041_c_xZZ");
-        assert_eq!((column_of("A1"), column_of("AA3"), column_of("7")), (Some(0), Some(26), None));
-        assert_eq!(resolve("ppt", "slides/../slides/slide1.xml"), "ppt/slides/slide1.xml");
-        assert_eq!(resolve("ppt/slides", "/ppt/notesSlides/n.xml"), "ppt/notesSlides/n.xml");
+        assert_eq!(
+            (column_of("A1"), column_of("AA3"), column_of("7")),
+            (Some(0), Some(26), None)
+        );
+        assert_eq!(
+            resolve("ppt", "slides/../slides/slide1.xml"),
+            "ppt/slides/slide1.xml"
+        );
+        assert_eq!(
+            resolve("ppt/slides", "/ppt/notesSlides/n.xml"),
+            "ppt/notesSlides/n.xml"
+        );
     }
 
     /// A stand-in worker: a shell script answering as told.
@@ -808,7 +1174,10 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let doc = dir.join("a.docx");
         std::fs::write(&doc, b"x").unwrap();
-        let ok = script(&dir, &format!("[ \"$1\" = {WORKER_COMMAND} ] && [ \"$3\" = .docx ] && printf 'the text'"));
+        let ok = script(
+            &dir,
+            &format!("[ \"$1\" = {WORKER_COMMAND} ] && [ \"$3\" = .docx ] && printf 'the text'"),
+        );
         assert_eq!(ensure_with(&ok, &doc).await, Some(sidecar(&doc)));
         assert_eq!(std::fs::read_to_string(sidecar(&doc)).unwrap(), "the text");
         assert_eq!(extracted_text_path(&doc), Some(sidecar(&doc)));
@@ -820,19 +1189,38 @@ mod tests {
         let rejected = dir.join("b.pptx");
         std::fs::write(&rejected, b"x").unwrap();
         assert_eq!(ensure_with(&script(&dir, "exit 2"), &rejected).await, None);
-        assert_eq!(ensure_with(&ok, &rejected).await, None, "rejections are remembered");
+        assert_eq!(
+            ensure_with(&ok, &rejected).await,
+            None,
+            "rejections are remembered"
+        );
         // Another failure is tried again after a second.
         let flaky = dir.join("c.xlsx");
         std::fs::write(&flaky, b"x").unwrap();
         assert_eq!(ensure_with(&script(&dir, "exit 1"), &flaky).await, None);
-        assert_eq!(ensure_with(&script(&dir, "printf later"), &flaky).await, None, "within the second");
+        assert_eq!(
+            ensure_with(&script(&dir, "printf later"), &flaky).await,
+            None,
+            "within the second"
+        );
         tokio::time::sleep(Duration::from_millis(1100)).await;
-        assert!(ensure_with(&script(&dir, "printf later"), &flaky).await.is_some());
+        assert!(
+            ensure_with(&script(&dir, "printf later"), &flaky)
+                .await
+                .is_some()
+        );
 
         // Output past the cap is refused; plain text is no document.
         let big = dir.join("d.pdf");
         std::fs::write(&big, b"x").unwrap();
-        assert_eq!(ensure_with(&script(&dir, &format!("head -c {} /dev/zero", MAX_STDOUT + 10)), &big).await, None);
+        assert_eq!(
+            ensure_with(
+                &script(&dir, &format!("head -c {} /dev/zero", MAX_STDOUT + 10)),
+                &big
+            )
+            .await,
+            None
+        );
         assert!(!sidecar(&big).exists());
         let txt = dir.join("e.txt");
         std::fs::write(&txt, b"plain").unwrap();
@@ -843,14 +1231,18 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_hung_child_is_killed() {
-        let dir = std::env::temp_dir().join(format!("domovoi-doctext-hang-{}", crate::util::new_uuid()));
+        let dir =
+            std::env::temp_dir().join(format!("domovoi-doctext-hang-{}", crate::util::new_uuid()));
         std::fs::create_dir_all(&dir).unwrap();
         let doc = dir.join("slow.docx");
         std::fs::write(&doc, b"x").unwrap();
         let started = Instant::now();
         assert_eq!(ensure_with(&script(&dir, "sleep 60"), &doc).await, None);
         let took = started.elapsed();
-        assert!(took >= TIMEOUT && took < TIMEOUT + Duration::from_secs(10), "{took:?}");
+        assert!(
+            took >= TIMEOUT && took < TIMEOUT + Duration::from_secs(10),
+            "{took:?}"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

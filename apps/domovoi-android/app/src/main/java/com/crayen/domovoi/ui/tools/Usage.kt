@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -57,13 +58,16 @@ import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.crayen.domovoi.app.Event
+import com.crayen.domovoi.app.ProviderBalanceView
 import com.crayen.domovoi.app.ProviderLimitsView
+import com.crayen.domovoi.app.ProviderPlanUsageView
 import com.crayen.domovoi.app.UsageRowView
 import com.crayen.domovoi.app.UsageSeriesPointView
 import com.crayen.domovoi.app.UsageSliceView
 import com.crayen.domovoi.app.UsageView
 import com.crayen.domovoi.core.Core
 import com.crayen.domovoi.ui.common.LimitWindowRow
+import com.crayen.domovoi.ui.common.PercentBar
 import com.crayen.domovoi.ui.common.SectionHeader
 import com.crayen.domovoi.ui.common.agentColor
 import com.crayen.domovoi.ui.common.watch
@@ -110,6 +114,22 @@ fun UsageScreen(core: Core) {
             if (usage.notice.isNotEmpty()) item("notice") { Text(usage.notice, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = Space.l, vertical = Space.xs)) }
             // Log sources that couldn't be read in full: the totals may be short.
             usage.sourceNotices.forEachIndexed { i, note -> item("source/$i") { Notice(note, LocalTints.current.caution) } }
+            if (usage.balances.isNotEmpty()) {
+                item("balances") { SectionHeader("Account balances", Modifier.sectionHeading()) }
+                usage.balances.forEach { provider ->
+                    item("balance/${provider.serviceId}") {
+                        AccountBalance(provider) { core.update(Event.RefreshServiceBalance(provider.serviceId)) }
+                    }
+                }
+            }
+            if (usage.accountUsage.isNotEmpty()) {
+                item("account-usage") { SectionHeader("Account usage", Modifier.sectionHeading()) }
+                usage.accountUsage.forEach { account ->
+                    item("account-usage/${account.serviceId}") {
+                        AccountUsage(account) { core.update(Event.RefreshServiceUsage(account.serviceId)) }
+                    }
+                }
+            }
             item("total") { Totals(usage) }
             if (usage.series.isNotEmpty()) item("chart") { ActivityChart(usage) }
             if (usage.tokenMix.isNotEmpty()) item("mix") { TokenMix(usage.tokenMix) }
@@ -412,6 +432,138 @@ private fun sliceColor(kind: String): Color {
         "output" -> tints.success
         "reasoning" -> tints.plan
         else -> MaterialTheme.colorScheme.outline
+    }
+}
+
+/** A provider account's money balance. Kept apart from the span's token cost. */
+@Composable
+private fun AccountBalance(provider: ProviderBalanceView, refresh: () -> Unit) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = Space.l, vertical = Space.s), verticalArrangement = Arrangement.spacedBy(Space.xs)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(provider.provider, style = MaterialTheme.typography.titleSmall, modifier = Modifier.sectionHeading())
+            if (provider.checked.isNotEmpty()) {
+                Text(
+                    if (provider.checked == "now") "Checked now" else "Checked ${provider.checked} ago",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(start = Space.s).weight(1f),
+                )
+            } else {
+                Spacer(Modifier.weight(1f))
+            }
+            TextButton(onClick = refresh, enabled = !provider.refreshing) {
+                Text(if (provider.refreshing) "Refreshing…" else "Refresh")
+            }
+        }
+        if (provider.observed) {
+            if (provider.amounts.isEmpty()) {
+                Text("No balance reported.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            provider.amounts.forEach { amount ->
+                Column {
+                    Text("${amount.currency} ${amount.total}", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    val parts = listOfNotNull(
+                        amount.granted.takeIf { it.isNotEmpty() }?.let { "$it granted" },
+                        amount.toppedUp.takeIf { it.isNotEmpty() }?.let { "$it topped up" },
+                    )
+                    if (parts.isNotEmpty()) {
+                        Text(parts.joinToString(" · "), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            }
+            if (!provider.usable) {
+                Text("DeepSeek says this account cannot currently make requests.", style = MaterialTheme.typography.bodySmall, color = LocalTints.current.caution)
+            }
+        } else if (provider.issue.isEmpty() && !provider.refreshing) {
+            Text("Not checked yet.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        if (provider.issue.isNotEmpty()) {
+            Text(provider.issue, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+/**
+ * A coding plan's reported quota use. The bars are plain account
+ * percentages: no money, local tokens, pace or alert thresholds are inferred.
+ */
+@Composable
+private fun AccountUsage(usage: ProviderPlanUsageView, refresh: () -> Unit) {
+    val caution = LocalTints.current.caution
+    Column(Modifier.fillMaxWidth().padding(horizontal = Space.l, vertical = Space.s), verticalArrangement = Arrangement.spacedBy(Space.xs)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(Space.s), verticalAlignment = Alignment.Bottom) {
+                    Text(usage.provider, style = MaterialTheme.typography.titleSmall, modifier = Modifier.sectionHeading())
+                    if (usage.plan.isNotEmpty()) {
+                        Text("Plan: ${usage.plan}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+                if (usage.checked.isNotEmpty()) {
+                    Text(
+                        if (usage.checked == "now") "Checked now" else "Checked ${usage.checked} ago",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+            TextButton(onClick = refresh, enabled = !usage.refreshing) {
+                Text(if (usage.refreshing) "Refreshing…" else "Refresh")
+            }
+        }
+        if (usage.observed) {
+            if (usage.windows.isEmpty()) {
+                Text(
+                    "No GLM Coding Plan usage was reported for this key.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            } else {
+                usage.windows.forEach { window ->
+                    PlanUsageMeter(window.label, window.percent, window.barPercent, window.resets)
+                }
+            }
+            usage.mcpTools?.let { allowance ->
+                PlanUsageMeter(allowance.label, allowance.percent, allowance.barPercent, "")
+            }
+        } else if (usage.issue.isEmpty()) {
+            Text(
+                if (usage.refreshing) "Checking plan usage…" else "Not checked yet.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        if (usage.issue.isNotEmpty()) {
+            Row(horizontalArrangement = Arrangement.spacedBy(Space.xs), verticalAlignment = Alignment.Top) {
+                Icon(Icons.Outlined.Warning, null, tint = caution, modifier = Modifier.size(16.dp))
+                Text(usage.issue, style = MaterialTheme.typography.bodySmall, color = caution)
+            }
+        }
+    }
+}
+
+@Composable
+private fun PlanUsageMeter(label: String, percent: String, barPercent: UInt, resets: String) {
+    val details = buildList {
+        add("$percent used")
+        if (resets.isNotEmpty()) add(if (resets == "now") "resets now" else "resets $resets")
+    }.joinToString(", ")
+    Column(
+        Modifier.fillMaxWidth().semantics(mergeDescendants = true) { contentDescription = "$label: $details" },
+        verticalArrangement = Arrangement.spacedBy(Space.xxs),
+    ) {
+        Row(horizontalArrangement = Arrangement.spacedBy(Space.s)) {
+            Text(label, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+            Text(percent, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        PercentBar(barPercent, MaterialTheme.colorScheme.primary)
+        if (resets.isNotEmpty()) {
+            Text(
+                if (resets == "now") "Resets now" else "Resets $resets",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
     }
 }
 

@@ -10,8 +10,10 @@ use super::events::{Kept, Origin, Outline};
 use crate::store::Store;
 use domovoi_model::typed::command::MessageDispatch;
 use domovoi_model::typed::{
-    Actor, ConversationMessage, CreationSource, ExecutionNode, NodeStatus, ProviderFailureClass, ProviderThread, ProviderThreadStatus, ProviderTurn, ProviderTurnStatus, Run,
-    RunAttempt, RunAttemptStatus, RunStatus, RuntimeRequest, RuntimeRequestStatus, Timestamp, TurnItem, TurnItemStatus,
+    Actor, ConversationMessage, CreationSource, ExecutionNode, NodeStatus, ProviderFailureClass,
+    ProviderThread, ProviderThreadStatus, ProviderTurn, ProviderTurnStatus, Run, RunAttempt,
+    RunAttemptStatus, RunStatus, RuntimeRequest, RuntimeRequestStatus, Timestamp, TurnItem,
+    TurnItemStatus,
 };
 
 /// Runs with a provider turn under way when the server stopped.
@@ -34,16 +36,28 @@ pub fn interrupt_orphaned_runs(store: &Store) -> Recovered {
     for (tid, _) in store.thread_ids().unwrap_or_default() {
         // What a run is settled from: read without the conversation's text,
         // which only a thread with a live run needs.
-        let Ok(outline) = store.thread_outline(&tid) else { continue };
+        let Ok(outline) = store.thread_outline(&tid) else {
+            continue;
+        };
+        end_background_work(store, &tid, &outline);
         let mut conversation = None;
         for run in &outline.runs {
             if LIVE.contains(&run.status.as_str()) {
-                let read = || Some((store.records::<TurnItem>(&tid).ok()?, store.records::<ConversationMessage>(&tid).ok()?));
-                let Some((items, messages)) = conversation.get_or_insert_with(read) else { break };
+                let read = || {
+                    Some((
+                        store.records::<TurnItem>(&tid).ok()?,
+                        store.records::<ConversationMessage>(&tid).ok()?,
+                    ))
+                };
+                let Some((items, messages)) = conversation.get_or_insert_with(read) else {
+                    break;
+                };
                 interrupt(store, &tid, run, &outline, items, messages);
-                out.interrupted.push((tid.clone(), run.id.as_str().to_owned()));
+                out.interrupted
+                    .push((tid.clone(), run.id.as_str().to_owned()));
             } else if run.status == RunStatus::Waiting {
-                out.unfinalized.push((tid.clone(), run.id.as_str().to_owned()));
+                out.unfinalized
+                    .push((tid.clone(), run.id.as_str().to_owned()));
             }
         }
         if out.interrupted.iter().any(|(t, _)| *t == tid) {
@@ -58,18 +72,47 @@ pub fn interrupt_orphaned_runs(store: &Store) -> Recovered {
 /// `message`. Only a run still live is touched (one whose turn completed
 /// meanwhile is left to its own finalization); returns whether it was.
 pub fn settle_dead_run(store: &Store, tid: &str, run_id: &str, message: &str) -> bool {
-    let Ok(outline) = store.thread_outline(tid) else { return false };
-    let Some(run) = outline.runs.iter().find(|run| run.id.as_str() == run_id && LIVE.contains(&run.status.as_str())) else { return false };
-    let (Ok(items), Ok(messages)) = (store.records::<TurnItem>(tid), store.records::<ConversationMessage>(tid)) else { return false };
+    let Ok(outline) = store.thread_outline(tid) else {
+        return false;
+    };
+    let Some(run) = outline
+        .runs
+        .iter()
+        .find(|run| run.id.as_str() == run_id && LIVE.contains(&run.status.as_str()))
+    else {
+        return false;
+    };
+    let (Ok(items), Ok(messages)) = (
+        store.records::<TurnItem>(tid),
+        store.records::<ConversationMessage>(tid),
+    ) else {
+        return false;
+    };
     interrupt(store, tid, run, &outline, &items, &messages);
     settle_thread(store, tid, &outline);
-    super::effects::fail_run(store, tid, run_id, message, ProviderFailureClass::ProviderError);
+    super::effects::fail_run(
+        store,
+        tid,
+        run_id,
+        message,
+        ProviderFailureClass::ProviderError,
+    );
     true
 }
 
-fn interrupt(store: &Store, tid: &str, run: &Run, outline: &Outline, items: &[std::sync::Arc<TurnItem>], messages: &[std::sync::Arc<ConversationMessage>]) {
+fn interrupt(
+    store: &Store,
+    tid: &str,
+    run: &Run,
+    outline: &Outline,
+    items: &[std::sync::Arc<TurnItem>],
+    messages: &[std::sync::Arc<ConversationMessage>],
+) {
     let ts = Timestamp::from(crate::time_fmt::iso_now());
-    let o = Origin { provider_instance_id: Some(run.provider_instance_id.as_str().to_owned()), ..Default::default() };
+    let o = Origin {
+        provider_instance_id: Some(run.provider_instance_id.as_str().to_owned()),
+        ..Default::default()
+    };
     fn emit<R: Kept>(store: &Store, tid: &str, o: &Origin, record: R) {
         let event = record.updated();
         let event_type = event.event_type().to_owned();
@@ -78,7 +121,10 @@ fn interrupt(store: &Store, tid: &str, run: &Run, outline: &Outline, items: &[st
         }
     }
 
-    for item in items.iter().filter(|item| item.run_id() == Some(&run.id) && OPEN.contains(&item.status().as_str())) {
+    for item in items
+        .iter()
+        .filter(|item| item.run_id() == Some(&run.id) && OPEN.contains(&item.status().as_str()))
+    {
         let mut item = TurnItem::clone(item);
         item.set_status(TurnItemStatus::Interrupted);
         item.set_completed_at(Some(ts.clone()));
@@ -87,7 +133,11 @@ fn interrupt(store: &Store, tid: &str, run: &Run, outline: &Outline, items: &[st
         // A reply cut off while it streamed has no message yet: it gets the
         // one its turn would have written at its end, with what was said.
         let unfinished_reply = match &item {
-            TurnItem::AssistantMessage(shown) if !messages.iter().any(|message| message.id == shown.message_id) => {
+            TurnItem::AssistantMessage(shown)
+                if !messages
+                    .iter()
+                    .any(|message| message.id == shown.message_id) =>
+            {
                 Some(crate::adapters::turn::message_of_reply(shown, &ts))
             }
             _ => None,
@@ -97,25 +147,38 @@ fn interrupt(store: &Store, tid: &str, run: &Run, outline: &Outline, items: &[st
             emit(store, tid, &o, message);
         }
     }
-    for message in messages.iter().filter(|message| message.run_id.as_ref() == Some(&run.id) && message.streaming) {
+    for message in messages
+        .iter()
+        .filter(|message| message.run_id.as_ref() == Some(&run.id) && message.streaming)
+    {
         let mut message = ConversationMessage::clone(message);
         message.streaming = false;
         message.updated_at = ts.clone();
         emit(store, tid, &o, message);
     }
-    for turn in outline.provider_turns.iter().filter(|turn| turn.completed_at.is_none() && turn.status != ProviderTurnStatus::Completed) {
+    for turn in outline
+        .provider_turns
+        .iter()
+        .filter(|turn| turn.completed_at.is_none() && turn.status != ProviderTurnStatus::Completed)
+    {
         let mut turn = ProviderTurn::clone(turn);
         turn.status = ProviderTurnStatus::Interrupted;
         turn.completed_at = Some(ts.clone());
         emit(store, tid, &o, turn);
     }
-    if let Some(attempt) = outline.attempts.iter().find(|attempt| Some(&attempt.id) == run.active_attempt_id.as_ref() && attempt.completed_at.is_none()) {
+    if let Some(attempt) = outline.attempts.iter().find(|attempt| {
+        Some(&attempt.id) == run.active_attempt_id.as_ref() && attempt.completed_at.is_none()
+    }) {
         let mut attempt = RunAttempt::clone(attempt);
         attempt.status = RunAttemptStatus::Interrupted;
         attempt.completed_at = Some(ts.clone());
         emit(store, tid, &o, attempt);
     }
-    if let Some(node) = outline.nodes.iter().find(|node| Some(&node.id) == run.root_node_id.as_ref()) {
+    if let Some(node) = outline
+        .nodes
+        .iter()
+        .find(|node| Some(&node.id) == run.root_node_id.as_ref())
+    {
         let mut node = ExecutionNode::clone(node);
         node.status = NodeStatus::Interrupted;
         node.completed_at = Some(ts.clone());
@@ -127,22 +190,48 @@ fn interrupt(store: &Store, tid: &str, run: &Run, outline: &Outline, items: &[st
     emit(store, tid, &o, run);
 }
 
+/// What an agent had left running in the background ended with the server.
+fn end_background_work(store: &Store, tid: &str, outline: &Outline) {
+    for held in outline.provider_threads.iter().filter(|held| {
+        held.pending_background_tasks
+            .as_ref()
+            .is_some_and(|tasks| !tasks.is_empty())
+    }) {
+        let mut provider_thread = ProviderThread::clone(held);
+        provider_thread.pending_background_tasks = Some(vec![]);
+        provider_thread.updated_at = Timestamp::from(crate::time_fmt::iso_now());
+        let _ = store.append_event(tid, provider_thread.updated(), &Origin::default());
+    }
+}
+
 /// What belongs to the thread rather than one run: requests no process will
 /// answer, and provider threads still marked active.
 fn settle_thread(store: &Store, tid: &str, outline: &Outline) {
     let ts = Timestamp::from(crate::time_fmt::iso_now());
     let o = Origin::default();
-    for request in outline.runtime_requests.iter().filter(|request| request.status == RuntimeRequestStatus::Pending
-        && !(request.kind == domovoi_model::typed::RuntimeRequestKind::UserInput
-            && matches!(request.response_capability, domovoi_model::typed::ResponseCapability::Message))) {
+    for request in outline.runtime_requests.iter().filter(|request| {
+        request.status == RuntimeRequestStatus::Pending
+            && !(request.kind == domovoi_model::typed::RuntimeRequestKind::UserInput
+                && matches!(
+                    request.response_capability,
+                    domovoi_model::typed::ResponseCapability::Message
+                ))
+    }) {
         let mut request = RuntimeRequest::clone(request);
         request.status = RuntimeRequestStatus::Cancelled;
         request.resolved_at = Some(ts.clone());
         let _ = store.append_event(tid, request.updated(), &o);
     }
-    for provider_thread in outline.provider_threads.iter().filter(|provider_thread| provider_thread.status == ProviderThreadStatus::Active) {
+    for provider_thread in outline
+        .provider_threads
+        .iter()
+        .filter(|provider_thread| provider_thread.status == ProviderThreadStatus::Active)
+    {
         let mut provider_thread = ProviderThread::clone(provider_thread);
         provider_thread.status = ProviderThreadStatus::Idle;
+        if let Some(tasks) = &mut provider_thread.pending_background_tasks {
+            tasks.clear();
+        }
         provider_thread.updated_at = ts.clone();
         let _ = store.append_event(tid, provider_thread.updated(), &o);
     }
@@ -157,7 +246,11 @@ pub fn recover(orch: std::sync::Arc<Orchestrator>) {
         RECOVERED.store(true, std::sync::atomic::Ordering::Release);
         return;
     }
-    tracing::info!(interrupted = found.interrupted.len(), unfinalized = found.unfinalized.len(), "settled runs a server stop left open");
+    tracing::info!(
+        interrupted = found.interrupted.len(),
+        unfinalized = found.unfinalized.len(),
+        "settled runs a server stop left open"
+    );
     tokio::spawn(async move {
         for (tid, rid) in &found.unfinalized {
             super::effects::finalize_run(&orch, tid, rid).await;
@@ -187,15 +280,22 @@ pub fn record_restart_continuation(store: &Store, live: &[(String, String)]) {
     if live.is_empty() {
         return;
     }
-    let Ok(live) = serde_json::to_string(live) else { return };
+    let Ok(live) = serde_json::to_string(live) else {
+        return;
+    };
     let _ = store.db().meta_set(RESTART_CONTINUATION, &live);
 }
 
 /// The turns the last deliberate stop cut off, forgetting them (so a crash
 /// later never continues them twice).
 pub fn take_restart_continuation(store: &Store) -> Vec<(String, String)> {
-    let Ok(Some(raw)) = store.db().meta_get(RESTART_CONTINUATION) else { return vec![] };
-    let _ = store.db().with(|c| c.execute("DELETE FROM meta WHERE key = ?1", [RESTART_CONTINUATION]).map(|_| ()));
+    let Ok(Some(raw)) = store.db().meta_get(RESTART_CONTINUATION) else {
+        return vec![];
+    };
+    let _ = store.db().with(|c| {
+        c.execute("DELETE FROM meta WHERE key = ?1", [RESTART_CONTINUATION])
+            .map(|_| ())
+    });
     serde_json::from_str(&raw).unwrap_or_default()
 }
 
@@ -207,17 +307,38 @@ pub fn continue_after_restart(orch: std::sync::Arc<Orchestrator>, cut_off: Vec<(
     }
     tokio::spawn(async move {
         for (tid, rid) in cut_off {
-            let interrupted = orch.store().record::<Run>(&tid, &rid).ok().flatten().is_some_and(|run| run.status == RunStatus::Interrupted);
-            let deleted = orch.store().app_thread(&tid).ok().flatten().is_none_or(|thread| thread.deleted_at.is_some());
+            let interrupted = orch
+                .store()
+                .record::<Run>(&tid, &rid)
+                .ok()
+                .flatten()
+                .is_some_and(|run| run.status == RunStatus::Interrupted);
+            let deleted = orch
+                .store()
+                .app_thread(&tid)
+                .ok()
+                .flatten()
+                .is_none_or(|thread| thread.deleted_at.is_some());
             if !interrupted || deleted {
                 continue;
             }
             let message_id = format!("message:restart-continuation:{}", super::events::enc(&rid));
-            let mut resume =
-                MessageDispatch::new(format!("restart-continuation:{rid}"), tid.as_str(), message_id, CONTINUE_PROMPT, Actor::System, CreationSource::Server);
+            let mut resume = MessageDispatch::new(
+                format!("restart-continuation:{rid}"),
+                tid.as_str(),
+                message_id,
+                CONTINUE_PROMPT,
+                Actor::System,
+                CreationSource::Server,
+            );
             resume.restart_continuation_of_run_id = Some(rid.as_str().into());
-            // Attended as the run it continues was.
-            resume.attended = orch.store().record::<Run>(&tid, &rid).ok().flatten().and_then(|run| run.attended);
+            // Attended as the run it continues was, and owing the same result.
+            if let Ok(Some(run)) = orch.store().record::<Run>(&tid, &rid) {
+                resume.attended = run.attended;
+                if run.output.is_none() {
+                    resume.output_schema = run.output_schema.clone();
+                }
+            }
             match orch.dispatch(resume.into()).await {
                 Ok(_) => tracing::info!(%tid, %rid, "continuing a turn the restart cut off"),
                 Err(e) => tracing::warn!(%tid, %rid, "could not continue after the restart: {e}"),
@@ -230,28 +351,77 @@ pub fn continue_after_restart(orch: std::sync::Arc<Orchestrator>, cut_off: Vec<(
 mod tests {
     use super::*;
     use crate::db::Db;
-    use serde_json::json;
     use domovoi_model::typed::RecordKind;
+    use serde_json::json;
 
     fn seed(store: &Store, tid: &str, run_status: &str) {
-        use crate::test_records::{append, assistant_item, attempt, message, node, run, runtime_request, thread, with};
+        use crate::test_records::{
+            append, assistant_item, attempt, message, node, run, runtime_request, thread, with,
+        };
         let o = Origin::default();
         let rid = format!("r-{tid}");
         append(store, tid, "thread.created", thread(tid, "p"), &o).unwrap();
-        let live_run = with(run(tid, &rid, run_status), json!({ "rootNodeId": format!("n-{tid}"), "activeAttemptId": format!("a-{tid}") }));
+        let live_run = with(
+            run(tid, &rid, run_status),
+            json!({ "rootNodeId": format!("n-{tid}"), "activeAttemptId": format!("a-{tid}") }),
+        );
         append(store, tid, "run.created", live_run, &o).unwrap();
-        append(store, tid, "node.updated", node(tid, &format!("n-{tid}"), "running"), &o).unwrap();
-        append(store, tid, "run-attempt.created", attempt(&rid, &format!("a-{tid}"), "running"), &o).unwrap();
-        let open_item = with(assistant_item(tid, &format!("i-{tid}"), &format!("m-{tid}"), 1, "so far", true), json!({ "runId": rid }));
+        append(
+            store,
+            tid,
+            "node.updated",
+            node(tid, &format!("n-{tid}"), "running"),
+            &o,
+        )
+        .unwrap();
+        append(
+            store,
+            tid,
+            "run-attempt.created",
+            attempt(&rid, &format!("a-{tid}"), "running"),
+            &o,
+        )
+        .unwrap();
+        let open_item = with(
+            assistant_item(
+                tid,
+                &format!("i-{tid}"),
+                &format!("m-{tid}"),
+                1,
+                "so far",
+                true,
+            ),
+            json!({ "runId": rid }),
+        );
         append(store, tid, "turn-item.updated", open_item, &o).unwrap();
-        let done_item = with(assistant_item(tid, &format!("done-{tid}"), "m-done", 2, "done", false), json!({ "runId": rid }));
+        let done_item = with(
+            assistant_item(tid, &format!("done-{tid}"), "m-done", 2, "done", false),
+            json!({ "runId": rid }),
+        );
         append(store, tid, "turn-item.updated", done_item, &o).unwrap();
         // An item of a type a newer server wrote, still open.
         let newer = json!({ "id": format!("newer-{tid}"), "threadId": tid, "runId": rid, "ordinal": 3, "status": "running", "updatedAt": crate::test_records::AT,
             "type": "a_newer_type", "streaming": true, "kept": [1, 2] });
         append(store, tid, "turn-item.updated", newer, &o).unwrap();
-        append(store, tid, "message.updated", with(message(tid, &format!("m-{tid}"), "assistant", "so far", true), json!({ "runId": rid })), &o).unwrap();
-        append(store, tid, "runtime-request.updated", runtime_request(&format!("q-{tid}"), "pending"), &o).unwrap();
+        append(
+            store,
+            tid,
+            "message.updated",
+            with(
+                message(tid, &format!("m-{tid}"), "assistant", "so far", true),
+                json!({ "runId": rid }),
+            ),
+            &o,
+        )
+        .unwrap();
+        append(
+            store,
+            tid,
+            "runtime-request.updated",
+            runtime_request(&format!("q-{tid}"), "pending"),
+            &o,
+        )
+        .unwrap();
     }
 
     #[test]
@@ -259,22 +429,56 @@ mod tests {
         let store = Store::new(Db::open_in_memory().unwrap());
         seed(&store, "t1", "running");
         let found = interrupt_orphaned_runs(&store);
-        assert_eq!(found.interrupted, vec![("t1".to_owned(), "r-t1".to_owned())]);
+        assert_eq!(
+            found.interrupted,
+            vec![("t1".to_owned(), "r-t1".to_owned())]
+        );
         let thread = store.load_thread("t1").unwrap().unwrap();
         let run = thread.runs.get("r-t1").unwrap();
-        assert_eq!((&run.status, run.completed_at.is_some()), (&RunStatus::Interrupted, true));
-        assert_eq!(thread.nodes.get("n-t1").unwrap().status, NodeStatus::Interrupted);
-        assert_eq!(thread.attempts.get("a-t1").unwrap().status, RunAttemptStatus::Interrupted);
-        let TurnItem::AssistantMessage(item) = thread.turn_items.get("i-t1").unwrap() else { panic!("an assistant message") };
-        assert_eq!((&item.status, item.streaming), (&TurnItemStatus::Interrupted, false));
-        assert_eq!(*thread.turn_items.get("done-t1").unwrap().status(), TurnItemStatus::Completed, "finished items stay as they were");
+        assert_eq!(
+            (&run.status, run.completed_at.is_some()),
+            (&RunStatus::Interrupted, true)
+        );
+        assert_eq!(
+            thread.nodes.get("n-t1").unwrap().status,
+            NodeStatus::Interrupted
+        );
+        assert_eq!(
+            thread.attempts.get("a-t1").unwrap().status,
+            RunAttemptStatus::Interrupted
+        );
+        let TurnItem::AssistantMessage(item) = thread.turn_items.get("i-t1").unwrap() else {
+            panic!("an assistant message")
+        };
+        assert_eq!(
+            (&item.status, item.streaming),
+            (&TurnItemStatus::Interrupted, false)
+        );
+        assert_eq!(
+            *thread.turn_items.get("done-t1").unwrap().status(),
+            TurnItemStatus::Completed,
+            "finished items stay as they were"
+        );
         // An item this build does not know is closed all the same, and keeps what it said.
         let newer = crate::test_records::stored(&store, "t1", RecordKind::TurnItem, "newer-t1");
-        assert_eq!((newer["status"].as_str(), newer["streaming"].as_bool(), &newer["kept"]), (Some("interrupted"), Some(false), &json!([1, 2])));
+        assert_eq!(
+            (
+                newer["status"].as_str(),
+                newer["streaming"].as_bool(),
+                &newer["kept"]
+            ),
+            (Some("interrupted"), Some(false), &json!([1, 2]))
+        );
         assert!(!thread.messages.get("m-t1").unwrap().streaming);
-        assert_eq!(thread.runtime_requests.get("q-t1").unwrap().status, RuntimeRequestStatus::Cancelled);
+        assert_eq!(
+            thread.runtime_requests.get("q-t1").unwrap().status,
+            RuntimeRequestStatus::Cancelled
+        );
         // The thread no longer reads as working.
-        assert_eq!(domovoi_model::typed::shell_status(&thread.shell()).as_str(), "interrupted");
+        assert_eq!(
+            domovoi_model::typed::shell_status(&thread.shell()).as_str(),
+            "interrupted"
+        );
     }
 
     #[test]
@@ -282,14 +486,31 @@ mod tests {
         let store = Store::new(Db::open_in_memory().unwrap());
         seed(&store, "t1", "running");
         seed(&store, "fin", "waiting");
-        assert!(settle_dead_run(&store, "t1", "r-t1", "The server hit an internal error."));
+        assert!(settle_dead_run(
+            &store,
+            "t1",
+            "r-t1",
+            "The server hit an internal error."
+        ));
         let thread = store.load_thread("t1").unwrap().unwrap();
         let run = thread.runs.get("r-t1").unwrap();
-        assert_eq!((&run.status, run.completed_at.is_some()), (&RunStatus::Failed, true));
-        assert_eq!(thread.attempts.get("a-t1").unwrap().status, RunAttemptStatus::Failed);
-        assert_eq!(*thread.turn_items.get("i-t1").unwrap().status(), TurnItemStatus::Interrupted);
+        assert_eq!(
+            (&run.status, run.completed_at.is_some()),
+            (&RunStatus::Failed, true)
+        );
+        assert_eq!(
+            thread.attempts.get("a-t1").unwrap().status,
+            RunAttemptStatus::Failed
+        );
+        assert_eq!(
+            *thread.turn_items.get("i-t1").unwrap().status(),
+            TurnItemStatus::Interrupted
+        );
         assert!(!thread.messages.get("m-t1").unwrap().streaming);
-        assert_eq!(thread.runtime_requests.get("q-t1").unwrap().status, RuntimeRequestStatus::Cancelled);
+        assert_eq!(
+            thread.runtime_requests.get("q-t1").unwrap().status,
+            RuntimeRequestStatus::Cancelled
+        );
         let error = thread.turn_items.iter().find_map(|item| match item {
             TurnItem::Error(e) => Some(e.failure.message.clone()),
             _ => None,
@@ -311,9 +532,45 @@ mod tests {
         let before = store.latest_sequence().unwrap();
         let found = interrupt_orphaned_runs(&store);
         assert!(found.interrupted.is_empty());
-        assert_eq!(found.unfinalized, vec![("fin".to_owned(), "r-fin".to_owned())]);
-        assert_eq!(store.latest_sequence().unwrap(), before, "nothing recorded for settled threads");
+        assert_eq!(
+            found.unfinalized,
+            vec![("fin".to_owned(), "r-fin".to_owned())]
+        );
+        assert_eq!(
+            store.latest_sequence().unwrap(),
+            before,
+            "nothing recorded for settled threads"
+        );
         // A second start finds nothing more to do.
         assert_eq!(interrupt_orphaned_runs(&store).interrupted.len(), 0);
+    }
+
+    #[test]
+    fn what_an_agent_left_in_the_background_ended_with_the_server() {
+        let store = Store::new(Db::open_in_memory().unwrap());
+        for (thread, status) in [("done", "completed"), ("live", "running")] {
+            seed(&store, thread, status);
+            let mut held: ProviderThread = serde_json::from_value(json!({
+                "id": format!("pt-{thread}"), "driver": "claudeAgent", "providerInstanceId": "claudeAgent",
+                "providerSessionId": null, "appThreadId": thread, "ownerNodeId": null, "nativeThreadRef": null,
+                "nativeConversationHeadRef": null, "status": "idle", "firstRunOrdinal": 1, "lastRunOrdinal": 1,
+                "handoffIds": [], "forkedFrom": null, "createdAt": crate::test_records::AT, "updatedAt": crate::test_records::AT,
+            }))
+            .unwrap();
+            held.pending_background_tasks = Some(vec![
+                serde_json::from_value(
+                    serde_json::json!({ "taskId": "toolu_1", "kind": "command" }),
+                )
+                .unwrap(),
+            ]);
+            store
+                .append_event(thread, held.updated(), &Origin::default())
+                .unwrap();
+        }
+        interrupt_orphaned_runs(&store);
+        for thread in ["done", "live"] {
+            let held = store.records::<ProviderThread>(thread).unwrap().remove(0);
+            assert_eq!(held.pending_background_tasks, Some(vec![]), "{thread}");
+        }
     }
 }

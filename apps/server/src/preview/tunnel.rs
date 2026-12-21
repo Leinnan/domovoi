@@ -62,7 +62,8 @@ fn served_port() -> Option<u16> {
 
 fn refused(status: StatusCode, header: &'static str, message: String) -> Response {
     let mut res = (status, message).into_response();
-    res.headers_mut().insert(header, HeaderValue::from_static("1"));
+    res.headers_mut()
+        .insert(header, HeaderValue::from_static("1"));
     res
 }
 
@@ -71,7 +72,10 @@ async fn dial(port: u16) -> std::io::Result<TcpStream> {
     let attempt = |host: &'static str| async move {
         match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((host, port))).await {
             Ok(r) => r,
-            Err(_) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "connect timed out")),
+            Err(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "connect timed out",
+            )),
         }
     };
     match attempt("127.0.0.1").await {
@@ -87,26 +91,49 @@ pub async fn handler(
     Query(q): Query<HashMap<String, String>>,
     upgrade: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
 ) -> Response {
-    let port = q.get("port").and_then(|p| p.parse::<u32>().ok()).filter(|p| (1..=65_535).contains(p));
+    let port = q
+        .get("port")
+        .and_then(|p| p.parse::<u32>().ok())
+        .filter(|p| (1..=65_535).contains(p));
     let (Ok(upgrade), Some(port)) = (upgrade, port) else {
         return (StatusCode::BAD_REQUEST, "Bad Request").into_response();
     };
     let port = port as u16;
-    let session = match authenticate_media(&state, &headers, &peer, q.get("wsTicket").map(String::as_str), "terminal:operate") {
+    let session = match authenticate_media(
+        &state,
+        &headers,
+        &peer,
+        q.get("wsTicket").map(String::as_str),
+        "terminal:operate",
+    ) {
         Ok(s) => s,
         Err(r) => return r,
     };
     // Subscribed before the setting is read, so a switch-off while dialling is not missed.
     let mut changes = crate::settings::subscribe();
     if !allows_preview_tunnel(&state.settings.read().await.clone()) {
-        return refused(StatusCode::FORBIDDEN, DISABLED_HEADER, "The preview tunnel is turned off on this Domovoi server.".into());
+        return refused(
+            StatusCode::FORBIDDEN,
+            DISABLED_HEADER,
+            "The preview tunnel is turned off on this Domovoi server.".into(),
+        );
     }
     if served_port() == Some(port) {
-        return refused(StatusCode::FORBIDDEN, PORT_REFUSED_HEADER, format!("Port {port} is this Domovoi server's own port."));
+        return refused(
+            StatusCode::FORBIDDEN,
+            PORT_REFUSED_HEADER,
+            format!("Port {port} is this Domovoi server's own port."),
+        );
     }
     let upstream = match dial(port).await {
         Ok(s) => s,
-        Err(_) => return refused(StatusCode::BAD_GATEWAY, PORT_REFUSED_HEADER, format!("Nothing accepted a connection on loopback port {port}.")),
+        Err(_) => {
+            return refused(
+                StatusCode::BAD_GATEWAY,
+                PORT_REFUSED_HEADER,
+                format!("Nothing accepted a connection on loopback port {port}."),
+            );
+        }
     };
     let _ = upstream.set_nodelay(true);
     let state2 = state.clone();
@@ -147,7 +174,11 @@ async fn pump(socket: WebSocket, upstream: TcpStream) {
             match tcp_rx.read(&mut buf).await {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    if ws_tx.send(Message::Binary(buf[..n].to_vec().into())).await.is_err() {
+                    if ws_tx
+                        .send(Message::Binary(buf[..n].to_vec().into()))
+                        .await
+                        .is_err()
+                    {
                         break;
                     }
                 }

@@ -115,8 +115,8 @@ SH
 }
 
 # install_textgen: $DIR/bin/textgen stands in for both text generation CLIs
-# (`codex exec …` and `claude -p …`). It answers the prompt it is given (a
-# commit message, with or without a branch, or a pull request text), naming in
+# (`codex exec …`, and `--cli -p …` of Claude's adapter). It answers the prompt it is given (a
+# commit message or a pull request text), naming in
 # the answer the CLI, model and effort it was started with and whether the
 # prompt carried the user's own instructions or a template. $DIR/textgen/mode
 # picks what it does instead: see the cases below.
@@ -126,6 +126,14 @@ install_textgen() {
 #!/bin/sh
 D="$(cd "$(dirname "$0")/.." && pwd)"
 mode="$(cat "$D/textgen/mode" 2>/dev/null || echo ok)"
+# The server's look at the CLIs: both are installed and signed in.
+case "$*" in
+  "--version") echo "2.1.0 (Claude Code)"; exit 0 ;;
+  *"auth status"*) echo '{"loggedIn": true, "authMethod": "apiKey"}'; exit 0 ;;
+  *"login status"*) echo "Logged in using an API key - sk-***"; exit 0 ;;
+  *app-server*) exit 1 ;;
+  ""|"--hide-claude-auth") exec /usr/bin/python3 "$D/bin/textgen-account.py" ;;
+esac
 prompt="$(cat)"
 [ ! -f "$D/textgen/capture" ] || printf '%s\n' "$prompt" > "$D/textgen/prompt"
 cli=claude; [ "$1" = "exec" ] && cli=codex
@@ -143,14 +151,14 @@ by="$cli $model ${effort:-no-effort}"
 case "$prompt" in *"Additional instructions:"*) by="$by, instructed" ;; esac
 case "$prompt" in *"Repository change request template:"*) by="$by, templated" ;; esac
 case "$prompt" in
-  *"keys: subject, body, branch."*) answer="{\"subject\":\"Add generated change ($by).\",\"body\":\"- written by the stand-in\",\"branch\":\"Feat/Generated Name!\"}" ;;
-  *"keys: subject, body."*) answer="{\"subject\":\"  Generated subject ($by).\\nA second line\",\"body\":\"  A body.  \"}" ;;
+  *"keys: subject, description."*) answer="{\"subject\":\"  Generated subject ($by).  \",\"description\":\"\\n  - first\\n    - indented  \\n\"}" ;;
   *"keys: title, body."*) answer="{\"title\":\" Generated title ($by) \",\"body\":\"## Summary\\n- generated\\n\"}" ;;
   *) answer="{}" ;;
 esac
 case "$mode" in
-  empty-branch) answer="{\"subject\":\"Subject becomes the branch\",\"body\":\"\",\"branch\":\"  \"}" ;;
-  no-subject) answer="{\"subject\":\".\",\"body\":\"x\"}" ;;
+  no-description) answer="{\"subject\":\"Only a subject\",\"description\":\"\"}" ;;
+  two-lines) answer="{\"subject\":\"One\\nTwo\",\"description\":\"\"}" ;;
+  no-subject) answer="{\"subject\":\".\",\"description\":\"x\"}" ;;
   no-keys) answer="{\"other\":true}" ;;
   no-title) answer="{\"title\":\"  \",\"body\":\"x\"}" ;;
   pr-draft) answer='{"title":"Update the widget","body":"## Bug details\n- generated\n\nFixes ENG-42"}' ;;
@@ -181,4 +189,15 @@ else
 fi
 SH
   chmod +x "$DIR/bin/textgen"
+  # The adapter, asked who is signed in: an API key.
+  cat > "$DIR/bin/textgen-account.py" <<'PY'
+import json, sys
+def answer(id, result): print(json.dumps({"jsonrpc": "2.0", "id": id, "result": result}), flush=True)
+for line in sys.stdin:
+    m = json.loads(line)
+    if m.get("method") == "initialize":
+        answer(m["id"], {"protocolVersion": 1, "agentCapabilities": {"auth": {"status": {}}, "loadSession": True}, "authMethods": []})
+    elif m.get("method") == "auth/status":
+        answer(m["id"], {"state": "authenticated", "accounts": [{"label": "Anthropic API key", "active": True, "_meta": {"claudeCode": {"kind": "api_key"}}}]})
+PY
 }

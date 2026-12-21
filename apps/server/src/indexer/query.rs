@@ -27,7 +27,12 @@ pub struct IndexContext {
 
 /// Queries callers, dependencies, nearest tests, touched/dependent packages,
 /// convention docs, and symbols for `changed_paths`.
-pub fn context_for_changed_files(db: &Db, project_id: &str, changed_paths: &[String], max_related: usize) -> IndexContext {
+pub fn context_for_changed_files(
+    db: &Db,
+    project_id: &str,
+    changed_paths: &[String],
+    max_related: usize,
+) -> IndexContext {
     let changed_set: HashSet<&str> = changed_paths.iter().map(String::as_str).collect();
     let status = super::status(db, project_id);
     let convention_paths = status.convention_paths;
@@ -134,8 +139,12 @@ pub fn edges_between(db: &Db, project_id: &str, paths: &[String]) -> Vec<(String
     let set: HashSet<&str> = paths.iter().map(String::as_str).collect();
     let mut pairs = Vec::new();
     let _ = db.read(|c| {
-        let mut stmt = c.prepare("SELECT source_path, target_path FROM repo_index_edges WHERE project_id = ?1")?;
-        let rows = stmt.query_map(params![project_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut stmt = c.prepare(
+            "SELECT source_path, target_path FROM repo_index_edges WHERE project_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![project_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
         for (a, b) in rows.flatten() {
             if set.contains(a.as_str()) && set.contains(b.as_str()) {
                 pairs.push((a, b));

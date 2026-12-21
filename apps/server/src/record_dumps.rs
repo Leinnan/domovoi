@@ -21,12 +21,13 @@ use crate::orchestration::effects::{ProviderError, ProviderHost};
 use crate::orchestration::events::Origin;
 use crate::store::Store;
 use crate::test_records::{self, AT, with};
+use domovoi_model::typed::{
+    FileChangeDetail, PlanStep, PlanStepStatus, ProviderFailureClass, ProviderRequestKind,
+    ProviderSessionStatus, ProviderThreadStatus, TurnItemStatus,
+};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use domovoi_model::typed::{
-    FileChangeDetail, PlanStep, PlanStepStatus, ProviderFailureClass, ProviderRequestKind, ProviderSessionStatus, ProviderThreadStatus, TurnItemStatus,
-};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 /// A store, and what each step did to it.
@@ -45,7 +46,15 @@ struct Dump {
 
 impl Dump {
     fn new(name: &'static str, store: Store) -> Self {
-        Dump { name, store, normalizer: Normalizer::new(), last_sequence: 0, steps: vec![], names: vec![], by_thread: false }
+        Dump {
+            name,
+            store,
+            normalizer: Normalizer::new(),
+            last_sequence: 0,
+            steps: vec![],
+            names: vec![],
+            by_thread: false,
+        }
     }
 
     /// `value` with the test's fixed ids named, then normalised.
@@ -54,7 +63,8 @@ impl Dump {
         for (id, name) in &self.names {
             text = text.replace(id, name);
         }
-        self.normalizer.value(&serde_json::from_str(&text).expect("json"))
+        self.normalizer
+            .value(&serde_json::from_str(&text).expect("json"))
     }
 
     fn rows(&self, sql: &str, columns: usize) -> Vec<Vec<Value>> {
@@ -70,7 +80,9 @@ impl Dump {
                                 rusqlite::types::ValueRef::Integer(n) => Some(n.to_string()),
                                 other => Some(other.as_str()?.to_owned()),
                             };
-                            Ok(text.map_or(Value::Null, |text| serde_json::from_str(&text).unwrap_or(Value::String(text))))
+                            Ok(text.map_or(Value::Null, |text| {
+                                serde_json::from_str(&text).unwrap_or(Value::String(text))
+                            }))
                         })
                         .collect::<rusqlite::Result<Vec<Value>>>()
                 })?;
@@ -88,7 +100,11 @@ impl Dump {
         let mut events = vec![];
         for row in appended {
             self.last_sequence = row[0].as_i64().expect("a sequence");
-            let sequence = if self.by_thread { Value::Null } else { row[0].clone() };
+            let sequence = if self.by_thread {
+                Value::Null
+            } else {
+                row[0].clone()
+            };
             events.push(json!({ "sequence": sequence, "thread": row[1], "type": row[2], "commandId": row[4], "event": row[3] }));
         }
         if self.by_thread {
@@ -115,21 +131,37 @@ impl Dump {
     fn finish(mut self) -> Value {
         let threads = self.rows("SELECT id, record, deleted FROM threads ORDER BY id", 3);
         let records = self.rows("SELECT thread_id, kind, entity_id, record FROM thread_entities ORDER BY thread_id, kind, first_sequence, entity_id", 4);
-        let receipts = self.rows("SELECT command_id, result FROM command_receipts ORDER BY rowid", 2);
+        let receipts = self.rows(
+            "SELECT command_id, result FROM command_receipts ORDER BY rowid",
+            2,
+        );
         let outbox = self.rows("SELECT key, effect FROM effect_outbox ORDER BY rowid", 2);
-        let imports = self.rows("SELECT thread_id, cwd FROM agent_session_imports ORDER BY thread_id", 2);
+        let imports = self.rows(
+            "SELECT thread_id, cwd FROM agent_session_imports ORDER BY thread_id",
+            2,
+        );
         let projects = self.rows("SELECT id, shell FROM projects ORDER BY rowid", 2);
         let end = json!({ "threads": threads, "records": records, "receipts": receipts, "outbox": outbox, "imports": imports, "projects": projects });
         let end = self.normalised(&end);
         let out = json!({ "steps": self.steps, "end": end });
-        let events: usize = self.steps.iter().map(|s| s["events"].as_array().map_or(0, Vec::len)).sum();
+        let events: usize = self
+            .steps
+            .iter()
+            .map(|s| s["events"].as_array().map_or(0, Vec::len))
+            .sum();
         if let Ok(dir) = std::env::var("DOMOVOI_DUMP_DIR")
             && self.name != "self-check"
         {
             std::fs::create_dir_all(&dir).expect("the dump's folder");
             let path = Path::new(&dir).join(format!("{}.json", self.name));
-            std::fs::write(&path, serde_json::to_string_pretty(&out).expect("json")).expect("the dump is written");
-            println!("record dump {}: {} steps, {events} events, written to {}", self.name, self.steps.len(), path.display());
+            std::fs::write(&path, serde_json::to_string_pretty(&out).expect("json"))
+                .expect("the dump is written");
+            println!(
+                "record dump {}: {} steps, {events} events, written to {}",
+                self.name,
+                self.steps.len(),
+                path.display()
+            );
         }
         out
     }
@@ -165,15 +197,27 @@ fn ids(store: &Store, thread_id: &str, kind: &str) -> Vec<String> {
 }
 
 fn append(store: &Store, thread_id: &str, event_type: &str, payload: Value) {
-    test_records::append(store, thread_id, event_type, payload, &Origin::default()).expect("the test's event is stored");
+    test_records::append(store, thread_id, event_type, payload, &Origin::default())
+        .expect("the test's event is stored");
 }
 
 fn project(id: &str, root: &Path) -> crate::wire::shell::ProjectShell {
     crate::wire::shell::ProjectShell {
-        id: id.into(), title: id.into(), has_custom_title: false, workspace_root: root.to_string_lossy().into(),
-        repository_identity: None, default_model_selection: None, default_thread_env_mode: None, auto_pull: false,
-        favicon_path: None, project_icon: None, scripts: vec![], pinned_at: None, archived_at: None,
-        created_at: "2030-01-01T00:00:00.000Z".into(), updated_at: "2030-01-01T00:00:00.000Z".into(),
+        id: id.into(),
+        title: id.into(),
+        has_custom_title: false,
+        workspace_root: root.to_string_lossy().into(),
+        repository_identity: None,
+        default_model_selection: None,
+        default_thread_env_mode: None,
+        auto_pull: false,
+        favicon_path: None,
+        project_icon: None,
+        scripts: vec![],
+        pinned_at: None,
+        archived_at: None,
+        created_at: "2030-01-01T00:00:00.000Z".into(),
+        updated_at: "2030-01-01T00:00:00.000Z".into(),
     }
 }
 
@@ -186,15 +230,31 @@ fn folder(name: &str) -> PathBuf {
 }
 
 fn git(cwd: &Path, args: &[&str]) {
-    let done = crate::process::output_blocking(crate::process::blocking_command("git").args(args).current_dir(cwd), crate::process::QUICK).expect("git");
-    assert!(done.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&done.stderr));
+    let done = crate::process::output_blocking(
+        crate::process::blocking_command("git")
+            .args(args)
+            .current_dir(cwd),
+        crate::process::QUICK,
+    )
+    .expect("git");
+    assert!(
+        done.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&done.stderr)
+    );
 }
 
 fn run_id(thread_id: &str, ordinal: u64) -> String {
     crate::orchestration::commands::run_id(thread_id, ordinal)
 }
 
-async fn launch(o: &Orchestrator, thread_id: &str, project: &str, instance: &str, fields: Value) -> Value {
+async fn launch(
+    o: &Orchestrator,
+    thread_id: &str,
+    project: &str,
+    instance: &str,
+    fields: Value,
+) -> Value {
     let input = with(
         json!({ "commandId": format!("launch-{thread_id}"), "creationSource": "web", "threadId": thread_id, "projectId": project, "title": format!("Thread {thread_id}"),
             "generateTitle": false, "modelSelection": { "instanceId": instance, "model": "some-model" }, "runtimeMode": "approval-required",
@@ -202,7 +262,11 @@ async fn launch(o: &Orchestrator, thread_id: &str, project: &str, instance: &str
             "initialMessage": { "messageId": format!("{thread_id}-m1"), "text": "hello", "attachments": [] } }),
         fields,
     );
-    outcome(crate::rpc::shell::launch_thread(o, input, false, false).await.map(|launched| launched.thread_id))
+    outcome(
+        crate::rpc::shell::launch_thread(o, input, false, false)
+            .await
+            .map(|launched| launched.thread_id),
+    )
 }
 
 async fn send(o: &Orchestrator, thread_id: &str, n: u64, text: &str) -> Value {
@@ -223,25 +287,112 @@ fn effects(rx: &mut UnboundedReceiver<Effect>) -> Value {
 /// A provider turn of the thread's run `ordinal` under way: a session, a
 /// native thread and turn, and work of every kind left open.
 fn turn_under_way(store: &Store, thread_id: &str, ordinal: u64) -> Turn {
-    let mut turn = Turn::begin(store.clone(), thread_id, &run_id(thread_id, ordinal)).expect("the run and its provider thread are there");
+    let mut turn = Turn::begin(store.clone(), thread_id, &run_id(thread_id, ordinal))
+        .expect("the run and its provider thread are there");
     turn.session(ProviderSessionStatus::Ready, "/work", "some-model", None);
-    turn.thread_status(ProviderThreadStatus::Active, Some(&format!("native-{thread_id}")));
+    turn.thread_status(
+        ProviderThreadStatus::Active,
+        Some(&format!("native-{thread_id}")),
+    );
     turn.turn_started(&format!("native-turn-{thread_id}-{ordinal}"));
-    turn.token_usage(WindowUse { used_tokens: 10, max_tokens: Some(1000), input_tokens: 6, cached_input_tokens: 1, output_tokens: 4, reasoning_output_tokens: 2 });
-    turn.item("done-1", Work::Command { input: "ls".into(), output: Some("a.txt".into()), exit_code: Some(0) }, TurnItemStatus::Completed);
+    turn.token_usage(WindowUse {
+        used_tokens: 10,
+        max_tokens: Some(1000),
+        input_tokens: 6,
+        cached_input_tokens: 1,
+        output_tokens: 4,
+        reasoning_output_tokens: 2,
+    });
+    turn.item(
+        "done-1",
+        Work::Command {
+            input: "ls".into(),
+            output: Some("a.txt".into()),
+            exit_code: Some(0),
+        },
+        TurnItemStatus::Completed,
+    );
     turn.assistant("reply-1", "So far", true, Some("commentary"));
-    turn.item("think-1", Work::Reasoning { text: "thinking".into(), streaming: true }, TurnItemStatus::Running);
-    turn.item("cmd-1", Work::Command { input: "make".into(), output: None, exit_code: None }, TurnItemStatus::Running);
-    let changes = vec![FileChangeDetail { operation: "update".into(), path: "src/a.rs".into(), old_path: None, file_type: None, mime_type: None }];
-    turn.item("edit-1", Work::FileChange { file_name: "a.rs".into(), changes, texts: Some(("a".into(), "b".into())), patch: None, error: None }, TurnItemStatus::Running);
-    turn.item("tool-1", Work::Tool { name: "lookup".into(), input: json!({ "deep": [1, 2.5, null] }), output: None, viewed_image_path: None }, TurnItemStatus::Running);
-    turn.item("search-1", Work::WebSearch { patterns: vec!["rust".into()], results: None }, TurnItemStatus::Running);
-    let step = PlanStep { id: "step-1".into(), text: "Look".into(), status: PlanStepStatus::Running, duration_anchor_at: None, duration_ms: None };
-    turn.plan("todo-1", Plan::Todo { steps: vec![step], explanation: None }, false);
-    turn.plan("plan-1", Plan::Proposed { markdown: "# Plan".into() }, false);
+    turn.item(
+        "think-1",
+        Work::Reasoning {
+            text: "thinking".into(),
+            streaming: true,
+        },
+        TurnItemStatus::Running,
+    );
+    turn.item(
+        "cmd-1",
+        Work::Command {
+            input: "make".into(),
+            output: None,
+            exit_code: None,
+        },
+        TurnItemStatus::Running,
+    );
+    let changes = vec![FileChangeDetail {
+        operation: "update".into(),
+        path: "src/a.rs".into(),
+        old_path: None,
+        file_type: None,
+        mime_type: None,
+    }];
+    turn.item(
+        "edit-1",
+        Work::FileChange {
+            file_name: "a.rs".into(),
+            changes,
+            texts: Some(("a".into(), "b".into())),
+            patch: None,
+            error: None,
+        },
+        TurnItemStatus::Running,
+    );
+    turn.item(
+        "tool-1",
+        Work::Tool {
+            name: "lookup".into(),
+            input: json!({ "deep": [1, 2.5, null] }),
+            output: None,
+            viewed_image_path: None,
+        },
+        TurnItemStatus::Running,
+    );
+    turn.item(
+        "search-1",
+        Work::WebSearch {
+            patterns: vec!["rust".into()],
+            results: None,
+        },
+        TurnItemStatus::Running,
+    );
+    let step = PlanStep {
+        id: "step-1".into(),
+        text: "Look".into(),
+        status: PlanStepStatus::Running,
+        duration_anchor_at: None,
+        duration_ms: None,
+    };
+    turn.plan(
+        "todo-1",
+        Plan::Todo {
+            steps: vec![step],
+            explanation: None,
+        },
+        false,
+    );
+    turn.plan(
+        "plan-1",
+        Plan::Proposed {
+            markdown: "# Plan".into(),
+        },
+        false,
+    );
     turn.open_request("req-1", "cmd-1", ProviderRequestKind::Command, "Run make");
-    let questions = serde_json::from_value(json!([{ "id": "db", "header": "Database", "question": "Which one?",
-        "options": [{ "label": "Postgres", "description": "Relational" }], "multiSelect": false }]))
+    let questions = serde_json::from_value(
+        json!([{ "id": "db", "header": "Database", "question": "Which one?",
+        "options": [{ "label": "Postgres", "description": "Relational" }], "multiSelect": false }]),
+    )
     .expect("the question");
     turn.open_user_input("req-2", "ask-1", questions);
     turn
@@ -254,7 +405,9 @@ fn turn_under_way(store: &Store, thread_id: &str, ordinal: u64) -> Turn {
 async fn record_dumps_recovery() {
     let dir = folder("recovery");
     let store = Store::new(Db::open(&dir.join("state.sqlite")).expect("db"));
-    store.create_project(project("p", &dir), None).expect("project");
+    store
+        .create_project(project("p", &dir), None)
+        .expect("project");
     let (o, mut rx) = Orchestrator::new(store.clone());
     let o = Arc::new(o);
     let mut d = Dump::new("recovery", store.clone());
@@ -264,18 +417,46 @@ async fn record_dumps_recovery() {
     // The same, still preparing.
     launch(&o, "preparing", "p", "codex", json!({})).await;
     let run = stored(&store, "preparing", "runs", &run_id("preparing", 1));
-    append(&store, "preparing", "run.updated", with(run, json!({ "status": "preparing" })));
+    append(
+        &store,
+        "preparing",
+        "run.updated",
+        with(run, json!({ "status": "preparing" })),
+    );
     // Mid-turn, with work of every kind open and a message queued behind it.
     for (thread, instance) in [("running", "codex"), ("running-claude", "claudeAgent")] {
         launch(&o, thread, "p", instance, json!({})).await;
         let _turn = turn_under_way(&store, thread, 1);
         send(&o, thread, 2, "next").await;
         // An item of a type this build does not know, a message of another run, a request already answered.
-        append(&store, thread, "turn-item.updated", json!({ "id": "future-1", "threadId": thread, "runId": run_id(thread, 1), "ordinal": 1_000_900, "status": "running",
-            "updatedAt": AT, "type": "a_type_of_a_newer_server", "streaming": true, "more": { "kept": [1, 2] } }));
-        append(&store, thread, "message.updated", with(test_records::message(thread, "other-run", "assistant", "elsewhere", true), json!({ "runId": "run-of-another-thread" })));
-        append(&store, thread, "runtime-request.updated", test_records::runtime_request("answered", "resolved"));
-        append(&store, thread, "runtime-request.updated", test_records::runtime_request("unanswered", "pending"));
+        append(
+            &store,
+            thread,
+            "turn-item.updated",
+            json!({ "id": "future-1", "threadId": thread, "runId": run_id(thread, 1), "ordinal": 1_000_900, "status": "running",
+            "updatedAt": AT, "type": "a_type_of_a_newer_server", "streaming": true, "more": { "kept": [1, 2] } }),
+        );
+        append(
+            &store,
+            thread,
+            "message.updated",
+            with(
+                test_records::message(thread, "other-run", "assistant", "elsewhere", true),
+                json!({ "runId": "run-of-another-thread" }),
+            ),
+        );
+        append(
+            &store,
+            thread,
+            "runtime-request.updated",
+            test_records::runtime_request("answered", "resolved"),
+        );
+        append(
+            &store,
+            thread,
+            "runtime-request.updated",
+            test_records::runtime_request("unanswered", "pending"),
+        );
     }
     // The turn finished, its finalization did not; a message waits behind it.
     launch(&o, "waiting", "p", "codex", json!({})).await;
@@ -288,19 +469,33 @@ async fn record_dumps_recovery() {
     turn(&store, "failed", 1, "Went wrong.", TurnEnd::Failed);
     // A deleted thread whose run was live.
     launch(&o, "deleted", "p", "codex", json!({})).await;
-    outcome(crate::rpc::shell::dispatch_command(&o, json!({ "type": "thread.delete", "commandId": "del", "threadId": "deleted" })).await);
+    outcome(
+        crate::rpc::shell::dispatch_command(
+            &o,
+            json!({ "type": "thread.delete", "commandId": "del", "threadId": "deleted" }),
+        )
+        .await,
+    );
     d.step("setup", effects(&mut rx));
 
     let found = crate::orchestration::recovery::interrupt_orphaned_runs(&store);
-    d.step("interrupt_orphaned_runs", json!({ "interrupted": found.interrupted, "unfinalized": found.unfinalized }));
+    d.step(
+        "interrupt_orphaned_runs",
+        json!({ "interrupted": found.interrupted, "unfinalized": found.unfinalized }),
+    );
     let again = crate::orchestration::recovery::interrupt_orphaned_runs(&store);
-    d.step("interrupt_orphaned_runs again", json!({ "interrupted": again.interrupted, "unfinalized": again.unfinalized }));
+    d.step(
+        "interrupt_orphaned_runs again",
+        json!({ "interrupted": again.interrupted, "unfinalized": again.unfinalized }),
+    );
 
     // The whole of startup on a store left the same way: finalization and the queues move on.
     let dir2 = dir.join("second");
     std::fs::create_dir_all(&dir2).expect("dir");
     let store2 = Store::new(Db::open(&dir2.join("state.sqlite")).expect("db"));
-    store2.create_project(project("p", &dir2), None).expect("project");
+    store2
+        .create_project(project("p", &dir2), None)
+        .expect("project");
     let (o2, mut rx2) = Orchestrator::new(store2.clone());
     let o2 = Arc::new(o2);
     let mut d2 = Dump::new("recovery-startup", store2.clone());
@@ -318,26 +513,55 @@ async fn record_dumps_recovery() {
     d2.step("recover", effects(&mut rx2));
 
     // A deliberate stop remembers the turns it cut off; the next start continues them.
-    let cut_off = vec![("running".to_owned(), run_id("running", 1)), ("idle".to_owned(), run_id("idle", 1)), ("waiting".to_owned(), run_id("waiting", 1)),
-        ("no-such-thread".to_owned(), "no-such-run".to_owned())];
+    let cut_off = vec![
+        ("running".to_owned(), run_id("running", 1)),
+        ("idle".to_owned(), run_id("idle", 1)),
+        ("waiting".to_owned(), run_id("waiting", 1)),
+        ("no-such-thread".to_owned(), "no-such-run".to_owned()),
+    ];
     crate::orchestration::recovery::record_restart_continuation(&store2, &cut_off);
     let taken = crate::orchestration::recovery::take_restart_continuation(&store2);
     let taken_again = crate::orchestration::recovery::take_restart_continuation(&store2);
-    d2.step("restart continuation taken", json!({ "taken": taken, "again": taken_again }));
+    d2.step(
+        "restart continuation taken",
+        json!({ "taken": taken, "again": taken_again }),
+    );
     crate::orchestration::recovery::continue_after_restart(o2.clone(), taken);
     d2.settled().await;
     d2.step("continue_after_restart", effects(&mut rx2));
 
     let out = d.finish();
-    let interrupted = out["steps"][1]["outcome"]["interrupted"].as_array().map_or(0, Vec::len);
-    assert_eq!(interrupted, 4, "the live runs were interrupted: {}", out["steps"][1]["outcome"]);
-    assert!(out["steps"][2]["events"].as_array().is_some_and(Vec::is_empty), "a second start records nothing");
+    let interrupted = out["steps"][1]["outcome"]["interrupted"]
+        .as_array()
+        .map_or(0, Vec::len);
+    assert_eq!(
+        interrupted, 4,
+        "the live runs were interrupted: {}",
+        out["steps"][1]["outcome"]
+    );
+    assert!(
+        out["steps"][2]["events"]
+            .as_array()
+            .is_some_and(Vec::is_empty),
+        "a second start records nothing"
+    );
     let out2 = d2.finish();
-    assert!(out2["steps"][1]["events"].as_array().is_some_and(|e| e.len() > 10), "startup recorded what it settled");
-    assert!(out2["steps"][3]["events"].as_array().is_some_and(|e| !e.is_empty()), "the cut-off turns were continued");
+    assert!(
+        out2["steps"][1]["events"]
+            .as_array()
+            .is_some_and(|e| e.len() > 10),
+        "startup recorded what it settled"
+    );
+    assert!(
+        out2["steps"][3]["events"]
+            .as_array()
+            .is_some_and(|e| !e.is_empty()),
+        "the cut-off turns were continued"
+    );
 }
 
-const RECEIPT: &str = "Async agent launched successfully. (This tool result is internal metadata.) agentId: a1";
+const RECEIPT: &str =
+    "Async agent launched successfully. (This tool result is internal metadata.) agentId: a1";
 
 /// The repair of background agents recorded the old way: with a report in
 /// the provider log, without one, and one that needs no repair.
@@ -346,9 +570,14 @@ fn record_dumps_repair() {
     let dir = folder("repair");
     let store = Store::new(Db::open(&dir.join("state.sqlite")).expect("db"));
     let mut d = Dump::new("repair", store.clone());
-    let origin = Origin { driver: Some("claudeAgent".into()), provider_instance_id: Some("claudeAgent".into()), command_id: None };
+    let origin = Origin {
+        driver: Some("claudeAgent".into()),
+        provider_instance_id: Some("claudeAgent".into()),
+        command_id: None,
+    };
     let put = |thread: &str, event_type: &str, payload: Value| {
-        test_records::append(&store, thread, event_type, payload, &origin).expect("the test's event is stored");
+        test_records::append(&store, thread, event_type, payload, &origin)
+            .expect("the test's event is stored");
     };
     put("t1", "thread.created", test_records::thread("t1", "p1"));
     for (tool, result, status, child) in [
@@ -356,49 +585,146 @@ fn record_dumps_repair() {
         ("toolu_B", RECEIPT, "completed", true),
         ("toolu_C", RECEIPT, "completed", false),
         ("toolu_D", RECEIPT, "running", true),
-        ("toolu_E", "A real result, not a receipt.", "completed", true),
+        (
+            "toolu_E",
+            "A real result, not a receipt.",
+            "completed",
+            true,
+        ),
     ] {
         let node = format!("node:provider:claudeAgent:native-item:{tool}");
         let child_thread = format!("t1:subagent:{tool}");
-        put("t1", "node.updated", with(test_records::node("t1", &node, "completed"), json!({ "kind": "subagent" })));
-        put("t1", "subagent.updated", json!({
-            "id": node, "threadId": "t1", "parentNodeId": "root", "origin": "provider_native", "createdBy": "agent",
-            "driver": "claudeAgent", "providerInstanceId": "claudeAgent", "childThreadId": if child { json!(child_thread) } else { Value::Null },
-            "nativeTaskRef": { "driver": "claudeAgent", "nativeId": tool, "strength": "strong" }, "prompt": "Map the shell",
-            "title": "Map the shell", "status": status, "result": result, "completedAt": "2026-11-16T00:16:52.550Z", "updatedAt": AT,
-        }));
-        put("t1", "turn-item.updated", json!({
-            "id": format!("turn-item:{tool}"), "threadId": "t1", "nodeId": node, "ordinal": 1, "updatedAt": AT, "type": "subagent",
-            "subagentId": node, "origin": "provider_native", "driver": "claudeAgent", "providerInstanceId": "claudeAgent",
-            "childThreadId": if child { json!(child_thread) } else { Value::Null }, "prompt": "Map the shell", "status": status, "result": result,
-        }));
+        put(
+            "t1",
+            "node.updated",
+            with(
+                test_records::node("t1", &node, "completed"),
+                json!({ "kind": "subagent" }),
+            ),
+        );
+        put(
+            "t1",
+            "subagent.updated",
+            json!({
+                "id": node, "threadId": "t1", "parentNodeId": "root", "origin": "provider_native", "createdBy": "agent",
+                "driver": "claudeAgent", "providerInstanceId": "claudeAgent", "childThreadId": if child { json!(child_thread) } else { Value::Null },
+                "nativeTaskRef": { "driver": "claudeAgent", "nativeId": tool, "strength": "strong" }, "prompt": "Map the shell",
+                "title": "Map the shell", "status": status, "result": result, "completedAt": "2026-11-16T00:16:52.550Z", "updatedAt": AT,
+            }),
+        );
+        put(
+            "t1",
+            "turn-item.updated",
+            json!({
+                "id": format!("turn-item:{tool}"), "threadId": "t1", "nodeId": node, "ordinal": 1, "updatedAt": AT, "type": "subagent",
+                "subagentId": node, "origin": "provider_native", "driver": "claudeAgent", "providerInstanceId": "claudeAgent",
+                "childThreadId": if child { json!(child_thread) } else { Value::Null }, "prompt": "Map the shell", "status": status, "result": result,
+            }),
+        );
         // Another item of the same node, with no result of its own.
-        put("t1", "turn-item.updated", with(test_records::assistant_item("t1", &format!("note:{tool}"), "m-none", 2, "a note", false), json!({ "nodeId": node })));
+        put(
+            "t1",
+            "turn-item.updated",
+            with(
+                test_records::assistant_item(
+                    "t1",
+                    &format!("note:{tool}"),
+                    "m-none",
+                    2,
+                    "a note",
+                    false,
+                ),
+                json!({ "nodeId": node }),
+            ),
+        );
         if child {
-            put(&child_thread, "thread.created", test_records::thread(&child_thread, "p1"));
-            put(&child_thread, "message.updated", test_records::message(&child_thread, "m-prompt", "user", "Map the shell", false));
-            put(&child_thread, "message.updated", test_records::message(&child_thread, "m-result", "assistant", result, false));
-            put(&child_thread, "turn-item.updated", test_records::assistant_item(&child_thread, "i-result", "m-result", 1, result, false));
-            put(&child_thread, "turn-item.updated", test_records::assistant_item(&child_thread, "i-other", "m-prompt", 2, "unrelated", false));
+            put(
+                &child_thread,
+                "thread.created",
+                test_records::thread(&child_thread, "p1"),
+            );
+            put(
+                &child_thread,
+                "message.updated",
+                test_records::message(&child_thread, "m-prompt", "user", "Map the shell", false),
+            );
+            put(
+                &child_thread,
+                "message.updated",
+                test_records::message(&child_thread, "m-result", "assistant", result, false),
+            );
+            put(
+                &child_thread,
+                "turn-item.updated",
+                test_records::assistant_item(
+                    &child_thread,
+                    "i-result",
+                    "m-result",
+                    1,
+                    result,
+                    false,
+                ),
+            );
+            put(
+                &child_thread,
+                "turn-item.updated",
+                test_records::assistant_item(
+                    &child_thread,
+                    "i-other",
+                    "m-prompt",
+                    2,
+                    "unrelated",
+                    false,
+                ),
+            );
         }
     }
     d.step("setup", Value::Null);
 
     let logs = dir.join("logs");
     std::fs::create_dir_all(&logs).expect("dir");
-    let notice = |tool: &str, status: &str, summary: &str, at: &str| {
-        json!({ "t": at, "direction": "incoming", "payload": { "type": "system", "subtype": "task_notification", "task_id": "a1", "tool_use_id": tool, "status": status, "summary": summary } })
-    };
+    let notice = |tool: &str, status: &str, summary: &str, at: &str| json!({ "t": at, "direction": "incoming", "payload": { "type": "system", "subtype": "task_notification", "task_id": "a1", "tool_use_id": tool, "status": status, "summary": summary } });
     let lines = [
         json!({ "t": "2026-11-16T00:19:00Z", "payload": { "type": "system", "subtype": "task_progress", "tool_use_id": "toolu_A" } }),
-        notice("toolu_A", "completed", "An earlier report.", "2026-11-16T00:18:00.000Z"),
-        notice("toolu_A", "completed", "## Findings\nThe shell drives the core.", "2026-11-16T00:19:49.730Z"),
-        notice("toolu_D", "failed", "It could not finish.", "2026-11-16T00:21:00.000Z"),
+        notice(
+            "toolu_A",
+            "completed",
+            "An earlier report.",
+            "2026-11-16T00:18:00.000Z",
+        ),
+        notice(
+            "toolu_A",
+            "completed",
+            "## Findings\nThe shell drives the core.",
+            "2026-11-16T00:19:49.730Z",
+        ),
+        notice(
+            "toolu_D",
+            "failed",
+            "It could not finish.",
+            "2026-11-16T00:21:00.000Z",
+        ),
         notice("toolu_C", "stopped", "  ", "2026-11-16T00:22:00.000Z"),
-        notice("toolu_Z", "completed", "Nobody asked.", "2026-11-16T00:23:00.000Z"),
+        notice(
+            "toolu_Z",
+            "completed",
+            "Nobody asked.",
+            "2026-11-16T00:23:00.000Z",
+        ),
     ];
-    std::fs::write(logs.join("claude-s1.ndjson"), lines.iter().map(|l| format!("{l}\n")).collect::<String>()).expect("log");
-    std::fs::write(logs.join("codex-app-server.ndjson"), format!("{}\n", notice("toolu_B", "completed", "Not Claude's log.", AT))).expect("log");
+    std::fs::write(
+        logs.join("claude-s1.ndjson"),
+        lines.iter().map(|l| format!("{l}\n")).collect::<String>(),
+    )
+    .expect("log");
+    std::fs::write(
+        logs.join("codex-app-server.ndjson"),
+        format!(
+            "{}\n",
+            notice("toolu_B", "completed", "Not Claude's log.", AT)
+        ),
+    )
+    .expect("log");
 
     let fixed = crate::adapters::repair::background_receipts(&store, &logs);
     d.step("background_receipts", json!(fixed));
@@ -415,7 +741,12 @@ const CODEX_SESSION: &str = "019a1b2c-3d4e-7f60-8a1b-2c3d4e5f6a7b";
 const TERMINAL_SESSION: &str = "1c2d3e4f-5a6b-4c7d-8e9f-0a1b2c3d4e5f";
 
 fn session_names() -> Vec<(&'static str, &'static str)> {
-    vec![(CLAUDE_SESSION, "claude-session"), (CLAUDE_LONG_SESSION, "claude-long-session"), (CODEX_SESSION, "codex-session"), (TERMINAL_SESSION, "terminal-session")]
+    vec![
+        (CLAUDE_SESSION, "claude-session"),
+        (CLAUDE_LONG_SESSION, "claude-long-session"),
+        (CODEX_SESSION, "codex-session"),
+        (TERMINAL_SESSION, "terminal-session"),
+    ]
 }
 
 fn lines(records: &[Value]) -> String {
@@ -440,7 +771,11 @@ fn claude_transcript(cwd: &str) -> String {
 }
 
 fn codex_rollout(cwd: &str, subagent: bool) -> String {
-    let source = if subagent { json!({ "subagent": { "parent": "x" } }) } else { json!("cli") };
+    let source = if subagent {
+        json!({ "subagent": { "parent": "x" } })
+    } else {
+        json!("cli")
+    };
     lines(&[
         json!({ "timestamp": "2026-11-13T09:00:00Z", "type": "session_meta", "payload": { "id": CODEX_SESSION, "cwd": cwd, "source": source } }),
         json!({ "type": "turn_context", "payload": { "cwd": cwd, "model": "gpt-5-codex" } }),
@@ -465,7 +800,10 @@ fn claude_turn(session: &str, at_user: &str, at_reply: &str, text: &str) -> Vec<
 
 fn append_lines(path: &Path, values: &[Value]) {
     use std::io::Write;
-    let mut f = std::fs::OpenOptions::new().append(true).open(path).expect("the transcript");
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .expect("the transcript");
     f.write_all(lines(values).as_bytes()).expect("written");
 }
 
@@ -478,7 +816,11 @@ fn record_dumps_import() {
     let home = root.join("home");
     let work = root.join("work").join("calc");
     std::fs::create_dir_all(work.join(".git")).expect("dir");
-    std::fs::write(work.join(".git/config"), "[remote \"origin\"]\n\turl = git@github.com:acme/calc.git\n").expect("config");
+    std::fs::write(
+        work.join(".git/config"),
+        "[remote \"origin\"]\n\turl = git@github.com:acme/calc.git\n",
+    )
+    .expect("config");
     let cwd = work.to_string_lossy().into_owned();
     let store = Store::new(Db::open(&root.join("state.sqlite")).expect("db"));
     // The dump's clock starts before the transcripts are written: their times are this run's.
@@ -489,77 +831,222 @@ fn record_dumps_import() {
     std::fs::create_dir_all(&claude_dir).expect("dir");
     let transcript = claude_dir.join(format!("{CLAUDE_SESSION}.jsonl"));
     std::fs::write(&transcript, claude_transcript(&cwd)).expect("transcript");
-    let mut long = vec![json!({ "type": "user", "cwd": cwd, "sessionId": CLAUDE_LONG_SESSION, "timestamp": "2026-11-12T08:00:00Z", "message": { "content": "first" } })];
+    let mut long = vec![
+        json!({ "type": "user", "cwd": cwd, "sessionId": CLAUDE_LONG_SESSION, "timestamp": "2026-11-12T08:00:00Z", "message": { "content": "first" } }),
+    ];
     long.extend((0..250).map(|i| json!({ "type": "assistant", "timestamp": "2026-11-12T08:00:01Z", "message": { "content": format!("reply {i}") } })));
-    std::fs::write(claude_dir.join(format!("{CLAUDE_LONG_SESSION}.jsonl")), lines(&long)).expect("transcript");
-    std::fs::write(claude_dir.join("not-a-session-id.jsonl"), claude_transcript(&cwd).replace(CLAUDE_SESSION, "not-a-session-id")).expect("transcript");
+    std::fs::write(
+        claude_dir.join(format!("{CLAUDE_LONG_SESSION}.jsonl")),
+        lines(&long),
+    )
+    .expect("transcript");
+    std::fs::write(
+        claude_dir.join("not-a-session-id.jsonl"),
+        claude_transcript(&cwd).replace(CLAUDE_SESSION, "not-a-session-id"),
+    )
+    .expect("transcript");
     let day = home.join(".codex/sessions/2026/11/13");
     std::fs::create_dir_all(&day).expect("dir");
-    std::fs::write(day.join(format!("rollout-2026-11-13T09-00-00-{CODEX_SESSION}.jsonl")), codex_rollout(&cwd, false)).expect("rollout");
-    std::fs::write(day.join("rollout-2026-11-13T09-30-00-019a1b2c-3d4e-7f60-8a1b-ffffffffffff.jsonl"), codex_rollout(&cwd, true)).expect("rollout");
-    std::fs::write(home.join(".codex/session_index.jsonl"), format!("{}\n", json!({ "id": CODEX_SESSION, "thread_name": "Codex rename" }))).expect("index");
+    std::fs::write(
+        day.join(format!("rollout-2026-11-13T09-00-00-{CODEX_SESSION}.jsonl")),
+        codex_rollout(&cwd, false),
+    )
+    .expect("rollout");
+    std::fs::write(
+        day.join("rollout-2026-11-13T09-30-00-019a1b2c-3d4e-7f60-8a1b-ffffffffffff.jsonl"),
+        codex_rollout(&cwd, true),
+    )
+    .expect("rollout");
+    std::fs::write(
+        home.join(".codex/session_index.jsonl"),
+        format!(
+            "{}\n",
+            json!({ "id": CODEX_SESSION, "thread_name": "Codex rename" })
+        ),
+    )
+    .expect("index");
     let env = ScanEnv {
-        homes: vec![(Source::Claude, "claudeAgent".into(), home.join(".claude")), (Source::Codex, "codex".into(), home.join(".codex"))],
+        homes: vec![
+            (Source::Claude, "claudeAgent".into(), home.join(".claude")),
+            (Source::Codex, "codex".into(), home.join(".codex")),
+        ],
         base_dir: root.join("domovoi-home"),
         worktrees_dir: root.join("domovoi-home/worktrees"),
         temp_dir: root.join("tmp"),
         no_import: Default::default(),
         home,
     };
-    store.create_project(project("p1", &work), None).expect("project");
-    store.create_project(project("p2", &root.join("work").join("other")), None).expect("project");
+    store
+        .create_project(project("p1", &work), None)
+        .expect("project");
+    store
+        .create_project(project("p2", &root.join("work").join("other")), None)
+        .expect("project");
     d.step("setup", Value::Null);
 
     d.step("scan", outcome(crate::agent_sessions::scan(&env, &store)));
-    d.step("import into a project that is not there", outcome(import_recent(&env, &store, "nope", None)));
-    d.step("import with another root expected", outcome(import_recent(&env, &store, "p1", Some("/elsewhere"))));
-    d.step("import", outcome(import_recent(&env, &store, "p1", Some(&format!("{cwd}/")))));
-    d.step("import again", outcome(import_recent(&env, &store, "p1", None)));
-    d.step("scan after", outcome(crate::agent_sessions::scan(&env, &store)));
+    d.step(
+        "import into a project that is not there",
+        outcome(import_recent(&env, &store, "nope", None)),
+    );
+    d.step(
+        "import with another root expected",
+        outcome(import_recent(&env, &store, "p1", Some("/elsewhere"))),
+    );
+    d.step(
+        "import",
+        outcome(import_recent(&env, &store, "p1", Some(&format!("{cwd}/")))),
+    );
+    d.step(
+        "import again",
+        outcome(import_recent(&env, &store, "p1", None)),
+    );
+    d.step(
+        "scan after",
+        outcome(crate::agent_sessions::scan(&env, &store)),
+    );
 
     // More was said in the terminal.
-    append_lines(&transcript, &claude_turn(CLAUDE_SESSION, "2026-11-13T11:00:00Z", "2026-11-13T11:00:04Z", "And mul?"));
-    d.step("import after more was said", outcome(import_recent(&env, &store, "p1", None)));
-    d.step("import again with nothing new", outcome(import_recent(&env, &store, "p1", None)));
+    append_lines(
+        &transcript,
+        &claude_turn(
+            CLAUDE_SESSION,
+            "2026-11-13T11:00:00Z",
+            "2026-11-13T11:00:04Z",
+            "And mul?",
+        ),
+    );
+    d.step(
+        "import after more was said",
+        outcome(import_recent(&env, &store, "p1", None)),
+    );
+    d.step(
+        "import again with nothing new",
+        outcome(import_recent(&env, &store, "p1", None)),
+    );
     // The same thread, settled no more: its settled time is not moved.
     let claude_thread = format!("import:claudeAgent:{CLAUDE_SESSION}");
     d.step("unsettle", outcome(crate::rpc::shell::dispatch_command(&Orchestrator::new(store.clone()).0, json!({ "type": "thread.unsettle", "commandId": "u1", "threadId": claude_thread, "reason": "user" })).now_or_never().expect("a command does not wait")));
-    append_lines(&transcript, &claude_turn(CLAUDE_SESSION, "2026-11-13T11:30:00Z", "2026-11-13T11:30:04Z", "And div?"));
-    d.step("import after more was said to an unsettled thread", outcome(import_recent(&env, &store, "p1", None)));
+    append_lines(
+        &transcript,
+        &claude_turn(
+            CLAUDE_SESSION,
+            "2026-11-13T11:30:00Z",
+            "2026-11-13T11:30:04Z",
+            "And div?",
+        ),
+    );
+    d.step(
+        "import after more was said to an unsettled thread",
+        outcome(import_recent(&env, &store, "p1", None)),
+    );
 
     // Once Domovoi has run the thread, the terminal no longer feeds it.
-    append(&store, &claude_thread, "run.created", test_records::run(&claude_thread, "r1", "completed"));
-    append_lines(&transcript, &claude_turn(CLAUDE_SESSION, "2026-11-13T12:00:00Z", "2026-11-13T12:00:04Z", "From Domovoi"));
-    d.step("import after Domovoi ran the thread", outcome(import_recent(&env, &store, "p1", None)));
+    append(
+        &store,
+        &claude_thread,
+        "run.created",
+        test_records::run(&claude_thread, "r1", "completed"),
+    );
+    append_lines(
+        &transcript,
+        &claude_turn(
+            CLAUDE_SESSION,
+            "2026-11-13T12:00:00Z",
+            "2026-11-13T12:00:04Z",
+            "From Domovoi",
+        ),
+    );
+    d.step(
+        "import after Domovoi ran the thread",
+        outcome(import_recent(&env, &store, "p1", None)),
+    );
 
     // The imported thread belongs to its project.
-    d.step("import into another project", outcome(import_recent(&env, &store, "p2", None)));
+    d.step(
+        "import into another project",
+        outcome(import_recent(&env, &store, "p2", None)),
+    );
 
     // The automatic import and the sync of new terminal sessions, on a fresh store.
     let store2 = Store::new(Db::open(&root.join("state2.sqlite")).expect("db"));
     let mut d2 = Dump::new("import-automatic", store2.clone());
     (d2.names, d2.by_thread) = (session_names(), true);
     let report = crate::agent_sync::auto_import(&env, &store2);
-    d2.step("auto_import", json!({ "projects": report.projects, "sessions": report.sessions, "error": report.error }));
+    d2.step(
+        "auto_import",
+        json!({ "projects": report.projects, "sessions": report.sessions, "error": report.error }),
+    );
     let report = crate::agent_sync::auto_import(&env, &store2);
-    d2.step("auto_import again", json!({ "projects": report.projects, "sessions": report.sessions, "error": report.error }));
+    d2.step(
+        "auto_import again",
+        json!({ "projects": report.projects, "sessions": report.sessions, "error": report.error }),
+    );
     let mut seen = crate::agent_sync::Seen::default();
-    d2.step("sync, first pass", json!(crate::agent_sync::sync(&env, &store2, &mut seen)));
-    let folder_name: String = cwd.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+    d2.step(
+        "sync, first pass",
+        json!(crate::agent_sync::sync(&env, &store2, &mut seen)),
+    );
+    let folder_name: String = cwd
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
     let session_dir = env.home.join(".claude/projects").join(folder_name);
     std::fs::create_dir_all(&session_dir).expect("dir");
     let session = TERMINAL_SESSION;
-    std::fs::write(session_dir.join(format!("{session}.jsonl")), lines(&claude_turn(session, "2026-11-14T09:00:00Z", "2026-11-14T09:00:03Z", "New from the terminal")).replacen("\"sessionId\"", &format!("\"cwd\":{},\"sessionId\"", json!(cwd)), 1)).expect("transcript");
-    d2.step("sync, a new session", json!(crate::agent_sync::sync(&env, &store2, &mut seen)));
-    d2.step("sync, nothing new", json!(crate::agent_sync::sync(&env, &store2, &mut seen)));
+    std::fs::write(
+        session_dir.join(format!("{session}.jsonl")),
+        lines(&claude_turn(
+            session,
+            "2026-11-14T09:00:00Z",
+            "2026-11-14T09:00:03Z",
+            "New from the terminal",
+        ))
+        .replacen(
+            "\"sessionId\"",
+            &format!("\"cwd\":{},\"sessionId\"", json!(cwd)),
+            1,
+        ),
+    )
+    .expect("transcript");
+    d2.step(
+        "sync, a new session",
+        json!(crate::agent_sync::sync(&env, &store2, &mut seen)),
+    );
+    d2.step(
+        "sync, nothing new",
+        json!(crate::agent_sync::sync(&env, &store2, &mut seen)),
+    );
 
     let out = d.finish();
-    assert_eq!(out["steps"][4]["outcome"]["ok"]["importedCount"], 3, "{}", out["steps"][4]["outcome"]);
-    assert!(out["steps"][5]["events"].as_array().is_some_and(Vec::is_empty), "a second import writes nothing");
-    assert!(out["steps"][7]["events"].as_array().is_some_and(|e| e.len() == 5), "two messages, their items, the thread: {}", out["steps"][7]["events"]);
+    assert_eq!(
+        out["steps"][4]["outcome"]["ok"]["importedCount"], 3,
+        "{}",
+        out["steps"][4]["outcome"]
+    );
+    assert!(
+        out["steps"][5]["events"]
+            .as_array()
+            .is_some_and(Vec::is_empty),
+        "a second import writes nothing"
+    );
+    assert!(
+        out["steps"][7]["events"]
+            .as_array()
+            .is_some_and(|e| e.len() == 5),
+        "two messages, their items, the thread: {}",
+        out["steps"][7]["events"]
+    );
     let out2 = d2.finish();
-    assert_eq!(out2["steps"][0]["outcome"]["sessions"], 3, "{}", out2["steps"][0]["outcome"]);
-    assert_eq!(out2["steps"][3]["outcome"], 1, "the new session was imported");
+    assert_eq!(
+        out2["steps"][0]["outcome"]["sessions"], 3,
+        "{}",
+        out2["steps"][0]["outcome"]
+    );
+    assert_eq!(
+        out2["steps"][3]["outcome"], 1,
+        "the new session was imported"
+    );
 }
 
 /// A provider that rewinds its conversation when asked, or refuses.
@@ -572,20 +1059,38 @@ impl ProviderHost for Rewinds {
     async fn start_turn(&self, _: &str, _: &str) -> Result<(), ProviderError> {
         Ok(())
     }
-    async fn respond(&self, _: &str, _: &str, _: &str, _: Option<crate::orchestration::commands::Answers>) -> Result<(), ProviderError> {
+    async fn respond(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: Option<crate::orchestration::commands::Answers>,
+    ) -> Result<(), ProviderError> {
         Ok(())
     }
     async fn interrupt(&self, _: &str, _: &str) -> Result<(), ProviderError> {
         Ok(())
     }
     async fn runtime_mode_changed(&self, _: &str) {}
-    async fn rollback_conversation(&self, thread_id: &str, checkpoint_id: &str) -> Result<(), ProviderError> {
-        self.asked.lock().expect("lock").push(format!("{thread_id} {checkpoint_id}"));
-        if self.refuse.load(std::sync::atomic::Ordering::SeqCst) { Err("the provider is gone".into()) } else { Ok(()) }
+    async fn rollback_conversation(
+        &self,
+        thread_id: &str,
+        checkpoint_id: &str,
+    ) -> Result<(), ProviderError> {
+        self.asked
+            .lock()
+            .expect("lock")
+            .push(format!("{thread_id} {checkpoint_id}"));
+        if self.refuse.load(std::sync::atomic::Ordering::SeqCst) {
+            Err("the provider is gone".into())
+        } else {
+            Ok(())
+        }
     }
     async fn steer(&self, _: &str, _: &str, _: &str) -> Result<(), ProviderError> {
         Ok(())
     }
+    async fn leave_folder(&self, _: &str) {}
     async fn stop_subagent(&self, _: &str, _: &str) -> Result<(), ProviderError> {
         Ok(())
     }
@@ -593,13 +1098,20 @@ impl ProviderHost for Rewinds {
 
 /// A turn of the thread's run `ordinal` that says `reply` and ends as `end`.
 fn turn(store: &Store, thread_id: &str, ordinal: u64, reply: &str, end: TurnEnd) {
-    let mut turn = Turn::begin(store.clone(), thread_id, &run_id(thread_id, ordinal)).expect("the run and its provider thread are there");
+    let mut turn = Turn::begin(store.clone(), thread_id, &run_id(thread_id, ordinal))
+        .expect("the run and its provider thread are there");
     turn.session(ProviderSessionStatus::Ready, "/work", "some-model", None);
-    turn.thread_status(ProviderThreadStatus::Active, Some(&format!("native-{thread_id}")));
+    turn.thread_status(
+        ProviderThreadStatus::Active,
+        Some(&format!("native-{thread_id}")),
+    );
     turn.turn_started(&format!("native-turn-{thread_id}-{ordinal}"));
     turn.set_turn_cursor(&format!("cursor-{thread_id}-{ordinal}"));
     turn.assistant(&format!("reply-{ordinal}"), reply, false, None);
-    turn.complete(end, (end == TurnEnd::Failed).then_some("The provider failed."));
+    turn.complete(
+        end,
+        (end == TurnEnd::Failed).then_some("The provider failed."),
+    );
 }
 
 /// Checkpoints and rollback: the baseline, a checkpoint per run with its
@@ -614,22 +1126,49 @@ async fn record_dumps_checkpoints_and_rollback() {
     git(&repo, &["init", "-q", "-b", "main"]);
     std::fs::write(repo.join("a.txt"), "one\n").expect("file");
     git(&repo, &["add", "-A"]);
-    git(&repo, &["-c", "user.name=domovoi", "-c", "user.email=domovoi@example.invalid", "commit", "-q", "-m", "first"]);
+    git(
+        &repo,
+        &[
+            "-c",
+            "user.name=domovoi",
+            "-c",
+            "user.email=domovoi@example.invalid",
+            "commit",
+            "-q",
+            "-m",
+            "first",
+        ],
+    );
     let plain = dir.join("plain");
     std::fs::create_dir_all(&plain).expect("dir");
     let store = Store::new(Db::open(&dir.join("state.sqlite")).expect("db"));
-    store.create_project(project("g", &repo), None).expect("project");
-    store.create_project(project("n", &plain), None).expect("project");
+    store
+        .create_project(project("g", &repo), None)
+        .expect("project");
+    store
+        .create_project(project("n", &plain), None)
+        .expect("project");
     let (o, mut rx) = Orchestrator::new(store.clone());
     let o = Arc::new(o);
     let mut d = Dump::new("checkpoints", store.clone());
-    let host = Rewinds { refuse: false.into(), asked: Default::default() };
+    let host = Rewinds {
+        refuse: false.into(),
+        asked: Default::default(),
+    };
     let diff = |from: u64, to: u64, thread: &'static str| {
         let store = store.clone();
-        async move { outcome(checkpoints::turn_diff(&store, thread, from, to, checkpoints::DiffCall::TurnDiff).await) }
+        async move {
+            outcome(
+                checkpoints::turn_diff(&store, thread, from, to, checkpoints::DiffCall::TurnDiff)
+                    .await,
+            )
+        }
     };
 
-    d.step("launch", launch(&o, "t", "g", "claudeAgent", json!({})).await);
+    d.step(
+        "launch",
+        launch(&o, "t", "g", "claudeAgent", json!({})).await,
+    );
     checkpoints::ensure_baseline(&store, "t", &run_of(&store, "t", 1)).await;
     d.step("ensure_baseline", Value::Null);
     checkpoints::ensure_baseline(&store, "t", &run_of(&store, "t", 1)).await;
@@ -644,14 +1183,29 @@ async fn record_dumps_checkpoints_and_rollback() {
     d.step("finalize_run 1", effects(&mut rx));
     d.step("turn_diff 0..1", diff(0, 1, "t").await);
     d.step("turn_diff 0..7", diff(0, 7, "t").await);
-    d.step("turn_diff of a thread without checkpoints", diff(0, 1, "no-such-thread").await);
+    d.step(
+        "turn_diff of a thread without checkpoints",
+        diff(0, 1, "no-such-thread").await,
+    );
 
     // Run 2 fails before its provider starts; run 3 is queued behind it and starts when it is finalized.
     d.step("send 2", send(&o, "t", 2, "again").await);
     d.step("send 3", send(&o, "t", 3, "and again").await);
-    effects::fail_run(&store, "t", &run_id("t", 2), "The provider did not start.", ProviderFailureClass::ProviderError);
+    effects::fail_run(
+        &store,
+        "t",
+        &run_id("t", 2),
+        "The provider did not start.",
+        ProviderFailureClass::ProviderError,
+    );
     d.step("fail_run 2", Value::Null);
-    effects::fail_run(&store, "t", "no-such-run", "Nothing to fail.", ProviderFailureClass::ProviderError);
+    effects::fail_run(
+        &store,
+        "t",
+        "no-such-run",
+        "Nothing to fail.",
+        ProviderFailureClass::ProviderError,
+    );
     d.step("fail_run of no run", Value::Null);
     effects::finalize_run(&o, "t", &run_id("t", 2)).await;
     d.step("finalize_run 2", effects(&mut rx));
@@ -674,9 +1228,13 @@ async fn record_dumps_checkpoints_and_rollback() {
     host.refuse.store(true, std::sync::atomic::Ordering::SeqCst);
     rollback::run(&o, &host, "t", &first, false, "rb-refused").await;
     d.step("rollback the provider refuses", Value::Null);
-    host.refuse.store(false, std::sync::atomic::Ordering::SeqCst);
+    host.refuse
+        .store(false, std::sync::atomic::Ordering::SeqCst);
     rollback::run(&o, &host, "t", &first, false, "rb-conversation").await;
-    d.step("rollback of the conversation", json!({ "b.txt": repo.join("b.txt").exists(), "c.txt": repo.join("c.txt").exists() }));
+    d.step(
+        "rollback of the conversation",
+        json!({ "b.txt": repo.join("b.txt").exists(), "c.txt": repo.join("c.txt").exists() }),
+    );
     d.step("turn_diff 1..3 after the rollback", diff(1, 3, "t").await);
     rollback::run(&o, &host, "t", &first, true, "rb-files").await;
     d.step("rollback with files", json!({ "a.txt": std::fs::read_to_string(repo.join("a.txt")).ok(), "b.txt": repo.join("b.txt").exists(), "c.txt": repo.join("c.txt").exists() }));
@@ -692,16 +1250,25 @@ async fn record_dumps_checkpoints_and_rollback() {
     d.step("turn 4 and finalize_run 4", effects(&mut rx));
 
     // A thread outside a git repository has no checkpoints: its run completes all the same.
-    d.step("launch outside a repository", launch(&o, "plain", "n", "codex", json!({})).await);
+    d.step(
+        "launch outside a repository",
+        launch(&o, "plain", "n", "codex", json!({})).await,
+    );
     checkpoints::ensure_baseline(&store, "plain", &run_of(&store, "plain", 1)).await;
     turn(&store, "plain", 1, "Done.", TurnEnd::Completed);
     effects::finalize_run(&o, "plain", &run_id("plain", 1)).await;
-    d.step("turn and finalize_run outside a repository", effects(&mut rx));
+    d.step(
+        "turn and finalize_run outside a repository",
+        effects(&mut rx),
+    );
     d.step("turn_diff outside a repository", diff(0, 1, "plain").await);
 
     // A delegated task tells the thread that delegated it when it settles, once.
     let delegated = json!({ "createdBy": "agent", "creationSource": "mcp", "delegatedFrom": { "environmentId": "env-1", "threadId": "plain", "title": "Thread plain" } });
-    d.step("launch a delegated task", launch(&o, "task", "n", "codex", delegated).await);
+    d.step(
+        "launch a delegated task",
+        launch(&o, "task", "n", "codex", delegated).await,
+    );
     turn(&store, "task", 1, "The task's report.", TurnEnd::Completed);
     effects::finalize_run(&o, "task", &run_id("task", 1)).await;
     d.step("finalize_run of the delegated task", effects(&mut rx));
@@ -710,7 +1277,10 @@ async fn record_dumps_checkpoints_and_rollback() {
 
     // The provider host's part of a Claude rollback: the conversation resumes at the target turn.
     let claude = crate::adapters::Host::new(o.clone(), dir.join("userdata"), dir.join("logs"));
-    d.step("launch on claude", launch(&o, "c", "g", "claudeAgent", json!({})).await);
+    d.step(
+        "launch on claude",
+        launch(&o, "c", "g", "claudeAgent", json!({})).await,
+    );
     checkpoints::ensure_baseline(&store, "c", &run_of(&store, "c", 1)).await;
     turn(&store, "c", 1, "One.", TurnEnd::Completed);
     effects::finalize_run(&o, "c", &run_id("c", 1)).await;
@@ -719,24 +1289,97 @@ async fn record_dumps_checkpoints_and_rollback() {
     effects::finalize_run(&o, "c", &run_id("c", 2)).await;
     d.step("two turns on claude", effects(&mut rx));
     let scope_c = crate::orchestration::commands::scope_id("c");
-    d.step("host rollback to the first run", outcome(claude.rollback_conversation("c", &checkpoints::checkpoint_id(&scope_c, 1)).await.map_err(|e| e.to_string())));
-    d.step("host rollback to the baseline", outcome(claude.rollback_conversation("c", &checkpoints::checkpoint_id(&scope_c, 0)).await.map_err(|e| e.to_string())));
-    d.step("host rollback to the newest checkpoint", outcome(claude.rollback_conversation("c", &checkpoints::checkpoint_id(&scope_c, 2)).await.map_err(|e| e.to_string())));
-    d.step("host rollback to an unknown checkpoint", outcome(claude.rollback_conversation("c", "no-such-checkpoint").await.map_err(|e| e.to_string())));
-    d.step("host runtime mode changed", { claude.runtime_mode_changed("c").await; Value::Null });
+    d.step(
+        "host rollback to the first run",
+        outcome(
+            claude
+                .rollback_conversation("c", &checkpoints::checkpoint_id(&scope_c, 1))
+                .await
+                .map_err(|e| e.to_string()),
+        ),
+    );
+    d.step(
+        "host rollback to the baseline",
+        outcome(
+            claude
+                .rollback_conversation("c", &checkpoints::checkpoint_id(&scope_c, 0))
+                .await
+                .map_err(|e| e.to_string()),
+        ),
+    );
+    d.step(
+        "host rollback to the newest checkpoint",
+        outcome(
+            claude
+                .rollback_conversation("c", &checkpoints::checkpoint_id(&scope_c, 2))
+                .await
+                .map_err(|e| e.to_string()),
+        ),
+    );
+    d.step(
+        "host rollback to an unknown checkpoint",
+        outcome(
+            claude
+                .rollback_conversation("c", "no-such-checkpoint")
+                .await
+                .map_err(|e| e.to_string()),
+        ),
+    );
+    d.step("host runtime mode changed", {
+        claude.runtime_mode_changed("c").await;
+        Value::Null
+    });
 
     let out = d.finish();
-    let step = |name: &str| out["steps"].as_array().into_iter().flatten().find(|s| s["step"] == name).unwrap_or_else(|| panic!("no step {name}")).clone();
-    assert!(step("turn_diff 0..1")["outcome"]["ok"]["diff"].as_str().is_some_and(|d| d.contains("+two")), "{}", step("turn_diff 0..1"));
-    assert_eq!(step("rollback with files")["outcome"], json!({ "a.txt": "one\ntwo\n", "b.txt": true, "c.txt": false }));
-    assert_eq!(step("rollback to the baseline")["outcome"]["a.txt"], "one\n");
-    assert!(step("finalize_run of the delegated task")["events"].as_array().is_some_and(|e| e.iter().any(|e| e["thread"] == "plain" && e["type"] == "message.updated")));
-    assert!(step("host rollback to the first run")["events"].as_array().is_some_and(|e| e.len() == 1), "{}", step("host rollback to the first run"));
+    let step = |name: &str| {
+        out["steps"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|s| s["step"] == name)
+            .unwrap_or_else(|| panic!("no step {name}"))
+            .clone()
+    };
+    assert!(
+        step("turn_diff 0..1")["outcome"]["ok"]["diff"]
+            .as_str()
+            .is_some_and(|d| d.contains("+two")),
+        "{}",
+        step("turn_diff 0..1")
+    );
+    assert_eq!(
+        step("rollback with files")["outcome"],
+        json!({ "a.txt": "one\ntwo\n", "b.txt": true, "c.txt": false })
+    );
+    assert_eq!(
+        step("rollback to the baseline")["outcome"]["a.txt"],
+        "one\n"
+    );
+    assert!(
+        step("finalize_run of the delegated task")["events"]
+            .as_array()
+            .is_some_and(|e| e
+                .iter()
+                .any(|e| e["thread"] == "plain" && e["type"] == "message.updated"))
+    );
+    assert!(
+        step("host rollback to the first run")["events"]
+            .as_array()
+            .is_some_and(|e| e.len() == 1),
+        "{}",
+        step("host rollback to the first run")
+    );
 }
 
 /// The thread's run `ordinal`, as the checkpoint functions take it.
 fn run_of(store: &Store, thread_id: &str, ordinal: u64) -> domovoi_model::typed::Run {
-    serde_json::from_value(stored(store, thread_id, "runs", &run_id(thread_id, ordinal))).expect("the run")
+    serde_json::from_value(stored(
+        store,
+        thread_id,
+        "runs",
+        &run_id(thread_id, ordinal),
+    ))
+    .expect("the run")
 }
 
 use futures::FutureExt as _;
@@ -746,14 +1389,34 @@ use futures::FutureExt as _;
 #[test]
 fn record_dumps_tell_one_changed_field() {
     let store = Store::new(Db::open_in_memory().expect("db"));
-    append(&store, "t1", "thread.created", test_records::thread("t1", "p"));
-    append(&store, "t1", "run.created", test_records::run("t1", "r1", "queued"));
+    append(
+        &store,
+        "t1",
+        "thread.created",
+        test_records::thread("t1", "p"),
+    );
+    append(
+        &store,
+        "t1",
+        "run.created",
+        test_records::run("t1", "r1", "queued"),
+    );
     let mut d = Dump::new("self-check", store.clone());
     d.step("setup", Value::Null);
     let before = d.finish();
     let other = Store::new(Db::open_in_memory().expect("db"));
-    append(&other, "t1", "thread.created", test_records::thread("t1", "p"));
-    append(&other, "t1", "run.created", test_records::run("t1", "r1", "running"));
+    append(
+        &other,
+        "t1",
+        "thread.created",
+        test_records::thread("t1", "p"),
+    );
+    append(
+        &other,
+        "t1",
+        "run.created",
+        test_records::run("t1", "r1", "running"),
+    );
     let mut d = Dump::new("self-check", other.clone());
     d.step("setup", Value::Null);
     assert_ne!(before, d.finish());

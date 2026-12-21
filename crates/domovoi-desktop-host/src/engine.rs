@@ -16,6 +16,7 @@ use std::time::Duration;
 use crux_core::{Core, Request};
 use crux_http::HttpError;
 use crux_http::protocol::{HttpHeader, HttpRequest, HttpResponse, HttpResult};
+use domovoi_core::copy::{CopyOperation, CopyOutput};
 use domovoi_core::delta::{FfiApp, ViewDelta};
 use domovoi_core::local::{LocalOperation, LocalOutput};
 use domovoi_core::notify::{NotifyOperation, NotifyOutput};
@@ -57,6 +58,9 @@ pub struct HostConfig {
     pub render_coalesce: Duration,
     /// Posts the core's notifications to the OS (off in tests).
     pub notifications: bool,
+    /// The macOS bundle identifier notifications are posted as. `None`
+    /// falls back to Terminal without an AppleScript lookup.
+    pub notification_app_id: Option<String>,
     /// The descriptor file of the server on this machine
     /// (`domovoi_local::locate`); `None` and the app looks for none.
     pub local_server: Option<std::path::PathBuf>,
@@ -68,13 +72,25 @@ impl HostConfig {
     pub fn new(identity: Identity) -> Self {
         let named = std::env::var_os("DOMOVOI_SERVER").is_some_and(|server| !server.is_empty());
         let local_server = if named { None } else { domovoi_local::locate() };
-        Self { identity, render_coalesce: Duration::from_millis(16), notifications: true, local_server }
+        Self {
+            identity,
+            render_coalesce: Duration::from_millis(16),
+            notifications: true,
+            notification_app_id: None,
+            local_server,
+        }
     }
 
     /// Quick renders, no OS notifications, and no server beside the app
     /// (the developer's own would be found).
     pub fn for_tests(identity: Identity) -> Self {
-        Self { identity, render_coalesce: Duration::from_millis(5), notifications: false, local_server: None }
+        Self {
+            identity,
+            render_coalesce: Duration::from_millis(5),
+            notifications: false,
+            notification_app_id: None,
+            local_server: None,
+        }
     }
 }
 
@@ -88,7 +104,10 @@ pub enum TerminalProbe {
 /// What the host tells the UI, in order.
 #[derive(Clone)]
 pub enum HostEvent {
-    TerminalDetails { environment_id: String, outcome: TerminalProbe },
+    TerminalDetails {
+        environment_id: String,
+        outcome: TerminalProbe,
+    },
     /// A change to the view. The first is the whole view.
     Delta(Box<ViewDelta>),
     /// The bytes of an image the UI asked for with [`HostHandle::fetch_image`].
@@ -96,20 +115,36 @@ pub enum HostEvent {
     /// The image couldn't be fetched; asking for it again tries again.
     ImageFailed { url: String },
     /// A click on a notification (freedesktop and Windows report them).
-    OpenThreadFromNotification { environment_id: String, thread_id: String },
+    OpenThreadFromNotification {
+        environment_id: String,
+        thread_id: String,
+    },
     /// Allow or Decline on an approval's notification.
-    RespondFromNotification { environment_id: String, thread_id: String, request_id: String, decision: String },
+    RespondFromNotification {
+        environment_id: String,
+        thread_id: String,
+        request_id: String,
+        decision: String,
+    },
 }
 
 impl std::fmt::Debug for HostEvent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             HostEvent::Delta(_) => f.write_str("Delta(..)"),
-            HostEvent::TerminalDetails { environment_id, .. } => write!(f, "TerminalDetails({environment_id})"),
+            HostEvent::TerminalDetails { environment_id, .. } => {
+                write!(f, "TerminalDetails({environment_id})")
+            }
             HostEvent::ImageLoaded { url, .. } => write!(f, "ImageLoaded({url})"),
             HostEvent::ImageFailed { url } => write!(f, "ImageFailed({url})"),
-            HostEvent::OpenThreadFromNotification { thread_id, .. } => write!(f, "OpenThreadFromNotification({thread_id})"),
-            HostEvent::RespondFromNotification { request_id, decision, .. } => write!(f, "RespondFromNotification({request_id}, {decision})"),
+            HostEvent::OpenThreadFromNotification { thread_id, .. } => {
+                write!(f, "OpenThreadFromNotification({thread_id})")
+            }
+            HostEvent::RespondFromNotification {
+                request_id,
+                decision,
+                ..
+            } => write!(f, "RespondFromNotification({request_id}, {decision})"),
         }
     }
 }
@@ -126,12 +161,23 @@ impl HostHandle {
         let _ = self.tx.try_send(HostCmd::Event(Box::new(event)));
     }
 
+    /// Waits for room in the host queue. A shell with an ordered dispatcher
+    /// can use this to deliver dependent actions such as SetDraft and Send.
+    pub async fn send_async(&self, event: Event) -> bool {
+        self.tx.send(HostCmd::Event(Box::new(event))).await.is_ok()
+    }
+
     pub fn probe_terminals(&self, environment_id: String) -> bool {
-        self.tx.try_send(HostCmd::ProbeTerminals { environment_id }).is_ok()
+        self.tx
+            .try_send(HostCmd::ProbeTerminals { environment_id })
+            .is_ok()
     }
 
     pub fn fetch_image(&self, url: String) {
-        let _ = self.tx.try_send(HostCmd::FetchImage { url, cache_key: None });
+        let _ = self.tx.try_send(HostCmd::FetchImage {
+            url,
+            cache_key: None,
+        });
     }
 
     /// Fetches an image whose bytes stay the same under `cache_key`
@@ -143,7 +189,9 @@ impl HostHandle {
     }
 
     pub fn set_focus_context(&self, focused: bool, thread_id: Option<String>) {
-        let _ = self.tx.try_send(HostCmd::FocusContext { focused, thread_id });
+        let _ = self
+            .tx
+            .try_send(HostCmd::FocusContext { focused, thread_id });
     }
 
     pub fn shutdown(&self) {
@@ -152,17 +200,28 @@ impl HostHandle {
 }
 
 enum HostCmd {
-    ProbeTerminals { environment_id: String },
+    ProbeTerminals {
+        environment_id: String,
+    },
     Event(Box<Event>),
-    FetchImage { url: String, cache_key: Option<String> },
-    FocusContext { focused: bool, thread_id: Option<String> },
+    FetchImage {
+        url: String,
+        cache_key: Option<String>,
+    },
+    FocusContext {
+        focused: bool,
+        thread_id: Option<String>,
+    },
     Shutdown,
 }
 
 /// How the RPC socket of a server reached over iroh was opened.
 enum Direct {
     /// As an iroh stream of its own: no HTTP, no WebSocket and no loopback port.
-    Opened(domovoi_remote::frames::FrameReader, domovoi_remote::frames::FrameWriter),
+    Opened(
+        domovoi_remote::frames::FrameReader,
+        domovoi_remote::frames::FrameWriter,
+    ),
     /// The server serves such streams and refused this one.
     Refused(String),
     /// Not a server reached over iroh, or one that does not serve such
@@ -174,8 +233,16 @@ enum Direct {
 /// port `port`: the hello that opens the same socket as an iroh stream.
 fn hello_of(url: &str, port: u16) -> Option<domovoi_rpc::message::Hello> {
     let query = url.strip_prefix(&format!("ws://127.0.0.1:{port}/ws?"))?;
-    let named = |name: &str| query.split('&').find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='));
-    Some(domovoi_rpc::message::Hello { protocol: named("protocol")?.parse().ok()?, ticket: named("wsTicket")?.to_owned(), pack: named("pack").is_some() })
+    let named = |name: &str| {
+        query
+            .split('&')
+            .find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='))
+    };
+    Some(domovoi_rpc::message::Hello {
+        protocol: named("protocol")?.parse().ok()?,
+        ticket: named("wsTicket")?.to_owned(),
+        pack: named("pack").is_some(),
+    })
 }
 
 struct ActiveSocket {
@@ -191,6 +258,24 @@ struct ActiveTunnel {
 struct FocusContext {
     focused: bool,
     thread_id: Option<String>,
+}
+
+/// Sets the macOS application notifications belong to once, before the first
+/// one is posted. Without it mac-notification-sys asks AppleScript for an app
+/// named "use_default", and macOS shows an application-picker dialog.
+#[cfg(target_os = "macos")]
+fn ensure_mac_notification_app(bundle_id: Option<&str>) {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let app_id = bundle_id
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .unwrap_or("com.apple.Terminal");
+        if let Err(error) = notify_rust::set_application(app_id) {
+            tracing::warn!(%error, %app_id, "could not set the macOS notification app");
+        }
+    });
 }
 
 struct Engine {
@@ -212,11 +297,16 @@ struct Engine {
     /// Images being fetched now. Only in-flight ones: the UI keeps what has
     /// loaded (and what failed), so a URL it drops can be fetched again.
     fetching_images: Arc<Mutex<HashSet<String>>>,
+    clipboard: Arc<std::sync::Mutex<Option<arboard::Clipboard>>>,
     trace_ws: Option<String>,
 }
 
 impl Engine {
-    fn new(store: Arc<SecureStore>, config: HostConfig, ui_tx: mpsc::Sender<HostEvent>) -> Arc<Self> {
+    fn new(
+        store: Arc<SecureStore>,
+        config: HostConfig,
+        ui_tx: mpsc::Sender<HostEvent>,
+    ) -> Arc<Self> {
         let http = reqwest::Client::builder()
             .timeout(HTTP_TIMEOUT)
             .build()
@@ -235,14 +325,22 @@ impl Engine {
             client_endpoint: tokio::sync::OnceCell::new(),
             tunnel_gen: AtomicU64::new(0),
             local_gen: AtomicU64::new(0),
-            focus: Mutex::new(FocusContext { focused: true, thread_id: None }),
+            focus: Mutex::new(FocusContext {
+                focused: true,
+                thread_id: None,
+            }),
             fetching_images: Arc::new(Mutex::new(HashSet::new())),
-            trace_ws: std::env::var("DOMOVOI_TRACE_WS").ok().filter(|s| !s.is_empty()),
+            clipboard: Arc::default(),
+            trace_ws: std::env::var("DOMOVOI_TRACE_WS")
+                .ok()
+                .filter(|s| !s.is_empty()),
         })
     }
 
     fn process_event(self: &Arc<Self>, event: Event) {
-        let effects = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.core.process_event(event))) {
+        let effects = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.core.process_event(event)
+        })) {
             Ok(effects) => effects,
             Err(_) => {
                 tracing::error!("domovoi-core panicked while processing event");
@@ -252,8 +350,14 @@ impl Engine {
         self.dispatch(effects);
     }
 
-    fn resolve<Op: crux_core::capability::Operation>(self: &Arc<Self>, request: &mut Request<Op>, output: Op::Output) {
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.core.resolve(request, output))) {
+    fn resolve<Op: crux_core::capability::Operation>(
+        self: &Arc<Self>,
+        request: &mut Request<Op>,
+        output: Op::Output,
+    ) {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.core.resolve(request, output)
+        })) {
             Ok(Ok(effects)) => self.dispatch(effects),
             Ok(Err(err)) => tracing::debug!(?err, "stale effect resolution"),
             Err(_) => tracing::error!("domovoi-core panicked while resolving effect"),
@@ -273,15 +377,18 @@ impl Engine {
                 Effect::Store(mut req) => {
                     let op = req.operation.clone();
                     let is_cache = match &op {
-                        StoreOperation::Load { key } | StoreOperation::Save { key, .. } | StoreOperation::Delete { key } => {
-                            key.starts_with("cache:")
-                        }
+                        StoreOperation::Load { key }
+                        | StoreOperation::Save { key, .. }
+                        | StoreOperation::Delete { key } => key.starts_with("cache:"),
                     };
                     if is_cache {
                         let engine = Arc::clone(self);
                         tokio::spawn(async move {
                             let store = Arc::clone(&engine.store);
-                            let value = tokio::task::spawn_blocking(move || run_store_op(&store, &op)).await.unwrap_or(None);
+                            let value =
+                                tokio::task::spawn_blocking(move || run_store_op(&store, &op))
+                                    .await
+                                    .unwrap_or(None);
                             engine.resolve(&mut req, StoreOutput::Value { value });
                         });
                     } else {
@@ -315,6 +422,13 @@ impl Engine {
                         engine.resolve(&mut req, NotifyOutput::Posted);
                     });
                 }
+                Effect::Copy(mut req) => {
+                    let engine = Arc::clone(self);
+                    tokio::spawn(async move {
+                        engine.handle_copy(&req.operation).await;
+                        engine.resolve(&mut req, CopyOutput::Copied);
+                    });
+                }
                 Effect::Local(req) => {
                     let engine = Arc::clone(self);
                     tokio::spawn(async move {
@@ -330,7 +444,9 @@ impl Engine {
     async fn handle_local(self: &Arc<Self>, mut req: Request<LocalOperation>) {
         let Some(path) = self.config.local_server.clone() else {
             match req.operation {
-                LocalOperation::Watch => self.resolve(&mut req, LocalOutput::Descriptor { text: None }),
+                LocalOperation::Watch => {
+                    self.resolve(&mut req, LocalOutput::Descriptor { text: None })
+                }
                 LocalOperation::Request => self.resolve(&mut req, LocalOutput::Unavailable),
             }
             return;
@@ -362,7 +478,10 @@ impl Engine {
                     }
                 });
                 let out = match made {
-                    Some(request) => LocalOutput::Request { id: request.id, secret: request.secret },
+                    Some(request) => LocalOutput::Request {
+                        id: request.id,
+                        secret: request.secret,
+                    },
                     None => LocalOutput::Unavailable,
                 };
                 self.resolve(&mut req, out);
@@ -380,10 +499,19 @@ impl Engine {
                 let trace = self.trace_ws.clone();
                 let task = tokio::spawn(async move {
                     match engine.direct_socket(&url).await {
-                        Direct::Opened(reader, writer) => return engine.run_direct_socket(req, gen_id, reader, writer, outbound_rx, trace).await,
+                        Direct::Opened(reader, writer) => {
+                            return engine
+                                .run_direct_socket(req, gen_id, reader, writer, outbound_rx, trace)
+                                .await;
+                        }
                         Direct::Refused(reason) => {
                             if engine.socket_gen.load(Ordering::Acquire) == gen_id {
-                                engine.resolve(&mut req, SocketEvent::Closed { reason: format!("Connection failed: {reason}") });
+                                engine.resolve(
+                                    &mut req,
+                                    SocketEvent::Closed {
+                                        reason: format!("Connection failed: {reason}"),
+                                    },
+                                );
                             }
                             return;
                         }
@@ -401,13 +529,23 @@ impl Engine {
                         Ok(Ok((stream, _))) => stream,
                         Ok(Err(err)) => {
                             if engine.socket_gen.load(Ordering::Acquire) == gen_id {
-                                engine.resolve(&mut req, SocketEvent::Closed { reason: format!("Connection failed: {err}") });
+                                engine.resolve(
+                                    &mut req,
+                                    SocketEvent::Closed {
+                                        reason: format!("Connection failed: {err}"),
+                                    },
+                                );
                             }
                             return;
                         }
                         Err(_) => {
                             if engine.socket_gen.load(Ordering::Acquire) == gen_id {
-                                engine.resolve(&mut req, SocketEvent::Closed { reason: "The server did not answer.".into() });
+                                engine.resolve(
+                                    &mut req,
+                                    SocketEvent::Closed {
+                                        reason: "The server did not answer.".into(),
+                                    },
+                                );
                             }
                             return;
                         }
@@ -494,13 +632,26 @@ impl Engine {
                         }
                     };
                     if engine.socket_gen.load(Ordering::Acquire) == gen_id {
-                        engine.resolve(&mut req, SocketEvent::Closed { reason: close_reason });
+                        engine.resolve(
+                            &mut req,
+                            SocketEvent::Closed {
+                                reason: close_reason,
+                            },
+                        );
                     }
                 });
-                *self.socket.lock().await = Some(ActiveSocket { outbound: outbound_tx, task });
+                *self.socket.lock().await = Some(ActiveSocket {
+                    outbound: outbound_tx,
+                    task,
+                });
             }
             SocketOperation::Send { text } => {
-                let outbound = self.socket.lock().await.as_ref().map(|s| s.outbound.clone());
+                let outbound = self
+                    .socket
+                    .lock()
+                    .await
+                    .as_ref()
+                    .map(|s| s.outbound.clone());
                 if let Some(tx) = outbound {
                     let _ = tx.send(text).await;
                 }
@@ -516,11 +667,23 @@ impl Engine {
     /// the tunnel to a server reached over iroh and that server serves it so.
     async fn direct_socket(&self, url: &str) -> Direct {
         use domovoi_rpc::message::Greeting;
-        let Some(bridge) = self.tunnel.lock().await.as_ref().map(|t| Arc::clone(&t.bridge)) else { return Direct::Unavailable };
-        let Some(hello) = hello_of(url, bridge.port()) else { return Direct::Unavailable };
+        let Some(bridge) = self
+            .tunnel
+            .lock()
+            .await
+            .as_ref()
+            .map(|t| Arc::clone(&t.bridge))
+        else {
+            return Direct::Unavailable;
+        };
+        let Some(hello) = hello_of(url, bridge.port()) else {
+            return Direct::Unavailable;
+        };
         // An older server refuses the connection: its ticket is still unused
         // for the WebSocket.
-        let Ok((mut reader, mut writer)) = bridge.rpc().await else { return Direct::Unavailable };
+        let Ok((mut reader, mut writer)) = bridge.rpc().await else {
+            return Direct::Unavailable;
+        };
         let greeted = async {
             writer.send(&serde_json::to_vec(&hello).ok()?).await.ok()?;
             serde_json::from_slice::<Greeting>(&reader.next().await.ok()??).ok()
@@ -597,7 +760,12 @@ impl Engine {
             }
         };
         if self.socket_gen.load(Ordering::Acquire) == gen_id {
-            self.resolve(&mut req, SocketEvent::Closed { reason: close_reason });
+            self.resolve(
+                &mut req,
+                SocketEvent::Closed {
+                    reason: close_reason,
+                },
+            );
         }
     }
 
@@ -617,7 +785,12 @@ impl Engine {
                 let parsed_ticket = match domovoi_remote::parse_ticket(&ticket) {
                     Ok(t) => t,
                     Err(err) => {
-                        self.resolve(&mut req, TunnelOutput::Failed { reason: err.to_string() });
+                        self.resolve(
+                            &mut req,
+                            TunnelOutput::Failed {
+                                reason: err.to_string(),
+                            },
+                        );
                         return;
                     }
                 };
@@ -632,7 +805,12 @@ impl Engine {
                     Ok(b) => Arc::new(b),
                     Err(err) => {
                         if self.tunnel_gen.load(Ordering::Acquire) == gen_id {
-                            self.resolve(&mut req, TunnelOutput::Failed { reason: err.to_string() });
+                            self.resolve(
+                                &mut req,
+                                TunnelOutput::Failed {
+                                    reason: err.to_string(),
+                                },
+                            );
                         }
                         return;
                     }
@@ -655,7 +833,13 @@ impl Engine {
                             break;
                         }
                         let st = poll_bridge.status();
-                        let path = st.path.map(|p| match p { domovoi_remote::PathKind::Direct => "direct".to_owned(), domovoi_remote::PathKind::Relay => "relay".to_owned() }).unwrap_or_default();
+                        let path = st
+                            .path
+                            .map(|p| match p {
+                                domovoi_remote::PathKind::Direct => "direct".to_owned(),
+                                domovoi_remote::PathKind::Relay => "relay".to_owned(),
+                            })
+                            .unwrap_or_default();
                         let rtt_ms = st.rtt_ms.unwrap_or(0).min(60_000) as u32;
                         engine.resolve(
                             &mut req,
@@ -672,7 +856,12 @@ impl Engine {
                 *self.tunnel.lock().await = Some(ActiveTunnel { bridge, poll_task });
             }
             TunnelOperation::NetworkChanged => {
-                let bridge = self.tunnel.lock().await.as_ref().map(|t| Arc::clone(&t.bridge));
+                let bridge = self
+                    .tunnel
+                    .lock()
+                    .await
+                    .as_ref()
+                    .map(|t| Arc::clone(&t.bridge));
                 if let Some(b) = bridge {
                     b.network_change().await;
                 }
@@ -695,6 +884,35 @@ impl Engine {
         }
     }
 
+    /// The clipboard handle owns the selection on Linux and stays open with the host.
+    async fn handle_copy(&self, copy: &CopyOperation) {
+        let text = copy.text.clone();
+        let clipboard = Arc::clone(&self.clipboard);
+        drop(
+            tokio::task::spawn_blocking(move || {
+                let Ok(mut clipboard) = clipboard.lock() else {
+                    tracing::warn!("could not lock the clipboard");
+                    return;
+                };
+                if clipboard.is_none() {
+                    match arboard::Clipboard::new() {
+                        Ok(board) => *clipboard = Some(board),
+                        Err(error) => {
+                            tracing::warn!(%error, "could not open the clipboard");
+                            return;
+                        }
+                    }
+                }
+                if let Some(board) = clipboard.as_mut()
+                    && let Err(error) = board.set_text(text)
+                {
+                    tracing::warn!(%error, "could not copy to the clipboard");
+                }
+            })
+            .await,
+        );
+    }
+
     async fn handle_notify(&self, note: &NotifyOperation) {
         if !self.config.notifications {
             return;
@@ -715,12 +933,28 @@ impl Engine {
         {
             use notify_rust::NotificationResponse;
             let ui_tx = self.ui_tx.clone();
-            let (environment_id, thread_id, request_id) = (note.environment_id.clone(), note.thread_id.clone(), note.request_id.clone());
+            let (environment_id, thread_id, request_id) = (
+                note.environment_id.clone(),
+                note.thread_id.clone(),
+                note.request_id.clone(),
+            );
+            let level = note.level.clone();
             #[cfg(target_os = "windows")]
             let app_id = crate::windows::toast_app_id();
             drop(tokio::task::spawn_blocking(move || {
                 let mut notification = notify_rust::Notification::new();
                 notification.appname("Domovoi").summary(&title).body(&body);
+                // Linux has levels of its own; on Windows a quiet toast makes no sound.
+                #[cfg(not(target_os = "windows"))]
+                notification.urgency(match level.as_str() {
+                    "time-sensitive" => notify_rust::Urgency::Critical,
+                    "passive" => notify_rust::Urgency::Low,
+                    _ => notify_rust::Urgency::Normal,
+                });
+                #[cfg(target_os = "windows")]
+                if level != "passive" {
+                    notification.sound_name("Default");
+                }
                 // Without an app id of its own a toast is shown as PowerShell's.
                 #[cfg(target_os = "windows")]
                 if let Some(app_id) = app_id {
@@ -730,17 +964,36 @@ impl Engine {
                 #[cfg(not(target_os = "windows"))]
                 notification.action("default", "Open");
                 if request_id.is_some() {
-                    notification.action("accept", "Allow").action("decline", "Decline");
+                    notification
+                        .action("accept", "Allow")
+                        .action("decline", "Decline");
                 }
                 let Ok(handle) = notification.show() else {
                     return;
                 };
                 let _ = handle.wait_for_response(move |response: &NotificationResponse| {
                     let msg = match response {
-                        NotificationResponse::Default => Some(HostEvent::OpenThreadFromNotification { environment_id, thread_id }),
-                        NotificationResponse::Action(action) if action == "default" => Some(HostEvent::OpenThreadFromNotification { environment_id, thread_id }),
-                        NotificationResponse::Action(action) if action == "accept" || action == "decline" => {
-                            request_id.map(|request_id| HostEvent::RespondFromNotification { environment_id, thread_id, request_id, decision: action.clone() })
+                        NotificationResponse::Default => {
+                            Some(HostEvent::OpenThreadFromNotification {
+                                environment_id,
+                                thread_id,
+                            })
+                        }
+                        NotificationResponse::Action(action) if action == "default" => {
+                            Some(HostEvent::OpenThreadFromNotification {
+                                environment_id,
+                                thread_id,
+                            })
+                        }
+                        NotificationResponse::Action(action)
+                            if action == "accept" || action == "decline" =>
+                        {
+                            request_id.map(|request_id| HostEvent::RespondFromNotification {
+                                environment_id,
+                                thread_id,
+                                request_id,
+                                decision: action.clone(),
+                            })
                         }
                         _ => None,
                     };
@@ -750,51 +1003,112 @@ impl Engine {
                 });
             }));
         }
-        // macOS: `NSUserNotification` waits on the main run loop, which Iced owns.
+        // macOS: `NSUserNotification` waits on the main run loop, which the app owns.
         #[cfg(target_os = "macos")]
         {
+            let app_id = self.config.notification_app_id.clone();
             let _ = tokio::task::spawn_blocking(move || {
-                let _ = notify_rust::Notification::new().appname("Domovoi").summary(&title).body(&body).show();
+                ensure_mac_notification_app(app_id.as_deref());
+                let _ = notify_rust::Notification::new()
+                    .appname("Domovoi")
+                    .summary(&title)
+                    .body(&body)
+                    .show();
             })
             .await;
         }
     }
 
     async fn client_endpoint(&self) -> Result<&ClientEndpoint, String> {
-        self.client_endpoint.get_or_try_init(|| async {
-            let key = self.store.device_key()?;
-            ClientEndpoint::bind(key, Network::Internet { relays: parse_relays_env() }).await.map_err(|error| error.to_string())
-        }).await
+        self.client_endpoint
+            .get_or_try_init(|| async {
+                let key = self.store.device_key()?;
+                ClientEndpoint::bind(
+                    key,
+                    Network::Internet {
+                        relays: parse_relays_env(),
+                    },
+                )
+                .await
+                .map_err(|error| error.to_string())
+            })
+            .await
     }
 
     fn probe_terminals(self: &Arc<Self>, environment_id: String) {
         let engine = Arc::clone(self);
         tokio::spawn(async move {
-            let outcome = tokio::time::timeout(Duration::from_secs(8), engine.fetch_terminals(&environment_id))
-                .await.unwrap_or(TerminalProbe::Unavailable);
-            let _ = engine.ui_tx.send(HostEvent::TerminalDetails { environment_id, outcome }).await;
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(8),
+                engine.fetch_terminals(&environment_id),
+            )
+            .await
+            .unwrap_or(TerminalProbe::Unavailable);
+            let _ = engine
+                .ui_tx
+                .send(HostEvent::TerminalDetails {
+                    environment_id,
+                    outcome,
+                })
+                .await;
         });
     }
 
     async fn fetch_terminals(&self, environment_id: &str) -> TerminalProbe {
-        let Some(token) = self.store.load(&domovoi_core::store::token_key(environment_id)) else { return TerminalProbe::Unauthorized };
-        let Some(environments) = self.store.load(domovoi_core::store::KEY_ENVIRONMENTS)
-            .and_then(|json| serde_json::from_str::<Vec<domovoi_core::model::Environment>>(&json).ok()) else { return TerminalProbe::Unavailable };
-        let Some(environment) = environments.iter().find(|saved| saved.id == environment_id) else { return TerminalProbe::Unauthorized };
+        let Some(token) = self
+            .store
+            .load(&domovoi_core::store::token_key(environment_id))
+        else {
+            return TerminalProbe::Unauthorized;
+        };
+        let Some(environments) = self
+            .store
+            .load(domovoi_core::store::KEY_ENVIRONMENTS)
+            .and_then(|json| {
+                serde_json::from_str::<Vec<domovoi_core::model::Environment>>(&json).ok()
+            })
+        else {
+            return TerminalProbe::Unavailable;
+        };
+        let Some(environment) = environments.iter().find(|saved| saved.id == environment_id) else {
+            return TerminalProbe::Unauthorized;
+        };
         let _bridge;
-        let url = if let Some(ticket) = Some(environment.ticket.as_str()).filter(|ticket| !ticket.is_empty()) {
-            let Ok(ticket) = domovoi_remote::parse_ticket(ticket) else { return TerminalProbe::Unavailable };
-            let Ok(endpoint) = self.client_endpoint().await else { return TerminalProbe::Unavailable };
-            let Ok(remote) = Bridge::start_on(endpoint, ticket, 0).await else { return TerminalProbe::Unavailable };
+        let url = if let Some(ticket) =
+            Some(environment.ticket.as_str()).filter(|ticket| !ticket.is_empty())
+        {
+            let Ok(ticket) = domovoi_remote::parse_ticket(ticket) else {
+                return TerminalProbe::Unavailable;
+            };
+            let Ok(endpoint) = self.client_endpoint().await else {
+                return TerminalProbe::Unavailable;
+            };
+            let Ok(remote) = Bridge::start_on(endpoint, ticket, 0).await else {
+                return TerminalProbe::Unavailable;
+            };
             let port = remote.port();
             _bridge = remote;
             format!("http://127.0.0.1:{port}")
         } else {
-            let Some(url) = Some(environment.url.as_str()).filter(|url| !url.is_empty()) else { return TerminalProbe::Unavailable };
+            let Some(url) = Some(environment.url.as_str()).filter(|url| !url.is_empty()) else {
+                return TerminalProbe::Unavailable;
+            };
             url.trim_end_matches('/').to_owned()
         };
-        let Ok(client) = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build() else { return TerminalProbe::Unavailable };
-        let Ok(mut response) = client.get(format!("{url}/api/domovoi/terminals")).bearer_auth(token).send().await else { return TerminalProbe::Unavailable };
+        let Ok(client) = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+        else {
+            return TerminalProbe::Unavailable;
+        };
+        let Ok(mut response) = client
+            .get(format!("{url}/api/domovoi/terminals"))
+            .bearer_auth(token)
+            .send()
+            .await
+        else {
+            return TerminalProbe::Unavailable;
+        };
         match response.status().as_u16() {
             200 => {}
             401 | 403 | 404 => return TerminalProbe::Unauthorized,
@@ -803,12 +1117,16 @@ impl Engine {
         let mut body = Vec::new();
         loop {
             match response.chunk().await {
-                Ok(Some(chunk)) if body.len().saturating_add(chunk.len()) <= 512 * 1024 => body.extend_from_slice(&chunk),
+                Ok(Some(chunk)) if body.len().saturating_add(chunk.len()) <= 512 * 1024 => {
+                    body.extend_from_slice(&chunk)
+                }
                 Ok(None) => break,
                 _ => return TerminalProbe::Unavailable,
             }
         }
-        serde_json::from_slice(&body).map(TerminalProbe::Current).unwrap_or(TerminalProbe::Unavailable)
+        serde_json::from_slice(&body)
+            .map(TerminalProbe::Current)
+            .unwrap_or(TerminalProbe::Unavailable)
     }
 
     async fn fetch_image(self: &Arc<Self>, url: String, cache_key: Option<String>) {
@@ -818,7 +1136,9 @@ impl Engine {
         let client = self.http.clone();
         let ui_tx = self.ui_tx.clone();
         let fetching = Arc::clone(&self.fetching_images);
-        let cached = cache_key.filter(|key| image_cache::valid_key(key)).and_then(|key| Some(self.store.image_cache_dir()?.join(key)));
+        let cached = cache_key
+            .filter(|key| image_cache::valid_key(key))
+            .and_then(|key| Some(self.store.image_cache_dir()?.join(key)));
         tokio::spawn(async move {
             let loaded = async {
                 if let Some(path) = &cached
@@ -889,10 +1209,19 @@ async fn perform_http(client: &reqwest::Client, req: &HttpRequest) -> HttpResult
             let headers = resp
                 .headers()
                 .iter()
-                .filter_map(|(k, v)| v.to_str().ok().map(|s| HttpHeader { name: k.as_str().to_owned(), value: s.to_owned() }))
+                .filter_map(|(k, v)| {
+                    v.to_str().ok().map(|s| HttpHeader {
+                        name: k.as_str().to_owned(),
+                        value: s.to_owned(),
+                    })
+                })
                 .collect();
             match resp.bytes().await {
-                Ok(body) => HttpResult::Ok(HttpResponse { status, headers, body: body.to_vec() }),
+                Ok(body) => HttpResult::Ok(HttpResponse {
+                    status,
+                    headers,
+                    body: body.to_vec(),
+                }),
                 Err(e) => HttpResult::Err(HttpError::Io(e.to_string())),
             }
         }
@@ -910,10 +1239,12 @@ fn parse_relays_env() -> Vec<RelayUrl> {
         .collect()
 }
 
-
 /// Starts the core and its effects on the current Tokio runtime. The first
 /// event on the channel is the whole view; later ones follow as they happen.
-pub fn start(store: Arc<SecureStore>, config: HostConfig) -> (HostHandle, mpsc::Receiver<HostEvent>) {
+pub fn start(
+    store: Arc<SecureStore>,
+    config: HostConfig,
+) -> (HostHandle, mpsc::Receiver<HostEvent>) {
     let (ui_tx, ui_rx) = mpsc::channel::<HostEvent>(EVENT_QUEUE);
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<HostCmd>(COMMAND_QUEUE);
     let coalesce = config.render_coalesce;
@@ -941,7 +1272,9 @@ pub fn start(store: Arc<SecureStore>, config: HostConfig) -> (HostHandle, mpsc::
         while let Some(cmd) = cmd_rx.recv().await {
             match cmd {
                 HostCmd::Event(ev) => engine.process_event(*ev),
-                HostCmd::ProbeTerminals { environment_id } => engine.probe_terminals(environment_id),
+                HostCmd::ProbeTerminals { environment_id } => {
+                    engine.probe_terminals(environment_id)
+                }
                 HostCmd::FetchImage { url, cache_key } => engine.fetch_image(url, cache_key).await,
                 HostCmd::FocusContext { focused, thread_id } => {
                     let mut ctx = engine.focus.lock().await;
@@ -975,14 +1308,25 @@ mod image_cache {
 
     /// A key that is safe as a file name: lowercase hex and dashes.
     pub fn valid_key(key: &str) -> bool {
-        (8..=96).contains(&key.len()) && key.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'z').contains(&b) || b == b'-')
+        (8..=96).contains(&key.len())
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'z').contains(&b) || b == b'-')
     }
 
     pub async fn read(path: &Path) -> Option<Vec<u8>> {
-        let bytes = tokio::fs::read(path).await.ok().filter(|bytes| !bytes.is_empty())?;
+        let bytes = tokio::fs::read(path)
+            .await
+            .ok()
+            .filter(|bytes| !bytes.is_empty())?;
         // Used now: the last to be pruned.
         let touched = path.to_owned();
-        tokio::task::spawn_blocking(move || std::fs::File::options().write(true).open(&touched).and_then(|file| file.set_modified(std::time::SystemTime::now())));
+        tokio::task::spawn_blocking(move || {
+            std::fs::File::options()
+                .write(true)
+                .open(&touched)
+                .and_then(|file| file.set_modified(std::time::SystemTime::now()))
+        });
         Some(bytes)
     }
 
@@ -991,7 +1335,9 @@ mod image_cache {
             let dir = path.parent()?.to_owned();
             std::fs::create_dir_all(&dir).ok()?;
             let part = path.with_extension("part");
-            std::fs::write(&part, &bytes).and_then(|()| std::fs::rename(&part, &path)).ok()?;
+            std::fs::write(&part, &bytes)
+                .and_then(|()| std::fs::rename(&part, &path))
+                .ok()?;
             if WRITES.fetch_add(1, Ordering::Relaxed) % PRUNE_EVERY == 0 {
                 prune(&dir, KEEP_BYTES);
             }
@@ -1002,12 +1348,20 @@ mod image_cache {
 
     /// Deletes the least recently used files until the folder holds at most `keep` bytes.
     pub fn prune(dir: &Path, keep: u64) {
-        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
         let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = entries
             .flatten()
             .filter_map(|entry| {
                 let meta = entry.metadata().ok()?;
-                meta.is_file().then(|| (meta.modified().unwrap_or(std::time::UNIX_EPOCH), meta.len(), entry.path()))
+                meta.is_file().then(|| {
+                    (
+                        meta.modified().unwrap_or(std::time::UNIX_EPOCH),
+                        meta.len(),
+                        entry.path(),
+                    )
+                })
             })
             .collect();
         let mut total: u64 = files.iter().map(|(_, len, _)| len).sum();
@@ -1028,17 +1382,25 @@ mod image_cache {
 
         #[test]
         fn keys_are_file_names_and_the_oldest_go_first() {
-            assert!(valid_key(&"ab".repeat(32)) && valid_key(&format!("{}-thumb", "ab".repeat(32))));
+            assert!(
+                valid_key(&"ab".repeat(32)) && valid_key(&format!("{}-thumb", "ab".repeat(32)))
+            );
             assert!(!valid_key("../etc/passwd") && !valid_key("short") && !valid_key("ABCDEF0123"));
             let dir = tempfile::tempdir().unwrap();
             for (name, age) in [("old", 30), ("mid", 20), ("new", 10)] {
                 let path = dir.path().join(name);
                 std::fs::write(&path, [0u8; 100]).unwrap();
                 let file = std::fs::File::options().write(true).open(&path).unwrap();
-                file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(age)).unwrap();
+                file.set_modified(
+                    std::time::SystemTime::now() - std::time::Duration::from_secs(age),
+                )
+                .unwrap();
             }
             prune(dir.path(), 200);
-            let left: Vec<bool> = ["old", "mid", "new"].iter().map(|name| dir.path().join(name).exists()).collect();
+            let left: Vec<bool> = ["old", "mid", "new"]
+                .iter()
+                .map(|name| dir.path().join(name).exists())
+                .collect();
             assert_eq!(left, [false, true, true]);
         }
     }

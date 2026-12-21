@@ -4,7 +4,9 @@
 //! (`editor.ts`), an administrator's policy (`managedPolicy.ts`), and its
 //! lifecycle events.
 
-use super::common::{ModelSelection, OptionSelection, OptionValue, RuntimeMode, Timestamp, double_option};
+use super::common::{
+    ModelSelection, OptionSelection, OptionValue, RuntimeMode, Timestamp, double_option,
+};
 use super::environment::ExecutionEnvironmentDescriptor;
 use super::ids::{ProjectId, ProviderDriverKind, ProviderInstanceId, ThreadId};
 use super::keybinding::ResolvedKeybindingsConfig;
@@ -159,7 +161,9 @@ tagged_union_deserialize! {
 impl ProviderOptionDescriptor {
     pub fn accepts(&self, value: &OptionValue) -> bool {
         match (self, value) {
-            (Self::Select(select), OptionValue::Choice(value)) => select.options.iter().any(|option| option.id == *value),
+            (Self::Select(select), OptionValue::Choice(value)) => {
+                select.options.iter().any(|option| option.id == *value)
+            }
             (Self::Boolean(_), OptionValue::Switch(_)) => true,
             _ => false,
         }
@@ -300,6 +304,10 @@ pub struct ServerProviderModel {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_text_generation: Option<bool>,
     pub capabilities: Option<ModelCapabilities>,
+    /// The configured service this model is reached through. Absent on the
+    /// agent's own service and on catalogs from before services existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_service: Option<super::provider::ModelServiceRef>,
 }
 
 impl ServerProviderModel {
@@ -308,7 +316,10 @@ impl ServerProviderModel {
     }
 
     pub fn descriptors(&self) -> &[ProviderOptionDescriptor] {
-        self.capabilities.as_ref().and_then(|caps| caps.option_descriptors.as_deref()).unwrap_or_default()
+        self.capabilities
+            .as_ref()
+            .and_then(|caps| caps.option_descriptors.as_deref())
+            .unwrap_or_default()
     }
 }
 
@@ -327,13 +338,26 @@ impl LastUsedModelSelection {
         instance: &ProviderInstanceId,
         model: &ServerProviderModel,
     ) -> Option<&'a Self> {
-        history.iter().filter(|entry| entry.selection.instance_id == *instance && model.answers_to(&entry.selection.model)).max_by_key(|entry| entry.sequence)
+        history
+            .iter()
+            .filter(|entry| {
+                entry.selection.instance_id == *instance && model.answers_to(&entry.selection.model)
+            })
+            .max_by_key(|entry| entry.sequence)
     }
 
     pub fn supported_options(&self, model: &ServerProviderModel) -> Vec<OptionSelection> {
-        self.selection.options.iter().flatten()
-            .filter(|option| model.descriptors().iter().any(|descriptor| descriptor.id() == Some(option.id.as_str()) && descriptor.accepts(&option.value)))
-            .cloned().collect()
+        self.selection
+            .options
+            .iter()
+            .flatten()
+            .filter(|option| {
+                model.descriptors().iter().any(|descriptor| {
+                    descriptor.id() == Some(option.id.as_str()) && descriptor.accepts(&option.value)
+                })
+            })
+            .cloned()
+            .collect()
     }
 }
 
@@ -504,6 +528,20 @@ pub struct ServerProviderSetup {
     pub can_install: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub documentation_url: Option<String>,
+    /// The ways to sign in, when the user has a choice (`provider.auth.start`'s `method`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in_methods: Option<Vec<ProviderSignInMethod>>,
+    /// The server can sign the instance out; what that does beyond Domovoi.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_out: Option<String>,
+}
+
+/// A way to sign a provider in.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderSignInMethod {
+    pub id: String,
+    pub label: String,
 }
 
 /// What the server can do with a provider's own sessions (`ServerProvider.nativeSessions`).
@@ -636,7 +674,10 @@ server_provider_record! {
 
 impl ServerProvider {
     pub fn model_named(&self, slug: &str) -> Option<&ServerProviderModel> {
-        self.models.iter().find(|model| model.slug == slug).or_else(|| self.models.iter().find(|model| model.answers_to(slug)))
+        self.models
+            .iter()
+            .find(|model| model.slug == slug)
+            .or_else(|| self.models.iter().find(|model| model.answers_to(slug)))
     }
 }
 
@@ -754,6 +795,132 @@ pub struct ServerProviderUsageLimits {
     pub external_usage: Option<ServerProviderExternalUsage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unavailable: Option<ServerProviderUsageUnavailable>,
+}
+
+// ---------------------------------------------------------------------------
+// Account balance (`providerBalance.ts`)
+// ---------------------------------------------------------------------------
+
+/// One currency's balance of a provider account (`ServerProviderBalanceAmount`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerProviderBalanceAmount {
+    /// The ISO code the provider reports. Amounts are never converted between currencies.
+    pub currency: String,
+    /// A decimal as text, so the exact reported value survives receipt and display.
+    pub total: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub granted: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topped_up: Option<String>,
+}
+
+/// What a provider last reported about an account's money balance (`ServerProviderBalance`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerProviderBalance {
+    pub checked_at: Timestamp,
+    /// Whether the provider says the account can currently be used. Independent of the amounts.
+    pub usable: bool,
+    pub amounts: Vec<ServerProviderBalanceAmount>,
+}
+
+string_enum! {
+    /// Why a balance read failed (`ServerProviderBalanceIssue`).
+    ServerProviderBalanceIssue {
+        /// The saved key was rejected by the balance service.
+        CredentialRejected = "credentialRejected",
+        /// The service could not be reached or answered with a temporary failure.
+        TemporarilyUnavailable = "temporarilyUnavailable",
+        /// The service answered, but not with a balance this server can read.
+        InvalidResponse = "invalidResponse",
+    }
+}
+
+/// A provider's balance as the server knows it (`ServerProviderBalanceView`).
+///
+/// An absent balance means none has been read; a zero in `balance` is a real
+/// reading. A failed read keeps the last balance and adds an issue.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerProviderBalanceView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balance: Option<ServerProviderBalance>,
+    #[serde(default)]
+    pub refreshing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<ServerProviderBalanceIssue>,
+}
+
+// ---------------------------------------------------------------------------
+// Coding-plan usage
+// ---------------------------------------------------------------------------
+
+/// One named quota window of a coding plan (`ServerProviderPlanUsageWindow`).
+///
+/// The percentage is the provider's reported utilization, never a local token
+/// count or a money estimate. A resets time is absent when the provider did
+/// not report one.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerProviderPlanUsageWindow {
+    pub label: String,
+    /// Between 0 and 100, as reported (or derived from reported MCP counters).
+    pub used_percent: Number,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<Timestamp>,
+}
+
+/// An optional tool allowance reported beside a coding plan (`ServerProviderPlanUsageAllowance`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerProviderPlanUsageAllowance {
+    pub label: String,
+    /// Between 0 and 100, as reported (or derived from reported counters).
+    pub used_percent: Number,
+}
+
+/// What a provider last reported about a coding plan's usage (`ServerProviderPlanUsage`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerProviderPlanUsage {
+    pub checked_at: Timestamp,
+    /// The plan tier, when the provider reports one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+    /// The reported token quota windows. Empty is a successful no-plan report.
+    pub windows: Vec<ServerProviderPlanUsageWindow>,
+    /// The optional MCP tool allowance, without a reset time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_tools: Option<ServerProviderPlanUsageAllowance>,
+}
+
+string_enum! {
+    /// Why a coding-plan usage read failed (`ServerProviderPlanUsageIssue`).
+    ServerProviderPlanUsageIssue {
+        /// The saved key was rejected by the quota service.
+        CredentialRejected = "credentialRejected",
+        /// The service could not be reached or answered with a temporary failure.
+        TemporarilyUnavailable = "temporarilyUnavailable",
+        /// The service answered, but not with usage this server can read.
+        InvalidResponse = "invalidResponse",
+    }
+}
+
+/// A coding plan's usage as the server knows it (`ServerProviderPlanUsageView`).
+///
+/// An absent report means none has been read. A successful report with no
+/// windows means the provider reported no coding-plan usage for the key. A
+/// failed read keeps the last successful report and adds an issue.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerProviderPlanUsageView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<ServerProviderPlanUsage>,
+    #[serde(default)]
+    pub refreshing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<ServerProviderPlanUsageIssue>,
 }
 
 /// One account a usage limit source reports on (`UsageLimitSourceAccount`).
@@ -1025,6 +1192,12 @@ pub struct ServerConfigOf<S> {
     pub thread_windows: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_handoffs: Option<bool>,
+    /// Can move a thread to another project or folder (`threads.moveWorkspace`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_moves: Option<bool>,
+    /// Keeps the MCP servers and skill switches every agent gets (`tools.*`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_tools: Option<bool>,
     pub observability: ServerObservability,
     pub settings: S,
     /// Present when an administrator's policy manages the server.
@@ -1139,7 +1312,8 @@ config_stream_event! {
 }
 
 /// The settings changed (`ServerConfigStreamSettingsUpdatedEvent`).
-pub type ServerConfigStreamSettingsUpdatedEvent = ServerConfigStreamSettingsUpdatedEventOf<ServerSettings>;
+pub type ServerConfigStreamSettingsUpdatedEvent =
+    ServerConfigStreamSettingsUpdatedEventOf<ServerSettings>;
 
 /// [`ServerConfigStreamSettingsUpdatedEvent`] with the settings held as `S` (see [`ServerConfigOf`]).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1160,6 +1334,12 @@ config_stream_event! {
     ServerConfigStreamUsageLimitSourcesUpdatedEvent(ServerConfigUsageLimitSourcesUpdatedPayload)
 }
 
+config_stream_event! {
+    /// The machine runs short of memory or disk, or no longer does, told to a
+    /// client that asked (`ServerConfigStreamHostPressureUpdatedEvent`).
+    ServerConfigStreamHostPressureUpdatedEvent(super::HostPressure)
+}
+
 /// One item of a subscription to the server's config (`ServerConfigStreamEvent`, `subscribeServerConfig`).
 pub type ServerConfigStreamEvent = ServerConfigStreamEventOf<ServerSettings>;
 
@@ -1175,6 +1355,7 @@ pub enum ServerConfigStreamEventOf<S> {
     SettingsUpdated(Box<ServerConfigStreamSettingsUpdatedEventOf<S>>),
     EnvironmentThemesUpdated(ServerConfigStreamEnvironmentThemesUpdatedEvent),
     UsageLimitSourcesUpdated(ServerConfigStreamUsageLimitSourcesUpdatedEvent),
+    HostPressureUpdated(ServerConfigStreamHostPressureUpdatedEvent),
     /// An event of a type this build does not know, kept as it was sent.
     #[serde(untagged)]
     Other(Map<String, Value>),
@@ -1190,6 +1371,7 @@ tagged_union_deserialize! {
         "settingsUpdated" => SettingsUpdated,
         "environmentThemesUpdated" => EnvironmentThemesUpdated,
         "usageLimitSourcesUpdated" => UsageLimitSourcesUpdated,
+        "hostPressureUpdated" => HostPressureUpdated,
         _ => Other,
     }
 }

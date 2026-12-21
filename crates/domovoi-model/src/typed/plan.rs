@@ -101,6 +101,9 @@ pub struct UserInputQuestion {
     pub initial_answer: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub required: Option<bool>,
+    /// A page to open first (a sign-in the answer is about).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
 }
 
 /// One answer a question offers.

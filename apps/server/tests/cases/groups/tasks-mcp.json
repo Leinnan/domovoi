@@ -1,7 +1,7 @@
 {
  "fixture": true,
  "env": {
-  "DOMOVOI_CLAUDE_BINARY": "$DIR/bin/claude",
+  "DOMOVOI_CLAUDE_ACP_BINARY": "$DIR/bin/claude",
   "TZ": "Europe/Berlin"
  },
  "normalize": [],

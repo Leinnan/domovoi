@@ -28,7 +28,9 @@
 //!   so either side can end a link;
 //! - agents: `environment_links`, `environment_unlink`, and
 //!   `thread_list` with `environmentId`, read through the link from the
-//!   peer's `/api/orchestration/shell` (`crate::mcp::environments`).
+//!   peer's `/api/orchestration/shell` (`crate::mcp::environments`), and
+//!   `delegate_task` with `target.environmentId` over a full-access link
+//!   (`crate::peer_delegation`).
 //!
 //! Links are kept in `<userdata>/peer-links.json` (owner-only) and each token
 //! in the server secret store (`<userdata>/server-secrets/peer-link-<hex>`),
@@ -41,7 +43,7 @@
 //! link request cards (`environment_link`, so `peerLinks.answerRequest`
 //! only checks the card); no other forwarded tool (t3code forwards every
 //! thread tool to the peer's `/mcp`, which serves only its own agents here)
-//! and no remote delegation (`delegated_task.remote.*`); http(s)
+//! (remote delegation is its own route, `crate::peer_delegation`); http(s)
 //! addresses are refused (Domovoi has no T3 Connect or TLS listener to sign
 //! in to).
 
@@ -55,7 +57,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-pub const LINKED_ENVIRONMENTS_OFF: &str = "Linked environments is off on this machine. Turn it on in the server’s Threads settings.";
+pub const LINKED_ENVIRONMENTS_OFF: &str =
+    "Linked environments is off on this machine. Turn it on in the server’s Threads settings.";
 /// How long dialling a peer and reading its descriptor may take before it counts as unreachable.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long a listing waits on each link.
@@ -79,7 +82,9 @@ impl Access {
     fn scope(self) -> Option<&'static str> {
         match self {
             Access::ReadOnly => Some("orchestration:read"),
-            Access::FullAccess => Some("orchestration:read orchestration:operate settings:write source-control:write"),
+            Access::FullAccess => {
+                Some("orchestration:read orchestration:operate settings:write source-control:write")
+            }
             _ => None,
         }
     }
@@ -169,12 +174,19 @@ struct TokenAnswer {
 }
 
 fn error(reason: PeerLinkReason, message: impl Into<String>) -> Failure {
-    Failure::PeerLink { reason, message: message.into(), answered_as: None }
+    Failure::PeerLink {
+        reason,
+        message: message.into(),
+        answered_as: None,
+    }
 }
 
 fn storage(cause: impl std::fmt::Display) -> Failure {
     tracing::warn!(error = %cause, "Peer link storage failed");
-    error(PeerLinkReason::Storage, "Linked environments could not be read or saved here. The server log has details.")
+    error(
+        PeerLinkReason::Storage,
+        "Linked environments could not be read or saved here. The server log has details.",
+    )
 }
 
 /// One address of a peer: its ticket, and the address as stored.
@@ -197,8 +209,17 @@ fn address(url: &str) -> Result<Address, Failure> {
         )
     })?;
     let key = parsed.endpoint_addr().id.to_string();
-    let url = format!("domovoi://connect?{}", url::form_urlencoded::Serializer::new(String::new()).append_pair("ticket", ticket.trim()).finish());
-    Ok(Address { ticket: parsed, key, url })
+    let url = format!(
+        "domovoi://connect?{}",
+        url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("ticket", ticket.trim())
+            .finish()
+    );
+    Ok(Address {
+        ticket: parsed,
+        key,
+        url,
+    })
 }
 
 /// The links of this server, and the iroh connections to their peers.
@@ -218,7 +239,8 @@ pub fn links(state: &AppState) -> Result<&'static PeerLinks, Failure> {
     if let Some(links) = LINKS.get() {
         return Ok(links);
     }
-    let key = crate::remote::load_or_create_key(&state.paths.home.join("remote").join("peer.key")).map_err(storage)?;
+    let key = crate::remote::load_or_create_key(&state.paths.home.join("remote").join("peer.key"))
+        .map_err(storage)?;
     Ok(LINKS.get_or_init(|| PeerLinks {
         userdata: state.paths.userdata.clone(),
         file: state.paths.userdata.join("peer-links.json"),
@@ -235,7 +257,10 @@ pub async fn enabled(state: &AppState) -> bool {
 
 pub fn disabled_message() -> String {
     let policy = crate::policy::current();
-    if policy.locked_paths().iter().any(|key| key == "linkedEnvironmentsEnabled")
+    if policy
+        .locked_paths()
+        .iter()
+        .any(|key| key == "linkedEnvironmentsEnabled")
         && let Some(org) = policy.organization()
     {
         return crate::policy::denied_message(org, "linked environments");
@@ -246,8 +271,18 @@ pub fn disabled_message() -> String {
 /// A link as listed while Linked environments is off: nothing probed it, and
 /// it says why it cannot be used (t3code #48016). An expired one stays expired.
 fn summary_when_disabled(row: Stored) -> Summary {
-    let status = if row.link.expired() { Status::Expired } else { Status::Unreachable };
-    Summary { link: PeerLink { last_error: Some(disabled_message()), ..row.link }, status }
+    let status = if row.link.expired() {
+        Status::Expired
+    } else {
+        Status::Unreachable
+    };
+    Summary {
+        link: PeerLink {
+            last_error: Some(disabled_message()),
+            ..row.link
+        },
+        status,
+    }
 }
 
 impl PeerLinks {
@@ -261,7 +296,8 @@ impl PeerLinks {
 
     fn write_all(&self, rows: &[Stored]) -> Result<(), Failure> {
         let tmp = self.file.with_extension("json.tmp");
-        crate::remote::write_private(&tmp, &serde_json::to_vec_pretty(rows).map_err(storage)?).map_err(storage)?;
+        crate::remote::write_private(&tmp, &serde_json::to_vec_pretty(rows).map_err(storage)?)
+            .map_err(storage)?;
         std::fs::rename(&tmp, &self.file).map_err(storage)
     }
 
@@ -269,29 +305,65 @@ impl PeerLinks {
     fn update(&self, environment_id: &str, change: impl FnOnce(&mut PeerLink)) {
         let _guard = crate::util::locked(&self.write);
         let Ok(mut rows) = self.read() else { return };
-        if let Some(row) = rows.iter_mut().find(|r| r.link.environment_id == environment_id) {
+        if let Some(row) = rows
+            .iter_mut()
+            .find(|r| r.link.environment_id == environment_id)
+        {
             change(&mut row.link);
             let _ = self.write_all(&rows);
         }
     }
 
     fn stored(&self, environment_id: &str) -> Result<Option<Stored>, Failure> {
-        Ok(self.read()?.into_iter().find(|r| r.link.environment_id == environment_id))
+        Ok(self
+            .read()?
+            .into_iter()
+            .find(|r| r.link.environment_id == environment_id))
     }
 
     /// The loopback origin of an open connection to `address`'s peer, dialled
     /// within `timeout` when there is none. The map is not held while dialling,
     /// so one silent peer never holds up the others.
-    async fn origin(&self, state: &AppState, address: &Address, timeout: Duration) -> Result<String, Failure> {
-        if let Some(bridge) = self.bridges.lock().await.get(&address.key).filter(|b| b.status().listening) {
+    async fn origin(
+        &self,
+        state: &AppState,
+        address: &Address,
+        timeout: Duration,
+    ) -> Result<String, Failure> {
+        if let Some(bridge) = self
+            .bridges
+            .lock()
+            .await
+            .get(&address.key)
+            .filter(|b| b.status().listening)
+        {
             return Ok(format!("http://127.0.0.1:{}", bridge.port()));
         }
-        let network = crate::remote::network(&state.remote.settings().relays).map_err(|e| error(PeerLinkReason::Unreachable, e))?;
-        let started = tokio::time::timeout(timeout, Bridge::start(self.key.clone(), network, address.ticket.clone(), 0)).await;
+        let network = crate::remote::network(&state.remote.settings().relays)
+            .map_err(|e| error(PeerLinkReason::Unreachable, e))?;
+        let started = tokio::time::timeout(
+            timeout,
+            Bridge::start(self.key.clone(), network, address.ticket.clone(), 0),
+        )
+        .await;
         let bridge = match started {
             Ok(Ok(bridge)) => Arc::new(bridge),
-            Ok(Err(e)) => return Err(error(PeerLinkReason::Unreachable, format!("{} did not answer ({e}).", short(&address.key)))),
-            Err(_) => return Err(error(PeerLinkReason::Unreachable, format!("{} did not answer within {} seconds.", short(&address.key), timeout.as_secs()))),
+            Ok(Err(e)) => {
+                return Err(error(
+                    PeerLinkReason::Unreachable,
+                    format!("{} did not answer ({e}).", short(&address.key)),
+                ));
+            }
+            Err(_) => {
+                return Err(error(
+                    PeerLinkReason::Unreachable,
+                    format!(
+                        "{} did not answer within {} seconds.",
+                        short(&address.key),
+                        timeout.as_secs()
+                    ),
+                ));
+            }
         };
         // A dial that raced this one may have won: its connection is kept, this one dropped.
         let mut bridges = self.bridges.lock().await;
@@ -306,25 +378,53 @@ impl PeerLinks {
     }
 
     /// The environment answering at `address` (`probe`).
-    async fn probe(&self, state: &AppState, address: &Address, timeout: Duration) -> Result<(String, Descriptor), Failure> {
+    async fn probe(
+        &self,
+        state: &AppState,
+        address: &Address,
+        timeout: Duration,
+    ) -> Result<(String, Descriptor), Failure> {
         let origin = self.origin(state, address, timeout).await?;
         let answer = tokio::time::timeout(timeout, async {
-            crate::wire::environment::asked(&http(), &origin).await?.error_for_status()?.json::<Descriptor>().await
+            crate::wire::environment::asked(&http(), &origin)
+                .await?
+                .error_for_status()?
+                .json::<Descriptor>()
+                .await
         })
         .await;
         match answer {
             Ok(Ok(descriptor)) => Ok((origin, descriptor)),
-            Ok(Err(e)) if e.is_decode() || e.is_status() => {
-                Err(error(PeerLinkReason::NotAT3Environment, format!("{} answered, but not as an environment this version understands.", short(&address.key))))
-            }
-            Ok(Err(_)) => Err(error(PeerLinkReason::Unreachable, format!("{} did not answer.", short(&address.key)))),
-            Err(_) => Err(error(PeerLinkReason::Unreachable, format!("{} did not answer within {} seconds.", short(&address.key), timeout.as_secs()))),
+            Ok(Err(e)) if e.is_decode() || e.is_status() => Err(error(
+                PeerLinkReason::NotAT3Environment,
+                format!(
+                    "{} answered, but not as an environment this version understands.",
+                    short(&address.key)
+                ),
+            )),
+            Ok(Err(_)) => Err(error(
+                PeerLinkReason::Unreachable,
+                format!("{} did not answer.", short(&address.key)),
+            )),
+            Err(_) => Err(error(
+                PeerLinkReason::Unreachable,
+                format!(
+                    "{} did not answer within {} seconds.",
+                    short(&address.key),
+                    timeout.as_secs()
+                ),
+            )),
         }
     }
 
     /// `PeerLinks.link`; with `keep_linked`, a peer whose link has not expired
     /// is left as it is, its code unused (`linkUnlessLinked`).
-    pub async fn link(&self, state: &AppState, input: CreateInput, keep_linked: bool) -> Result<(PeerLink, bool), Failure> {
+    pub async fn link(
+        &self,
+        state: &AppState,
+        input: CreateInput,
+        keep_linked: bool,
+    ) -> Result<(PeerLink, bool), Failure> {
         if !enabled(state).await {
             return Err(error(PeerLinkReason::Disabled, disabled_message()));
         }
@@ -335,10 +435,16 @@ impl PeerLinks {
             ));
         };
         let code = input.pairing_code.trim();
-        let addresses = std::iter::once(&input.url).chain(&input.alternate_urls).map(|u| address(u)).collect::<Result<Vec<_>, _>>()?;
+        let addresses = std::iter::once(&input.url)
+            .chain(&input.alternate_urls)
+            .map(|u| address(u))
+            .collect::<Result<Vec<_>, _>>()?;
         let own = state.remote.endpoint_id().to_string();
         if addresses.iter().any(|a| a.key == own) {
-            return Err(error(PeerLinkReason::OwnEnvironment, "That address is this environment."));
+            return Err(error(
+                PeerLinkReason::OwnEnvironment,
+                "That address is this environment.",
+            ));
         }
         // The user picked a machine: link through the addresses that answer as
         // it, so one that answers as another never receives the code.
@@ -346,10 +452,17 @@ impl PeerLinks {
             None => {
                 let primary = &addresses[0];
                 let (origin, peer) = self.probe(state, primary, PROBE_TIMEOUT).await?;
-                (origin, peer, addresses.iter().map(|a| a.url.clone()).collect::<Vec<_>>())
+                (
+                    origin,
+                    peer,
+                    addresses.iter().map(|a| a.url.clone()).collect::<Vec<_>>(),
+                )
             }
             Some(expected) => {
-                let name = input.expected_label.clone().unwrap_or_else(|| expected.clone());
+                let name = input
+                    .expected_label
+                    .clone()
+                    .unwrap_or_else(|| expected.clone());
                 let mut found: Option<(String, Descriptor)> = None;
                 let (mut urls, mut failures, mut answered_as) = (Vec::new(), Vec::new(), None);
                 for a in &addresses {
@@ -359,7 +472,11 @@ impl PeerLinks {
                             found.get_or_insert((origin, d));
                         }
                         Ok((_, d)) => {
-                            failures.push(format!("{} answered as another environment, {}.", short(&a.key), d.label));
+                            failures.push(format!(
+                                "{} answered as another environment, {}.",
+                                short(&a.key),
+                                d.label
+                            ));
                             answered_as.get_or_insert(d.label);
                         }
                         Err(Failure::PeerLink { message, .. }) => failures.push(message),
@@ -369,7 +486,10 @@ impl PeerLinks {
                 let Some((origin, peer)) = found else {
                     return Err(Failure::PeerLink {
                         reason: PeerLinkReason::Unreachable,
-                        message: format!("This environment could not reach {name}: {}", failures.join(" ")),
+                        message: format!(
+                            "This environment could not reach {name}: {}",
+                            failures.join(" ")
+                        ),
                         answered_as,
                     });
                 };
@@ -377,24 +497,47 @@ impl PeerLinks {
             }
         };
         if peer.environment_id == state.environment.environment_id {
-            return Err(error(PeerLinkReason::OwnEnvironment, "That address is this environment."));
+            return Err(error(
+                PeerLinkReason::OwnEnvironment,
+                "That address is this environment.",
+            ));
         }
         let previous = self.stored(&peer.environment_id)?;
-        let current = previous.as_ref().map(|r| r.link.clone()).filter(|l| !l.expired());
+        let current = previous
+            .as_ref()
+            .map(|r| r.link.clone())
+            .filter(|l| !l.expired());
         if let (true, Some(current)) = (keep_linked, &current) {
             return Ok((current.clone(), true));
         }
         // An address alone never moves a link to another key.
         if let Some(current) = &current {
-            let keys: Vec<String> = current.urls.iter().filter_map(|u| address(u).ok()).map(|a| a.key).collect();
+            let keys: Vec<String> = current
+                .urls
+                .iter()
+                .filter_map(|u| address(u).ok())
+                .map(|a| a.key)
+                .collect();
             if !addresses.iter().any(|a| keys.contains(&a.key)) {
                 return Err(error(
                     PeerLinkReason::PairingRejected,
-                    format!("That address answers as {}, which is already linked by another key. If {} moved, forget that link first.", current.label, current.label),
+                    format!(
+                        "That address answers as {}, which is already linked by another key. If {} moved, forget that link first.",
+                        current.label, current.label
+                    ),
                 ));
             }
         }
-        let issued = self.sign_in(&origin, code, scope, &state.environment.label, &peer.label, input.access).await?;
+        let issued = self
+            .sign_in(
+                &origin,
+                code,
+                scope,
+                &state.environment.label,
+                &peer.label,
+                input.access,
+            )
+            .await?;
         let now = now_millis();
         let link = PeerLink {
             environment_id: peer.environment_id.clone(),
@@ -407,14 +550,30 @@ impl PeerLinks {
             last_error: None,
         };
         // The token goes under a name of its own before the row points at it.
-        let secret_name = format!("peer-link-{}", crate::util::random_bytes::<16>().iter().map(|b| format!("{b:02x}")).collect::<String>());
-        crate::secrets::set_server_secret(&self.userdata, &secret_name, &issued.access_token).map_err(storage)?;
+        let secret_name = format!(
+            "peer-link-{}",
+            crate::util::random_bytes::<16>()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        );
+        crate::secrets::set_server_secret(&self.userdata, &secret_name, &issued.access_token)
+            .map_err(storage)?;
         let replaced = {
             let _guard = crate::util::locked(&self.write);
             let saved = self.read().and_then(|mut rows| {
-                let replaced = rows.iter().position(|r| r.link.environment_id == link.environment_id).map(|i| rows.remove(i));
-                rows.push(Stored { link: link.clone(), secret_name: secret_name.clone() });
-                rows.sort_by(|a, b| (&a.link.label, &a.link.environment_id).cmp(&(&b.link.label, &b.link.environment_id)));
+                let replaced = rows
+                    .iter()
+                    .position(|r| r.link.environment_id == link.environment_id)
+                    .map(|i| rows.remove(i));
+                rows.push(Stored {
+                    link: link.clone(),
+                    secret_name: secret_name.clone(),
+                });
+                rows.sort_by(|a, b| {
+                    (&a.link.label, &a.link.environment_id)
+                        .cmp(&(&b.link.label, &b.link.environment_id))
+                });
                 self.write_all(&rows).map(|()| replaced)
             });
             match saved {
@@ -433,20 +592,54 @@ impl PeerLinks {
     }
 
     /// Exchanges the peer's pairing code for a session narrowed to `scope`.
-    async fn sign_in(&self, origin: &str, code: &str, scope: &str, own_label: &str, peer_label: &str, access: Access) -> Result<TokenAnswer, Failure> {
+    async fn sign_in(
+        &self,
+        origin: &str,
+        code: &str,
+        scope: &str,
+        own_label: &str,
+        peer_label: &str,
+        access: Access,
+    ) -> Result<TokenAnswer, Failure> {
         let form = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("grant_type", "urn:ietf:params:oauth:grant-type:token-exchange")
+            .append_pair(
+                "grant_type",
+                "urn:ietf:params:oauth:grant-type:token-exchange",
+            )
             .append_pair("subject_token", code)
-            .append_pair("subject_token_type", crate::wire::environment::TOKEN_TYPE_BOOTSTRAP)
-            .append_pair("requested_token_type", "urn:ietf:params:oauth:token-type:access_token")
+            .append_pair(
+                "subject_token_type",
+                crate::wire::environment::TOKEN_TYPE_BOOTSTRAP,
+            )
+            .append_pair(
+                "requested_token_type",
+                "urn:ietf:params:oauth:token-type:access_token",
+            )
             .append_pair("scope", scope)
             .append_pair("client_label", &format!("Domovoi · {own_label}"))
             .finish();
-        let stopped = |_| error(PeerLinkReason::Unreachable, format!("{peer_label} stopped answering while linking."));
-        let res = tokio::time::timeout(PROBE_TIMEOUT, http().post(format!("{origin}/oauth/token")).header("content-type", "application/x-www-form-urlencoded").body(form).send())
-            .await
-            .map_err(|_| error(PeerLinkReason::Unreachable, format!("{peer_label} stopped answering while linking.")))?
-            .map_err(stopped)?;
+        let stopped = |_| {
+            error(
+                PeerLinkReason::Unreachable,
+                format!("{peer_label} stopped answering while linking."),
+            )
+        };
+        let res = tokio::time::timeout(
+            PROBE_TIMEOUT,
+            http()
+                .post(format!("{origin}/oauth/token"))
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(form)
+                .send(),
+        )
+        .await
+        .map_err(|_| {
+            error(
+                PeerLinkReason::Unreachable,
+                format!("{peer_label} stopped answering while linking."),
+            )
+        })?
+        .map_err(stopped)?;
         let status = res.status();
         if status.is_success() {
             return res.json::<TokenAnswer>().await.map_err(|_| {
@@ -456,35 +649,74 @@ impl PeerLinks {
         let body = res.text().await.unwrap_or_default();
         if status.as_u16() == 400 && body.contains("scope_not_granted") {
             let level = serde_json::to_string(&access).unwrap_or_default();
-            return Err(error(PeerLinkReason::PairingRejected, format!("That pairing code from {peer_label} does not grant {} access.", level.trim_matches('"'))));
+            return Err(error(
+                PeerLinkReason::PairingRejected,
+                format!(
+                    "That pairing code from {peer_label} does not grant {} access.",
+                    level.trim_matches('"')
+                ),
+            ));
         }
         if status.as_u16() == 401 {
-            return Err(error(PeerLinkReason::PairingRejected, "The peer did not approve the link. Check the pairing code and try again."));
+            return Err(error(
+                PeerLinkReason::PairingRejected,
+                "The peer did not approve the link. Check the pairing code and try again.",
+            ));
         }
         if status.as_u16() == 429 {
-            return Err(error(PeerLinkReason::PairingRejected, format!("{peer_label} refused more pairing attempts for now. Try again in a minute.")));
+            return Err(error(
+                PeerLinkReason::PairingRejected,
+                format!(
+                    "{peer_label} refused more pairing attempts for now. Try again in a minute."
+                ),
+            ));
         }
-        Err(error(PeerLinkReason::Incompatible, format!("{peer_label} answered the sign-in with HTTP {}. Update both environments.", status.as_u16())))
+        Err(error(
+            PeerLinkReason::Incompatible,
+            format!(
+                "{peer_label} answered the sign-in with HTTP {}. Update both environments.",
+                status.as_u16()
+            ),
+        ))
     }
 
     /// A stored link's status (`statusOf`), its label following the peer's.
     async fn status_of(&self, state: &AppState, stored: Stored) -> Summary {
         let mut link = stored.link;
         if link.expired() {
-            return Summary { link, status: Status::Expired };
+            return Summary {
+                link,
+                status: Status::Expired,
+            };
         }
-        let token = crate::secrets::server_secret(&self.userdata, &stored.secret_name).ok().flatten();
+        let token = crate::secrets::server_secret(&self.userdata, &stored.secret_name)
+            .ok()
+            .flatten();
         let Some(token) = token else {
-            link.last_error = Some(format!("The link to {} lost its credential. Link it again.", link.label));
-            return Summary { link, status: Status::Expired };
+            link.last_error = Some(format!(
+                "The link to {} lost its credential. Link it again.",
+                link.label
+            ));
+            return Summary {
+                link,
+                status: Status::Expired,
+            };
         };
         for a in link.urls.iter().filter_map(|u| address(u).ok()) {
-            let Ok((origin, peer)) = self.probe(state, &a, LIST_PROBE_TIMEOUT).await else { continue };
+            let Ok((origin, peer)) = self.probe(state, &a, LIST_PROBE_TIMEOUT).await else {
+                continue;
+            };
             if peer.environment_id != link.environment_id {
                 continue;
             }
             let session = tokio::time::timeout(LIST_PROBE_TIMEOUT, async {
-                http().get(format!("{origin}/api/auth/session")).bearer_auth(&token).send().await?.json::<SessionState>().await
+                http()
+                    .get(format!("{origin}/api/auth/session"))
+                    .bearer_auth(&token)
+                    .send()
+                    .await?
+                    .json::<SessionState>()
+                    .await
             })
             .await;
             let now = iso_from_millis(now_millis());
@@ -499,11 +731,16 @@ impl PeerLinks {
                         l.last_reached_at = Some(now);
                         l.last_error = None;
                     });
-                    Summary { link, status: Status::Reachable }
+                    Summary {
+                        link,
+                        status: Status::Reachable,
+                    }
                 }
                 // The peer signed the link out: only a new code brings it back.
                 Ok(Ok(_)) => {
-                    let message = format!("{label} signed this environment out. Link it again with a new pairing code from {label}.");
+                    let message = format!(
+                        "{label} signed this environment out. Link it again with a new pairing code from {label}."
+                    );
                     link.label = label.clone();
                     link.last_error = Some(message.clone());
                     link.expires_at = now.clone();
@@ -512,12 +749,21 @@ impl PeerLinks {
                         l.last_error = Some(message);
                         l.expires_at = now;
                     });
-                    Summary { link, status: Status::Expired }
+                    Summary {
+                        link,
+                        status: Status::Expired,
+                    }
                 }
-                _ => Summary { link, status: Status::Unreachable },
+                _ => Summary {
+                    link,
+                    status: Status::Unreachable,
+                },
             };
         }
-        Summary { link, status: Status::Unreachable }
+        Summary {
+            link,
+            status: Status::Unreachable,
+        }
     }
 
     /// `PeerLinks.list`: every link with whether it can be used now.
@@ -533,18 +779,43 @@ impl PeerLinks {
     }
 
     /// An address that answers as the linked peer, with its token (`resolve`).
-    pub async fn resolve(&self, state: &AppState, environment_id: &str) -> Result<(PeerLink, String, String), Failure> {
+    pub async fn resolve(
+        &self,
+        state: &AppState,
+        environment_id: &str,
+    ) -> Result<(PeerLink, String, String), Failure> {
         if !enabled(state).await {
             return Err(error(PeerLinkReason::Disabled, disabled_message()));
         }
-        let not_linked = || error(PeerLinkReason::UnknownLink, format!("This environment is not linked to {environment_id}. environment_links lists the linked ones."));
+        let not_linked = || {
+            error(
+                PeerLinkReason::UnknownLink,
+                format!(
+                    "This environment is not linked to {environment_id}. environment_links lists the linked ones."
+                ),
+            )
+        };
         let stored = self.stored(environment_id)?.ok_or_else(not_linked)?;
         let link = stored.link;
         if link.expired() {
-            return Err(error(PeerLinkReason::Expired, format!("The link to {0} expired. Link it again with a new pairing code from {0}.", link.label)));
+            return Err(error(
+                PeerLinkReason::Expired,
+                format!(
+                    "The link to {0} expired. Link it again with a new pairing code from {0}.",
+                    link.label
+                ),
+            ));
         }
-        let Some(token) = crate::secrets::server_secret(&self.userdata, &stored.secret_name).map_err(storage)? else {
-            return Err(error(PeerLinkReason::UnknownLink, format!("The link to {} lost its credential. Link it again.", link.label)));
+        let Some(token) =
+            crate::secrets::server_secret(&self.userdata, &stored.secret_name).map_err(storage)?
+        else {
+            return Err(error(
+                PeerLinkReason::UnknownLink,
+                format!(
+                    "The link to {} lost its credential. Link it again.",
+                    link.label
+                ),
+            ));
         };
         for a in link.urls.iter().filter_map(|u| address(u).ok()) {
             if let Ok((origin, peer)) = self.probe(state, &a, PROBE_TIMEOUT).await
@@ -553,19 +824,46 @@ impl PeerLinks {
                 return Ok((link, origin, token));
             }
         }
-        Err(error(PeerLinkReason::Unreachable, format!("{} did not answer.", link.label)))
+        Err(error(
+            PeerLinkReason::Unreachable,
+            format!("{} did not answer.", link.label),
+        ))
     }
 
     /// Reads `path` from the linked environment with the link's token, and
     /// records whether it answered (`recordOutcome`). The peer holds the call
     /// to the link's access.
-    pub async fn fetch<T: serde::de::DeserializeOwned>(&self, state: &AppState, environment_id: &str, path: &str) -> Result<T, Failure> {
+    pub async fn fetch<T: serde::de::DeserializeOwned>(
+        &self,
+        state: &AppState,
+        environment_id: &str,
+        path: &str,
+    ) -> Result<T, Failure> {
         let (link, origin, token) = self.resolve(state, environment_id).await?;
-        let answer = tokio::time::timeout(PROBE_TIMEOUT, async { http().get(format!("{origin}{path}")).bearer_auth(&token).send().await }).await;
+        let answer = tokio::time::timeout(PROBE_TIMEOUT, async {
+            http()
+                .get(format!("{origin}{path}"))
+                .bearer_auth(&token)
+                .send()
+                .await
+        })
+        .await;
         let outcome = match answer {
-            Ok(Ok(res)) if res.status().is_success() => res.json::<T>().await.map_err(|_| format!("{} answered in a shape this version does not understand.", link.label)),
-            Ok(Ok(res)) if matches!(res.status().as_u16(), 401 | 403) => Err(format!("{} refused the call: the link does not allow it.", link.label)),
-            Ok(Ok(res)) => Err(format!("{} answered with HTTP {}.", link.label, res.status().as_u16())),
+            Ok(Ok(res)) if res.status().is_success() => res.json::<T>().await.map_err(|_| {
+                format!(
+                    "{} answered in a shape this version does not understand.",
+                    link.label
+                )
+            }),
+            Ok(Ok(res)) if matches!(res.status().as_u16(), 401 | 403) => Err(format!(
+                "{} refused the call: the link does not allow it.",
+                link.label
+            )),
+            Ok(Ok(res)) => Err(format!(
+                "{} answered with HTTP {}.",
+                link.label,
+                res.status().as_u16()
+            )),
             _ => Err(format!("{} did not answer.", link.label)),
         };
         let now = iso_from_millis(now_millis());
@@ -582,13 +880,25 @@ impl PeerLinks {
 
     /// `PeerLinks.unlink`: forgets the link here, and signs its session out at the peer when the peer answers.
     pub async fn unlink(&self, state: &AppState, environment_id: &str) -> Result<bool, Failure> {
-        let Some(stored) = self.stored(environment_id)? else { return Ok(false) };
-        let token = crate::secrets::server_secret(&self.userdata, &stored.secret_name).ok().flatten();
+        let Some(stored) = self.stored(environment_id)? else {
+            return Ok(false);
+        };
+        let token = crate::secrets::server_secret(&self.userdata, &stored.secret_name)
+            .ok()
+            .flatten();
         if let Some(token) = token {
             for a in stored.link.urls.iter().filter_map(|u| address(u).ok()) {
                 let signed_out = tokio::time::timeout(SIGN_OUT_TIMEOUT, async {
                     let origin = self.origin(state, &a, SIGN_OUT_TIMEOUT).await.ok()?;
-                    http().post(format!("{origin}/api/domovoi/session/end")).bearer_auth(&token).send().await.ok()?.status().is_success().then_some(())
+                    http()
+                        .post(format!("{origin}/api/domovoi/session/end"))
+                        .bearer_auth(&token)
+                        .send()
+                        .await
+                        .ok()?
+                        .status()
+                        .is_success()
+                        .then_some(())
                 })
                 .await;
                 if matches!(signed_out, Ok(Some(()))) {
@@ -607,9 +917,19 @@ impl PeerLinks {
             }
             removed
         };
-        crate::secrets::remove_server_secret(&self.userdata, &stored.secret_name).map_err(storage)?;
-        let keys: Vec<String> = stored.link.urls.iter().filter_map(|u| address(u).ok()).map(|a| a.key).collect();
-        self.bridges.lock().await.retain(|key, _| !keys.contains(key));
+        crate::secrets::remove_server_secret(&self.userdata, &stored.secret_name)
+            .map_err(storage)?;
+        let keys: Vec<String> = stored
+            .link
+            .urls
+            .iter()
+            .filter_map(|u| address(u).ok())
+            .map(|a| a.key)
+            .collect();
+        self.bridges
+            .lock()
+            .await
+            .retain(|key, _| !keys.contains(key));
         Ok(removed)
     }
 }
@@ -617,7 +937,14 @@ impl PeerLinks {
 /// A client that follows no redirect: only the peer the ticket names may receive a code or token.
 pub(crate) fn http() -> reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().expect("a redirect-free peer client")).clone()
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .expect("a redirect-free peer client")
+        })
+        .clone()
 }
 
 /// An endpoint id short enough for a message.
@@ -649,14 +976,24 @@ mod tests {
             last_error: None,
         };
         assert_eq!(
-            json!(Summary { link: link.clone(), status: Status::Reachable }),
+            json!(Summary {
+                link: link.clone(),
+                status: Status::Reachable
+            }),
             json!({ "environmentId": "env-b", "label": "Box", "urls": ["domovoi://connect?ticket=abc"], "access": "read-only", "linkedAt": "2026-11-24T10:00:00.000Z",
                 "expiresAt": "2026-12-24T10:00:00.000Z", "lastReachedAt": null, "lastError": null, "status": "reachable" })
         );
         let stored: Stored = serde_json::from_value(json!({ "secretName": "peer-link-1", "environmentId": "env-b", "label": "Box", "urls": [], "access": "full-access",
             "linkedAt": "x", "expiresAt": "y", "lastReachedAt": null, "lastError": "gone" }))
         .unwrap();
-        assert_eq!((stored.secret_name.as_str(), stored.link.access, stored.link.last_error.as_deref()), ("peer-link-1", Access::FullAccess, Some("gone")));
+        assert_eq!(
+            (
+                stored.secret_name.as_str(),
+                stored.link.access,
+                stored.link.last_error.as_deref()
+            ),
+            ("peer-link-1", Access::FullAccess, Some("gone"))
+        );
         assert!(file_in(std::path::Path::new("/u")).ends_with("peer-links.json"));
     }
 
@@ -670,17 +1007,34 @@ mod tests {
         };
         // Nothing was probed: the row stays, saying why it cannot be used.
         let live = summary_when_disabled(stored("2099-01-01T00:00:00.000Z"));
-        assert_eq!((live.status, live.link.last_error.as_deref()), (Status::Unreachable, Some(LINKED_ENVIRONMENTS_OFF)));
+        assert_eq!(
+            (live.status, live.link.last_error.as_deref()),
+            (Status::Unreachable, Some(LINKED_ENVIRONMENTS_OFF))
+        );
         assert_eq!(live.link.environment_id, "env-b");
         // An expired link is still expired, not merely off.
-        assert_eq!(summary_when_disabled(stored("2020-01-01T00:00:00.000Z")).status, Status::Expired);
+        assert_eq!(
+            summary_when_disabled(stored("2020-01-01T00:00:00.000Z")).status,
+            Status::Expired
+        );
     }
 
     #[test]
     fn only_read_only_and_full_access_are_held() {
         assert_eq!(Access::ReadOnly.scope(), Some("orchestration:read"));
-        assert!(Access::FullAccess.scope().is_some_and(|s| s.contains("orchestration:operate") && !s.contains("terminal") && !s.contains("filesystem") && !s.contains("access:")));
-        for level in [Access::ApprovalRequired, Access::AutoAcceptEdits, Access::Auto] {
+        assert!(
+            Access::FullAccess
+                .scope()
+                .is_some_and(|s| s.contains("orchestration:operate")
+                    && !s.contains("terminal")
+                    && !s.contains("filesystem")
+                    && !s.contains("access:"))
+        );
+        for level in [
+            Access::ApprovalRequired,
+            Access::AutoAcceptEdits,
+            Access::Auto,
+        ] {
             assert_eq!(level.scope(), None);
         }
     }
@@ -691,11 +1045,28 @@ mod tests {
         let link = crate::remote::pairing_link(&id, "SECRETCODE12", "Box");
         let a = address(&link).unwrap();
         assert_eq!(a.key, id);
-        assert!(!a.url.contains("SECRETCODE12"), "the code is never stored: {}", a.url);
-        assert_eq!(address(&a.url).unwrap().key, id, "a stored address reads back");
+        assert!(
+            !a.url.contains("SECRETCODE12"),
+            "the code is never stored: {}",
+            a.url
+        );
+        assert_eq!(
+            address(&a.url).unwrap().key,
+            id,
+            "a stored address reads back"
+        );
         assert_eq!(address(&format!(" {id} ")).unwrap().key, id);
-        for web in ["https://box.example.com", "http://192.0.2.10:3773", "not an address"] {
-            let Err(Failure::PeerLink { reason, message, .. }) = address(web) else { panic!("{web} accepted") };
+        for web in [
+            "https://box.example.com",
+            "http://192.0.2.10:3773",
+            "not an address",
+        ] {
+            let Err(Failure::PeerLink {
+                reason, message, ..
+            }) = address(web)
+            else {
+                panic!("{web} accepted")
+            };
             assert_eq!(reason, PeerLinkReason::Unreachable);
             assert!(!message.contains(web));
         }

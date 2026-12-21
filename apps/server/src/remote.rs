@@ -10,13 +10,13 @@
 //! ticket (or bare endpoint id), a one-time pairing code and a label.
 
 use crate::util::locked;
-use serde::{Deserialize, Serialize};
 use domovoi_model::typed::{RemoteAccessState, RemoteAccessStatus, RemoteDevice, RemotePushStatus};
+use domovoi_remote::{EndpointId, Network, RelayUrl, RemoteServer, SecretKey, Ticket};
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use domovoi_remote::{EndpointId, Network, RelayUrl, RemoteServer, SecretKey, Ticket};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
@@ -52,7 +52,10 @@ pub enum Phase {
     Starting,
     /// Serving. `relay` is the relay peers can reach it through, if any;
     /// `lan_only` when relays are turned off.
-    Online { relay: Option<String>, lan_only: bool },
+    Online {
+        relay: Option<String>,
+        lan_only: bool,
+    },
     /// The last start failed.
     Failed(String),
 }
@@ -102,8 +105,10 @@ impl Remote {
             tracing::warn!("{} could not be made private: {e}", dir.display());
         }
         let settings_path = home.join("remote.json");
-        let mut settings: RemoteSettings =
-            std::fs::read(&settings_path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let mut settings: RemoteSettings = std::fs::read(&settings_path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
         if !relays.is_empty() {
             settings.relays = relays;
         }
@@ -146,7 +151,11 @@ impl Remote {
 
     fn save(&self, settings: &RemoteSettings) -> Result<(), RemoteError> {
         // Private: it names the relays and the LAN port this server answers on.
-        write_private(&self.settings_path, &serde_json::to_vec_pretty(settings).unwrap_or_default()).map_err(|e| RemoteError::Save(e.to_string()))
+        write_private(
+            &self.settings_path,
+            &serde_json::to_vec_pretty(settings).unwrap_or_default(),
+        )
+        .map_err(|e| RemoteError::Save(e.to_string()))
     }
 
     /// Saves the on/off switch without a running server (`domovoi-server remote
@@ -161,15 +170,25 @@ impl Remote {
     }
 
     /// Starts serving `router` to iroh peers (restarting if running).
-    pub async fn start(self: &Arc<Self>, router: axum::Router, rpc: domovoi_remote::RpcHandler) -> Result<(), RemoteError> {
+    pub async fn start(
+        self: &Arc<Self>,
+        router: axum::Router,
+        rpc: domovoi_remote::RpcHandler,
+    ) -> Result<(), RemoteError> {
         let _op = self.ops.lock().await;
         self.start_locked(router, rpc).await
     }
 
-    async fn start_locked(self: &Arc<Self>, router: axum::Router, rpc: domovoi_remote::RpcHandler) -> Result<(), RemoteError> {
+    async fn start_locked(
+        self: &Arc<Self>,
+        router: axum::Router,
+        rpc: domovoi_remote::RpcHandler,
+    ) -> Result<(), RemoteError> {
         let policy = crate::policy::current();
         if !policy.allows_remote_clients() {
-            let refused = policy.refuse_remote_clients(Some("so remote access over iroh does not start".into())).to_string();
+            let refused = policy
+                .refuse_remote_clients(Some("so remote access over iroh does not start".into()))
+                .to_string();
             tracing::warn!("Remote access: {refused}");
             self.phase.send_replace(Phase::Failed(refused.clone()));
             return Err(RemoteError::Refused(refused));
@@ -179,11 +198,25 @@ impl Remote {
         self.halt().await;
         self.phase.send_replace(Phase::Starting);
         let lan_only = matches!(network, Network::Direct { .. });
-        let started = match RemoteServer::start_with_rpc(self.key.clone(), network, router.clone(), Some(rpc.clone())).await {
+        let started = match RemoteServer::start_with_rpc(
+            self.key.clone(),
+            network,
+            router.clone(),
+            Some(rpc.clone()),
+        )
+        .await
+        {
             Ok(s) => s,
             // The saved LAN port may be taken now: pick a new one.
             Err(_) if lan_only && settings.lan_port.is_some() => {
-                match RemoteServer::start_with_rpc(self.key.clone(), Network::Direct { port: 0 }, router, Some(rpc)).await {
+                match RemoteServer::start_with_rpc(
+                    self.key.clone(),
+                    Network::Direct { port: 0 },
+                    router,
+                    Some(rpc),
+                )
+                .await
+                {
                     Ok(s) => s,
                     Err(e) => return Err(self.failed(e.to_string())),
                 }
@@ -204,7 +237,10 @@ impl Remote {
         let started = Arc::new(started);
         let cancel = CancellationToken::new();
         *locked(&self.server) = Some((started.clone(), cancel.clone()));
-        self.phase.send_replace(Phase::Online { relay: None, lan_only });
+        self.phase.send_replace(Phase::Online {
+            relay: None,
+            lan_only,
+        });
         // Local-only tickets are complete at once; others are saved once a
         // relay is known (or the wait runs out), then kept fresh.
         if lan_only {
@@ -230,14 +266,21 @@ impl Remote {
 
     /// Rewrites the saved ticket and the phase when the relay or the
     /// addresses change (a new network, a relay coming or going).
-    async fn keep_ticket_fresh(self: Arc<Self>, server: Arc<RemoteServer>, lan_only: bool, cancel: CancellationToken) {
+    async fn keep_ticket_fresh(
+        self: Arc<Self>,
+        server: Arc<RemoteServer>,
+        lan_only: bool,
+        cancel: CancellationToken,
+    ) {
         if !lan_only {
             let online = tokio::select! {
                 () = cancel.cancelled() => return,
                 online = server.online(RELAY_WAIT) => online,
             };
             if !online {
-                tracing::warn!("Remote access: no relay reached yet; peers may only find this server on the local network");
+                tracing::warn!(
+                    "Remote access: no relay reached yet; peers may only find this server on the local network"
+                );
             }
         }
         let mut last = String::new();
@@ -248,7 +291,10 @@ impl Remote {
                 last = ticket;
             }
             self.phase.send_if_modified(|phase| {
-                let next = Phase::Online { relay: server.status().relay, lan_only };
+                let next = Phase::Online {
+                    relay: server.status().relay,
+                    lan_only,
+                };
                 let changed = matches!(phase, Phase::Online { .. }) && *phase != next;
                 if changed {
                     *phase = next;
@@ -282,7 +328,13 @@ impl Remote {
 
     /// Saves new settings and starts or stops serving to match. A request
     /// that changes nothing leaves a running endpoint (and its peers) alone.
-    pub async fn configure(self: &Arc<Self>, enabled: bool, relays: Option<Vec<String>>, router: axum::Router, rpc: domovoi_remote::RpcHandler) -> Result<(), RemoteError> {
+    pub async fn configure(
+        self: &Arc<Self>,
+        enabled: bool,
+        relays: Option<Vec<String>>,
+        router: axum::Router,
+        rpc: domovoi_remote::RpcHandler,
+    ) -> Result<(), RemoteError> {
         if let Some(relays) = &relays {
             network(relays).map_err(RemoteError::InvalidRelay)?;
         }
@@ -319,7 +371,13 @@ impl Remote {
     pub async fn ticket(&self) -> String {
         if let Some(server) = self.running() {
             // Just started: give the relay a moment, so the link names it.
-            if matches!(self.phase(), Phase::Online { relay: None, lan_only: false }) {
+            if matches!(
+                self.phase(),
+                Phase::Online {
+                    relay: None,
+                    lan_only: false
+                }
+            ) {
                 server.online(Duration::from_secs(5)).await;
             }
             return server.ticket().encode_string();
@@ -334,7 +392,12 @@ impl Remote {
     /// Where remote access stands, with the paired `devices` and the `push`
     /// state the caller knows. `detail` adds the last start error (for the
     /// local owner only).
-    pub fn status(&self, detail: bool, push: RemotePushStatus, devices: Vec<RemoteDevice>) -> RemoteAccessStatus {
+    pub fn status(
+        &self,
+        detail: bool,
+        push: RemotePushStatus,
+        devices: Vec<RemoteDevice>,
+    ) -> RemoteAccessStatus {
         let settings = self.settings();
         let live = self.running().map(|s| s.status());
         let phase = self.phase();
@@ -350,7 +413,9 @@ impl Remote {
             },
             error: match &phase {
                 Phase::Failed(e) if detail => Some(e.clone()),
-                Phase::Failed(_) => Some("Remote access could not start. See the server log.".into()),
+                Phase::Failed(_) => {
+                    Some("Remote access could not start. See the server log.".into())
+                }
                 _ => None,
             },
             endpoint_id: self.endpoint_id().to_string(),
@@ -369,7 +434,10 @@ impl Remote {
         let mut a = locked(&self.attempts);
         let now = Instant::now();
         let fresh = |q: &mut VecDeque<Instant>| {
-            while q.front().is_some_and(|t| now.duration_since(*t) > ATTEMPT_WINDOW) {
+            while q
+                .front()
+                .is_some_and(|t| now.duration_since(*t) > ATTEMPT_WINDOW)
+            {
                 q.pop_front();
             }
         };
@@ -378,7 +446,11 @@ impl Remote {
             fresh(q);
             !q.is_empty()
         });
-        if a.all.len() >= ATTEMPTS_TOTAL || a.by_peer.get(peer).is_some_and(|q| q.len() >= ATTEMPTS_PER_PEER) {
+        if a.all.len() >= ATTEMPTS_TOTAL
+            || a.by_peer
+                .get(peer)
+                .is_some_and(|q| q.len() >= ATTEMPTS_PER_PEER)
+        {
             return false;
         }
         a.all.push_back(now);
@@ -407,7 +479,9 @@ pub fn network(relays: &[String]) -> Result<Network, String> {
 /// The server's network: as [`network`], on the saved LAN port when there is one.
 fn server_network(settings: &RemoteSettings) -> Result<Network, String> {
     Ok(match network(&settings.relays)? {
-        Network::Direct { .. } => Network::Direct { port: settings.lan_port.unwrap_or(0) },
+        Network::Direct { .. } => Network::Direct {
+            port: settings.lan_port.unwrap_or(0),
+        },
         other => other,
     })
 }
@@ -425,7 +499,10 @@ pub fn pairing_link(ticket: &str, code: &str, name: &str) -> String {
 /// The parts of a pairing link, or a bare ticket (no code).
 pub fn parse_link(link: &str) -> (String, Option<String>) {
     let link = link.trim();
-    match link.strip_prefix("domovoi://connect?").map(|q| url::form_urlencoded::parse(q.as_bytes())) {
+    match link
+        .strip_prefix("domovoi://connect?")
+        .map(|q| url::form_urlencoded::parse(q.as_bytes()))
+    {
         Some(pairs) => {
             let (mut ticket, mut code) = (String::new(), None);
             for (k, v) in pairs {
@@ -450,7 +527,9 @@ pub fn terminal_qr(text: &str, dark_background: bool) -> Option<String> {
     let mut render = code.render::<Dense1x2>();
     render.quiet_zone(true);
     if dark_background {
-        render.dark_color(Dense1x2::Light).light_color(Dense1x2::Dark);
+        render
+            .dark_color(Dense1x2::Light)
+            .light_color(Dense1x2::Dark);
     }
     Some(render.build())
 }
@@ -504,7 +583,8 @@ mod tests {
 
     #[test]
     fn keys_persist_and_stay_private() {
-        let dir = std::env::temp_dir().join(format!("domovoi-remote-key-{}", crate::util::new_uuid()));
+        let dir =
+            std::env::temp_dir().join(format!("domovoi-remote-key-{}", crate::util::new_uuid()));
         let path = dir.join("secret.key");
         let a = load_or_create_key(&path).unwrap();
         let b = load_or_create_key(&path).unwrap();
@@ -517,14 +597,28 @@ mod tests {
     fn links_round_trip() {
         let link = pairing_link("endpointabc", "CODE 1", "My Mac & co");
         assert!(link.starts_with("domovoi://connect?ticket=endpointabc&code=CODE+1"));
-        assert_eq!(parse_link(&link), ("endpointabc".into(), Some("CODE 1".into())));
+        assert_eq!(
+            parse_link(&link),
+            ("endpointabc".into(), Some("CODE 1".into()))
+        );
         assert_eq!(parse_link(" endpointxyz "), ("endpointxyz".into(), None));
         assert!(terminal_qr(&link, false).is_some_and(|q| q.lines().count() > 10));
         // The quiet zone is light: drawn on a dark background, spaces on a light one.
         let dark = terminal_qr(&link, true).expect("renders");
         let light = terminal_qr(&link, false).expect("renders");
-        assert!(dark.lines().next().is_some_and(|row| row.chars().all(|c| c == '█')), "{dark}");
-        assert!(light.lines().next().is_some_and(|row| row.chars().all(|c| c == ' ')), "{light}");
+        assert!(
+            dark.lines()
+                .next()
+                .is_some_and(|row| row.chars().all(|c| c == '█')),
+            "{dark}"
+        );
+        assert!(
+            light
+                .lines()
+                .next()
+                .is_some_and(|row| row.chars().all(|c| c == ' ')),
+            "{light}"
+        );
     }
 
     #[test]
@@ -532,14 +626,25 @@ mod tests {
         assert!(network(&[]).is_ok());
         assert!(network(&["https://relay.example.com".into()]).is_ok());
         assert!(network(&["not a url".into()]).is_err());
-        assert_eq!(network(&["disabled".into()]).unwrap(), Network::Direct { port: 0 });
-        let lan = RemoteSettings { enabled: true, relays: vec!["disabled".into()], lan_port: Some(4444) };
-        assert_eq!(server_network(&lan).unwrap(), Network::Direct { port: 4444 });
+        assert_eq!(
+            network(&["disabled".into()]).unwrap(),
+            Network::Direct { port: 0 }
+        );
+        let lan = RemoteSettings {
+            enabled: true,
+            relays: vec!["disabled".into()],
+            lan_port: Some(4444),
+        };
+        assert_eq!(
+            server_network(&lan).unwrap(),
+            Network::Direct { port: 4444 }
+        );
     }
 
     #[test]
     fn pairing_attempts_are_limited_per_peer_and_in_total() {
-        let dir = std::env::temp_dir().join(format!("domovoi-remote-limit-{}", crate::util::new_uuid()));
+        let dir =
+            std::env::temp_dir().join(format!("domovoi-remote-limit-{}", crate::util::new_uuid()));
         let remote = Remote::open(&dir, vec![]).unwrap();
         for _ in 0..ATTEMPTS_PER_PEER {
             assert!(remote.allow_attempt("peer-a"));

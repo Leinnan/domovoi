@@ -217,7 +217,8 @@ struct ArtifactPane: View {
                 .padding(Space.m)
                 Divider()
             }
-            List(artifacts.items, id: \.id) { item in
+            List {
+                ForEach(artifacts.items, id: \.id) { item in
                 HStack(spacing: Space.s) {
                     Button {
                         core.update(.openArtifact(threadId: threadId, artifactId: item.id, version: nil, dark: previewDark))
@@ -249,12 +250,51 @@ struct ArtifactPane: View {
                     }
                     if let jumpToMessage, !item.itemId.isEmpty {
                         Button {
-                            jumpToMessage(item.itemId.components(separatedBy: ":").first ?? item.itemId)
+                            let row = item.itemId
+                            // The row may be beyond the loaded window: the
+                            // core asks the server for the history around it.
+                            core.update(.revealItem(itemId: row))
+                            jumpToMessage(row)
                         } label: {
                             Image(systemName: "arrow.turn.down.right")
                         }
                         .buttonStyle(.icon)
                         .help("Jump to message")
+                    }
+                }
+                }
+                if artifacts.loading {
+                    ProgressView("Loading artifacts…")
+                }
+                if artifacts.hasMore {
+                    Button {
+                        core.update(.loadMoreArtifacts)
+                    } label: {
+                        HStack {
+                            Spacer()
+                            if artifacts.loadingMore { ProgressView() } else { Text("Load More") }
+                            Spacer()
+                        }
+                    }
+                    .disabled(artifacts.loading || artifacts.loadingMore)
+                    if let error = artifacts.error {
+                        Text(error).font(.caption).foregroundStyle(.secondary)
+                    }
+                } else if let error = artifacts.error {
+                    Button("Retry loading artifacts") { core.update(.loadArtifactGallery) }
+                    Text(error).font(.caption).foregroundStyle(.secondary)
+                }
+                if !artifacts.hasMore && artifacts.canLoadEarlier {
+                    // An older server has no gallery: the loaded rows are
+                    // the gallery, and Load Earlier brings more of them.
+                    Button {
+                        core.update(.loadEarlier)
+                    } label: {
+                        HStack {
+                            Spacer()
+                            if artifacts.loading { ProgressView() } else { Text("Load Earlier") }
+                            Spacer()
+                        }
                     }
                 }
             }
@@ -389,7 +429,11 @@ struct ArtifactPane: View {
             }
             if let jumpToMessage, !active.itemId.isEmpty {
                 Button("Jump to Message", systemImage: "arrow.turn.down.right") {
-                    jumpToMessage(active.itemId.components(separatedBy: ":").first ?? active.itemId)
+                    let row = active.itemId
+                    // The row may be beyond the loaded window: the core asks
+                    // the server for the history around it.
+                    core.update(.revealItem(itemId: row))
+                    jumpToMessage(row)
                 }
             }
             Divider()
@@ -712,6 +756,7 @@ struct ArtifactGallery: View {
 
     var body: some View {
         ArtifactPane(core: core, artifacts: core.view.panel.artifacts, close: close, jumpToMessage: jump)
+            .task(id: thread.id) { core.update(.loadArtifactGallery) }
             #if os(macOS)
             .frame(minWidth: 680, minHeight: 540)
             #endif

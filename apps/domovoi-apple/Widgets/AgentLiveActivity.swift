@@ -27,7 +27,7 @@ struct AgentLiveActivity: Widget {
                 }
                 DynamicIslandExpandedRegion(.center) {
                     VStack(alignment: .leading, spacing: 1) {
-                        Text(attributes.title).font(.headline).lineLimit(1)
+                        Text(state.title ?? attributes.title).font(.headline).lineLimit(1)
                         Text(ActivityLook.place(attributes)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -55,14 +55,32 @@ struct AgentLiveActivity: Widget {
 /// Colours and symbols, after the app's own (`StatusStyle`, `Tint`, `WorkingRow`).
 enum ActivityLook {
     static func tint(_ state: AgentActivityAttributes.ContentState) -> Color {
-        state.isQuestion ? .indigo : StatusLook.color(state.status)
+        if state.isSecret { return .pink }
+        if state.isQuestion { return .indigo }
+        if state.planReady == true && !state.isLive { return .purple }
+        return StatusLook.color(state.status)
     }
 
     static func symbol(_ state: AgentActivityAttributes.ContentState) -> String {
         switch state.status {
         case "working": actionSymbol(state.actionKind)
-        case "approval": state.isQuestion ? "questionmark.bubble.fill" : "hand.raised.fill"
-        default: StatusLook.icon(state.status)
+        case "approval":
+            if state.isSecret { "key.fill" }
+            else if state.isQuestion { "questionmark.bubble.fill" }
+            else { "hand.raised.fill" }
+        default:
+            state.planReady == true ? "doc.text.magnifyingglass" : StatusLook.icon(state.status)
+        }
+    }
+
+    static func approvalKindChip(_ kind: String?) -> (label: String, icon: String, color: Color)? {
+        switch kind {
+        case "command": ("Terminal", "terminal", .orange)
+        case "file": ("File Edit", "pencil.line", .orange)
+        case "tool": ("Tool", "wrench.and.screwdriver", .orange)
+        case "secret": ("Secret", "key.fill", .pink)
+        case "question": ("Question", "questionmark.bubble.fill", .indigo)
+        default: nil
         }
     }
 
@@ -118,6 +136,7 @@ enum ActivityLook {
 /// The Lock Screen's presentation, or the Watch's smaller one.
 private struct ActivityRoot: View {
     @Environment(\.activityFamily) private var family
+    @Environment(\.isLuminanceReduced) private var luminanceReduced
     let attributes: AgentActivityAttributes
     let state: AgentActivityAttributes.ContentState
     let isStale: Bool
@@ -125,7 +144,7 @@ private struct ActivityRoot: View {
     var body: some View {
         switch family {
         case .small: SmallActivity(attributes: attributes, state: state)
-        default: LockScreenActivity(attributes: attributes, state: state, isStale: isStale)
+        default: LockScreenActivity(attributes: attributes, state: state, isStale: isStale, dimmed: luminanceReduced)
         }
     }
 }
@@ -134,23 +153,30 @@ private struct LockScreenActivity: View {
     let attributes: AgentActivityAttributes
     let state: AgentActivityAttributes.ContentState
     let isStale: Bool
+    let dimmed: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .center, spacing: 10) {
                 StatusMark(state: state, size: 36)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(attributes.title).font(.headline).lineLimit(1)
+                    Text(state.title ?? attributes.title).font(.headline).lineLimit(1)
                     let place = ActivityLook.place(attributes)
                     let line = [place, attributes.model ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
                     if !line.isEmpty { Text(line).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
                 }
                 Spacer(minLength: 8)
-                TimeLabel(state: state)
-                    .font(.subheadline.monospacedDigit().weight(.semibold))
-                    .foregroundStyle(ActivityLook.tint(state))
+                if dimmed {
+                    Text(StatusLook.label(state.status))
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                } else {
+                    TimeLabel(state: state)
+                        .font(.subheadline.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(ActivityLook.tint(state))
+                }
             }
-            ActivityDetail(attributes: attributes, state: state, isStale: isStale, compact: false)
+            ActivityDetail(attributes: attributes, state: state, isStale: isStale, compact: false, dimmed: dimmed)
         }
         // The Lock Screen gives 160 points: with less above and below, what
         // is asked keeps a second line over its buttons.
@@ -166,29 +192,72 @@ private struct ActivityDetail: View {
     let isStale: Bool
     /// In the Dynamic Island: fewer lines.
     let compact: Bool
+    var dimmed: Bool = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            switch state.status {
-            case "working":
-                HStack(spacing: 8) {
-                    ActionLine(state: state)
-                    Spacer(minLength: 0)
-                    StopButton(attributes: attributes)
+            if let feedback = state.actionFeedback, !feedback.isEmpty {
+                Label(feedback, systemImage: feedback.contains("Could not") ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(feedback.contains("Could not") ? .orange : .green)
+            } else {
+                switch state.status {
+                case "working":
+                    HStack(spacing: 8) {
+                        ActionLine(state: state)
+                        Spacer(minLength: 0)
+                        if !dimmed { StopButton(attributes: attributes) }
+                    }
+                    if state.taskFraction != nil { TaskProgress(state: state, tint: dimmed ? .secondary : ActivityLook.tint(state)) }
+                    metaPills
+                case "approval":
+                    let answers = state.offeredAnswers
+                    if let chip = ActivityLook.approvalKindChip(state.approvalKind) {
+                        Label(chip.label, systemImage: chip.icon)
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(dimmed ? Color.clear : chip.color.opacity(0.18), in: Capsule())
+                            .overlay(Capsule().strokeBorder(dimmed ? Color.secondary.opacity(0.4) : .clear, lineWidth: 0.75))
+                            .foregroundStyle(dimmed ? .secondary : chip.color)
+                    }
+                    Asked(state: state, lines: compact || !answers.isEmpty ? 2 : 3, dimmed: dimmed)
+                    if !dimmed {
+                        if state.canAnswerHere {
+                            ApprovalButtons(attributes: attributes, requestId: state.requestId, showSession: !compact)
+                        } else if let request = state.requestId, let question = state.questionId, !answers.isEmpty {
+                            AnswerButtons(attributes: attributes, requestId: request, questionId: question, answers: answers)
+                        } else {
+                            AnswerInApp(attributes: attributes, tint: ActivityLook.tint(state), secret: state.isSecret)
+                        }
+                    }
+                default:
+                    if let reset = state.limitResetAt {
+                        HStack(spacing: 6) {
+                            Image(systemName: "hourglass").foregroundStyle(.secondary)
+                            Text("Rate limit resets in")
+                            if !dimmed {
+                                Text(timerInterval: .now...reset, countsDown: true)
+                                    .monospacedDigit()
+                                    .fontWeight(.semibold)
+                            }
+                        }
+                        .font(.caption)
+                    } else if state.planReady == true {
+                        if let url = threadURL(attributes.threadId, server: attributes.serverId) {
+                            Link(destination: url) {
+                                Label("Review Plan", systemImage: "doc.text.magnifyingglass")
+                                    .font(.callout.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 6)
+                                    .background(.purple, in: Capsule())
+                            }
+                        }
+                    } else {
+                        Outcome(state: state, lines: compact ? 1 : 2)
+                    }
                 }
-                if state.taskFraction != nil { TaskProgress(state: state, tint: ActivityLook.tint(state)) }
-            case "approval":
-                let answers = state.offeredAnswers
-                Asked(state: state, lines: compact || !answers.isEmpty ? 2 : 3)
-                if state.canAnswerHere {
-                    ApprovalButtons(attributes: attributes, requestId: state.requestId)
-                } else if let request = state.requestId, let question = state.questionId, !answers.isEmpty {
-                    AnswerButtons(attributes: attributes, requestId: request, questionId: question, answers: answers)
-                } else {
-                    AnswerInApp(attributes: attributes, tint: ActivityLook.tint(state))
-                }
-            default:
-                Outcome(state: state, lines: compact ? 1 : 2)
             }
             if isStale, state.isLive {
                 Label("Not updated for a while", systemImage: "clock.badge.exclamationmark")
@@ -197,6 +266,22 @@ private struct ActivityDetail: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder
+    private var metaPills: some View {
+        let steps = state.stepCount ?? 0
+        let files = state.filesChanged ?? 0
+        let workers = state.activeSubagents ?? 0
+        if steps > 0 || files > 0 || workers > 0 {
+            HStack(spacing: 10) {
+                if steps > 0 { Label("\(steps) step\(steps == 1 ? "" : "s")", systemImage: "list.bullet").monospacedDigit() }
+                if files > 0 { Label("\(files) file\(files == 1 ? "" : "s")", systemImage: "doc").monospacedDigit() }
+                if workers > 0 { Label("\(workers) worker\(workers == 1 ? "" : "s")", systemImage: "person.2.fill").monospacedDigit() }
+            }
+            .font(.caption2)
+            .foregroundStyle(.tertiary)
+        }
     }
 }
 
@@ -248,18 +333,20 @@ private struct TaskProgress: View {
 private struct Asked: View {
     let state: AgentActivityAttributes.ContentState
     let lines: Int
+    var dimmed: Bool = false
 
     var body: some View {
         let tint = ActivityLook.tint(state)
-        let text = state.detail.isEmpty ? (state.isQuestion ? "Needs your answer" : "Needs your approval") : state.detail
+        let text = state.detail.isEmpty ? (state.isSecret ? "Needs a secret" : state.isQuestion ? "Needs your answer" : "Needs your approval") : state.detail
         Text(text)
             // An approval's prompt is usually a command.
-            .font(state.isQuestion ? .callout : .subheadline.monospaced())
+            .font(state.isQuestion || state.isSecret ? .callout : .subheadline.monospaced())
             .lineLimit(lines)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 10)
             .padding(.vertical, 7)
-            .background(tint.opacity(0.16), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .background(dimmed ? Color.clear : tint.opacity(0.16), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(dimmed ? Color.secondary.opacity(0.35) : .clear, lineWidth: 0.75))
     }
 }
 
@@ -289,6 +376,7 @@ private struct Outcome: View {
 private struct ApprovalButtons: View {
     let attributes: AgentActivityAttributes
     let requestId: String?
+    var showSession: Bool = true
 
     var body: some View {
         HStack(spacing: 8) {
@@ -296,11 +384,13 @@ private struct ApprovalButtons: View {
                 Text("Decline").frame(maxWidth: .infinity)
             }
             .tint(.secondary)
-            Button(intent: AllowApprovalIntent(threadId: attributes.threadId, serverId: attributes.serverId, requestId: requestId, forSession: true)) {
-                Text("Session").frame(maxWidth: .infinity)
+            if showSession {
+                Button(intent: AllowApprovalIntent(threadId: attributes.threadId, serverId: attributes.serverId, requestId: requestId, forSession: true)) {
+                    Text("Always").frame(maxWidth: .infinity)
+                }
+                .tint(.secondary)
+                .accessibilityLabel("Allow for This Session")
             }
-            .tint(.secondary)
-            .accessibilityLabel("Allow for Session")
             Button(intent: AllowApprovalIntent(threadId: attributes.threadId, serverId: attributes.serverId, requestId: requestId)) {
                 Text("Allow").fontWeight(.semibold).frame(maxWidth: .infinity)
             }
@@ -357,11 +447,12 @@ private struct StopButton: View {
 private struct AnswerInApp: View {
     let attributes: AgentActivityAttributes
     let tint: Color
+    var secret: Bool = false
 
     var body: some View {
         if let url = threadURL(attributes.threadId, server: attributes.serverId) {
             Link(destination: url) {
-                Label("Answer in Domovoi", systemImage: "arrow.up.forward.app")
+                Label(secret ? "Enter Secret in Domovoi" : "Answer in Domovoi", systemImage: secret ? "key.fill" : "arrow.up.forward.app")
                     .font(.callout.weight(.semibold))
                     .foregroundStyle(.white)
                     .frame(maxWidth: .infinity)
@@ -450,33 +541,53 @@ private struct TimeLabel: View {
     }
 }
 
-/// The Watch's Smart Stack (and other small places): two lines.
+/// The Watch's Smart Stack (and other small places): compact progress + interactive Allow/Decline.
 private struct SmallActivity: View {
     let attributes: AgentActivityAttributes
     let state: AgentActivityAttributes.ContentState
 
     var body: some View {
-        HStack(spacing: 8) {
-            StatusMark(state: state, size: 28)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(attributes.title).font(.caption.weight(.semibold)).lineLimit(1)
-                Group {
-                    switch state.status {
-                    case "working":
-                        if let done = state.tasksDone, let total = state.tasksTotal, total > 0 {
-                            Text("Tasks \(done)/\(total)")
-                        } else {
-                            Text(state.action ?? ActivityLook.actionLabel(state.actionKind))
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 8) {
+                StatusMark(state: state, size: 24)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(state.title ?? attributes.title).font(.caption.weight(.semibold)).lineLimit(1)
+                    Group {
+                        switch state.status {
+                        case "working":
+                            if let done = state.tasksDone, let total = state.tasksTotal, total > 0 {
+                                Text("Tasks \(done)/\(total)")
+                            } else {
+                                Text(state.action ?? ActivityLook.actionLabel(state.actionKind))
+                            }
+                        case "approval":
+                            Text(state.isSecret ? "Needs a secret" : state.isQuestion ? "Needs your answer" : "Needs approval")
+                        default:
+                            Text(ActivityLook.outcome(state))
                         }
-                    case "approval": Text(state.isQuestion ? "Needs your answer" : "Needs your approval")
-                    default: Text(ActivityLook.outcome(state))
                     }
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
                 }
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
+                Spacer(minLength: 0)
             }
-            Spacer(minLength: 0)
+            if state.canAnswerHere {
+                HStack(spacing: 6) {
+                    Button(intent: DeclineApprovalIntent(threadId: attributes.threadId, serverId: attributes.serverId, requestId: state.requestId)) {
+                        Text("No").frame(maxWidth: .infinity)
+                    }
+                    .tint(.secondary)
+                    Button(intent: AllowApprovalIntent(threadId: attributes.threadId, serverId: attributes.serverId, requestId: state.requestId)) {
+                        Text("Allow").frame(maxWidth: .infinity)
+                    }
+                    .tint(.orange)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.mini)
+            } else if let frac = state.taskFraction {
+                ProgressView(value: frac).tint(ActivityLook.tint(state))
+            }
         }
         .padding(8)
     }

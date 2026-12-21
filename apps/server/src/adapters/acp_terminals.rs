@@ -22,7 +22,11 @@
 //! command may run at all is the adapter's call (the runtime mode, or an
 //! approved command in the turn), not this module's.
 
-#![expect(clippy::disallowed_types, clippy::disallowed_macros, reason = "ACP `terminal/*` requests and answers, read and written as the protocol has them")]
+#![expect(
+    clippy::disallowed_types,
+    clippy::disallowed_macros,
+    reason = "ACP `terminal/*` requests and answers, read and written as the protocol has them"
+)]
 
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -96,11 +100,24 @@ struct State {
 impl State {
     fn find(&mut self, session_id: &str, terminal_id: &str) -> Option<&mut Terminal> {
         let n = number(terminal_id)?;
-        self.terminals.get_mut(&n).filter(|t| t.session_id == session_id)
+        self.terminals
+            .get_mut(&n)
+            .filter(|t| t.session_id == session_id)
     }
 
-    fn live(&mut self, session_id: &str, terminal_id: &str, operation: &str) -> Result<&mut Terminal, Refused> {
-        self.find(session_id, terminal_id).filter(|t| !t.released).ok_or_else(|| Refused(format!("ACP {operation} received an unknown terminal ID '{terminal_id}'.")))
+    fn live(
+        &mut self,
+        session_id: &str,
+        terminal_id: &str,
+        operation: &str,
+    ) -> Result<&mut Terminal, Refused> {
+        self.find(session_id, terminal_id)
+            .filter(|t| !t.released)
+            .ok_or_else(|| {
+                Refused(format!(
+                    "ACP {operation} received an unknown terminal ID '{terminal_id}'."
+                ))
+            })
     }
 
     /// Trims the oldest output past the total.
@@ -119,8 +136,16 @@ impl State {
 
     /// Forgets the oldest released terminals past what is kept.
     fn prune(&mut self) {
-        let released: Vec<u64> = self.terminals.iter().filter(|(_, t)| t.released).map(|(n, _)| *n).collect();
-        let mut bytes: usize = released.iter().map(|n| self.terminals[n].buffer.bytes.len()).sum();
+        let released: Vec<u64> = self
+            .terminals
+            .iter()
+            .filter(|(_, t)| t.released)
+            .map(|(n, _)| *n)
+            .collect();
+        let mut bytes: usize = released
+            .iter()
+            .map(|n| self.terminals[n].buffer.bytes.len())
+            .sum();
         let mut count = released.len();
         for n in released {
             if count <= MAX_RETAINED && bytes <= MAX_RETAINED_BYTES {
@@ -176,7 +201,9 @@ fn exit_status(status: std::io::Result<std::process::ExitStatus>) -> Value {
 fn shell(command: &str) -> tokio::process::Command {
     #[cfg(windows)]
     {
-        let mut c = crate::process::command(std::env::var_os("ComSpec").unwrap_or_else(|| "cmd.exe".into()));
+        let mut c = crate::process::command(
+            std::env::var_os("ComSpec").unwrap_or_else(|| "cmd.exe".into()),
+        );
         c.args(["/D", "/S", "/C"]).raw_arg(format!("\"{command}\""));
         c
     }
@@ -199,7 +226,12 @@ pub struct Terminals {
 
 impl Terminals {
     pub fn new(default_cwd: &Path, env: Vec<(String, String)>, shell_commands: bool) -> Arc<Self> {
-        Arc::new(Terminals { state: Arc::default(), default_cwd: default_cwd.to_path_buf(), env, shell_commands })
+        Arc::new(Terminals {
+            state: Arc::default(),
+            default_cwd: default_cwd.to_path_buf(),
+            env,
+            shell_commands,
+        })
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
@@ -209,16 +241,35 @@ impl Terminals {
     /// `terminal/create`: starts the command; `{ terminalId }`.
     pub fn create(&self, params: &Value) -> Result<Value, Refused> {
         let session_id = params["sessionId"].as_str().unwrap_or_default().to_owned();
-        let command = params["command"].as_str().filter(|c| !c.trim().is_empty()).ok_or_else(|| Refused("ACP terminal/create has no command.".into()))?;
-        let args: Vec<String> = params["args"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+        let command = params["command"]
+            .as_str()
+            .filter(|c| !c.trim().is_empty())
+            .ok_or_else(|| Refused("ACP terminal/create has no command.".into()))?;
+        let args: Vec<String> = params["args"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
         {
             let state = self.state();
             let unreleased = state.terminals.values().filter(|t| !t.released).count();
             if unreleased >= MAX_UNRELEASED {
-                return Err(Refused(format!("ACP terminal/create exceeded the limit of {MAX_UNRELEASED} unreleased terminals.")));
+                return Err(Refused(format!(
+                    "ACP terminal/create exceeded the limit of {MAX_UNRELEASED} unreleased terminals."
+                )));
             }
-            if state.terminals.values().filter(|t| !t.released && t.exit.is_none()).count() >= MAX_LIVE {
-                return Err(Refused(format!("ACP terminal/create exceeded the limit of {MAX_LIVE} concurrent terminals.")));
+            if state
+                .terminals
+                .values()
+                .filter(|t| !t.released && t.exit.is_none())
+                .count()
+                >= MAX_LIVE
+            {
+                return Err(Refused(format!(
+                    "ACP terminal/create exceeded the limit of {MAX_LIVE} concurrent terminals."
+                )));
             }
         }
         let cwd = match params["cwd"].as_str().filter(|c| !c.is_empty()) {
@@ -244,18 +295,41 @@ impl Terminals {
                 cmd.env(name, value);
             }
         }
-        cmd.current_dir(&cwd).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
-        let mut child = cmd.spawn().map_err(|e| Refused(format!("Could not start terminal command '{command}': {e}")))?;
+        cmd.current_dir(&cwd)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| Refused(format!("Could not start terminal command '{command}': {e}")))?;
         // Killing the command ends what it started too (Windows; a shell's children).
         let tree = crate::process::Tree::of(child.id());
-        let limit = params["outputByteLimit"].as_u64().map_or(DEFAULT_OUTPUT_LIMIT, |l| usize::try_from(l).unwrap_or(usize::MAX)).min(MAX_OUTPUT_LIMIT);
+        let limit = params["outputByteLimit"]
+            .as_u64()
+            .map_or(DEFAULT_OUTPUT_LIMIT, |l| {
+                usize::try_from(l).unwrap_or(usize::MAX)
+            })
+            .min(MAX_OUTPUT_LIMIT);
         let (exit_tx, exited) = tokio::sync::watch::channel(None);
         let kill = Arc::new(tokio::sync::Notify::new());
         let n = {
             let mut state = self.state();
             state.next += 1;
             let n = state.next;
-            state.terminals.insert(n, Terminal { session_id, buffer: Buffer { limit, ..Buffer::default() }, exit: None, exited, kill: kill.clone(), released: false });
+            state.terminals.insert(
+                n,
+                Terminal {
+                    session_id,
+                    buffer: Buffer {
+                        limit,
+                        ..Buffer::default()
+                    },
+                    exit: None,
+                    exited,
+                    kill: kill.clone(),
+                    released: false,
+                },
+            );
             n
         };
         let pump = |pipe: Option<Box<dyn tokio::io::AsyncRead + Send + Unpin>>| {
@@ -275,8 +349,18 @@ impl Terminals {
                 }
             })
         };
-        let out = pump(child.stdout.take().map(|p| Box::new(p) as Box<dyn tokio::io::AsyncRead + Send + Unpin>));
-        let err = pump(child.stderr.take().map(|p| Box::new(p) as Box<dyn tokio::io::AsyncRead + Send + Unpin>));
+        let out = pump(
+            child
+                .stdout
+                .take()
+                .map(|p| Box::new(p) as Box<dyn tokio::io::AsyncRead + Send + Unpin>),
+        );
+        let err = pump(
+            child
+                .stderr
+                .take()
+                .map(|p| Box::new(p) as Box<dyn tokio::io::AsyncRead + Send + Unpin>),
+        );
         let state = self.state.clone();
         tokio::spawn(async move {
             let status = tokio::select! {
@@ -317,15 +401,27 @@ impl Terminals {
     /// `terminal/wait_for_exit`: `{ exitCode, signal }` once it ended.
     pub async fn wait_for_exit(&self, params: &Value) -> Result<Value, Refused> {
         let (session, id) = ids(params);
-        let mut exited = self.state().live(session, id, "terminal/wait_for_exit")?.exited.clone();
-        let ended = exited.wait_for(Option::is_some).await.map(|s| s.clone()).ok().flatten();
+        let mut exited = self
+            .state()
+            .live(session, id, "terminal/wait_for_exit")?
+            .exited
+            .clone();
+        let ended = exited
+            .wait_for(Option::is_some)
+            .await
+            .map(|s| s.clone())
+            .ok()
+            .flatten();
         Ok(ended.unwrap_or_else(|| json!({ "exitCode": null, "signal": null })))
     }
 
     /// `terminal/kill`: ends the command, keeps the terminal.
     pub fn kill(&self, params: &Value) -> Result<Value, Refused> {
         let (session, id) = ids(params);
-        self.state().live(session, id, "terminal/kill")?.kill.notify_one();
+        self.state()
+            .live(session, id, "terminal/kill")?
+            .kill
+            .notify_one();
         Ok(json!({}))
     }
 
@@ -346,7 +442,9 @@ impl Terminals {
 
     /// The output of a terminal of the session, released or not (for a tool call that embeds it).
     pub fn snapshot(&self, session_id: &str, terminal_id: &str) -> Option<String> {
-        self.state().find(session_id, terminal_id).map(|t| t.buffer.text())
+        self.state()
+            .find(session_id, terminal_id)
+            .map(|t| t.buffer.text())
     }
 
     /// Ends every command (the agent's session ends).
@@ -361,13 +459,20 @@ impl Terminals {
 
     /// A tool call's `terminal` content as the text the terminal printed.
     pub fn embed(&self, session_id: &str, update: &mut Value) {
-        if !matches!(update["sessionUpdate"].as_str(), Some("tool_call" | "tool_call_update")) {
+        if !matches!(
+            update["sessionUpdate"].as_str(),
+            Some("tool_call" | "tool_call_update")
+        ) {
             return;
         }
-        let Some(content) = update["content"].as_array_mut() else { return };
+        let Some(content) = update["content"].as_array_mut() else {
+            return;
+        };
         for entry in content.iter_mut().filter(|e| e["type"] == "terminal") {
             let id = entry["terminalId"].as_str().unwrap_or_default().to_owned();
-            let text = self.snapshot(session_id, &id).unwrap_or_else(|| format!("[terminal {id}]"));
+            let text = self
+                .snapshot(session_id, &id)
+                .unwrap_or_else(|| format!("[terminal {id}]"));
             *entry = json!({ "type": "content", "content": { "type": "text", "text": text } });
         }
     }
@@ -380,7 +485,10 @@ impl Drop for Terminals {
 }
 
 fn ids(params: &Value) -> (&str, &str) {
-    (params["sessionId"].as_str().unwrap_or_default(), params["terminalId"].as_str().unwrap_or_default())
+    (
+        params["sessionId"].as_str().unwrap_or_default(),
+        params["terminalId"].as_str().unwrap_or_default(),
+    )
 }
 
 #[cfg(test)]
@@ -389,7 +497,10 @@ mod tests {
 
     #[test]
     fn output_is_cut_from_its_start_at_a_character() {
-        let mut b = Buffer { limit: 4, ..Buffer::default() };
+        let mut b = Buffer {
+            limit: 4,
+            ..Buffer::default()
+        };
         b.append("aé".as_bytes());
         assert_eq!((b.text().as_str(), b.truncated), ("aé", false));
         b.append("bc".as_bytes());
@@ -402,13 +513,22 @@ mod tests {
     #[tokio::test]
     #[cfg(windows)]
     async fn a_windows_command_runs_through_cmd() {
-        let dir = std::env::temp_dir().join(format!("domovoi-acp-term-{}", crate::util::new_uuid()));
+        let dir =
+            std::env::temp_dir().join(format!("domovoi-acp-term-{}", crate::util::new_uuid()));
         std::fs::create_dir_all(&dir).unwrap();
         let terms = Terminals::new(&dir, vec![("FROM_INSTANCE".into(), "yes".into())], true);
         let made = terms.create(&json!({ "sessionId": "s", "command": "echo %FROM_INSTANCE% %FROM_REQUEST%& exit /b 3", "env": [{ "name": "FROM_REQUEST", "value": "too" }] })).unwrap();
         let ask = json!({ "sessionId": "s", "terminalId": made["terminalId"].as_str().unwrap() });
-        assert_eq!(terms.wait_for_exit(&ask).await.unwrap(), json!({ "exitCode": 3, "signal": null }));
-        assert!(terms.output(&ask).unwrap()["output"].as_str().unwrap().contains("yes too"));
+        assert_eq!(
+            terms.wait_for_exit(&ask).await.unwrap(),
+            json!({ "exitCode": 3, "signal": null })
+        );
+        assert!(
+            terms.output(&ask).unwrap()["output"]
+                .as_str()
+                .unwrap()
+                .contains("yes too")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -416,32 +536,63 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_command_runs_and_is_read_waited_for_killed_and_released() {
-        let dir = std::env::temp_dir().join(format!("domovoi-acp-term-{}", crate::util::new_uuid()));
+        let dir =
+            std::env::temp_dir().join(format!("domovoi-acp-term-{}", crate::util::new_uuid()));
         std::fs::create_dir_all(&dir).unwrap();
         let terms = Terminals::new(&dir, vec![("FROM_INSTANCE".into(), "yes".into())], true);
         let made = terms.create(&json!({ "sessionId": "s", "command": "printf \"$FROM_INSTANCE $FROM_REQUEST \"; pwd; echo oops >&2; exit 3", "env": [{ "name": "FROM_REQUEST", "value": "too" }] })).unwrap();
         let id = made["terminalId"].as_str().unwrap().to_owned();
         let ask = json!({ "sessionId": "s", "terminalId": id });
-        assert_eq!(terms.wait_for_exit(&ask).await.unwrap(), json!({ "exitCode": 3, "signal": null }));
+        assert_eq!(
+            terms.wait_for_exit(&ask).await.unwrap(),
+            json!({ "exitCode": 3, "signal": null })
+        );
         let out = terms.output(&ask).unwrap();
         let text = out["output"].as_str().unwrap();
-        assert!(text.starts_with("yes too ") && text.contains(dir.file_name().unwrap().to_str().unwrap()) && text.contains("oops"), "{out}");
+        assert!(
+            text.starts_with("yes too ")
+                && text.contains(dir.file_name().unwrap().to_str().unwrap())
+                && text.contains("oops"),
+            "{out}"
+        );
         assert_eq!(out["exitStatus"]["exitCode"], 3);
-        assert_eq!(terms.output(&json!({ "sessionId": "other", "terminalId": id })), Err(Refused(format!("ACP terminal/output received an unknown terminal ID '{id}'."))), "another session's");
+        assert_eq!(
+            terms.output(&json!({ "sessionId": "other", "terminalId": id })),
+            Err(Refused(format!(
+                "ACP terminal/output received an unknown terminal ID '{id}'."
+            ))),
+            "another session's"
+        );
 
-        let long = terms.create(&json!({ "sessionId": "s", "command": "sleep", "args": ["30"] })).unwrap();
+        let long = terms
+            .create(&json!({ "sessionId": "s", "command": "sleep", "args": ["30"] }))
+            .unwrap();
         let long = json!({ "sessionId": "s", "terminalId": long["terminalId"] });
-        assert!(terms.output(&long).unwrap().get("exitStatus").is_none(), "still running");
+        assert!(
+            terms.output(&long).unwrap().get("exitStatus").is_none(),
+            "still running"
+        );
         terms.kill(&long).unwrap();
-        let ended = tokio::time::timeout(Duration::from_secs(10), terms.wait_for_exit(&long)).await.expect("killed").unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(10), terms.wait_for_exit(&long))
+            .await
+            .expect("killed")
+            .unwrap();
         assert_eq!(ended, json!({ "exitCode": null, "signal": "SIGKILL" }));
         terms.release(&long).await.unwrap();
         assert!(terms.output(&long).is_err(), "released");
 
         let mut update = json!({ "sessionUpdate": "tool_call_update", "toolCallId": "c", "content": [{ "type": "terminal", "terminalId": id }, { "type": "terminal", "terminalId": "domovoi-term-99" }] });
         terms.embed("s", &mut update);
-        assert!(update["content"][0]["content"]["text"].as_str().unwrap().starts_with("yes too"));
-        assert_eq!(update["content"][1]["content"]["text"], "[terminal domovoi-term-99]");
+        assert!(
+            update["content"][0]["content"]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("yes too")
+        );
+        assert_eq!(
+            update["content"][1]["content"]["text"],
+            "[terminal domovoi-term-99]"
+        );
         terms.dispose_all();
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -450,11 +601,19 @@ mod tests {
     async fn limits_refuse_more_terminals() {
         let terms = Terminals::new(&std::env::temp_dir(), vec![], false);
         for _ in 0..MAX_LIVE {
-            terms.create(&json!({ "sessionId": "s", "command": "sleep", "args": ["30"] })).unwrap();
+            terms
+                .create(&json!({ "sessionId": "s", "command": "sleep", "args": ["30"] }))
+                .unwrap();
         }
-        let refused = terms.create(&json!({ "sessionId": "s", "command": "sleep", "args": ["30"] })).unwrap_err();
+        let refused = terms
+            .create(&json!({ "sessionId": "s", "command": "sleep", "args": ["30"] }))
+            .unwrap_err();
         assert!(refused.0.contains("16 concurrent terminals"), "{refused:?}");
-        assert!(terms.create(&json!({ "sessionId": "s", "command": "  " })).is_err());
+        assert!(
+            terms
+                .create(&json!({ "sessionId": "s", "command": "  " }))
+                .is_err()
+        );
         terms.dispose_all();
     }
 }

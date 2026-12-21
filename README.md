@@ -25,9 +25,9 @@ Kiro, and fx).
 
 | Platform | Apps | Server |
 | --- | --- | --- |
-| **macOS** (15+) | Native Mac app (`Domovoi.app`) and `Domovoi Desktop` | `Domovoi Server.app` (menu bar) or CLI |
-| **Windows** (10 1809+, x64) | Native Windows app (`Domovoi.exe`) and `Domovoi Desktop` | Tray app, CLI, or background scheduled task |
-| **Linux** | `Domovoi Desktop` | Tray app, CLI, or headless `systemd` user service |
+| **macOS** (15+) | Native Mac app (`Domovoi.app`) and `Domovoi Raven` | `Domovoi Server.app` (menu bar) or CLI |
+| **Windows** (10 1809+, x64) | `Domovoi Raven` | Tray app, CLI, or background scheduled task |
+| **Linux** | `Domovoi Raven` | Tray app, CLI, or headless `systemd` user service |
 | **iPhone & iPad** (iOS/iPadOS 26+) | Native iOS/iPadOS app (widgets, Share extension, Live Activities) | — |
 | **Android** (10+) | Native Android app | — |
 
@@ -186,6 +186,7 @@ Want to build from source instead? See [docs/development.md](docs/development.md
 - [Getting started (installation, local setup & first remote pairing)](docs/getting-started.md)
 - [Security, privacy & the iroh protocol (zero data collection)](docs/security-and-privacy.md)
 - [Features and workflows](docs/features.md)
+- [Orchestrating several models with `@` mentions](docs/orchestration.md)
 - [Native apps and platform guides (macOS, iOS, Android, Linux)](docs/platforms.md)
 - [Remote access, pairing, push notifications, webhooks & Linux servers](docs/remote-access.md)
 - [Configuring the server (files, flags, environment variables, turning a provider off)](docs/configuration.md)

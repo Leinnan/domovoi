@@ -5,7 +5,7 @@ Domovoi runs coding agents on your own machine and lets you control them from na
 ## How it fits together
 
 - **Domovoi Server** (`domovoi-server`) runs on the computer where your Git repositories and coding agents live.
-- **Domovoi Apps** are true native clients built with each platform's own UI framework (SwiftUI on Apple, pure-Rust WinUI 3 on Windows, Jetpack Compose on Android, and GPU-accelerated Rust Iced on Linux/desktop).
+- **Domovoi Apps** are native clients (SwiftUI on Apple, Jetpack Compose on Android, and a GPU-drawn Rust app, Domovoi Raven, on Windows and Linux).
 - **Private remote access over iroh** connects your devices end-to-end encrypted by cryptographic key — no account, no VPN, and no port forwarding required.
 
 ## Prerequisites
@@ -32,7 +32,7 @@ Download the latest release for your platform from [GitHub Releases](https://git
 
 Run the per-user MSI installer — no administrator privileges and no Visual C++ redistributable are needed:
 
-- `Domovoi-<version>-x64.msi`: installs `Domovoi.exe` (native WinUI 3 app), `domovoi-server.exe`, `domovoi-server-launcher.exe`, and optionally `domovoi-desktop.exe`.
+- `Domovoi-<version>-x64.msi`: installs the desktop app (`domovoi-raven.exe`), `domovoi-server.exe` and `domovoi-server-launcher.exe`.
 - `Domovoi-Server-<version>-x64.msi`: installs the server only.
 
 See the [Windows guide](windows.md) for feature flags, upgrades, and scheduled task details.
@@ -42,7 +42,7 @@ See the [Windows guide](windows.md) for feature flags, upgrades, and scheduled t
 Unpack the release tarballs for your architecture:
 
 - `domovoi-server-<version>-linux-<arch>.tar.gz` for the server (tray app, CLI, or headless `systemd` user service).
-- `domovoi-desktop-<version>-linux-<arch>.tar.gz` for `Domovoi Desktop` (native Iced client). Run `./install.sh` inside the unpacked folder to register the app icon, launcher entry, and `domovoi://` link handler.
+- `domovoi-raven-<version>-linux-<arch>.tar.gz` for `Domovoi Raven`, the desktop app. Run `./install.sh` inside the unpacked folder to register the app icon, launcher entry, and `domovoi://` link handler.
 
 ### iPhone, iPad, and Android
 

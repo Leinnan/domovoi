@@ -18,6 +18,13 @@ pub(super) struct Descriptor {
 }
 
 pub(super) fn load(db: &Db) -> rusqlite::Result<Vec<Descriptor>> {
+    let mut threads = load_thread(db)?;
+    let hosts = load_host(db)?;
+    threads.extend(hosts);
+    Ok(threads)
+}
+
+fn load_thread(db: &Db) -> rusqlite::Result<Vec<Descriptor>> {
     db.read(|conn| {
         let mut rows = conn.prepare("SELECT thread_id, terminal_id, cwd, label, cols, rows, exit_code, updated_at, screen, reported_cwd, shell FROM terminal_descriptors")?;
         rows.query_map([], |row| {
@@ -38,7 +45,31 @@ pub(super) fn load(db: &Db) -> rusqlite::Result<Vec<Descriptor>> {
     })
 }
 
+fn load_host(db: &Db) -> rusqlite::Result<Vec<Descriptor>> {
+    db.read(|conn| {
+        let mut rows = conn.prepare("SELECT terminal_id, cwd, label, cols, rows, exit_code, updated_at, screen, reported_cwd, shell FROM host_terminal_descriptors")?;
+        rows.query_map([], |row| {
+            Ok(Descriptor {
+                thread: super::HOST_SCOPE.to_owned(),
+                id: row.get(0)?,
+                cwd: row.get(1)?,
+                label: row.get(2)?,
+                cols: row.get(3)?,
+                rows: row.get(4)?,
+                exit_code: row.get(5)?,
+                updated_at: row.get(6)?,
+                screen: row.get(7)?,
+                reported_cwd: row.get(8)?,
+                shell: row.get(9)?,
+            })
+        })?.collect()
+    })
+}
+
 pub(super) fn save(db: &Db, item: &super::Session) -> rusqlite::Result<()> {
+    if item.thread_id == super::HOST_SCOPE {
+        return save_host(db, item);
+    }
     db.with(|conn| {
         conn.execute(
             "INSERT INTO terminal_descriptors (thread_id, terminal_id, cwd, label, cols, rows, exit_code, updated_at, reported_cwd, shell)
@@ -51,12 +82,32 @@ pub(super) fn save(db: &Db, item: &super::Session) -> rusqlite::Result<()> {
     })
 }
 
-pub(super) fn remove(db: &Db, thread: &str, id: &str) -> rusqlite::Result<()> {
+fn save_host(db: &Db, item: &super::Session) -> rusqlite::Result<()> {
     db.with(|conn| {
         conn.execute(
-            "DELETE FROM terminal_descriptors WHERE thread_id=?1 AND terminal_id=?2",
-            params![thread, id],
+            "INSERT INTO host_terminal_descriptors (terminal_id, cwd, label, cols, rows, exit_code, updated_at, reported_cwd, shell)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(terminal_id) DO UPDATE SET cwd=excluded.cwd, label=excluded.label,
+             cols=excluded.cols, rows=excluded.rows, exit_code=excluded.exit_code, updated_at=excluded.updated_at, reported_cwd=excluded.reported_cwd, shell=excluded.shell",
+            params![item.terminal_id, item.cwd, item.label, item.cols, item.rows, item.exit_code, item.updated_at, item.screen.callbacks().cwd, item.shell],
         )?;
+        Ok(())
+    })
+}
+
+pub(super) fn remove(db: &Db, thread: &str, id: &str) -> rusqlite::Result<()> {
+    db.with(|conn| {
+        if thread == super::HOST_SCOPE {
+            conn.execute(
+                "DELETE FROM host_terminal_descriptors WHERE terminal_id=?1",
+                params![id],
+            )?;
+        } else {
+            conn.execute(
+                "DELETE FROM terminal_descriptors WHERE thread_id=?1 AND terminal_id=?2",
+                params![thread, id],
+            )?;
+        }
         Ok(())
     })
 }
@@ -65,6 +116,10 @@ pub(super) fn erase_screens(db: &Db) -> rusqlite::Result<()> {
     db.with(|conn| {
         conn.execute(
             "UPDATE terminal_descriptors SET screen=NULL WHERE screen IS NOT NULL",
+            [],
+        )?;
+        conn.execute(
+            "UPDATE host_terminal_descriptors SET screen=NULL WHERE screen IS NOT NULL",
             [],
         )?;
         Ok(())
@@ -81,10 +136,17 @@ pub(super) fn capture(db: &Db, item: &super::Session) -> rusqlite::Result<()> {
         screen.truncate(end);
     }
     db.with(|conn| {
-        conn.execute(
-            "UPDATE terminal_descriptors SET screen=?3 WHERE thread_id=?1 AND terminal_id=?2",
-            params![item.thread_id, item.terminal_id, screen],
-        )?;
+        if item.thread_id == super::HOST_SCOPE {
+            conn.execute(
+                "UPDATE host_terminal_descriptors SET screen=?2 WHERE terminal_id=?1",
+                params![item.terminal_id, screen],
+            )?;
+        } else {
+            conn.execute(
+                "UPDATE terminal_descriptors SET screen=?3 WHERE thread_id=?1 AND terminal_id=?2",
+                params![item.thread_id, item.terminal_id, screen],
+            )?;
+        }
         Ok(())
     })
 }

@@ -57,7 +57,9 @@ pub async fn serve_websocket_until<C: Send + Sync + 'static>(
             tick.tick().await;
             loop {
                 tick.tick().await;
-                let silent = started.elapsed().saturating_sub(Duration::from_millis(heard.load(Ordering::Relaxed)));
+                let silent = started
+                    .elapsed()
+                    .saturating_sub(Duration::from_millis(heard.load(Ordering::Relaxed)));
                 if silent > every * 5 / 2 {
                     tracing::info!("websocket: no answer for {}s, closing", silent.as_secs());
                     dead.cancel();
@@ -80,8 +82,14 @@ pub async fn serve_websocket_until<C: Send + Sync + 'static>(
                 Err(e) => Some(Err(e)),
             })
         })
-        .take_until(future::select(Box::pin(stop), Box::pin(dead.cancelled_owned())));
-    let outgoing = frames.clone().sink_map_err(|_| ()).with(|s: String| future::ready(Ok::<_, ()>(Message::Text(s.into()))));
+        .take_until(future::select(
+            Box::pin(stop),
+            Box::pin(dead.cancelled_owned()),
+        ));
+    let outgoing = frames
+        .clone()
+        .sink_map_err(|_| ())
+        .with(|s: String| future::ready(Ok::<_, ()>(Message::Text(s.into()))));
     serve_connection(router, ctx, Box::pin(incoming), Box::pin(outgoing), options).await;
     if let Some(h) = heartbeat {
         h.abort();

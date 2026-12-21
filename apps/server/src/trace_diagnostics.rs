@@ -169,7 +169,11 @@ struct LineStatus {
 
 #[derive(Deserialize, Default)]
 struct LineAttributes {
-    #[serde(rename = "effect.fiber.interrupted", default, deserialize_with = "if_fits")]
+    #[serde(
+        rename = "effect.fiber.interrupted",
+        default,
+        deserialize_with = "if_fits"
+    )]
     interrupted: Option<bool>,
     #[serde(rename = "effect.logLevel", default, deserialize_with = "if_fits")]
     log_level: Option<String>,
@@ -204,8 +208,17 @@ fn iso(ms: i64) -> String {
 }
 
 /// `insertBounded`: keeps the `limit` first of `items` in `order`.
-fn insert_bounded<A>(items: &mut Vec<A>, item: A, limit: usize, order: impl Fn(&A, &A) -> std::cmp::Ordering) {
-    if items.len() >= limit && items.last().is_some_and(|last| order(&item, last) != std::cmp::Ordering::Less) {
+fn insert_bounded<A>(
+    items: &mut Vec<A>,
+    item: A,
+    limit: usize,
+    order: impl Fn(&A, &A) -> std::cmp::Ordering,
+) {
+    if items.len() >= limit
+        && items
+            .last()
+            .is_some_and(|last| order(&item, last) != std::cmp::Ordering::Less)
+    {
         return;
     }
     items.push(item);
@@ -275,7 +288,9 @@ impl Aggregator {
         let duration = l.duration_ms.filter(|d| d.is_finite());
         let ended = nanos_to_millis(l.end_time_unix_nano.as_deref());
         let started = nanos_to_millis(l.start_time_unix_nano.as_deref());
-        let (Some(name), Some(trace_id), Some(span_id), Some(duration_ms), Some(ended)) = (name, trace_id, span_id, duration, ended) else {
+        let (Some(name), Some(trace_id), Some(span_id), Some(duration_ms), Some(ended)) =
+            (name, trace_id, span_id, duration, ended)
+        else {
             self.parse_errors += 1;
             return;
         };
@@ -292,7 +307,9 @@ impl Aggregator {
         let status = l.status.unwrap_or_default();
         let exit_tag = text(exit.tag);
         let failed = exit_tag.as_deref() == Some("Failure") || status.code.as_deref() == Some("2");
-        let interrupted = exit_tag.as_deref() == Some("Interrupted") || l.attributes.as_ref().and_then(|a| a.interrupted) == Some(true) || status.message.as_deref() == Some("Interrupted");
+        let interrupted = exit_tag.as_deref() == Some("Interrupted")
+            || l.attributes.as_ref().and_then(|a| a.interrupted) == Some(true)
+            || status.message.as_deref() == Some("Interrupted");
         if failed {
             self.failures += 1;
         }
@@ -314,16 +331,36 @@ impl Aggregator {
             self.slow += 1;
         }
         let ended_at = iso(ended);
-        let occurrence = SpanOccurrence { name: name.clone(), duration_ms, ended_at: ended_at.clone(), trace_id: trace_id.clone(), span_id: span_id.clone() };
-        insert_bounded(&mut self.slowest, occurrence, TOP_LIMIT, |a, b| b.duration_ms.total_cmp(&a.duration_ms));
+        let occurrence = SpanOccurrence {
+            name: name.clone(),
+            duration_ms,
+            ended_at: ended_at.clone(),
+            trace_id: trace_id.clone(),
+            span_id: span_id.clone(),
+        };
+        insert_bounded(&mut self.slowest, occurrence, TOP_LIMIT, |a, b| {
+            b.duration_ms.total_cmp(&a.duration_ms)
+        });
         if failed {
             let cause = if exit_tag.as_deref() == Some("Failure") {
                 text(exit.cause).map_or_else(|| "Failure".to_owned(), |c| c.trim().to_owned())
             } else {
                 text(status.message).map_or_else(|| "Failure".to_owned(), |c| c.trim().to_owned())
             };
-            let recent = RecentFailure { name: name.clone(), cause: cause.clone(), duration_ms, ended_at: ended_at.clone(), trace_id: trace_id.clone(), span_id: span_id.clone() };
-            insert_bounded(&mut self.latest_failures, (recent, ended), RECENT_LIMIT, |a, b| b.1.cmp(&a.1));
+            let recent = RecentFailure {
+                name: name.clone(),
+                cause: cause.clone(),
+                duration_ms,
+                ended_at: ended_at.clone(),
+                trace_id: trace_id.clone(),
+                span_id: span_id.clone(),
+            };
+            insert_bounded(
+                &mut self.latest_failures,
+                (recent, ended),
+                RECENT_LIMIT,
+                |a, b| b.1.cmp(&a.1),
+            );
             match self.failure_index.get(&(name.clone(), cause.clone())) {
                 Some(&k) => {
                     let (held, seen) = &mut self.common[k];
@@ -336,25 +373,57 @@ impl Aggregator {
                     }
                 }
                 None => {
-                    self.failure_index.insert((name.clone(), cause.clone()), self.common.len());
-                    self.common.push((FailureSummary { name: name.clone(), cause, count: 1, last_seen_at: ended_at.clone(), trace_id: trace_id.clone(), span_id: span_id.clone() }, ended));
+                    self.failure_index
+                        .insert((name.clone(), cause.clone()), self.common.len());
+                    self.common.push((
+                        FailureSummary {
+                            name: name.clone(),
+                            cause,
+                            count: 1,
+                            last_seen_at: ended_at.clone(),
+                            trace_id: trace_id.clone(),
+                            span_id: span_id.clone(),
+                        },
+                        ended,
+                    ));
                 }
             }
         }
         for event in l.events {
-            let Some(level) = text(event.attributes.and_then(|a| a.log_level)) else { continue };
+            let Some(level) = text(event.attributes.and_then(|a| a.log_level)) else {
+                continue;
+            };
             *self.levels.entry(level.clone()).or_default() += 1;
-            if !matches!(level.to_lowercase().as_str(), "warning" | "warn" | "error" | "fatal") {
+            if !matches!(
+                level.to_lowercase().as_str(),
+                "warning" | "warn" | "error" | "fatal"
+            ) {
                 continue;
             }
             let seen = nanos_to_millis(event.time_unix_nano.as_deref()).unwrap_or(ended);
-            let message = text(event.name).map_or_else(|| "Log event".to_owned(), |m| m.trim().to_owned());
-            let log = LogEvent { span_name: name.clone(), level, message, seen_at: iso(seen), trace_id: trace_id.clone(), span_id: span_id.clone() };
-            insert_bounded(&mut self.logs, (log, seen), RECENT_LIMIT, |a, b| b.1.cmp(&a.1));
+            let message =
+                text(event.name).map_or_else(|| "Log event".to_owned(), |m| m.trim().to_owned());
+            let log = LogEvent {
+                span_name: name.clone(),
+                level,
+                message,
+                seen_at: iso(seen),
+                trace_id: trace_id.clone(),
+                span_id: span_id.clone(),
+            };
+            insert_bounded(&mut self.logs, (log, seen), RECENT_LIMIT, |a, b| {
+                b.1.cmp(&a.1)
+            });
         }
     }
 
-    fn finish(self, trace_file_path: String, scanned: Vec<String>, read_at: String, error: Option<TraceError>) -> TraceDiagnostics {
+    fn finish(
+        self,
+        trace_file_path: String,
+        scanned: Vec<String>,
+        read_at: String,
+        error: Option<TraceError>,
+    ) -> TraceDiagnostics {
         let mut top: Vec<SpanSummary> = self
             .names
             .into_iter()
@@ -363,11 +432,19 @@ impl Aggregator {
                 count: s.count,
                 failure_count: s.failure_count,
                 total_duration_ms: s.total_duration_ms,
-                average_duration_ms: if s.count > 0 { s.total_duration_ms / s.count as f64 } else { 0.0 },
+                average_duration_ms: if s.count > 0 {
+                    s.total_duration_ms / s.count as f64
+                } else {
+                    0.0
+                },
                 max_duration_ms: s.max_duration_ms,
             })
             .collect();
-        top.sort_by(|a, b| b.count.cmp(&a.count).then(b.max_duration_ms.total_cmp(&a.max_duration_ms)));
+        top.sort_by(|a, b| {
+            b.count
+                .cmp(&a.count)
+                .then(b.max_duration_ms.total_cmp(&a.max_duration_ms))
+        });
         top.truncate(TOP_LIMIT);
         let mut common = self.common;
         common.sort_by(|a, b| b.0.count.cmp(&a.0.count).then(b.1.cmp(&a.1)));
@@ -378,8 +455,16 @@ impl Aggregator {
             read_at,
             record_count: self.records,
             parse_error_count: self.parse_errors,
-            first_span_at: self.first_ms.map_or(TaggedOption::None, |ms| TaggedOption::Some { value: iso(ms) }),
-            last_span_at: self.last_ms.map_or(TaggedOption::None, |ms| TaggedOption::Some { value: iso(ms) }),
+            first_span_at: self
+                .first_ms
+                .map_or(TaggedOption::None, |ms| TaggedOption::Some {
+                    value: iso(ms),
+                }),
+            last_span_at: self
+                .last_ms
+                .map_or(TaggedOption::None, |ms| TaggedOption::Some {
+                    value: iso(ms),
+                }),
             failure_count: self.failures,
             interruption_count: self.interruptions,
             slow_span_threshold_ms: self.slow_ms as u64,
@@ -390,7 +475,11 @@ impl Aggregator {
             common_failures: common.into_iter().map(|(f, _)| f).collect(),
             latest_failures: self.latest_failures.into_iter().map(|(f, _)| f).collect(),
             latest_warning_and_error_logs: self.logs.into_iter().map(|(l, _)| l).collect(),
-            partial_failure: if error.is_some() { TaggedOption::Some { value: true } } else { TaggedOption::None },
+            partial_failure: if error.is_some() {
+                TaggedOption::Some { value: true }
+            } else {
+                TaggedOption::None
+            },
             error: error.map_or(TaggedOption::None, |value| TaggedOption::Some { value }),
         }
     }
@@ -398,14 +487,21 @@ impl Aggregator {
 
 /// `toRotatedTracePaths`: the rotated files oldest first, then the file.
 pub fn rotated_paths(path: &Path, max_files: usize) -> Vec<PathBuf> {
-    (1..=max_files).rev().map(|i| PathBuf::from(format!("{}.{i}", path.display()))).chain(std::iter::once(path.to_path_buf())).collect()
+    (1..=max_files)
+        .rev()
+        .map(|i| PathBuf::from(format!("{}.{i}", path.display())))
+        .chain(std::iter::once(path.to_path_buf()))
+        .collect()
 }
 
 /// `TraceDiagnostics.read`.
 pub fn read(path: &Path, max_files: usize, slow_ms: u64) -> TraceDiagnostics {
     let read_at = crate::time_fmt::iso_now();
     let paths = rotated_paths(path, max_files);
-    let scanned: Vec<String> = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+    let scanned: Vec<String> = paths
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
     let mut agg = Aggregator::new(slow_ms);
     let mut found = false;
     let mut failure: Option<TraceError> = None;
@@ -415,7 +511,10 @@ pub fn read(path: &Path, max_files: usize, slow_ms: u64) -> TraceDiagnostics {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => {
                 tracing::warn!(trace_file_path = %p.display(), error = %e, "Failed to read local trace file.");
-                failure.get_or_insert(TraceError { kind: ErrorKind::TraceFileReadFailed, message: format!("Failed to read local trace file '{}'.", p.display()) });
+                failure.get_or_insert(TraceError {
+                    kind: ErrorKind::TraceFileReadFailed,
+                    message: format!("Failed to read local trace file '{}'.", p.display()),
+                });
                 continue;
             }
         };
@@ -436,12 +535,18 @@ pub fn read(path: &Path, max_files: usize, slow_ms: u64) -> TraceDiagnostics {
         if ok {
             found = true;
         } else {
-            failure.get_or_insert(TraceError { kind: ErrorKind::TraceFileReadFailed, message: format!("Failed to read local trace file '{}'.", p.display()) });
+            failure.get_or_insert(TraceError {
+                kind: ErrorKind::TraceFileReadFailed,
+                message: format!("Failed to read local trace file '{}'.", p.display()),
+            });
         }
     }
     let path_text = path.to_string_lossy().into_owned();
     if !found {
-        let error = failure.unwrap_or(TraceError { kind: ErrorKind::TraceFileNotFound, message: "No local trace files were found.".into() });
+        let error = failure.unwrap_or(TraceError {
+            kind: ErrorKind::TraceFileNotFound,
+            message: "No local trace files were found.".into(),
+        });
         return empty(path, max_files, slow_ms, error);
     }
     agg.finish(path_text, scanned, read_at, failure)
@@ -449,15 +554,31 @@ pub fn read(path: &Path, max_files: usize, slow_ms: u64) -> TraceDiagnostics {
 
 /// `makeEmptyDiagnostics`: nothing read, and why.
 fn empty(path: &Path, max_files: usize, slow_ms: u64, error: TraceError) -> TraceDiagnostics {
-    let scanned = rotated_paths(path, max_files).iter().map(|p| p.to_string_lossy().into_owned()).collect();
-    let mut d = Aggregator::new(slow_ms).finish(path.to_string_lossy().into_owned(), scanned, crate::time_fmt::iso_now(), None);
+    let scanned = rotated_paths(path, max_files)
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    let mut d = Aggregator::new(slow_ms).finish(
+        path.to_string_lossy().into_owned(),
+        scanned,
+        crate::time_fmt::iso_now(),
+        None,
+    );
     d.error = TaggedOption::Some { value: error };
     d
 }
 
 /// The files could not be read at all (the reading task failed).
 pub fn unreadable(path: &Path, max_files: usize, message: String) -> TraceDiagnostics {
-    empty(path, max_files, SLOW_SPAN_THRESHOLD_MS, TraceError { kind: ErrorKind::TraceFileReadFailed, message })
+    empty(
+        path,
+        max_files,
+        SLOW_SPAN_THRESHOLD_MS,
+        TraceError {
+            kind: ErrorKind::TraceFileReadFailed,
+            message,
+        },
+    )
 }
 
 #[cfg(test)]
@@ -465,7 +586,14 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn span(name: &str, id: &str, start_ms: i64, duration_ms: f64, exit: serde_json::Value, events: serde_json::Value) -> String {
+    fn span(
+        name: &str,
+        id: &str,
+        start_ms: i64,
+        duration_ms: f64,
+        exit: serde_json::Value,
+        events: serde_json::Value,
+    ) -> String {
         let ns = |ms: f64| format!("{}", (ms * 1e6) as i128);
         json!({ "type": "effect-span", "name": name, "kind": "internal", "traceId": format!("t{id}"), "spanId": id, "sampled": true,
             "startTimeUnixNano": ns(start_ms as f64), "endTimeUnixNano": ns(start_ms as f64 + duration_ms), "durationMs": duration_ms,
@@ -474,18 +602,24 @@ mod tests {
 
     #[test]
     fn summarizes_the_rotated_files() {
-        let dir = std::env::temp_dir().join(format!("domovoi-tracediag-{}", crate::util::new_uuid()));
+        let dir =
+            std::env::temp_dir().join(format!("domovoi-tracediag-{}", crate::util::new_uuid()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("server.trace.ndjson");
         let ok = json!({ "_tag": "Success" });
         let fail = |c: &str| json!({ "_tag": "Failure", "cause": c });
         let base = 1_790_000_000_000i64;
-        std::fs::write(PathBuf::from(format!("{}.1", path.display())), [
-            span("ws.rpc.a", "1", base, 5.0, ok.clone(), json!([])),
-            span("ws.rpc.a", "2", base + 10, 1500.0, fail("Boom"), json!([])),
-            "not json".to_owned(),
-            json!({ "name": "no ids" }).to_string(),
-        ].join("\n")).unwrap();
+        std::fs::write(
+            PathBuf::from(format!("{}.1", path.display())),
+            [
+                span("ws.rpc.a", "1", base, 5.0, ok.clone(), json!([])),
+                span("ws.rpc.a", "2", base + 10, 1500.0, fail("Boom"), json!([])),
+                "not json".to_owned(),
+                json!({ "name": "no ids" }).to_string(),
+            ]
+            .join("\n"),
+        )
+        .unwrap();
         std::fs::write(&path, [
             span("ws.rpc.b", "3", base + 20, 7.0, json!({ "_tag": "Interrupted", "cause": "Interrupted" }), json!([
                 { "name": "careful", "timeUnixNano": format!("{}", (base + 21) as i128 * 1_000_000), "attributes": { "effect.logLevel": "Warn" } },
@@ -500,25 +634,77 @@ mod tests {
         let v = serde_json::to_value(&d).unwrap();
         assert_eq!(v["scannedFilePaths"].as_array().unwrap().len(), 4);
         assert!(v["scannedFilePaths"][0].as_str().unwrap().ends_with(".3"));
-        assert_eq!((d.record_count, d.parse_error_count, d.failure_count, d.interruption_count, d.slow_span_count), (5, 2, 3, 1, 1));
-        assert_eq!(v["firstSpanAt"], json!({ "_tag": "Some", "value": iso(base) }));
-        assert_eq!(v["lastSpanAt"], json!({ "_tag": "Some", "value": iso(base + 1510) }));
-        assert_eq!(v["topSpansByCount"][0], json!({ "name": "ws.rpc.a", "count": 3, "failureCount": 2, "totalDurationMs": 1507.0, "averageDurationMs": 1507.0 / 3.0, "maxDurationMs": 1500.0 }));
+        assert_eq!(
+            (
+                d.record_count,
+                d.parse_error_count,
+                d.failure_count,
+                d.interruption_count,
+                d.slow_span_count
+            ),
+            (5, 2, 3, 1, 1)
+        );
+        assert_eq!(
+            v["firstSpanAt"],
+            json!({ "_tag": "Some", "value": iso(base) })
+        );
+        assert_eq!(
+            v["lastSpanAt"],
+            json!({ "_tag": "Some", "value": iso(base + 1510) })
+        );
+        assert_eq!(
+            v["topSpansByCount"][0],
+            json!({ "name": "ws.rpc.a", "count": 3, "failureCount": 2, "totalDurationMs": 1507.0, "averageDurationMs": 1507.0 / 3.0, "maxDurationMs": 1500.0 })
+        );
         assert_eq!(v["slowestSpans"][0]["spanId"], "2");
-        assert_eq!(v["commonFailures"][0], json!({ "name": "ws.rpc.a", "cause": "Boom", "count": 2, "lastSeenAt": iso(base + 1510), "traceId": "t2", "spanId": "2" }));
+        assert_eq!(
+            v["commonFailures"][0],
+            json!({ "name": "ws.rpc.a", "cause": "Boom", "count": 2, "lastSeenAt": iso(base + 1510), "traceId": "t2", "spanId": "2" })
+        );
         assert_eq!(v["commonFailures"][1]["cause"], "Other");
-        assert_eq!(v["latestFailures"].as_array().unwrap().iter().map(|f| f["spanId"].as_str().unwrap()).collect::<Vec<_>>(), ["2", "5", "4"]);
+        assert_eq!(
+            v["latestFailures"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|f| f["spanId"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["2", "5", "4"]
+        );
         assert_eq!(v["logLevelCounts"], json!({ "Info": 1, "Warn": 1 }));
-        assert_eq!(v["latestWarningAndErrorLogs"], json!([{ "spanName": "ws.rpc.b", "level": "Warn", "message": "careful", "seenAt": iso(base + 21), "traceId": "t3", "spanId": "3" }]));
-        assert_eq!((v["partialFailure"].clone(), v["error"].clone()), (json!({ "_tag": "None" }), json!({ "_tag": "None" })));
+        assert_eq!(
+            v["latestWarningAndErrorLogs"],
+            json!([{ "spanName": "ws.rpc.b", "level": "Warn", "message": "careful", "seenAt": iso(base + 21), "traceId": "t3", "spanId": "3" }])
+        );
+        assert_eq!(
+            (v["partialFailure"].clone(), v["error"].clone()),
+            (json!({ "_tag": "None" }), json!({ "_tag": "None" }))
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn no_file_is_not_found() {
-        let dir = std::env::temp_dir().join(format!("domovoi-tracediag-none-{}", crate::util::new_uuid()));
-        let v = serde_json::to_value(read(&dir.join("server.trace.ndjson"), 10, SLOW_SPAN_THRESHOLD_MS)).unwrap();
-        assert_eq!(v["error"], json!({ "_tag": "Some", "value": { "kind": "trace-file-not-found", "message": "No local trace files were found." } }));
-        assert_eq!((v["recordCount"].clone(), v["scannedFilePaths"].as_array().map(Vec::len)), (json!(0), Some(11)));
+        let dir = std::env::temp_dir().join(format!(
+            "domovoi-tracediag-none-{}",
+            crate::util::new_uuid()
+        ));
+        let v = serde_json::to_value(read(
+            &dir.join("server.trace.ndjson"),
+            10,
+            SLOW_SPAN_THRESHOLD_MS,
+        ))
+        .unwrap();
+        assert_eq!(
+            v["error"],
+            json!({ "_tag": "Some", "value": { "kind": "trace-file-not-found", "message": "No local trace files were found." } })
+        );
+        assert_eq!(
+            (
+                v["recordCount"].clone(),
+                v["scannedFilePaths"].as_array().map(Vec::len)
+            ),
+            (json!(0), Some(11))
+        );
     }
 }

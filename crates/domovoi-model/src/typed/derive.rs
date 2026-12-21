@@ -17,11 +17,18 @@ use super::common::{Actor, ProviderFailureClass};
 use super::ids::{ProviderInstanceId, RunId};
 use super::message::{ConversationMessage, MessageRole};
 use super::plan::{PlanArtifact, PlanStatus};
-use super::provider::{ProviderThread, ResponseCapability, RuntimeRequestKind, RuntimeRequestStatus};
-use super::run::{Run, RunAttemptStatus, RunStatus};
-use super::shell::{ActivityRunStatus, PendingRuntimeRequestSummary, ShellThreadStatus, ThreadShell};
+use super::provider::{
+    ProviderThread, ResponseCapability, RuntimeRequestKind, RuntimeRequestStatus,
+};
+use super::run::{Run, RunAttemptStatus, RunStatus, SubagentStatus};
+use super::shell::{
+    ActivityRunStatus, PendingRuntimeRequestSummary, ShellThreadStatus, ThreadShell,
+};
 use super::state::Thread;
-use super::turn_item::{InputIntent, ItemVisibility, ProjectedTurnItem, ProviderFailure, TurnItem, TurnItemStatus};
+use super::turn_item::{
+    InputIntent, ItemVisibility, ProjectedTurnItem, ProviderFailure, SecretRequestStatus, TurnItem,
+    TurnItemStatus,
+};
 use std::sync::Arc;
 
 impl From<&RunStatus> for ShellThreadStatus {
@@ -74,14 +81,22 @@ impl Thread {
     }
 
     fn visible(&self) -> impl Iterator<Item = &Arc<TurnItem>> {
-        self.turn_items.as_slice().iter().filter(|item| !self.is_hidden(item))
+        self.turn_items
+            .as_slice()
+            .iter()
+            .filter(|item| !self.is_hidden(item))
     }
 
     fn is_hidden(&self, item: &TurnItem) -> bool {
-        let run_status = item.run_id().and_then(|run| self.runs.get(run)).map(|run| &run.status);
+        let run_status = item
+            .run_id()
+            .and_then(|run| self.runs.get(run))
+            .map(|run| &run.status);
         match (item, run_status) {
             (_, Some(RunStatus::RolledBack)) => true,
-            (TurnItem::UserMessage(message), Some(RunStatus::Queued | RunStatus::Cancelled)) => message.input_intent == InputIntent::QueuedTurn,
+            (TurnItem::UserMessage(message), Some(RunStatus::Queued | RunStatus::Cancelled)) => {
+                message.input_intent == InputIntent::QueuedTurn
+            }
             (TurnItem::RunInterruptResult(_), _) => {
                 let superseded = self.attempts.iter().any(|attempt| {
                     attempt.status == RunAttemptStatus::Superseded
@@ -96,12 +111,18 @@ impl Thread {
 
     /// Whether the timeline holds a request to interrupt the run `run`.
     fn interrupt_requested(&self, run: Option<&RunId>) -> bool {
-        self.turn_items.iter().any(|item| matches!(item, TurnItem::RunInterruptRequest(_)) && item.run_id() == run)
+        self.turn_items
+            .iter()
+            .any(|item| matches!(item, TurnItem::RunInterruptRequest(_)) && item.run_id() == run)
     }
 
     /// The newest run (highest ordinal, the earlier record if two share one) that `counts`.
     fn newest_run(&self, counts: impl Fn(&Run) -> bool) -> Option<&Run> {
-        self.runs.iter().rev().filter(|run| counts(run)).max_by_key(|run| run.ordinal)
+        self.runs
+            .iter()
+            .rev()
+            .filter(|run| counts(run))
+            .max_by_key(|run| run.ordinal)
     }
 
     /// The thread as lists show it.
@@ -112,7 +133,12 @@ impl Thread {
             let never_started = run.status == RunStatus::Cancelled && run.started_at.is_none();
             !held && !never_started
         });
-        let active = self.newest_run(|run| matches!(run.status, RunStatus::Preparing | RunStatus::Starting | RunStatus::Running));
+        let active = self.newest_run(|run| {
+            matches!(
+                run.status,
+                RunStatus::Preparing | RunStatus::Starting | RunStatus::Running
+            )
+        });
         let activity = self.newest_run(|run| activity_status(&run.status).is_some());
 
         // The error shown: the provider session's last one, else that of the
@@ -123,20 +149,23 @@ impl Thread {
             .filter(|session| session.provider_instance_id == thread.provider_instance_id)
             .max_by(|a, b| a.updated_at.cmp(&b.updated_at))
             .and_then(|session| session.last_error.as_deref());
-        let failure: Option<&ProviderFailure> = latest.filter(|run| run.status == RunStatus::Failed).and_then(|run| {
-            self.turn_items.iter().rev().find_map(|item| match item {
-                TurnItem::Error(error)
-                    if error.status == TurnItemStatus::Failed
-                        && error.run_id.as_ref() == Some(&run.id)
-                        && error.node_id == run.root_node_id =>
-                {
-                    Some(&error.failure)
-                }
-                _ => None,
-            })
-        });
+        let failure: Option<&ProviderFailure> = latest
+            .filter(|run| run.status == RunStatus::Failed)
+            .and_then(|run| {
+                self.turn_items.iter().rev().find_map(|item| match item {
+                    TurnItem::Error(error)
+                        if error.status == TurnItemStatus::Failed
+                            && error.run_id.as_ref() == Some(&run.id)
+                            && error.node_id == run.root_node_id =>
+                    {
+                        Some(&error.failure)
+                    }
+                    _ => None,
+                })
+            });
         // The failure's details are shown only when the error shown is the failure's.
-        let detailed = failure.filter(|failure| session_error.is_none_or(|error| error == failure.message));
+        let detailed =
+            failure.filter(|failure| session_error.is_none_or(|error| error == failure.message));
         let class = detailed.map(|failure| failure.class.clone());
 
         // The request the thread waits on: one that blocks the agent before a
@@ -146,19 +175,57 @@ impl Thread {
             .iter()
             .filter(|request| request.status == RuntimeRequestStatus::Pending)
             .min_by(|a, b| {
-                let is_question = |kind: &RuntimeRequestKind| *kind == RuntimeRequestKind::UserInput;
-                is_question(&a.kind).cmp(&is_question(&b.kind)).then_with(|| b.created_at.cmp(&a.created_at))
+                let is_question =
+                    |kind: &RuntimeRequestKind| *kind == RuntimeRequestKind::UserInput;
+                is_question(&a.kind)
+                    .cmp(&is_question(&b.kind))
+                    .then_with(|| b.created_at.cmp(&a.created_at))
             })
             .map(|request| PendingRuntimeRequestSummary {
                 id: request.id.clone(),
                 kind: request.kind.clone(),
                 created_at: request.created_at.clone(),
-                blocking: Some(!matches!(request.response_capability, ResponseCapability::Message)),
+                blocking: Some(!matches!(
+                    request.response_capability,
+                    ResponseCapability::Message
+                )),
                 user_only: None,
             });
 
-        let from_user = |message: &&ConversationMessage| message.role == MessageRole::User && message.idle_compaction.is_none();
-        let latest_user_message_at = self.messages.iter().filter(from_user).map(|message| &message.updated_at).max().cloned();
+        let pending_secret_request = self.turn_items.iter().rev().find_map(|item| match item {
+            TurnItem::SecretRequest(card) if card.secret_status == SecretRequestStatus::Pending => {
+                let text = card.label.trim();
+                Some(if text.is_empty() {
+                    card.id.as_str().to_owned()
+                } else {
+                    text.to_owned()
+                })
+            }
+            _ => None,
+        });
+
+        let active_subagents = self
+            .subagents
+            .iter()
+            .filter(|subagent| {
+                matches!(
+                    subagent.status,
+                    SubagentStatus::Pending | SubagentStatus::Running | SubagentStatus::Waiting
+                )
+            })
+            .count() as u32;
+        let active_subagent_count = (active_subagents > 0).then_some(active_subagents);
+
+        let from_user = |message: &&ConversationMessage| {
+            message.role == MessageRole::User && message.idle_compaction.is_none()
+        };
+        let latest_user_message_at = self
+            .messages
+            .iter()
+            .filter(from_user)
+            .map(|message| &message.updated_at)
+            .max()
+            .cloned();
         let latest_user_authored_message_at = self
             .messages
             .iter()
@@ -172,7 +239,10 @@ impl Thread {
         let mut own_provider_threads: Vec<&ProviderThread> = self
             .provider_threads
             .iter()
-            .filter(|provider_thread| provider_thread.app_thread_id.as_ref() == Some(&thread.id) && provider_thread.owner_node_id.is_none())
+            .filter(|provider_thread| {
+                provider_thread.app_thread_id.as_ref() == Some(&thread.id)
+                    && provider_thread.owner_node_id.is_none()
+            })
             .collect();
         own_provider_threads.sort_by(|a, b| (&a.created_at, &a.id).cmp(&(&b.created_at, &b.id)));
         let mut provider_instance_history: Vec<ProviderInstanceId> = Vec::new();
@@ -229,6 +299,8 @@ impl Thread {
             ),
             last_error_class: Some(class),
             pending_runtime_request: pending,
+            pending_secret_request,
+            active_subagent_count,
             pending_guest_message_count: Some(0),
             latest_visible_message: None,
             latest_user_message_at,

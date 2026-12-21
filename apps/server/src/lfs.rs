@@ -56,7 +56,9 @@ pub fn parse_pointer(bytes: &[u8]) -> Option<Pointer> {
         let valid = priority.len() == 1
             && priority.bytes().all(|b| b.is_ascii_digit())
             && !name.is_empty()
-            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
             && value.strip_prefix("sha256:").is_some_and(is_oid)
             && previous.is_none_or(|p| p < key);
         if !valid {
@@ -71,17 +73,28 @@ pub fn parse_pointer(bytes: &[u8]) -> Option<Pointer> {
     if lines.next().is_some() || size.is_empty() || !size.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    Some(Pointer { oid: oid.to_owned(), size: size.parse().ok()?, extensions })
+    Some(Pointer {
+        oid: oid.to_owned(),
+        size: size.parse().ok()?,
+        extensions,
+    })
 }
 
 fn is_oid(oid: &str) -> bool {
-    oid.len() == 64 && oid.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    oid.len() == 64
+        && oid
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// The first bytes of the file at `path`: enough to tell a pointer file.
 pub async fn head(path: &Path) -> std::io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    File::open(path).await?.take(POINTER_LIMIT as u64).read_to_end(&mut bytes).await?;
+    File::open(path)
+        .await?
+        .take(POINTER_LIMIT as u64)
+        .read_to_end(&mut bytes)
+        .await?;
     Ok(bytes)
 }
 
@@ -95,11 +108,17 @@ async fn git(directory: &Path, args: &[&str]) -> Option<std::process::Output> {
 /// The object store of the repository `directory` is in. Linked worktrees
 /// share the main checkout's (`--git-common-dir`); `lfs.storage` moves it.
 async fn store(directory: &Path) -> Option<PathBuf> {
-    let common = git(directory, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).await?;
+    let common = git(
+        directory,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )
+    .await?;
     if !common.status.success() {
         return None;
     }
-    let common = PathBuf::from(crate::util::without_line_ending(std::str::from_utf8(&common.stdout).ok()?));
+    let common = PathBuf::from(crate::util::without_line_ending(
+        std::str::from_utf8(&common.stdout).ok()?,
+    ));
     if !common.is_absolute() {
         return None;
     }
@@ -115,24 +134,37 @@ async fn store(directory: &Path) -> Option<PathBuf> {
 /// Where the cached object `oid` is, if it is there: a file inside the store.
 async fn cached(directory: &Path, oid: &str) -> Option<PathBuf> {
     let store = store(directory).await?;
-    let object = fs::canonicalize(store.join(&oid[..2]).join(&oid[2..4]).join(oid)).await.ok()?;
+    let object = fs::canonicalize(store.join(&oid[..2]).join(&oid[2..4]).join(oid))
+        .await
+        .ok()?;
     (object.starts_with(&store) && fs::metadata(&object).await.ok()?.is_file()).then_some(object)
 }
 
 /// The object `pointer` names, read from the cache of the repository
 /// `directory` is in and checked against its size and SHA-256, or why not:
 /// `limit` bounds what is read.
-pub async fn read_object(directory: &Path, pointer: &Pointer, limit: u64) -> Result<Vec<u8>, LfsObjectState> {
+pub async fn read_object(
+    directory: &Path,
+    pointer: &Pointer,
+    limit: u64,
+) -> Result<Vec<u8>, LfsObjectState> {
     if pointer.extensions {
         return Err(LfsObjectState::Unsupported);
     }
-    let object = cached(directory, &pointer.oid).await.ok_or(LfsObjectState::Missing)?;
+    let object = cached(directory, &pointer.oid)
+        .await
+        .ok_or(LfsObjectState::Missing)?;
     if pointer.size > limit {
         return Err(LfsObjectState::TooLarge);
     }
     let mut contents = Vec::new();
-    let file = File::open(object).await.map_err(|_| LfsObjectState::Missing)?;
-    file.take(pointer.size + 1).read_to_end(&mut contents).await.map_err(|_| LfsObjectState::Mismatch)?;
+    let file = File::open(object)
+        .await
+        .map_err(|_| LfsObjectState::Missing)?;
+    file.take(pointer.size + 1)
+        .read_to_end(&mut contents)
+        .await
+        .map_err(|_| LfsObjectState::Mismatch)?;
     if contents.len() as u64 != pointer.size || sha256_hex(&contents) != pointer.oid {
         return Err(LfsObjectState::Mismatch);
     }
@@ -142,7 +174,9 @@ pub async fn read_object(directory: &Path, pointer: &Pointer, limit: u64) -> Res
 /// Whether a `.gitattributes` rule puts `name` (a file in `directory`) in
 /// Git LFS. `false` outside a repository.
 pub async fn tracked(directory: &Path, name: &str) -> bool {
-    let Some(out) = git(directory, &["check-attr", "-z", "filter", "--", name]).await else { return false };
+    let Some(out) = git(directory, &["check-attr", "-z", "filter", "--", name]).await else {
+        return false;
+    };
     // `<path>\0filter\0<value>\0`
     out.status.success() && out.stdout.split(|&b| b == 0).nth(2) == Some(b"lfs".as_slice())
 }
@@ -151,11 +185,18 @@ pub async fn tracked(directory: &Path, name: &str) -> bool {
 /// `directory` is in, with git-lfs and the repository's remote and
 /// credentials (`git lfs smudge`: the working tree is left as it is), then
 /// checks the cached object. `name` is the file's, for git-lfs's messages.
-pub async fn fetch(directory: &Path, name: &str, pointer: &Pointer) -> Result<LfsObjectState, String> {
+pub async fn fetch(
+    directory: &Path,
+    name: &str,
+    pointer: &Pointer,
+) -> Result<LfsObjectState, String> {
     if pointer.extensions {
         return Ok(LfsObjectState::Unsupported);
     }
-    if !git(directory, &["lfs", "version"]).await.is_some_and(|out| out.status.success()) {
+    if !git(directory, &["lfs", "version"])
+        .await
+        .is_some_and(|out| out.status.success())
+    {
         return Err("Git LFS isn't installed on the server. Install it (https://git-lfs.com), then try again.".into());
     }
     // An empty directory: the hooks path (no hook runs) and the pointer
@@ -164,7 +205,9 @@ pub async fn fetch(directory: &Path, name: &str, pointer: &Pointer) -> Result<Lf
     let result = async {
         fs::create_dir(&scratch).await.map_err(|e| e.to_string())?;
         let pointer_file = scratch.join("pointer");
-        fs::write(&pointer_file, pointer.text()).await.map_err(|e| e.to_string())?;
+        fs::write(&pointer_file, pointer.text())
+            .await
+            .map_err(|e| e.to_string())?;
         let stdin = std::fs::File::open(&pointer_file).map_err(|e| e.to_string())?;
         let hooks = format!("core.hooksPath={}", scratch.join("hooks").display());
         let mut command = process::git(directory);
@@ -173,10 +216,16 @@ pub async fn fetch(directory: &Path, name: &str, pointer: &Pointer) -> Result<Lf
             .env("GIT_LFS_SKIP_SMUDGE", "0")
             .stdin(stdin)
             .stdout(std::process::Stdio::null());
-        let out = process::output(command, process::SLOW).await.map_err(|e| format!("git lfs smudge: {e}"))?;
+        let out = process::output(command, process::SLOW)
+            .await
+            .map_err(|e| format!("git lfs smudge: {e}"))?;
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
-            let reason = stderr.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("git-lfs failed");
+            let reason = stderr
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or("git-lfs failed");
             return Err(format!("Git LFS couldn't fetch {name}: {reason}"));
         }
         Ok(())
@@ -202,34 +251,90 @@ mod tests {
 
     #[test]
     fn a_pointer_is_its_version_oid_and_size() {
-        assert_eq!(pointer(&format!("oid sha256:{OID}\nsize 12345\n")), Some(Pointer { oid: OID.into(), size: 12345, extensions: false }));
+        assert_eq!(
+            pointer(&format!("oid sha256:{OID}\nsize 12345\n")),
+            Some(Pointer {
+                oid: OID.into(),
+                size: 12345,
+                extensions: false
+            })
+        );
         // As `str::lines` reads them: no last newline, or CRLF.
         assert!(pointer(&format!("oid sha256:{OID}\nsize 1")).is_some());
         assert!(pointer(&format!("oid sha256:{OID}\r\nsize 1\r\n")).is_some());
-        assert_eq!(parse_pointer(Pointer { oid: OID.into(), size: 7, extensions: false }.text().as_bytes()).map(|p| p.size), Some(7));
+        assert_eq!(
+            parse_pointer(
+                Pointer {
+                    oid: OID.into(),
+                    size: 7,
+                    extensions: false
+                }
+                .text()
+                .as_bytes()
+            )
+            .map(|p| p.size),
+            Some(7)
+        );
     }
 
     #[test]
     fn anything_else_is_no_pointer() {
-        assert!(pointer(&format!("oid sha256:{}\nsize 1\n", OID.to_uppercase())).is_none(), "uppercase hex");
-        assert!(pointer(&format!("oid sha256:{}\nsize 1\n", &OID[1..])).is_none(), "short oid");
+        assert!(
+            pointer(&format!("oid sha256:{}\nsize 1\n", OID.to_uppercase())).is_none(),
+            "uppercase hex"
+        );
+        assert!(
+            pointer(&format!("oid sha256:{}\nsize 1\n", &OID[1..])).is_none(),
+            "short oid"
+        );
         assert!(pointer(&format!("oid md5:{OID}\nsize 1\n")).is_none());
         assert!(pointer(&format!("oid sha256:{OID}\nsize -1\n")).is_none());
         assert!(pointer(&format!("oid sha256:{OID}\nsize \n")).is_none());
-        assert!(pointer(&format!("oid sha256:{OID}\nsize 1\nextra 1\n")).is_none(), "a line after the size");
-        assert!(pointer(&format!("size 1\noid sha256:{OID}\n")).is_none(), "out of order");
-        assert!(parse_pointer(format!("version https://example.com/v1\noid sha256:{OID}\nsize 1\n").as_bytes()).is_none());
-        let long = format!("{VERSION}\noid sha256:{OID}\nsize 1\n{}", " ".repeat(POINTER_LIMIT));
-        assert!(parse_pointer(long.as_bytes()).is_none(), "1024 bytes or more");
+        assert!(
+            pointer(&format!("oid sha256:{OID}\nsize 1\nextra 1\n")).is_none(),
+            "a line after the size"
+        );
+        assert!(
+            pointer(&format!("size 1\noid sha256:{OID}\n")).is_none(),
+            "out of order"
+        );
+        assert!(
+            parse_pointer(
+                format!("version https://example.com/v1\noid sha256:{OID}\nsize 1\n").as_bytes()
+            )
+            .is_none()
+        );
+        let long = format!(
+            "{VERSION}\noid sha256:{OID}\nsize 1\n{}",
+            " ".repeat(POINTER_LIMIT)
+        );
+        assert!(
+            parse_pointer(long.as_bytes()).is_none(),
+            "1024 bytes or more"
+        );
         assert!(parse_pointer(b"\x89PNG\r\n\x1a\n").is_none());
     }
 
     #[test]
     fn extensions_are_read_in_order() {
-        let p = pointer(&format!("ext-0-foo sha256:{OID}\next-1-bar sha256:{OID}\noid sha256:{OID}\nsize 3\n")).expect("a pointer");
+        let p = pointer(&format!(
+            "ext-0-foo sha256:{OID}\next-1-bar sha256:{OID}\noid sha256:{OID}\nsize 3\n"
+        ))
+        .expect("a pointer");
         assert!(p.extensions);
-        assert!(pointer(&format!("ext-1-bar sha256:{OID}\next-0-foo sha256:{OID}\noid sha256:{OID}\nsize 3\n")).is_none(), "out of order");
+        assert!(
+            pointer(&format!(
+                "ext-1-bar sha256:{OID}\next-0-foo sha256:{OID}\noid sha256:{OID}\nsize 3\n"
+            ))
+            .is_none(),
+            "out of order"
+        );
         assert!(pointer(&format!("ext-0-foo md5:{OID}\noid sha256:{OID}\nsize 3\n")).is_none());
-        assert!(pointer(&format!("ext-x-foo sha256:{OID}\noid sha256:{OID}\nsize 3\n")).is_none());
+        assert!(
+            pointer(&format!(
+                "ext-x-foo sha256:{OID}\noid sha256:{OID}\nsize 3\n"
+            ))
+            .is_none()
+        );
     }
 }

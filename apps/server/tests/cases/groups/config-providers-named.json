@@ -1,6 +1,6 @@
 {
  "env": {
-  "DOMOVOI_CLAUDE_BINARY": "claude-nightly",
+  "DOMOVOI_CLAUDE_ACP_BINARY": "claude-nightly",
   "DOMOVOI_CODEX_BINARY": "~/bin/codex"
  },
  "cases": [

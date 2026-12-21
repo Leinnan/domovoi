@@ -18,18 +18,23 @@
 
 use super::attachment::ChatAttachment;
 use super::common::{
-    Actor, ApprovalDecision, CreationSource, IdleCompaction, InteractionMode, LinkedThread, McpClientAccess, ModelSelection,
-    ProviderRef, RuntimeMode, Timestamp, double_option,
+    Actor, ApprovalDecision, CreationSource, IdleCompaction, InteractionMode, LinkedThread,
+    McpClientAccess, ModelSelection, ProviderRef, RuntimeMode, Timestamp, double_option,
 };
 use super::ids::{
-    CheckpointId, CheckpointScopeId, CommandId, EnvironmentId, GuestMessageId, GuestShareId, MessageId, NodeId,
-    ProjectId, ProviderDriverKind, ProviderSessionId, ProviderThreadId, ProviderTurnId, RunId, RuntimeRequestId,
-    ScheduledTaskId, ThreadId, TurnItemId,
+    CheckpointId, CheckpointScopeId, CommandId, EnvironmentId, GuestMessageId, GuestShareId,
+    MessageId, NodeId, ProjectId, ProviderDriverKind, ProviderSessionId, ProviderThreadId,
+    ProviderTurnId, RunId, RuntimeRequestId, ScheduledTaskId, ThreadId, TurnItemId,
 };
 use super::macros::{string_enum, tagged_union_deserialize};
-use super::message::{DelegatedCompletionReport, MessageContext, Notification, PullRequestWakeSection};
+use super::message::{
+    DelegatedCompletionReport, MessageContext, Notification, PullRequestWakeSection,
+};
 use super::provider::ProviderThreadNativeMetadata;
-use super::pull_request::{LinkedPullRequest, PullRequestLinkSource, PullRequestSnapshot, PullRequestStack, PullRequestWatch, PullRequestWatchUntil};
+use super::pull_request::{
+    LinkedPullRequest, PullRequestLinkSource, PullRequestSnapshot, PullRequestStack,
+    PullRequestWatch, PullRequestWatchUntil,
+};
 use super::run::{CompletionWake, RemoteTaskChild, SourcePlanRef, WorkspaceStrategy};
 use super::stream::ThreadProjection;
 use super::thread::{LinkOrigin, TitleRegenerationStatus};
@@ -145,6 +150,7 @@ commands! {
     "thread.snooze" => ThreadSnooze(ThreadSnooze) on thread_id,
     "thread.unsnooze" => ThreadUnsnooze(ThreadUnsnooze) on thread_id,
     "thread.auto-settle.set" => ThreadAutoSettleSet(ThreadAutoSettleSet) on thread_id,
+    "thread.tool-overrides.set" => ThreadToolOverrideSet(ThreadToolOverrideSet) on thread_id,
     "thread.pin" => ThreadPin(ThreadPin) on thread_id,
     "thread.unpin" => ThreadUnpin(ThreadUnpin) on thread_id,
     "thread.tag.set" => ThreadTagSet(ThreadTagSet) on thread_id,
@@ -194,6 +200,7 @@ commands! {
     "thread.guest-share.open" => ThreadGuestShareOpen(ThreadGuestShareOpen) on thread_id,
     "thread.guest-share.redeem" => ThreadGuestShareRedeem(ThreadGuestShareRedeem) on thread_id,
     "thread.guest-message.submit" => ThreadGuestMessageSubmit(ThreadGuestMessageSubmit) on thread_id,
+    "thread.workspace.move" => ThreadWorkspaceMove(ThreadWorkspaceMove) on thread_id,
     "thread.project.adopt-folder" => ThreadProjectAdoptFolder(ThreadProjectAdoptFolder) on thread_id,
     "thread.pull-request-watch.checks-reopen" => ThreadPullRequestWatchChecksReopen(ThreadPullRequestWatchChecksReopen) on thread_id,
     "thread.pull-request-watch.sync" => ThreadPullRequestWatchSync(ThreadPullRequestWatchSync) on thread_id,
@@ -253,10 +260,19 @@ impl<'de> Deserialize<'de> for OtherCommand {
             Some(Value::Null) | None => Ok(None),
             Some(_) => Err(D::Error::custom(format_args!("`{key}` is not a string"))),
         };
-        let command_type = text("type")?.ok_or_else(|| D::Error::missing_field("type"))?.into();
-        let command_id = CommandId::from(text("commandId")?.ok_or_else(|| D::Error::missing_field("commandId"))?);
+        let command_type = text("type")?
+            .ok_or_else(|| D::Error::missing_field("type"))?
+            .into();
+        let command_id = CommandId::from(
+            text("commandId")?.ok_or_else(|| D::Error::missing_field("commandId"))?,
+        );
         let thread_id = text("threadId")?.map(ThreadId::from);
-        Ok(Self { command_type, command_id, thread_id, record })
+        Ok(Self {
+            command_type,
+            command_id,
+            thread_id,
+            record,
+        })
     }
 }
 
@@ -384,6 +400,18 @@ command! {
         command_id: CommandId,
         thread_id: ThreadId,
         enabled: bool,
+    }
+}
+
+command! {
+    /// Switches one MCP server or skill for this thread alone.
+    ThreadToolOverrideSet {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        kind: super::AgentToolKind,
+        name: String,
+        /// `None`: as the settings have it.
+        enabled: Option<bool>,
     }
 }
 
@@ -533,6 +561,20 @@ command! {
         command_id: CommandId,
         thread_id: ThreadId,
         project_id: ProjectId,
+    }
+}
+
+command! {
+    /// Moves an idle thread to another project or folder of this machine; its
+    /// next turn works there. Refused when it is no longer where it was said
+    /// to be.
+    ThreadWorkspaceMove {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        project_id: ProjectId,
+        worktree_path: Option<String>,
+        expected_project_id: ProjectId,
+        expected_worktree_path: Option<String>,
     }
 }
 
@@ -774,6 +816,11 @@ command! {
         /// agent did while working on what they sent. Only the server writes
         /// it: what a client sends here is replaced.
         attended?: bool,
+        /// The agent is already at work on it: the run shows a turn the
+        /// agent began itself. Only the server writes it.
+        started_by_agent?: bool,
+        /// The JSON Schema of the result the turn must return as data.
+        output_schema?: serde_json::Map<String, serde_json::Value>,
         command_id: CommandId,
         thread_id: ThreadId,
         message_id: MessageId,
@@ -820,6 +867,8 @@ impl MessageDispatch {
             idle_compaction: None,
             fresh_context: None,
             attended: None,
+            started_by_agent: None,
+            output_schema: None,
             command_id: command_id.into(),
             thread_id: thread_id.into(),
             message_id: message_id.into(),
@@ -854,7 +903,11 @@ string_enum! {
 
 /// What a message does when the thread already has a run going.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub enum DispatchMode {
     /// The run waits for its workspace to be prepared.
     DeferStart {
@@ -862,9 +915,13 @@ pub enum DispatchMode {
         workspace_strategy: Option<WorkspaceStrategy>,
     },
     /// The message joins the turn `targetRunId` is running.
-    SteerActive { target_run_id: RunId },
+    SteerActive {
+        target_run_id: RunId,
+    },
     /// `targetRunId` is stopped and the message goes next.
-    RestartActive { target_run_id: RunId },
+    RestartActive {
+        target_run_id: RunId,
+    },
     QueueAfterActive,
     StartImmediately,
 }
@@ -1108,13 +1165,21 @@ string_enum! {
 
 /// Where in the source thread a fork starts (`OrchestrationV2ThreadForkSourcePoint`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub enum ForkSourcePoint {
     /// The latest run that finished.
     LatestStable,
-    Run { run_id: RunId },
+    Run {
+        run_id: RunId,
+    },
     /// The run that captured the checkpoint.
-    Checkpoint { checkpoint_id: CheckpointId },
+    Checkpoint {
+        checkpoint_id: CheckpointId,
+    },
 }
 
 command! {
@@ -1361,6 +1426,9 @@ pub struct InitialMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<MessageContext>,
     pub attachments: Vec<ChatAttachment>,
+    /// The JSON Schema of the result its turn must return as data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 /// What `orchestration.launchThread` answers (`OrchestrationV2ThreadLaunchResult`).
@@ -1423,11 +1491,22 @@ mod tests {
     #[test]
     fn a_command_names_its_id_its_thread_and_its_type() {
         let visit = Command::from_value(json!({ "type": "thread.visit", "commandId": "c1", "threadId": "t1", "visitedAt": "2026-01-02T03:04:05.678Z" })).unwrap();
-        assert_eq!((visit.type_name(), visit.command_id().as_str(), visit.thread_id().map(ThreadId::as_str)), ("thread.visit", "c1", Some("t1")));
+        assert_eq!(
+            (
+                visit.type_name(),
+                visit.command_id().as_str(),
+                visit.thread_id().map(ThreadId::as_str)
+            ),
+            ("thread.visit", "c1", Some("t1"))
+        );
         let fork = json!({ "type": "thread.fork", "commandId": "c2", "sourceThreadId": "a", "targetThreadId": "b", "sourcePoint": { "type": "latest_stable" },
             "createdBy": "user", "creationSource": "web" });
         let decoded = Command::from_value(fork.clone()).unwrap();
-        assert_eq!(decoded.thread_id().map(ThreadId::as_str), Some("b"), "a fork acts on the thread it creates");
+        assert_eq!(
+            decoded.thread_id().map(ThreadId::as_str),
+            Some("b"),
+            "a fork acts on the thread it creates"
+        );
         assert_eq!(json!(decoded), fork);
         let task = Command::from_value(json!({ "type": "delegated_task.remote.stop", "commandId": "c3", "parentThreadId": "p", "taskId": "n" })).unwrap();
         assert_eq!(task.thread_id().map(ThreadId::as_str), Some("p"));
@@ -1438,34 +1517,80 @@ mod tests {
         let sent = json!({ "type": "thread.teleport", "commandId": "c1", "threadId": "t1", "to": { "x": 1 } });
         let other = Command::from_value(sent.clone()).unwrap();
         assert!(matches!(other, Command::Other(_)));
-        assert_eq!((other.type_name(), other.command_id().as_str(), other.thread_id().map(ThreadId::as_str)), ("thread.teleport", "c1", Some("t1")));
+        assert_eq!(
+            (
+                other.type_name(),
+                other.command_id().as_str(),
+                other.thread_id().map(ThreadId::as_str)
+            ),
+            ("thread.teleport", "c1", Some("t1"))
+        );
         assert_eq!(json!(other), sent);
-        assert!(Command::from_value(json!({ "type": "thread.teleport", "commandId": "c1" })).unwrap().thread_id().is_none());
+        assert!(
+            Command::from_value(json!({ "type": "thread.teleport", "commandId": "c1" }))
+                .unwrap()
+                .thread_id()
+                .is_none()
+        );
         // A known type with a field missing is an error, not an `Other`.
-        let error = Command::from_value(json!({ "type": "thread.visit", "commandId": "c1", "threadId": "t1" })).unwrap_err();
+        let error = Command::from_value(
+            json!({ "type": "thread.visit", "commandId": "c1", "threadId": "t1" }),
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("visitedAt"), "{error}");
-        assert!(Command::from_value(json!({ "type": "thread.teleport" })).is_err(), "every command has an id");
-        assert!(Command::from_value(json!({ "commandId": "c1" })).is_err(), "and a type");
+        assert!(
+            Command::from_value(json!({ "type": "thread.teleport" })).is_err(),
+            "every command has an id"
+        );
+        assert!(
+            Command::from_value(json!({ "commandId": "c1" })).is_err(),
+            "and a type"
+        );
     }
 
     #[test]
     fn absent_and_null_stay_distinct_where_the_schema_tells_them_apart() {
-        for fields in [json!({}), json!({ "branch": null }), json!({ "branch": "main", "worktreePath": null })] {
-            let mut sent = json!({ "type": "thread.metadata.update", "commandId": "c1", "threadId": "t1" });
-            sent.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+        for fields in [
+            json!({}),
+            json!({ "branch": null }),
+            json!({ "branch": "main", "worktreePath": null }),
+        ] {
+            let mut sent =
+                json!({ "type": "thread.metadata.update", "commandId": "c1", "threadId": "t1" });
+            sent.as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
             assert_eq!(json!(Command::from_value(sent.clone()).unwrap()), sent);
         }
         let reorder = json!({ "type": "queued-run.reorder", "commandId": "c1", "threadId": "t1", "runId": "r1", "beforeRunId": null });
-        assert_eq!(json!(Command::from_value(reorder.clone()).unwrap()), reorder);
+        assert_eq!(
+            json!(Command::from_value(reorder.clone()).unwrap()),
+            reorder
+        );
     }
 
     #[test]
     fn errors_carry_their_tag() {
-        let error = DispatchCommandError { command_id: "c1".into(), command_type: "thread.visit".into(), message: "Unknown thread t1".into(), detail: None };
+        let error = DispatchCommandError {
+            command_id: "c1".into(),
+            command_type: "thread.visit".into(),
+            message: "Unknown thread t1".into(),
+            detail: None,
+        };
         let sent = json!({ "_tag": "OrchestrationV2DispatchCommandError", "commandId": "c1", "commandType": "thread.visit", "message": "Unknown thread t1" });
         assert_eq!(json!(error), sent);
-        assert_eq!(serde_json::from_value::<DispatchCommandError>(sent).unwrap(), error);
-        let error = ThreadLaunchError { command_id: "c1".into(), project_id: "p".into(), message: "Unknown project.".into() };
-        assert_eq!(json!(error), json!({ "_tag": "OrchestrationV2ThreadLaunchError", "commandId": "c1", "projectId": "p", "message": "Unknown project." }));
+        assert_eq!(
+            serde_json::from_value::<DispatchCommandError>(sent).unwrap(),
+            error
+        );
+        let error = ThreadLaunchError {
+            command_id: "c1".into(),
+            project_id: "p".into(),
+            message: "Unknown project.".into(),
+        };
+        assert_eq!(
+            json!(error),
+            json!({ "_tag": "OrchestrationV2ThreadLaunchError", "commandId": "c1", "projectId": "p", "message": "Unknown project." })
+        );
     }
 }

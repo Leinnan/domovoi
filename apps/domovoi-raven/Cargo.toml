@@ -1,0 +1,62 @@
+[package]
+name = "domovoi-raven"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Domovoi multiplatform desktop client (Raven)"
+
+[features]
+raven-ui = [
+    "dep:raven-gui",
+    "dep:domovoi-desktop-host",
+    "dep:image",
+    "dep:jiff",
+    "dep:qrcode",
+    "dep:resvg",
+    "dep:tokio",
+    "dep:tracing",
+    "dep:unicode-width",
+    "dep:unicode-segmentation",
+    "dep:unicode-normalization",
+    "dep:block2",
+    "dep:objc2",
+    "dep:objc2-app-kit",
+    "dep:objc2-foundation",
+    "dep:objc2-uniform-type-identifiers",
+    "dep:rfd",
+    "dep:arboard",
+]
+
+[[bin]]
+name = "domovoi-raven"
+path = "src/main.rs"
+required-features = ["raven-ui"]
+
+[dependencies]
+domovoi_core = { path = "../domovoi-core" }
+# The native SDK selected by tools/raven/sdk.sh is from this same release.
+raven-gui = { git = "https://github.com/oscar-soirey/Raven", rev = "c34466db536219f5ed0e026c4286a1ce27887b57", optional = true }
+domovoi-desktop-host = { path = "../../crates/domovoi-desktop-host", optional = true }
+image = { version = "0.25", default-features = false, features = ["webp", "png", "tiff"], optional = true }
+jiff = { version = "0.2.42", optional = true }
+qrcode = { version = "0.14.1", default-features = false, optional = true }
+resvg = { version = "0.47", optional = true }
+tokio = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
+unicode-width = { version = "0.2", optional = true }
+unicode-segmentation = { version = "1", optional = true }
+unicode-normalization = { version = "0.1", optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = { version = "0.6", optional = true }
+objc2 = { version = "0.6", optional = true }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSAccessibility", "NSAppearance", "NSApplication", "NSOpenPanel", "NSPanel", "NSPasteboard", "NSResponder", "NSSavePanel", "NSWindow", "NSWorkspace", "block2", "objc2-uniform-type-identifiers"], optional = true }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSBundle", "NSError", "NSString", "NSURL"], optional = true }
+objc2-uniform-type-identifiers = { version = "0.3", optional = true }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+rfd = { version = "0.15", optional = true }
+arboard = { version = "3.4", optional = true }
+
+[build-dependencies]
+winresource = { version = "0.1.34", default-features = false }

@@ -5,8 +5,8 @@
 //! Calls block (dialing can take seconds); shells call them off the main
 //! thread.
 
-use std::sync::Mutex;
 use domovoi_remote::{Bridge, Network, RelayUrl, SecretKey};
+use std::sync::Mutex;
 
 #[boltffi::export]
 pub struct TunnelFfi {
@@ -32,8 +32,15 @@ pub fn tunnel_generate_key() -> String {
 impl TunnelFfi {
     #[must_use]
     pub fn new() -> Self {
-        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("tokio runtime");
-        Self { runtime, bridge: Mutex::new(None) }
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        Self {
+            runtime,
+            bridge: Mutex::new(None),
+        }
     }
 
     /// Starts (or replaces) the bridge to `ticket` and returns its loopback
@@ -70,7 +77,9 @@ impl TunnelFfi {
     pub fn ensure_connected(&self) -> Result<(), String> {
         let guard = lock(&self.bridge);
         let bridge = guard.as_ref().ok_or("no tunnel")?;
-        self.runtime.block_on(bridge.ensure_connected()).map_err(|e| e.to_string())
+        self.runtime
+            .block_on(bridge.ensure_connected())
+            .map_err(|e| e.to_string())
     }
 
     /// The device's network changed (Wi-Fi to cellular).
@@ -95,7 +104,8 @@ fn parse_key(s: &str) -> Result<SecretKey, String> {
     }
     let mut bytes = [0u8; 32];
     for (i, b) in bytes.iter_mut().enumerate() {
-        *b = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).map_err(|_| "the device key must be hex")?;
+        *b = u8::from_str_radix(&s[2 * i..2 * i + 2], 16)
+            .map_err(|_| "the device key must be hex")?;
     }
     Ok(SecretKey::from_bytes(&bytes))
 }
@@ -119,5 +129,7 @@ mod tests {
 /// A panic elsewhere must not turn every later call into a panic across the
 /// FFI boundary.
 fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }

@@ -1,7 +1,10 @@
 //! SQLite persistence for AI pull request review runs and validated findings.
 
 use crate::db::Db;
-use domovoi_model::typed::{ModelSelection, PrReviewEvidenceRef, PrReviewFinding, PrReviewResult, PrReviewRiskDriver, PrReviewRun, PrReviewUsage};
+use domovoi_model::typed::{
+    ModelSelection, PrReviewEvidenceRef, PrReviewFinding, PrReviewResult, PrReviewRiskDriver,
+    PrReviewRun, PrReviewUsage,
+};
 use rusqlite::{OptionalExtension, Row, params};
 
 fn read_run(row: &Row<'_>) -> Result<PrReviewRun, rusqlite::Error> {
@@ -23,7 +26,10 @@ fn read_run(row: &Row<'_>) -> Result<PrReviewRun, rusqlite::Error> {
         source_run_id: row.get(11)?,
         status: row.get(12)?,
         phase: row.get(13)?,
-        risk_score: row.get::<_, i64>(14 - 1).ok().map_or(0, |v| v.max(0) as u32),
+        risk_score: row
+            .get::<_, i64>(14 - 1)
+            .ok()
+            .map_or(0, |v| v.max(0) as u32),
         risk_drivers: serde_json::from_str(&risk_drivers_raw).unwrap_or_default(),
         summary_markdown: row.get(15)?,
         model_selection: model_raw.and_then(|s| serde_json::from_str::<ModelSelection>(&s).ok()),
@@ -82,10 +88,13 @@ fn read_finding(row: &Row<'_>) -> Result<PrReviewFinding, rusqlite::Error> {
         detail: row.get(5)?,
         action: row.get(6)?,
         path: row.get(7)?,
-        line: row.get::<_, Option<i64>>(8)?.and_then(|v| (v > 0).then_some(v as u64)),
+        line: row
+            .get::<_, Option<i64>>(8)?
+            .and_then(|v| (v > 0).then_some(v as u64)),
         side: row.get(9)?,
         evidence: serde_json::from_str::<Vec<PrReviewEvidenceRef>>(&ev_raw).unwrap_or_default(),
-        counter_evidence: serde_json::from_str::<Vec<PrReviewEvidenceRef>>(&cev_raw).unwrap_or_default(),
+        counter_evidence: serde_json::from_str::<Vec<PrReviewEvidenceRef>>(&cev_raw)
+            .unwrap_or_default(),
         selected: row.get::<_, i64>(12)? != 0,
         source_stage: row.get(13)?,
     })
@@ -93,8 +102,14 @@ fn read_finding(row: &Row<'_>) -> Result<PrReviewFinding, rusqlite::Error> {
 
 pub fn insert_run(db: &Db, run: &PrReviewRun) -> Result<(), String> {
     let risk_json = serde_json::to_string(&run.risk_drivers).unwrap_or_else(|_| "[]".into());
-    let model_json = run.model_selection.as_ref().and_then(|m| serde_json::to_string(m).ok());
-    let usage_json = run.usage.as_ref().and_then(|u| serde_json::to_string(u).ok());
+    let model_json = run
+        .model_selection
+        .as_ref()
+        .and_then(|m| serde_json::to_string(m).ok());
+    let usage_json = run
+        .usage
+        .as_ref()
+        .and_then(|u| serde_json::to_string(u).ok());
     db.with(|c| {
         c.execute(
             "INSERT INTO pr_review_runs (
@@ -205,7 +220,12 @@ pub fn mark_failed(db: &Db, run_id: &str, status: &str, detail: &str) -> Result<
     .map_err(|e| e.to_string())
 }
 
-pub fn set_finding_selected(db: &Db, run_id: &str, finding_id: &str, selected: bool) -> Result<bool, String> {
+pub fn set_finding_selected(
+    db: &Db,
+    run_id: &str,
+    finding_id: &str,
+    selected: bool,
+) -> Result<bool, String> {
     let rows = db
         .with(|c| {
             c.execute(
@@ -233,10 +253,21 @@ pub fn findings_for_run(db: &Db, run_id: &str) -> Result<Vec<PrReviewFinding>, S
 
 pub fn get_run(db: &Db, run_id: &str) -> Option<PrReviewResult> {
     let run = db
-        .read(|c| c.query_row(&format!("SELECT {RUN_COLS} FROM pr_review_runs WHERE id = ?1"), params![run_id], read_run_exact).optional())
+        .read(|c| {
+            c.query_row(
+                &format!("SELECT {RUN_COLS} FROM pr_review_runs WHERE id = ?1"),
+                params![run_id],
+                read_run_exact,
+            )
+            .optional()
+        })
         .ok()??;
     let findings = findings_for_run(db, &run.id).unwrap_or_default();
-    Some(PrReviewResult { run: Some(run), findings, current_head_sha: None })
+    Some(PrReviewResult {
+        run: Some(run),
+        findings,
+        current_head_sha: None,
+    })
 }
 
 pub fn latest_for_pr(db: &Db, pr_key: &str, current_head_sha: Option<String>) -> PrReviewResult {
@@ -251,8 +282,15 @@ pub fn latest_for_pr(db: &Db, pr_key: &str, current_head_sha: Option<String>) ->
         })
         .ok()
         .flatten();
-    let findings = run.as_ref().and_then(|r| findings_for_run(db, &r.id).ok()).unwrap_or_default();
-    PrReviewResult { run, findings, current_head_sha }
+    let findings = run
+        .as_ref()
+        .and_then(|r| findings_for_run(db, &r.id).ok())
+        .unwrap_or_default();
+    PrReviewResult {
+        run,
+        findings,
+        current_head_sha,
+    }
 }
 
 pub fn latest_validated_for_pr(db: &Db, pr_key: &str) -> Option<PrReviewResult> {
@@ -271,10 +309,19 @@ pub fn latest_validated_for_pr(db: &Db, pr_key: &str) -> Option<PrReviewResult> 
         })
         .ok()??;
     let findings = findings_for_run(db, &run.id).unwrap_or_default();
-    Some(PrReviewResult { run: Some(run), findings, current_head_sha: None })
+    Some(PrReviewResult {
+        run: Some(run),
+        findings,
+        current_head_sha: None,
+    })
 }
 
-pub fn list_runs(db: &Db, pr_key: Option<&str>, project_id: Option<&str>, limit: usize) -> Vec<PrReviewRun> {
+pub fn list_runs(
+    db: &Db,
+    pr_key: Option<&str>,
+    project_id: Option<&str>,
+    limit: usize,
+) -> Vec<PrReviewRun> {
     let cap = limit.clamp(1, 100) as i64;
     db.read(|c| match (pr_key, project_id) {
         (Some(pk), _) => {
@@ -313,7 +360,10 @@ pub fn acquire_publish_lock(db: &Db, run_id: &str, token: &str) -> Result<bool, 
 pub fn release_publish_lock(db: &Db, run_id: &str) -> Result<(), String> {
     let now = crate::time_fmt::iso_now();
     db.with(|c| {
-        c.execute("UPDATE pr_review_runs SET publish_lock_token = NULL, updated_at = ?2 WHERE id = ?1", params![run_id, now])?;
+        c.execute(
+            "UPDATE pr_review_runs SET publish_lock_token = NULL, updated_at = ?2 WHERE id = ?1",
+            params![run_id, now],
+        )?;
         Ok::<_, rusqlite::Error>(())
     })
     .map_err(|e| e.to_string())
@@ -350,7 +400,9 @@ pub fn mark_superseded(db: &Db, run_id: &str, reason: &str) -> Result<(), String
 pub fn dangling_publish_locks(db: &Db) -> Vec<PrReviewRun> {
     let _ = read_run; // keep column order verified via `read_run_exact`
     db.read(|c| {
-        let mut stmt = c.prepare(&format!("SELECT {RUN_COLS} FROM pr_review_runs WHERE publish_lock_token IS NOT NULL"))?;
+        let mut stmt = c.prepare(&format!(
+            "SELECT {RUN_COLS} FROM pr_review_runs WHERE publish_lock_token IS NOT NULL"
+        ))?;
         let rows = stmt.query_map([], read_run_exact)?;
         rows.collect::<Result<Vec<_>, _>>()
     })

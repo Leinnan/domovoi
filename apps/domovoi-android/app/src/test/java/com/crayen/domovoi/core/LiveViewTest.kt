@@ -11,10 +11,26 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 /** The open thread's parts, as the screen reads them apart. */
 class LiveViewTest {
     private fun open() = LiveView(ViewDelta.bincodeDeserialize(Fixtures.first("a thread with rows") { v -> v.thread.value?.items.orEmpty().size > 1 }))
+
+    @Test fun appliesTheRecordedTranscriptDeltasInOrder() {
+        val folder = File("src/test/fixtures/transcript-deltas")
+        fun delta(index: Int) = ViewDelta.bincodeDeserialize(folder.resolve("$index.bin").readBytes())
+        val view = LiveView(delta(0))
+        folder.resolve("expected.txt").readLines().forEachIndexed { index, expected ->
+            if (index > 0) view.apply(delta(index))
+            val page = view.thread.value
+            val summary = page?.let {
+                val rows = it.items.joinToString(",") { row -> "${row.id}:${row.text}" }
+                "${it.id}|${it.title}|$rows"
+            } ?: "-"
+            assertEquals("delta step $index", expected, summary)
+        }
+    }
 
     @Test fun theChromeIsThePageWithoutItsRows() {
         val view = open()

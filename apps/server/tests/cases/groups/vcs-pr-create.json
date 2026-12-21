@@ -3,7 +3,7 @@
   "GIT_AUTHOR_DATE": "2024-01-02T03:04:05Z",
   "GIT_COMMITTER_DATE": "2024-01-02T03:04:05Z",
   "DOMOVOI_CODEX_BINARY": "$DIR/bin/textgen",
-  "DOMOVOI_CLAUDE_BINARY": "$DIR/bin/textgen"
+  "DOMOVOI_CLAUDE_ACP_BINARY": "$DIR/bin/textgen"
  },
  "cases": [
   {

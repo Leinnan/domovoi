@@ -24,20 +24,31 @@
 //! thread, since the message it sends is activity on it; review comments wake
 //! nobody, they are counted on the snapshot.
 
-#![expect(clippy::disallowed_types, clippy::disallowed_macros, reason = "orchestrator commands dispatched as JSON payloads")]
+#![expect(
+    clippy::disallowed_types,
+    clippy::disallowed_macros,
+    reason = "orchestrator commands dispatched as JSON payloads"
+)]
 
-use crate::orchestration::commands::pull_requests::{PullRequestKey, is_visible, links_of, same_snapshot};
+use crate::orchestration::commands::pull_requests::{
+    PullRequestKey, is_visible, links_of, same_snapshot,
+};
 use crate::review::{self, StartReviewInput, store as review_store};
 use crate::rpc::source_control::github::{self, Listing};
 use crate::rpc::source_control::gitlab;
 use crate::rpc::source_control::pull_request_failure::Provider;
-use crate::rpc::source_control::pull_requests::{PrRef, read_for_agent, read_reviews_for_agent, require_project};
+use crate::rpc::source_control::pull_requests::{
+    PrRef, read_for_agent, read_reviews_for_agent, require_project,
+};
 use crate::rpc::source_control::review_guides;
 use crate::state::SharedState;
-use domovoi_model::typed::command::{ThreadAutoSettle, ThreadPullRequestLinkSync, ThreadPullRequestWatchSync};
+use domovoi_model::typed::command::{
+    ThreadAutoSettle, ThreadPullRequestLinkSync, ThreadPullRequestWatchSync,
+};
 use domovoi_model::typed::{
-    AppThread, PullRequestChecks, PullRequestChecksState, PullRequestLink, PullRequestSnapshot, PullRequestState, PullRequestSummary, PullRequestWatch,
-    PullRequestWatchPolicy, PullRequestWatchUntil, SettledOverride, ShellStatus, Timestamp, shell_status,
+    AppThread, PullRequestChecks, PullRequestChecksState, PullRequestLink, PullRequestSnapshot,
+    PullRequestState, PullRequestSummary, PullRequestWatch, PullRequestWatchPolicy,
+    PullRequestWatchUntil, SettledOverride, ShellStatus, Timestamp, shell_status,
 };
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
@@ -83,19 +94,33 @@ pub fn evaluate_watch_transition(
     user_wrote_at: Option<&str>,
     at: &Timestamp,
 ) -> WatchOutcome {
-    let label = format!("{}#{} ({})", summary.repository, summary.number, summary.url);
+    let label = format!(
+        "{}#{} ({})",
+        summary.repository, summary.number, summary.url
+    );
     let follows = watch.policy.is_some();
-    let policy = watch.policy.clone().unwrap_or(PullRequestWatchPolicy { wake_on_failed_checks: true, wake_on_passed: true, wake_on_merged: true, max_fix_attempts: 0 });
+    let policy = watch.policy.clone().unwrap_or(PullRequestWatchPolicy {
+        wake_on_failed_checks: true,
+        wake_on_passed: true,
+        wake_on_merged: true,
+        max_fix_attempts: 0,
+    });
     let mut next = watch.clone();
 
     // Merged or closed ends every watch.
     let ended = match summary.state {
         PullRequestState::Merged => Some(format!("Pull request {label} has been merged.")),
-        PullRequestState::Closed => Some(format!("Pull request {label} was closed without merging.")),
+        PullRequestState::Closed => {
+            Some(format!("Pull request {label} was closed without merging."))
+        }
         _ => None,
     };
     if let Some(message) = ended {
-        return WatchOutcome { watch: next, end: true, wake: policy.wake_on_merged.then_some(message) };
+        return WatchOutcome {
+            watch: next,
+            end: true,
+            wake: policy.wake_on_merged.then_some(message),
+        };
     }
 
     // A new head: what was told of the old one says nothing of this one.
@@ -104,6 +129,7 @@ pub fn evaluate_watch_transition(
     {
         if watch.head_sha.is_some() {
             next.failed_checks.clear();
+            next.owed_checks = None;
             next.passed = false;
         }
         next.head_sha = Some(head.clone());
@@ -113,23 +139,77 @@ pub fn evaluate_watch_transition(
     let (mut end, mut wake) = (false, None);
     match summary.checks_state.as_ref().and_then(|s| s.as_ref()) {
         Some(PullRequestChecksState::Failing) => {
-            let mut names: Vec<String> = checks.into_iter().flat_map(|c| c.checks.iter()).filter(|c| c.status.as_str() == "failure").map(|c| c.name.clone()).collect();
+            let mut names: Vec<String> = checks
+                .into_iter()
+                .flat_map(|c| c.checks.iter())
+                .filter(|c| c.status.as_str() == "failure")
+                .map(|c| c.name.clone())
+                .collect();
             names.sort();
             names.dedup();
-            let seen = if names.is_empty() { vec![UNNAMED_CHECKS.to_owned()] } else { names.clone() };
-            if next.failed_checks != seen {
+            let seen = if names.is_empty() {
+                vec![UNNAMED_CHECKS.to_owned()]
+            } else {
+                names.clone()
+            };
+            // Checks still running: what they say is owed once they finish.
+            let running = checks.is_some_and(|c| {
+                c.checks
+                    .iter()
+                    .any(|c| matches!(c.status.as_str(), "pending" | "action-required"))
+            });
+            let owed = next
+                .owed_checks
+                .as_ref()
+                .is_some_and(|owed| !owed.is_empty());
+            let changed = next.failed_checks != seen;
+            if !follows && running && changed {
+                next.owed_checks = Some(seen.clone());
+            }
+            if !running && (changed || owed) {
+                end = !until_merged;
+                next.owed_checks = None;
+            }
+            if !changed && !running && owed && policy.wake_on_failed_checks {
+                let passed = checks.map_or(0, |c| {
+                    c.checks
+                        .iter()
+                        .filter(|c| c.status.as_str() == "success")
+                        .count()
+                });
+                next.wakes += 1;
+                wake = Some(format!(
+                    "Pull request {label}: every check has finished: {passed} passed, {} still failing: {}.",
+                    names.len(),
+                    names.join(", ")
+                ));
+            }
+            if changed {
                 next.failed_checks = seen;
                 next.passed = false;
-                end = !until_merged;
-                let detail = if names.is_empty() { "one or more checks failed".to_owned() } else { format!("failing checks: {}", names.join(", ")) };
+                let detail = if names.is_empty() {
+                    "one or more checks failed".to_owned()
+                } else {
+                    format!("failing checks: {}", names.join(", "))
+                };
                 let user_wrote_since = matches!((user_wrote_at, next.last_fix_wake_at.as_ref()), (Some(wrote), Some(woken)) if wrote > woken.as_str());
-                let attempts = if user_wrote_since { 0 } else { next.fix_attempts.unwrap_or(0) };
-                if policy.wake_on_failed_checks && (policy.max_fix_attempts == 0 || attempts < policy.max_fix_attempts) {
+                let attempts = if user_wrote_since {
+                    0
+                } else {
+                    next.fix_attempts.unwrap_or(0)
+                };
+                if policy.wake_on_failed_checks
+                    && (policy.max_fix_attempts == 0 || attempts < policy.max_fix_attempts)
+                {
                     next.wakes += 1;
                     wake = Some(if follows {
                         next.fix_attempts = Some(attempts + 1);
                         next.last_fix_wake_at = Some(at.clone());
-                        let of = if policy.max_fix_attempts == 0 { String::new() } else { format!(" of {}", policy.max_fix_attempts) };
+                        let of = if policy.max_fix_attempts == 0 {
+                            String::new()
+                        } else {
+                            format!(" of {}", policy.max_fix_attempts)
+                        };
                         format!(
                             "Pull request {label} checks failed ({detail}). Read them with `pull_request_read` (sections: checks), fix what broke, then commit and push to the pull request's branch. This is automatic attempt {}{of}; say so instead of pushing if the failure is not this change's.",
                             attempts + 1
@@ -146,6 +226,7 @@ pub fn evaluate_watch_transition(
             if !next.passed {
                 next.passed = true;
                 next.failed_checks.clear();
+                next.owed_checks = None;
                 next.fix_attempts = None;
                 end = !until_merged;
                 if policy.wake_on_passed {
@@ -156,11 +237,19 @@ pub fn evaluate_watch_transition(
         }
         _ => {}
     }
-    WatchOutcome { watch: next, end, wake }
+    WatchOutcome {
+        watch: next,
+        end,
+        wake,
+    }
 }
 
 /// What a link shows of its pull request, from a read of it.
-pub fn snapshot_of(summary: &PullRequestSummary, unresolved_review_threads: Option<u64>, at: &Timestamp) -> PullRequestSnapshot {
+pub fn snapshot_of(
+    summary: &PullRequestSummary,
+    unresolved_review_threads: Option<u64>,
+    at: &Timestamp,
+) -> PullRequestSnapshot {
     let time = |held: &Option<Option<String>>| held.clone().map(|inner| inner.map(Timestamp::from));
     PullRequestSnapshot {
         state: summary.state.clone(),
@@ -195,7 +284,9 @@ pub fn matches_comment_trigger(body: &str, trigger: &str) -> bool {
         l.eq_ignore_ascii_case(trig)
             || (l.len() > trig.len()
                 && l[..trig.len()].eq_ignore_ascii_case(trig)
-                && l.as_bytes().get(trig.len()).is_some_and(|b| b.is_ascii_whitespace()))
+                && l.as_bytes()
+                    .get(trig.len())
+                    .is_some_and(|b| b.is_ascii_whitespace()))
     })
 }
 
@@ -203,7 +294,10 @@ pub fn start(state: SharedState) {
     let shutdown = state.shutdown.clone();
     tokio::spawn(async move {
         // Initial short grace period so startup probes finish first (a test that sets its own pace waits that long instead).
-        let paced = std::env::var("DOMOVOI_PR_WATCHER_EVERY_MS").ok().and_then(|v| v.parse::<u64>().ok()).map(Duration::from_millis);
+        let paced = std::env::var("DOMOVOI_PR_WATCHER_EVERY_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map(Duration::from_millis);
         tokio::select! {
             () = shutdown.cancelled() => return,
             () = tokio::time::sleep(paced.unwrap_or(Duration::from_secs(10))) => {}
@@ -212,7 +306,10 @@ pub fn start(state: SharedState) {
             let (enabled, interval_secs) = {
                 let s = state.settings.read().await;
                 let enabled = s.pr_watcher_enabled.unwrap_or(true);
-                let secs = s.pr_watcher_interval_secs.unwrap_or(DEFAULT_INTERVAL_SECS).max(MIN_INTERVAL_SECS);
+                let secs = s
+                    .pr_watcher_interval_secs
+                    .unwrap_or(DEFAULT_INTERVAL_SECS)
+                    .max(MIN_INTERVAL_SECS);
                 (enabled, secs)
             };
             if enabled {
@@ -245,13 +342,17 @@ const UNWATCHED_THREAD_AGE_MS: i64 = 14 * 24 * 60 * 60 * 1000;
 const UNWATCHED_PER_CYCLE: usize = 20;
 
 /// When each unwatched link was last read (`project host repository number`).
-static UNWATCHED_READ: std::sync::LazyLock<std::sync::Mutex<HashMap<String, std::time::Instant>>> = std::sync::LazyLock::new(Default::default);
+static UNWATCHED_READ: std::sync::LazyLock<std::sync::Mutex<HashMap<String, std::time::Instant>>> =
+    std::sync::LazyLock::new(Default::default);
 
 /// Whether an unwatched link is due a read, marking it read if so.
 fn unwatched_due(key: &str) -> bool {
     let mut read = crate::util::locked(&UNWATCHED_READ);
     let now = std::time::Instant::now();
-    if read.get(key).is_some_and(|at| now.duration_since(*at) < UNWATCHED_EVERY) {
+    if read
+        .get(key)
+        .is_some_and(|at| now.duration_since(*at) < UNWATCHED_EVERY)
+    {
         return false;
     }
     read.insert(key.to_owned(), now);
@@ -259,44 +360,86 @@ fn unwatched_due(key: &str) -> bool {
 }
 
 async fn poll_watched_threads(state: &SharedState) {
-    let Ok(threads) = state.store.app_threads() else { return };
+    let Ok(threads) = state.store.app_threads() else {
+        return;
+    };
     // A read with its checks (a watched link) is not one without them.
     type WatchKey = (String, String, String, u64, bool);
-    let mut cache: HashMap<WatchKey, Option<(PullRequestSummary, Option<PullRequestChecks>)>> = HashMap::new();
+    let mut cache: HashMap<WatchKey, Option<(PullRequestSummary, Option<PullRequestChecks>)>> =
+        HashMap::new();
     let mut unwatched_read = 0;
     let now_ms = crate::time_fmt::now_millis();
     let settle_on_merge = state.settings.read().await.sidebar_auto_settle_on_merge != Some(false);
 
-    for t in threads.into_iter().filter(|t| t.deleted_at.is_none() && t.archived_at.is_none()) {
-        let recent = crate::time_fmt::millis_from_iso(t.updated_at.as_str()).is_some_and(|at| now_ms - at < UNWATCHED_THREAD_AGE_MS);
+    for t in threads
+        .into_iter()
+        .filter(|t| t.deleted_at.is_none() && t.archived_at.is_none())
+    {
+        let recent = crate::time_fmt::millis_from_iso(t.updated_at.as_str())
+            .is_some_and(|at| now_ms - at < UNWATCHED_THREAD_AGE_MS);
         let links = links_of(&t);
         for link in links.iter().filter(|link| is_visible(link)) {
-            let over = link.snapshot.as_ref().is_some_and(|snapshot| snapshot.state != PullRequestState::Open);
+            let over = link
+                .snapshot
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.state != PullRequestState::Open);
             if link.watch.is_none() {
-                let key = format!("{} {} {} {}", t.project_id, link.host, link.repository, link.number);
-                if over || !recent || unwatched_read >= UNWATCHED_PER_CYCLE || !unwatched_due(&key) {
+                let key = format!(
+                    "{} {} {} {}",
+                    t.project_id, link.host, link.repository, link.number
+                );
+                if over || !recent || unwatched_read >= UNWATCHED_PER_CYCLE || !unwatched_due(&key)
+                {
                     continue;
                 }
                 unwatched_read += 1;
             }
-            let cache_key: WatchKey = (t.project_id.as_str().to_owned(), link.host.clone(), link.repository.clone(), link.number, link.watch.is_some());
+            let cache_key: WatchKey = (
+                t.project_id.as_str().to_owned(),
+                link.host.clone(),
+                link.repository.clone(),
+                link.number,
+                link.watch.is_some(),
+            );
             let fetched = if let Some(entry) = cache.get(&cache_key) {
                 entry.clone()
             } else {
-                let res = read_for_agent(state, t.project_id.as_str(), &link.host, &link.repository, link.number, link.watch.is_some()).await.ok();
+                let res = read_for_agent(
+                    state,
+                    t.project_id.as_str(),
+                    &link.host,
+                    &link.repository,
+                    link.number,
+                    link.watch.is_some(),
+                )
+                .await
+                .ok();
                 cache.insert(cache_key, res.clone());
                 res
             };
-            let Some((summary, checks)) = fetched else { continue };
+            let Some((summary, checks)) = fetched else {
+                continue;
+            };
             let tid = t.id.as_str();
             let at = Timestamp::from(crate::time_fmt::iso_now());
             let stamp = crate::util::new_uuid();
 
             // What the link shows. Review conversations are counted again only when the pull request moved.
             let held = link.snapshot.as_ref();
-            let moved = held.and_then(|snapshot| snapshot.updated_at.as_ref()).map(Timestamp::as_str) != Some(summary.updated_at.as_str());
+            let moved = held
+                .and_then(|snapshot| snapshot.updated_at.as_ref())
+                .map(Timestamp::as_str)
+                != Some(summary.updated_at.as_str());
             let unresolved = if moved {
-                unresolved_review_threads(state, t.project_id.as_str(), &link.host, &link.repository, link.number).await.or(held.and_then(|snapshot| snapshot.unresolved_review_threads))
+                unresolved_review_threads(
+                    state,
+                    t.project_id.as_str(),
+                    &link.host,
+                    &link.repository,
+                    link.number,
+                )
+                .await
+                .or(held.and_then(|snapshot| snapshot.unresolved_review_threads))
             } else {
                 held.and_then(|snapshot| snapshot.unresolved_review_threads)
             };
@@ -320,8 +463,13 @@ async fn poll_watched_threads(state: &SharedState) {
             let mut woke = false;
             if let Some(watch) = &link.watch {
                 let shell = state.store.thread_shell(tid).ok().flatten();
-                let user_wrote_at = shell.as_ref().and_then(|shell| shell.latest_user_authored_message_at.as_ref()).and_then(Option::as_ref).map(Timestamp::as_str);
-                let outcome = evaluate_watch_transition(watch, &summary, checks.as_ref(), user_wrote_at, &at);
+                let user_wrote_at = shell
+                    .as_ref()
+                    .and_then(|shell| shell.latest_user_authored_message_at.as_ref())
+                    .and_then(Option::as_ref)
+                    .map(Timestamp::as_str);
+                let outcome =
+                    evaluate_watch_transition(watch, &summary, checks.as_ref(), user_wrote_at, &at);
                 if outcome.end || outcome.watch != *watch {
                     let sync = ThreadPullRequestWatchSync {
                         command_id: format!("pr-watch-sync:{stamp}").into(),
@@ -356,14 +504,22 @@ async fn poll_watched_threads(state: &SharedState) {
                         "creationSource": "server",
                         "dispatchMode": { "type": "queue_after_active" },
                     });
-                    let _ = crate::rpc::shell::dispatch_command(&state.orchestrator, dispatch_msg).await;
+                    let _ = crate::rpc::shell::dispatch_command(&state.orchestrator, dispatch_msg)
+                        .await;
                 }
             }
 
             // A merge settles the thread, when it was seen to happen and nothing else holds the thread open.
-            let merged_now = summary.state == PullRequestState::Merged && (link.watch.is_some() || held.is_some_and(|snapshot| snapshot.state == PullRequestState::Open));
+            let merged_now = summary.state == PullRequestState::Merged
+                && (link.watch.is_some()
+                    || held.is_some_and(|snapshot| snapshot.state == PullRequestState::Open));
             if merged_now && settle_on_merge && !woke && may_settle(state, &t, link) {
-                let settle = ThreadAutoSettle { command_id: format!("pr-merged-settle:{stamp}").into(), thread_id: tid.into(), snapshot_at: None, settled_at: None };
+                let settle = ThreadAutoSettle {
+                    command_id: format!("pr-merged-settle:{stamp}").into(),
+                    thread_id: tid.into(),
+                    snapshot_at: None,
+                    settled_at: None,
+                };
                 if let Err(e) = state.orchestrator.dispatch(settle.into()).await {
                     tracing::warn!(thread = %tid, "the thread was not settled after its pull request merged: {e}");
                 }
@@ -377,21 +533,54 @@ async fn poll_watched_threads(state: &SharedState) {
 /// it is under way or waiting on the user, and no other pull request it
 /// links is still open.
 fn may_settle(state: &SharedState, thread: &AppThread, merged: &PullRequestLink) -> bool {
-    let settled = thread.settled_override == Some(Some(SettledOverride::Settled)) || thread.settled_at.as_ref().and_then(Option::as_ref).is_some();
-    let told_to_stay = thread.auto_settle_disabled_at.as_ref().and_then(Option::as_ref).is_some() || thread.settled_override == Some(Some(SettledOverride::Active));
+    let settled = thread.settled_override == Some(Some(SettledOverride::Settled))
+        || thread
+            .settled_at
+            .as_ref()
+            .and_then(Option::as_ref)
+            .is_some();
+    let told_to_stay = thread
+        .auto_settle_disabled_at
+        .as_ref()
+        .and_then(Option::as_ref)
+        .is_some()
+        || thread.settled_override == Some(Some(SettledOverride::Active));
     if settled || told_to_stay {
         return false;
     }
-    let busy = state.store.thread_shell(thread.id.as_str()).ok().flatten().is_none_or(|shell| matches!(shell_status(&shell), ShellStatus::Working | ShellStatus::Approval));
+    let busy = state
+        .store
+        .thread_shell(thread.id.as_str())
+        .ok()
+        .flatten()
+        .is_none_or(|shell| {
+            matches!(
+                shell_status(&shell),
+                ShellStatus::Working | ShellStatus::Approval
+            )
+        });
     let other_open = links_of(thread).iter().any(|link| {
-        is_visible(link) && PullRequestKey::of(link) != PullRequestKey::of(merged) && link.snapshot.as_ref().is_some_and(|snapshot| snapshot.state == PullRequestState::Open)
+        is_visible(link)
+            && PullRequestKey::of(link) != PullRequestKey::of(merged)
+            && link
+                .snapshot
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.state == PullRequestState::Open)
     });
     !busy && !other_open
 }
 
 /// How many conversations on a pull request's diff are still open, if the host says.
-async fn unresolved_review_threads(state: &SharedState, project_id: &str, host: &str, repository: &str, number: u64) -> Option<u64> {
-    let threads = read_reviews_for_agent(state, project_id, host, repository, number).await.ok()?;
+async fn unresolved_review_threads(
+    state: &SharedState,
+    project_id: &str,
+    host: &str,
+    repository: &str,
+    number: u64,
+) -> Option<u64> {
+    let threads = read_reviews_for_agent(state, project_id, host, repository, number)
+        .await
+        .ok()?;
     Some(threads.len() as u64)
 }
 
@@ -416,7 +605,9 @@ async fn poll_monitored_projects(state: &SharedState) {
         if !visited_projects.insert(project_id.clone()) {
             continue;
         }
-        let Some((host, repository)) = crate::rpc::source_control::pull_requests::project_repository(state, &project_id).await else {
+        let Some((host, repository)) =
+            crate::rpc::source_control::pull_requests::project_repository(state, &project_id).await
+        else {
             continue;
         };
         let pr_ref = PrRef {
@@ -426,20 +617,47 @@ async fn poll_monitored_projects(state: &SharedState) {
             repository: repository.clone(),
             number: 1,
         };
-        let Ok(project) = require_project(state, &pr_ref).await else { continue };
+        let Ok(project) = require_project(state, &pr_ref).await else {
+            continue;
+        };
 
         let open_rows = match project.provider {
             Provider::GitHub => {
-                let listing = Listing { state: "open", involvement: None, query: None, fetch: 25 };
-                github::list(&project, &listing, crate::time_fmt::now_millis() as u64).await.ok().unwrap_or_default()
-            }
-            Provider::GitLab => {
-                let listing = Listing { state: "open", involvement: None, query: None, fetch: 25 };
-                let narrowing = gitlab::Narrowing { labels: vec![], excluded_labels: vec![], author: None, draft: None, review: None };
-                gitlab::list(&project, &listing, "", &narrowing, crate::time_fmt::now_millis() as u64)
+                let listing = Listing {
+                    state: "open",
+                    involvement: None,
+                    query: None,
+                    fetch: 25,
+                };
+                github::list(&project, &listing, crate::time_fmt::now_millis() as u64)
                     .await
                     .ok()
                     .unwrap_or_default()
+            }
+            Provider::GitLab => {
+                let listing = Listing {
+                    state: "open",
+                    involvement: None,
+                    query: None,
+                    fetch: 25,
+                };
+                let narrowing = gitlab::Narrowing {
+                    labels: vec![],
+                    excluded_labels: vec![],
+                    author: None,
+                    draft: None,
+                    review: None,
+                };
+                gitlab::list(
+                    &project,
+                    &listing,
+                    "",
+                    &narrowing,
+                    crate::time_fmt::now_millis() as u64,
+                )
+                .await
+                .ok()
+                .unwrap_or_default()
             }
         };
 
@@ -457,16 +675,25 @@ async fn poll_monitored_projects(state: &SharedState) {
                 Provider::GitLab => gitlab::guide_source(&project, number).await.ok(),
             };
             let Some(source) = source else { continue };
-            let Some(head_sha) = source.head.clone() else { continue };
+            let Some(head_sha) = source.head.clone() else {
+                continue;
+            };
 
             // Auto-review on new PR / new head push.
             if auto_review {
                 let latest = review_store::latest_for_pr(&db, &pr_key, Some(head_sha.clone()));
                 let already_covered = latest.run.as_ref().is_some_and(|r| {
-                    r.head_sha == head_sha && matches!(r.status.as_str(), "queued" | "running" | "validated" | "published")
+                    r.head_sha == head_sha
+                        && matches!(
+                            r.status.as_str(),
+                            "queued" | "running" | "validated" | "published"
+                        )
                 });
                 if !already_covered {
-                    let is_stacked = !matches!(source.base_branch.as_str(), "main" | "master" | "develop" | "trunk");
+                    let is_stacked = !matches!(
+                        source.base_branch.as_str(),
+                        "main" | "master" | "develop" | "trunk"
+                    );
                     let _ = review::start_review(
                         state.clone(),
                         StartReviewInput {
@@ -503,7 +730,10 @@ async fn poll_monitored_projects(state: &SharedState) {
                         if is_comment_processed(&db, &project_id, &comment.id) {
                             continue;
                         }
-                        let is_stacked = !matches!(source.base_branch.as_str(), "main" | "master" | "develop" | "trunk");
+                        let is_stacked = !matches!(
+                            source.base_branch.as_str(),
+                            "main" | "master" | "develop" | "trunk"
+                        );
                         let started = review::start_review(
                             state.clone(),
                             StartReviewInput {
@@ -532,7 +762,15 @@ async fn poll_monitored_projects(state: &SharedState) {
                                 Provider::GitHub => crate::gh::run(
                                     project.cwd(),
                                     &project.host,
-                                    &["pr", "comment", &number.to_string(), "--repo", &project.repository, "--body", &ack],
+                                    &[
+                                        "pr",
+                                        "comment",
+                                        &number.to_string(),
+                                        "--repo",
+                                        &project.repository,
+                                        "--body",
+                                        &ack,
+                                    ],
                                     None,
                                 )
                                 .await
@@ -551,8 +789,12 @@ async fn poll_monitored_projects(state: &SharedState) {
 
 fn load_or_init_cursor(db: &crate::db::Db, project_id: &str) -> String {
     if let Ok(Some(since)) = db.read(|c| {
-        c.query_row("SELECT comment_cursor_since FROM pr_watcher_cursors WHERE project_id = ?1", params![project_id], |r| r.get::<_, String>(0))
-            .optional()
+        c.query_row(
+            "SELECT comment_cursor_since FROM pr_watcher_cursors WHERE project_id = ?1",
+            params![project_id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
     }) {
         return since;
     }
@@ -589,7 +831,13 @@ fn is_comment_processed(db: &crate::db::Db, project_id: &str, comment_id: &str) 
     .is_some()
 }
 
-fn record_comment_activation(db: &crate::db::Db, project_id: &str, comment_id: &str, pr_number: u64, run_id: Option<&str>) {
+fn record_comment_activation(
+    db: &crate::db::Db,
+    project_id: &str,
+    comment_id: &str,
+    pr_number: u64,
+    run_id: Option<&str>,
+) {
     let now = crate::time_fmt::iso_now();
     let _ = db.with(|c| {
         c.execute(
@@ -606,8 +854,15 @@ fn record_comment_activation(db: &crate::db::Db, project_id: &str, comment_id: &
 pub fn webhook_pr_event_number(body: &Value) -> Option<u64> {
     body.pointer("/pull_request/number")
         .and_then(Value::as_u64)
-        .or_else(|| body.pointer("/issue/number").and_then(Value::as_u64).filter(|_| body.pointer("/issue/pull_request").is_some()))
-        .or_else(|| body.pointer("/object_attributes/iid").and_then(Value::as_u64))
+        .or_else(|| {
+            body.pointer("/issue/number")
+                .and_then(Value::as_u64)
+                .filter(|_| body.pointer("/issue/pull_request").is_some())
+        })
+        .or_else(|| {
+            body.pointer("/object_attributes/iid")
+                .and_then(Value::as_u64)
+        })
 }
 
 #[cfg(test)]
@@ -662,37 +917,152 @@ mod tests {
     }
 
     /// A read of the pull request at `head`, with these checks failing (`None`: the state alone).
-    fn read(watch: &PullRequestWatch, head: &str, state: &str, failing: Option<&[&str]>, user_wrote_at: Option<&str>, minute: u32) -> WatchOutcome {
+    fn read(
+        watch: &PullRequestWatch,
+        head: &str,
+        state: &str,
+        failing: Option<&[&str]>,
+        user_wrote_at: Option<&str>,
+        minute: u32,
+    ) -> WatchOutcome {
         let mut s = summary("open", Some(state));
         s.head_sha = Some(head.to_owned());
-        evaluate_watch_transition(watch, &s, failing.map(checks).as_ref(), user_wrote_at, &at(minute))
+        evaluate_watch_transition(
+            watch,
+            &s,
+            failing.map(checks).as_ref(),
+            user_wrote_at,
+            &at(minute),
+        )
     }
 
     #[test]
     fn a_watch_an_agent_started_wakes_it_for_every_transition_once() {
         // Pending: nothing to tell, nothing to keep.
-        let quiet = evaluate_watch_transition(&watch(None), &summary("open", Some("pending")), None, None, &at(1));
-        assert_eq!((quiet.end, quiet.wake.clone(), quiet.watch == watch(None)), (false, None, true));
+        let quiet = evaluate_watch_transition(
+            &watch(None),
+            &summary("open", Some("pending")),
+            None,
+            None,
+            &at(1),
+        );
+        assert_eq!(
+            (quiet.end, quiet.wake.clone(), quiet.watch == watch(None)),
+            (false, None, true)
+        );
 
         // Passing on `until: checks` wakes and ends the watch.
-        let n = evaluate_watch_transition(&watch(None), &summary("open", Some("passing")), None, None, &at(1));
-        assert!(n.end && n.wake.as_deref().is_some_and(|m| m.contains("passing")), "{n:?}");
+        let n = evaluate_watch_transition(
+            &watch(None),
+            &summary("open", Some("passing")),
+            None,
+            None,
+            &at(1),
+        );
+        assert!(
+            n.end && n.wake.as_deref().is_some_and(|m| m.contains("passing")),
+            "{n:?}"
+        );
 
         // Passing on `until: merged` wakes once and keeps watching: the next read of the same state says nothing.
-        let n = evaluate_watch_transition(&watch(Some("merged")), &summary("open", Some("passing")), None, None, &at(1));
+        let n = evaluate_watch_transition(
+            &watch(Some("merged")),
+            &summary("open", Some("passing")),
+            None,
+            None,
+            &at(1),
+        );
         assert!(!n.end && n.wake.is_some() && n.watch.passed);
-        let again = evaluate_watch_transition(&n.watch, &summary("open", Some("passing")), None, None, &at(2));
-        assert_eq!((again.wake, again.watch == n.watch), (None, true), "told once");
+        let again = evaluate_watch_transition(
+            &n.watch,
+            &summary("open", Some("passing")),
+            None,
+            None,
+            &at(2),
+        );
+        assert_eq!(
+            (again.wake, again.watch == n.watch),
+            (None, true),
+            "told once"
+        );
 
         // Failed checks whose names the host does not give are told once too.
-        let failed = evaluate_watch_transition(&watch(Some("merged")), &summary("open", Some("failing")), None, None, &at(1));
-        assert!(failed.wake.as_deref().is_some_and(|m| m.contains("one or more checks failed")));
-        assert_eq!(evaluate_watch_transition(&failed.watch, &summary("open", Some("failing")), None, None, &at(2)).wake, None);
-        assert_eq!(failed.watch.fix_attempts, None, "no attempts are counted for a watch without a policy");
+        let failed = evaluate_watch_transition(
+            &watch(Some("merged")),
+            &summary("open", Some("failing")),
+            None,
+            None,
+            &at(1),
+        );
+        assert!(
+            failed
+                .wake
+                .as_deref()
+                .is_some_and(|m| m.contains("one or more checks failed"))
+        );
+        assert_eq!(
+            evaluate_watch_transition(
+                &failed.watch,
+                &summary("open", Some("failing")),
+                None,
+                None,
+                &at(2)
+            )
+            .wake,
+            None
+        );
+        assert_eq!(
+            failed.watch.fix_attempts, None,
+            "no attempts are counted for a watch without a policy"
+        );
 
         // Merged wakes and ends the watch.
-        let n = evaluate_watch_transition(&watch(Some("merged")), &summary("merged", Some("passing")), None, None, &at(1));
+        let n = evaluate_watch_transition(
+            &watch(Some("merged")),
+            &summary("merged", Some("passing")),
+            None,
+            None,
+            &at(1),
+        );
         assert!(n.end && n.wake.as_deref().is_some_and(|m| m.contains("merged")));
+    }
+
+    #[test]
+    fn a_watch_for_the_checks_lasts_until_every_check_has_finished() {
+        let rows = |rows: &[(&str, &str)]| -> PullRequestChecks {
+            let rows: Vec<Value> = rows.iter().map(|(name, status)| json!({ "name": name, "status": status, "description": null, "url": null })).collect();
+            serde_json::from_value(json!({ "state": "open", "checks": rows })).unwrap()
+        };
+        let failing = summary("open", Some("failing"));
+        let see = |watch: &PullRequestWatch, checks: &PullRequestChecks| {
+            evaluate_watch_transition(watch, &failing, Some(checks), None, &at(1))
+        };
+        // A failure is told at once, and the watch waits for what still runs.
+        let first = see(
+            &watch(None),
+            &rows(&[("lint", "failure"), ("test", "pending"), ("doc", "success")]),
+        );
+        assert!(first.wake.as_deref().is_some_and(|m| m.contains("lint")));
+        assert!(!first.end);
+        let again = see(
+            &first.watch,
+            &rows(&[("lint", "failure"), ("test", "pending"), ("doc", "success")]),
+        );
+        assert_eq!((again.wake, again.end), (None, false));
+        // The rest finished: told once more, and the watch is over.
+        let done = see(
+            &again.watch,
+            &rows(&[("lint", "failure"), ("test", "success"), ("doc", "success")]),
+        );
+        assert!(
+            done.wake
+                .as_deref()
+                .is_some_and(|m| m.contains("2 passed, 1 still failing: lint")),
+            "{done:?}"
+        );
+        assert!(done.end && done.watch.owed_checks.is_none());
+        // Nothing running at the failure: it ends there.
+        assert!(see(&watch(None), &rows(&[("lint", "failure")])).end);
     }
 
     #[test]
@@ -702,58 +1072,173 @@ mod tests {
 
         // Passing checks and a merge change what is shown and wake nobody.
         let passed = read(&following, "a1", "passing", None, None, 1);
-        assert_eq!((passed.wake.clone(), passed.end, passed.watch.passed), (None, false, true));
-        let merged = evaluate_watch_transition(&following, &summary("merged", Some("passing")), None, None, &at(1));
+        assert_eq!(
+            (passed.wake.clone(), passed.end, passed.watch.passed),
+            (None, false, true)
+        );
+        let merged = evaluate_watch_transition(
+            &following,
+            &summary("merged", Some("passing")),
+            None,
+            None,
+            &at(1),
+        );
         assert_eq!((merged.wake, merged.end), (None, true));
 
         // The first failure wakes the agent, with what to do and which attempt it is.
-        let first = read(&following, "a1", "failing", Some(&["lint", "test"]), None, 1);
+        let first = read(
+            &following,
+            "a1",
+            "failing",
+            Some(&["lint", "test"]),
+            None,
+            1,
+        );
         let told = first.wake.clone().expect("a wake");
-        assert!(told.contains("failing checks: lint, test") && told.contains("automatic attempt 1 of 2") && told.contains("pull_request_read"), "{told}");
-        assert_eq!((first.watch.fix_attempts, first.watch.last_fix_wake_at.clone(), first.end), (Some(1), Some(at(1)), false));
+        assert!(
+            told.contains("failing checks: lint, test")
+                && told.contains("automatic attempt 1 of 2")
+                && told.contains("pull_request_read"),
+            "{told}"
+        );
+        assert_eq!(
+            (
+                first.watch.fix_attempts,
+                first.watch.last_fix_wake_at.clone(),
+                first.end
+            ),
+            (Some(1), Some(at(1)), false)
+        );
         // The same failure read again is not told again.
-        assert_eq!(read(&first.watch, "a1", "failing", Some(&["test", "lint"]), None, 2).wake, None);
+        assert_eq!(
+            read(
+                &first.watch,
+                "a1",
+                "failing",
+                Some(&["test", "lint"]),
+                None,
+                2
+            )
+            .wake,
+            None
+        );
 
         // The agent pushes; the new head fails differently: the second attempt.
         let second = read(&first.watch, "b2", "failing", Some(&["test"]), None, 3);
-        assert!(second.wake.as_deref().is_some_and(|m| m.contains("automatic attempt 2 of 2")));
+        assert!(
+            second
+                .wake
+                .as_deref()
+                .is_some_and(|m| m.contains("automatic attempt 2 of 2"))
+        );
         assert_eq!(second.watch.fix_attempts, Some(2));
         // It pushes again and it still fails: the bound holds, and what failed is still recorded.
         let third = read(&second.watch, "c3", "failing", Some(&["test"]), None, 5);
-        assert_eq!((third.wake.clone(), third.watch.fix_attempts, third.watch.failed_checks.clone()), (None, Some(2), vec!["test".to_owned()]));
-        assert_eq!(read(&third.watch, "c3", "failing", Some(&["test"]), None, 6).watch, third.watch, "and nothing changes while it stays so");
+        assert_eq!(
+            (
+                third.wake.clone(),
+                third.watch.fix_attempts,
+                third.watch.failed_checks.clone()
+            ),
+            (None, Some(2), vec!["test".to_owned()])
+        );
+        assert_eq!(
+            read(&third.watch, "c3", "failing", Some(&["test"]), None, 6).watch,
+            third.watch,
+            "and nothing changes while it stays so"
+        );
 
         // The user writes in the thread: the agent has its attempts back.
-        let after_user = read(&third.watch, "d4", "failing", Some(&["test"]), Some("2026-01-01T00:07:00.000Z"), 8);
-        assert!(after_user.wake.as_deref().is_some_and(|m| m.contains("automatic attempt 1 of 2")), "{after_user:?}");
+        let after_user = read(
+            &third.watch,
+            "d4",
+            "failing",
+            Some(&["test"]),
+            Some("2026-01-01T00:07:00.000Z"),
+            8,
+        );
+        assert!(
+            after_user
+                .wake
+                .as_deref()
+                .is_some_and(|m| m.contains("automatic attempt 1 of 2")),
+            "{after_user:?}"
+        );
         // Words written before the last wake do not count.
-        assert_eq!(read(&third.watch, "d4", "failing", Some(&["test"]), Some("2026-01-01T00:02:00.000Z"), 8).wake, None);
+        assert_eq!(
+            read(
+                &third.watch,
+                "d4",
+                "failing",
+                Some(&["test"]),
+                Some("2026-01-01T00:02:00.000Z"),
+                8
+            )
+            .wake,
+            None
+        );
 
         // Passing checks start the count again.
         let green = read(&third.watch, "e5", "passing", None, None, 9);
-        assert_eq!((green.wake.clone(), green.watch.fix_attempts, green.watch.failed_checks.is_empty()), (None, None, true));
-        assert!(read(&green.watch, "f6", "failing", Some(&["test"]), None, 10).wake.as_deref().is_some_and(|m| m.contains("attempt 1 of 2")));
+        assert_eq!(
+            (
+                green.wake.clone(),
+                green.watch.fix_attempts,
+                green.watch.failed_checks.is_empty()
+            ),
+            (None, None, true)
+        );
+        assert!(
+            read(&green.watch, "f6", "failing", Some(&["test"]), None, 10)
+                .wake
+                .as_deref()
+                .is_some_and(|m| m.contains("attempt 1 of 2"))
+        );
 
         // A policy that does not wake for failures only records them; no limit is no limit.
         let mut quiet = watch(Some("merged"));
         quiet.policy = Some(PullRequestWatchPolicy::following(false, 2));
         let seen = read(&quiet, "a1", "failing", Some(&["lint"]), None, 1);
-        assert_eq!((seen.wake, seen.watch.failed_checks), (None, vec!["lint".to_owned()]));
+        assert_eq!(
+            (seen.wake, seen.watch.failed_checks),
+            (None, vec!["lint".to_owned()])
+        );
         let mut unbounded = watch(Some("merged"));
         unbounded.policy = Some(PullRequestWatchPolicy::following(true, 0));
         unbounded.fix_attempts = Some(40);
-        assert!(read(&unbounded, "a1", "failing", Some(&["lint"]), None, 1).wake.as_deref().is_some_and(|m| m.contains("automatic attempt 41;")));
+        assert!(
+            read(&unbounded, "a1", "failing", Some(&["lint"]), None, 1)
+                .wake
+                .as_deref()
+                .is_some_and(|m| m.contains("automatic attempt 41;"))
+        );
     }
 
     #[test]
     fn a_snapshot_is_what_a_read_says() {
         let mut s = summary("open", Some("failing"));
-        s.review_decision = Some(Some(domovoi_model::typed::PullRequestReviewDecision::ChangesRequested));
+        s.review_decision = Some(Some(
+            domovoi_model::typed::PullRequestReviewDecision::ChangesRequested,
+        ));
         s.is_draft = Some(true);
         let made = snapshot_of(&s, Some(2), &at(1));
-        assert_eq!((made.state.as_str(), made.title.as_str(), made.is_draft, made.unresolved_review_threads), ("open", "Test", true, Some(2)));
-        assert_eq!(made.checks_state, Some(Some(PullRequestChecksState::Failing)));
-        assert_eq!(made.updated_at.as_ref().map(Timestamp::as_str), Some("2026-01-01T00:00:00.000Z"));
+        assert_eq!(
+            (
+                made.state.as_str(),
+                made.title.as_str(),
+                made.is_draft,
+                made.unresolved_review_threads
+            ),
+            ("open", "Test", true, Some(2))
+        );
+        assert_eq!(
+            made.checks_state,
+            Some(Some(PullRequestChecksState::Failing))
+        );
+        assert_eq!(
+            made.updated_at.as_ref().map(Timestamp::as_str),
+            Some("2026-01-01T00:00:00.000Z")
+        );
         // Read again later with nothing changed: the same, whenever it was read.
         assert!(same_snapshot(&made, &snapshot_of(&s, Some(2), &at(9))));
         assert!(!same_snapshot(&made, &snapshot_of(&s, Some(3), &at(9))));
@@ -762,9 +1247,21 @@ mod tests {
     #[test]
     fn matches_comment_triggers_and_webhook_payloads() {
         assert!(matches_comment_trigger("/review", "/review"));
-        assert!(matches_comment_trigger("Looks ready\n/review full", "/review"));
-        assert!(!matches_comment_trigger("/reviewer please check", "/review"));
-        assert_eq!(webhook_pr_event_number(&json!({ "pull_request": { "number": 42 } })), Some(42));
-        assert_eq!(webhook_pr_event_number(&json!({ "object_attributes": { "iid": 9 } })), Some(9));
+        assert!(matches_comment_trigger(
+            "Looks ready\n/review full",
+            "/review"
+        ));
+        assert!(!matches_comment_trigger(
+            "/reviewer please check",
+            "/review"
+        ));
+        assert_eq!(
+            webhook_pr_event_number(&json!({ "pull_request": { "number": 42 } })),
+            Some(42)
+        );
+        assert_eq!(
+            webhook_pr_event_number(&json!({ "object_attributes": { "iid": 9 } })),
+            Some(9)
+        );
     }
 }

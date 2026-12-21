@@ -48,7 +48,10 @@ pub(crate) use unknown_member;
 
 /// Takes the string field `tag` out of `fields`, leaving its key where it is,
 /// so the record can be matched on its tag and then taken apart.
-pub(crate) fn take_tag<E: Error>(fields: &mut Map<String, Value>, tag: &'static str) -> Result<String, E> {
+pub(crate) fn take_tag<E: Error>(
+    fields: &mut Map<String, Value>,
+    tag: &'static str,
+) -> Result<String, E> {
     match fields.get_mut(tag) {
         Some(Value::String(value)) => Ok(std::mem::take(value)),
         Some(_) => Err(E::custom(format_args!("`{tag}` is not a string"))),
@@ -57,7 +60,11 @@ pub(crate) fn take_tag<E: Error>(fields: &mut Map<String, Value>, tag: &'static 
 }
 
 /// Puts back what [`take_tag`] took, for a record that is kept whole.
-pub(crate) fn restore_tag(mut fields: Map<String, Value>, tag: &'static str, value: String) -> Map<String, Value> {
+pub(crate) fn restore_tag(
+    mut fields: Map<String, Value>,
+    tag: &'static str,
+    value: String,
+) -> Map<String, Value> {
     if let Some(Value::String(slot)) = fields.get_mut(tag) {
         *slot = value;
     }
@@ -191,22 +198,46 @@ pub struct ProjectShell {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub has_custom_title: Option<bool>,
     pub workspace_root: String,
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub repository_identity: Option<Option<RepositoryIdentity>>,
     pub default_model_selection: Option<ModelSelection>,
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub default_thread_env_mode: Option<Option<ThreadEnvMode>>,
     /// Whether the server pulls the checkout in the background.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_pull: Option<bool>,
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub favicon_path: Option<Option<String>>,
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub project_icon: Option<Option<ProjectIcon>>,
     pub scripts: Vec<ProjectScript>,
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub pinned_at: Option<Option<Timestamp>>,
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub archived_at: Option<Option<Timestamp>>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
@@ -220,22 +251,46 @@ pub struct Project {
     pub id: ProjectId,
     pub title: String,
     pub workspace_root: String,
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub repository_identity: Option<Option<RepositoryIdentity>>,
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub favicon_path: Option<Option<String>>,
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub project_icon: Option<Option<ProjectIcon>>,
     pub default_model_selection: Option<ModelSelection>,
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub default_thread_env_mode: Option<Option<ThreadEnvMode>>,
     /// Whether the server pulls the checkout in the background.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_pull: Option<bool>,
     pub scripts: Vec<ProjectScript>,
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub pinned_at: Option<Option<Timestamp>>,
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub archived_at: Option<Option<Timestamp>>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
@@ -268,6 +323,32 @@ pub struct ProjectCreateNewResult {
 #[serde(rename_all = "camelCase")]
 pub struct ProjectCreateFromThreadResult {
     pub project_id: ProjectId,
+}
+
+/// Where `threads.moveWorkspace` moves a thread (`ThreadWorkspaceDestination`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum ThreadWorkspaceDestination {
+    /// Another project's folder.
+    #[serde(rename_all = "camelCase")]
+    Project { project_id: ProjectId },
+    /// Any folder of the server's machine.
+    Directory { path: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadMoveWorkspaceInput {
+    pub thread_id: ThreadId,
+    pub target: ThreadWorkspaceDestination,
+}
+
+/// Where the thread works now.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadMoveWorkspaceResult {
+    pub project_id: ProjectId,
+    pub cwd: String,
 }
 
 /// How many older settled threads a project has (`OrchestrationV2OlderSettledCount`).
@@ -327,8 +408,26 @@ pub struct ShellHttpSnapshot {
 impl ShellHttpSnapshot {
     /// The snapshot itself and the name of its repository identities.
     pub fn into_parts(self) -> (ShellSnapshot, Option<String>) {
-        let Self { schema_version, snapshot_sequence, threads, archived_threads, projects, older_settled, project_identities } = self;
-        (ShellSnapshot { schema_version, snapshot_sequence, threads, archived_threads, projects, older_settled }, project_identities)
+        let Self {
+            schema_version,
+            snapshot_sequence,
+            threads,
+            archived_threads,
+            projects,
+            older_settled,
+            project_identities,
+        } = self;
+        (
+            ShellSnapshot {
+                schema_version,
+                snapshot_sequence,
+                threads,
+                archived_threads,
+                projects,
+                older_settled,
+            },
+            project_identities,
+        )
     }
 }
 
@@ -379,11 +478,21 @@ impl<'de> Deserialize<'de> for ShellHttpAnswer {
             return Ok(Self::Resumable);
         }
         Ok(Self::Snapshot(Box::new(ShellHttpSnapshot {
-            schema_version: body.schema_version.ok_or_else(|| D::Error::missing_field("schemaVersion"))?,
-            snapshot_sequence: body.snapshot_sequence.ok_or_else(|| D::Error::missing_field("snapshotSequence"))?,
-            threads: body.threads.ok_or_else(|| D::Error::missing_field("threads"))?,
-            archived_threads: body.archived_threads.ok_or_else(|| D::Error::missing_field("archivedThreads"))?,
-            projects: body.projects.ok_or_else(|| D::Error::missing_field("projects"))?,
+            schema_version: body
+                .schema_version
+                .ok_or_else(|| D::Error::missing_field("schemaVersion"))?,
+            snapshot_sequence: body
+                .snapshot_sequence
+                .ok_or_else(|| D::Error::missing_field("snapshotSequence"))?,
+            threads: body
+                .threads
+                .ok_or_else(|| D::Error::missing_field("threads"))?,
+            archived_threads: body
+                .archived_threads
+                .ok_or_else(|| D::Error::missing_field("archivedThreads"))?,
+            projects: body
+                .projects
+                .ok_or_else(|| D::Error::missing_field("projects"))?,
             older_settled: body.older_settled,
             project_identities: body.project_identities,
         })))
@@ -443,13 +552,27 @@ pub enum ShellStreamItem {
         resolved_repository_identity_roots: Option<Vec<String>>,
     },
     #[serde(rename = "project.updated")]
-    ProjectUpdated { sequence: u64, project: Box<ProjectShell> },
+    ProjectUpdated {
+        sequence: u64,
+        project: Box<ProjectShell>,
+    },
     #[serde(rename = "project.removed")]
-    ProjectRemoved { sequence: u64, project_id: ProjectId },
+    ProjectRemoved {
+        sequence: u64,
+        project_id: ProjectId,
+    },
     #[serde(rename = "thread.updated")]
-    ThreadUpdated { sequence: u64, location: ShellThreadLocation, thread: Box<ThreadShell> },
+    ThreadUpdated {
+        sequence: u64,
+        location: ShellThreadLocation,
+        thread: Box<ThreadShell>,
+    },
     #[serde(rename = "thread.removed")]
-    ThreadRemoved { sequence: u64, location: ShellThreadLocation, thread_id: ThreadId },
+    ThreadRemoved {
+        sequence: u64,
+        location: ShellThreadLocation,
+        thread_id: ThreadId,
+    },
     #[serde(untagged)]
     Other(UnknownShellStreamItem),
 }
@@ -465,7 +588,9 @@ impl ShellStreamItem {
     pub fn from_value(item: Value) -> serde_json::Result<Self> {
         match item {
             Value::Object(fields) => Self::from_fields(fields),
-            _ => Err(serde_json::Error::custom("a shell stream item is an object")),
+            _ => Err(serde_json::Error::custom(
+                "a shell stream item is an object",
+            )),
         }
     }
 
@@ -475,21 +600,35 @@ impl ShellStreamItem {
         match Self::of_known_kind::<E>(&kind, &mut fields) {
             Ok(Some(item)) => Ok(item),
             Ok(None) => Ok(Self::Other(restore_tag(fields, "kind", kind).into())),
-            Err(error) => Err(E::custom(format_args!("shell stream item `{kind}`: {error}"))),
+            Err(error) => Err(E::custom(format_args!(
+                "shell stream item `{kind}`: {error}"
+            ))),
         }
     }
 
     /// The item of `kind` in `fields`, or `None` for a kind this build does not know.
-    fn of_known_kind<E: Error>(kind: &str, fields: &mut Map<String, Value>) -> Result<Option<Self>, E> {
+    fn of_known_kind<E: Error>(
+        kind: &str,
+        fields: &mut Map<String, Value>,
+    ) -> Result<Option<Self>, E> {
         Ok(Some(match kind {
             "synchronized" => Self::Synchronized,
             "snapshot-required" => Self::SnapshotRequired,
             "snapshot" => Self::Snapshot {
                 snapshot: required(fields, "snapshot")?,
-                resolved_repository_identity_roots: optional(fields, "resolvedRepositoryIdentityRoots")?,
+                resolved_repository_identity_roots: optional(
+                    fields,
+                    "resolvedRepositoryIdentityRoots",
+                )?,
             },
-            "project.updated" => Self::ProjectUpdated { sequence: required(fields, "sequence")?, project: required(fields, "project")? },
-            "project.removed" => Self::ProjectRemoved { sequence: required(fields, "sequence")?, project_id: required(fields, "projectId")? },
+            "project.updated" => Self::ProjectUpdated {
+                sequence: required(fields, "sequence")?,
+                project: required(fields, "project")?,
+            },
+            "project.removed" => Self::ProjectRemoved {
+                sequence: required(fields, "sequence")?,
+                project_id: required(fields, "projectId")?,
+            },
             "thread.updated" => Self::ThreadUpdated {
                 sequence: required(fields, "sequence")?,
                 location: required(fields, "location")?,

@@ -100,8 +100,8 @@ you have. [Codex in Domovoi](codex.md) has the whole of it; what you meet:
 - **A Codex that exited is started again by the next turn.** A server restart
   is no longer needed.
 
-`DOMOVOI_CLAUDE_DRIVER=stream-json` in the server's environment runs the old
-driver, for as long as it is kept.
+The older Claude Code driver is gone, and `DOMOVOI_CLAUDE_DRIVER` with it: the
+variable is ignored. Its threads go on in the same sessions.
 
 ## Names that changed
 

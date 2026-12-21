@@ -2,7 +2,7 @@
 
 Domovoi runs Codex through [`codex app-server`](https://learn.chatgpt.com/docs/app-server), the interface OpenAI documents for apps that embed Codex, started from the `codex` you installed. OpenAI's code makes every request and holds every credential; Domovoi speaks JSON-RPC to it over the process's input and output.
 
-One app-server serves every Codex thread. It starts with the first Codex turn, and again with the next turn if it exited. Titles, branch names, commit messages, pull request texts and reviews are written by `codex exec`, read-only and without a session.
+One app-server serves every Codex thread on OpenAI. It starts with the first Codex turn, and again with the next turn if it exited. A thread on a [model service](model-services.md) runs in that service's own app-server instead. Titles, branch names, commit messages, pull request texts, reviews and [prompt suggestions](configuration.md#prompt-suggestions-what-they-cost) are written by `codex exec`, read-only and without a session.
 
 ## What Domovoi never does
 
@@ -66,6 +66,10 @@ A mode this version does not know is treated as `approval-required`. Every appro
 Every method Domovoi calls is in the stable protocol of `codex` 0.170: `initialize`, `account/read`, `account/rateLimits/read`, `model/list`, `thread/start`, `thread/resume`, `thread/fork`, `thread/revert`, `turn/start`, `turn/interrupt`, `turn/steer`, and `feedback/upload` when you send feedback. The turns' app-server also asks for the experimental protocol, for two fields of `turn/start`: the collaboration mode (plan first) and the context that describes Domovoi's tools. The provider check's does not.
 
 `<home>/userdata/logs/provider/codex-app-server.ndjson` has what the turns' app-server sent, and of what Domovoi sent it each request's method. Only the handshake is logged with its parameters; prompts are not.
+
+## Other APIs
+
+Codex can also run on an API that speaks OpenAI's Responses API, such as DeepSeek, Z.ai (GLM) or vLLM, LM Studio or Ollama on your own machine or network. Add it as a [model service](model-services.md). Its models then appear in Codex's model picker, and it can be made Codex's default for new work. Each service gets its own `codex app-server`, which receives the service's key in its environment. Work on a service is billed to that key, and the ChatGPT plan settings above do not apply to it.
 
 ## Turning it off
 

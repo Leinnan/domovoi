@@ -16,18 +16,32 @@ use crate::requests;
 use crate::rpc::Route;
 use crate::update::{self, Cmd, command_id, dispatch, now, send_outgoing, uuid};
 use crux_core::{Command, render::render};
-use domovoi_model::typed::command::{MessageDispatch, ThreadDelete, ThreadFork, ThreadInteractionModeSet, ThreadStop};
-use domovoi_model::typed::{Actor, CreationSource, DispatchMode, ForkSourcePoint, Thread, ThreadStreamItem, TurnItem};
+use domovoi_model::typed::command::{
+    MessageDispatch, ThreadDelete, ThreadFork, ThreadInteractionModeSet, ThreadStop,
+};
+use domovoi_model::typed::{
+    Actor, CreationSource, DispatchMode, ForkSourcePoint, Thread, ThreadStreamItem, TurnItem,
+};
 
 /// The panel tab a side chat is shown in.
-pub const PANEL_TAB: &str = "side-chat";
+pub const PANEL_TAB: crate::client::PanelTab = crate::client::PanelTab::SideChat;
 
 /// The most of a whole reply quoted when asked about all of it.
 const WHOLE_REPLY_CHARS: usize = 4000;
 
 /// `text` as a markdown block quote.
 pub fn quote_block(text: &str) -> String {
-    text.trim_end().lines().map(|line| if line.trim().is_empty() { ">".to_owned() } else { format!("> {line}") }).collect::<Vec<_>>().join("\n")
+    text.trim_end()
+        .lines()
+        .map(|line| {
+            if line.trim().is_empty() {
+                ">".to_owned()
+            } else {
+                format!("> {line}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// The first message: the quote, then the question.
@@ -41,7 +55,13 @@ fn message_text(quote: Option<&SideQuote>, question: &str) -> String {
 /// The text of the reply `item_id` of the open thread, cut to a length a
 /// quote can carry.
 fn whole_reply(model: &Model, item_id: &str) -> String {
-    let Some(thread) = model.selected_thread.as_deref().and_then(|tid| model.held_thread(tid)) else { return String::new() };
+    let Some(thread) = model
+        .selected_thread
+        .as_deref()
+        .and_then(|tid| model.held_thread(tid))
+    else {
+        return String::new();
+    };
     let text = match thread.turn_items.get(item_id) {
         Some(TurnItem::AssistantMessage(reply)) => reply.text.as_str(),
         Some(TurnItem::UserMessage(message)) => message.text.as_str(),
@@ -62,13 +82,22 @@ fn forking(model: &Model, id: &str) -> bool {
 
 /// Whether `thread_id` is the side chat open beside the thread.
 pub fn is_open(model: &Model, thread_id: &str) -> bool {
-    model.side_chat.as_ref().is_some_and(|s| s.thread_id.as_deref() == Some(thread_id))
+    model
+        .side_chat
+        .as_ref()
+        .is_some_and(|s| s.thread_id.as_deref() == Some(thread_id))
 }
 
 /// The thread the side chat `thread_id` is beside, if it is one.
 pub fn parent_of(model: &Model, thread_id: &str) -> Option<String> {
-    let shell = model.thread_shell(thread_id).filter(|t| t.lineage.side_chat == Some(true))?;
-    shell.lineage.parent_thread_id.as_ref().map(|p| p.as_str().to_owned())
+    let shell = model
+        .thread_shell(thread_id)
+        .filter(|t| t.lineage.side_chat == Some(true))?;
+    shell
+        .lineage
+        .parent_thread_id
+        .as_ref()
+        .map(|p| p.as_str().to_owned())
 }
 
 /// The panel shows the side chat; what it showed comes back when it closes.
@@ -87,52 +116,95 @@ fn show_pane(model: &mut Model) {
 /// Takes the side chat out of the pane: its stream stops, and the panel
 /// shows what it showed before.
 fn close_slot(model: &mut Model) -> Cmd {
-    let Some(side) = model.side_chat.take() else { return Command::done() };
+    let Some(side) = model.side_chat.take() else {
+        return Command::done();
+    };
     if model.panel.tab == PANEL_TAB {
-        let (open, tab) = side.pane_before.clone().unwrap_or((false, "diff".into()));
+        let (open, mut tab) = side.pane_before.clone().unwrap_or((false, "files".into()));
+        if tab == "diff" {
+            tab = "files".into();
+            model.panel.files_mode = crate::client::FilesMode::Changes;
+        }
         model.panel.open = open;
         model.panel.tab = tab;
     }
     match side.thread_id {
-        Some(id) => update::unsubscribe(model, &Route::Thread(id)),
+        Some(id) => update::unsubscribe(model, &Route::Thread(id.into())),
         None => Command::done(),
     }
 }
 
 /// The side chat's stream: from what it holds when it holds any.
 pub fn subscribe(model: &mut Model) -> Cmd {
-    let Some(id) = model.side_chat.as_ref().and_then(|s| s.thread_id.clone()) else { return Command::done() };
+    let Some(id) = model.side_chat.as_ref().and_then(|s| s.thread_id.clone()) else {
+        return Command::done();
+    };
     if forking(model, &id) || model.connection != Connection::Connected {
         return Command::done();
     }
-    let Some(side) = model.side_chat.as_mut() else { return Command::done() };
-    let held = side.thread.as_ref().is_some_and(|t| t.record.id.as_str() == id) && side.sequence > 0;
+    let Some(side) = model.side_chat.as_mut() else {
+        return Command::done();
+    };
+    let held = side
+        .thread
+        .as_ref()
+        .is_some_and(|t| t.record.id.as_str() == id)
+        && side.sequence > 0;
     if !held {
         side.thread = None;
         side.sequence = 0;
         side.loading = true;
     }
     let after = held.then_some(side.sequence);
-    update::subscribe(model, requests::orchestration_subscribe_thread(&id.as_str().into(), after), Route::Thread(id))
+    update::subscribe(
+        model,
+        requests::orchestration_subscribe_thread(&id.as_str().into(), after),
+        Route::Thread(id.into()),
+    )
 }
 
 /// Opens a side chat beside the open thread to ask about `quote`.
-pub fn ask(model: &mut Model, item_id: Option<String>, quote: String, question: Option<String>) -> Cmd {
-    let Some(parent) = model.selected_thread.clone() else { return Command::done() };
+pub fn ask(
+    model: &mut Model,
+    item_id: Option<String>,
+    quote: String,
+    question: Option<String>,
+) -> Cmd {
+    let Some(parent) = model.selected_thread.clone() else {
+        return Command::done();
+    };
     if !crate::present::can_ask_side_chat(model, &parent) {
-        model.toast("error", "A side chat can start once this thread has finished a turn.");
+        model.toast(
+            "error",
+            "A side chat can start once this thread has finished a turn.",
+        );
         return render();
     }
-    let text = if quote.trim().is_empty() { item_id.as_deref().map(|id| whole_reply(model, id)).unwrap_or_default() } else { quote.trim().to_owned() };
+    let text = if quote.trim().is_empty() {
+        item_id
+            .as_deref()
+            .map(|id| whole_reply(model, id))
+            .unwrap_or_default()
+    } else {
+        quote.trim().to_owned()
+    };
     let quote = (!text.is_empty()).then_some(SideQuote { item_id, text });
     let mut cmds = vec![];
     // One open beside this thread and not asked anything yet takes the new
     // quote; one that was asked something stays listed beside the thread.
-    let unasked = model.side_chat.as_ref().is_some_and(|s| s.parent_id == parent && s.thread_id.is_none());
+    let unasked = model
+        .side_chat
+        .as_ref()
+        .is_some_and(|s| s.parent_id == parent && s.thread_id.is_none());
     if !unasked {
         let pane_before = model.side_chat.as_ref().and_then(|s| s.pane_before.clone());
         cmds.push(close_slot(model));
-        model.side_chat = Some(SideChat { parent_id: parent, interaction_mode: "plan".into(), pane_before, ..Default::default() });
+        model.side_chat = Some(SideChat {
+            parent_id: parent,
+            interaction_mode: "plan".into(),
+            pane_before,
+            ..Default::default()
+        });
     }
     if let Some(side) = model.side_chat.as_mut() {
         side.quote = quote;
@@ -151,7 +223,9 @@ pub fn ask(model: &mut Model, item_id: Option<String>, quote: String, question: 
 
 /// Opens the side chat `thread_id` of the open thread.
 pub fn open(model: &mut Model, thread_id: String) -> Cmd {
-    let Some(parent) = parent_of(model, &thread_id) else { return Command::done() };
+    let Some(parent) = parent_of(model, &thread_id) else {
+        return Command::done();
+    };
     if model.selected_thread.as_deref() != Some(parent.as_str()) {
         return Command::done();
     }
@@ -161,7 +235,13 @@ pub fn open(model: &mut Model, thread_id: String) -> Cmd {
     }
     let pane_before = model.side_chat.as_ref().and_then(|s| s.pane_before.clone());
     let close = close_slot(model);
-    model.side_chat = Some(SideChat { parent_id: parent, thread_id: Some(thread_id), interaction_mode: "plan".into(), pane_before, ..Default::default() });
+    model.side_chat = Some(SideChat {
+        parent_id: parent,
+        thread_id: Some(thread_id),
+        interaction_mode: "plan".into(),
+        pane_before,
+        ..Default::default()
+    });
     show_pane(model);
     model.side_chat_focus += 1;
     let stream = subscribe(model);
@@ -177,7 +257,11 @@ pub fn close(model: &mut Model) -> Cmd {
 /// thread closes. What `thread_id` is, if it is a side chat itself, is the
 /// caller's (`select`).
 pub fn leave_for(model: &mut Model, thread_id: Option<&str>) -> Cmd {
-    if model.side_chat.as_ref().is_some_and(|s| Some(s.parent_id.as_str()) != thread_id) {
+    if model
+        .side_chat
+        .as_ref()
+        .is_some_and(|s| Some(s.parent_id.as_str()) != thread_id)
+    {
         return close_slot(model);
     }
     Command::done()
@@ -186,7 +270,11 @@ pub fn leave_for(model: &mut Model, thread_id: Option<&str>) -> Cmd {
 /// The thread `thread_id` is gone (deleted or archived): a side chat of it,
 /// or it as the side chat, closes.
 pub fn thread_gone(model: &mut Model, thread_id: &str) -> Cmd {
-    if model.side_chat.as_ref().is_some_and(|s| s.parent_id == thread_id || s.thread_id.as_deref() == Some(thread_id)) {
+    if model
+        .side_chat
+        .as_ref()
+        .is_some_and(|s| s.parent_id == thread_id || s.thread_id.as_deref() == Some(thread_id))
+    {
         return close_slot(model);
     }
     Command::done()
@@ -194,15 +282,32 @@ pub fn thread_gone(model: &mut Model, thread_id: &str) -> Cmd {
 
 /// Deletes the open side chat.
 pub fn delete(model: &mut Model) -> Cmd {
-    let Some(id) = model.side_chat.as_ref().and_then(|s| s.thread_id.clone()).filter(|id| !forking(model, id)) else { return Command::done() };
+    let Some(id) = model
+        .side_chat
+        .as_ref()
+        .and_then(|s| s.thread_id.clone())
+        .filter(|id| !forking(model, id))
+    else {
+        return Command::done();
+    };
     let close = close_slot(model);
-    let delete = dispatch(model, ThreadDelete { command_id: command_id(), thread_id: id.as_str().into(), only_if_unused: None }, "Delete side chat");
+    let delete = dispatch(
+        model,
+        ThreadDelete {
+            command_id: command_id(),
+            thread_id: id.as_str().into(),
+            only_if_unused: None,
+        },
+        "Delete side chat",
+    );
     Command::all([close, delete, render()])
 }
 
 /// What is typed in the side chat's composer.
 pub fn set_draft(model: &mut Model, text: String) -> Cmd {
-    let Some(key) = model.side_chat.as_ref().map(SideChat::draft_key) else { return Command::done() };
+    let Some(key) = model.side_chat.as_ref().map(SideChat::draft_key) else {
+        return Command::done();
+    };
     if text.is_empty() {
         model.composer.drafts.remove(&key);
     } else {
@@ -221,11 +326,24 @@ pub fn clear_quote(model: &mut Model) -> Cmd {
 }
 
 /// A message to the side chat `thread_id`, kept until the server has it.
-fn message(model: &mut Model, thread_id: &str, message_id: &str, text: String, draft_key: String) -> Cmd {
+fn message(
+    model: &mut Model,
+    thread_id: &str,
+    message_id: &str,
+    text: String,
+    draft_key: String,
+) -> Cmd {
     let id = uuid();
     let command = MessageDispatch {
         dispatch_mode: DispatchMode::QueueAfterActive,
-        ..MessageDispatch::new(id.as_str(), thread_id, message_id, text.as_str(), Actor::User, CreationSource::Web)
+        ..MessageDispatch::new(
+            id.as_str(),
+            thread_id,
+            message_id,
+            text.as_str(),
+            Actor::User,
+            CreationSource::Web,
+        )
     };
     let out = Outgoing {
         request: requests::orchestration_dispatch_command(command.into()),
@@ -236,6 +354,7 @@ fn message(model: &mut Model, thread_id: &str, message_id: &str, text: String, d
         text,
         sent_ms: model.now_ms,
         model_edits: None,
+        project_model: None,
     };
     send_outgoing(model, out)
 }
@@ -243,14 +362,24 @@ fn message(model: &mut Model, thread_id: &str, message_id: &str, text: String, d
 /// Sends what is typed: to the side chat, or, the first time, has it made
 /// with the quote and this as its first message.
 pub fn send(model: &mut Model) -> Cmd {
-    let Some(side) = model.side_chat.as_ref() else { return Command::done() };
+    let Some(side) = model.side_chat.as_ref() else {
+        return Command::done();
+    };
     let key = side.draft_key();
-    let question = model.composer.drafts.get(&key).map(|q| q.trim().to_owned()).unwrap_or_default();
+    let question = model
+        .composer
+        .drafts
+        .get(&key)
+        .map(|q| q.trim().to_owned())
+        .unwrap_or_default();
     if question.is_empty() {
         return Command::done();
     }
     if model.connection != Connection::Connected {
-        model.toast("error", "Not connected: the side chat's question stays here.");
+        model.toast(
+            "error",
+            "Not connected: the side chat's question stays here.",
+        );
         return render();
     }
     let parent = side.parent_id.clone();
@@ -280,7 +409,17 @@ pub fn send(model: &mut Model) -> Cmd {
                 created_at: Some(now(model)),
             };
             let text = message_text(quote.as_ref(), &question);
-            model.side_forks.insert(fork_id, SideFork { parent_id: parent, target: target.clone(), message_id, text, question, quote });
+            model.side_forks.insert(
+                fork_id,
+                SideFork {
+                    parent_id: parent,
+                    target: target.clone(),
+                    message_id,
+                    text,
+                    question,
+                    quote,
+                },
+            );
             model.composer.drafts.remove(&key);
             model.composer.draft_revision += 1;
             if let Some(side) = model.side_chat.as_mut() {
@@ -297,8 +436,18 @@ pub fn send(model: &mut Model) -> Cmd {
 /// other command.
 pub fn fork_made(model: &mut Model, command: &str) -> Option<Cmd> {
     let fork = model.side_forks.remove(command)?;
-    let first = message(model, &fork.target, &fork.message_id, fork.text.clone(), fork.target.clone());
-    let stream = if is_open(model, &fork.target) { subscribe(model) } else { Command::done() };
+    let first = message(
+        model,
+        &fork.target,
+        &fork.message_id,
+        fork.text.clone(),
+        fork.target.clone(),
+    );
+    let stream = if is_open(model, &fork.target) {
+        subscribe(model)
+    } else {
+        Command::done()
+    };
     Some(Command::all([first, stream]))
 }
 
@@ -310,11 +459,19 @@ pub fn fork_failed(model: &mut Model, command: &str, message: &str, toast: bool)
         return fork_made(model, command);
     }
     let fork = model.side_forks.remove(command)?;
-    if let Some(side) = model.side_chat.as_mut().filter(|s| s.thread_id.as_deref() == Some(fork.target.as_str())) {
+    if let Some(side) = model
+        .side_chat
+        .as_mut()
+        .filter(|s| s.thread_id.as_deref() == Some(fork.target.as_str()))
+    {
         side.thread_id = None;
         side.quote = fork.quote.clone();
     }
-    let draft = model.composer.drafts.entry(format!("side:{}", fork.parent_id)).or_default();
+    let draft = model
+        .composer
+        .drafts
+        .entry(format!("side:{}", fork.parent_id))
+        .or_default();
     if draft.trim().is_empty() {
         *draft = fork.question.clone();
         model.composer.draft_revision += 1;
@@ -336,7 +493,9 @@ pub fn chunk(model: &mut Model, tid: &str, item: ThreadStreamItem) -> Vec<Cmd> {
     if !is_open(model, tid) {
         return vec![];
     }
-    let Some(side) = model.side_chat.as_mut() else { return vec![] };
+    let Some(side) = model.side_chat.as_mut() else {
+        return vec![];
+    };
     let mut start_over = false;
     match item {
         ThreadStreamItem::Snapshot(snapshot) => {
@@ -357,7 +516,14 @@ pub fn chunk(model: &mut Model, tid: &str, item: ThreadStreamItem) -> Vec<Cmd> {
                 side.sequence = side.sequence.max(sequence);
             }
         }
-        ThreadStreamItem::Append { sequence, thread_id, item_id, at, text, updated_at } => {
+        ThreadStreamItem::Append {
+            sequence,
+            thread_id,
+            item_id,
+            at,
+            text,
+            updated_at,
+        } => {
             if thread_id.as_str() == tid
                 && let Some(thread) = side.thread.as_mut()
             {
@@ -371,7 +537,7 @@ pub fn chunk(model: &mut Model, tid: &str, item: ThreadStreamItem) -> Vec<Cmd> {
     }
     model.changes.side_chat();
     if start_over {
-        let stop = update::unsubscribe(model, &Route::Thread(tid.to_owned()));
+        let stop = update::unsubscribe(model, &Route::Thread(tid.into()));
         if let Some(side) = model.side_chat.as_mut() {
             side.thread = None;
             side.sequence = 0;
@@ -383,8 +549,24 @@ pub fn chunk(model: &mut Model, tid: &str, item: ThreadStreamItem) -> Vec<Cmd> {
 
 /// Stops the side chat's turn.
 pub fn stop(model: &mut Model) -> Cmd {
-    let Some(id) = model.side_chat.as_ref().and_then(|s| s.thread_id.clone()).filter(|id| !forking(model, id)) else { return Command::done() };
-    dispatch(model, ThreadStop { command_id: command_id(), thread_id: id.into(), reason: None, stop_delegated_tasks: None }, "Stop side chat")
+    let Some(id) = model
+        .side_chat
+        .as_ref()
+        .and_then(|s| s.thread_id.clone())
+        .filter(|id| !forking(model, id))
+    else {
+        return Command::done();
+    };
+    dispatch(
+        model,
+        ThreadStop {
+            command_id: command_id(),
+            thread_id: id.into(),
+            reason: None,
+            stop_delegated_tasks: None,
+        },
+        "Stop side chat",
+    )
 }
 
 /// `default` or `plan`: kept for the fork until it is made, then set on it.
@@ -392,13 +574,21 @@ pub fn set_interaction_mode(model: &mut Model, mode: String) -> Cmd {
     if !matches!(mode.as_str(), "default" | "plan") {
         return Command::done();
     }
-    let Some(side) = model.side_chat.as_mut() else { return Command::done() };
+    let Some(side) = model.side_chat.as_mut() else {
+        return Command::done();
+    };
     match side.thread_id.clone() {
-        Some(id) if !model.side_forks.values().any(|f| f.target == id) => {
-            dispatch(model, ThreadInteractionModeSet { command_id: command_id(), thread_id: id.into(), interaction_mode: mode.as_str().into() }, "Change mode")
-        }
+        Some(id) if !model.side_forks.values().any(|f| f.target == id) => dispatch(
+            model,
+            ThreadInteractionModeSet {
+                command_id: command_id(),
+                thread_id: id.into(),
+                interaction_mode: mode.as_str().into(),
+            },
+            "Change mode",
+        ),
         _ => {
-            side.interaction_mode = mode;
+            side.interaction_mode = mode.into();
             render()
         }
     }
@@ -415,10 +605,16 @@ pub fn reference(title: &str, thread_id: &str) -> String {
 
 /// Puts a reference to the side chat into its thread's draft.
 pub fn add_to_chat(model: &mut Model) -> Cmd {
-    let Some(side) = model.side_chat.as_ref() else { return Command::done() };
-    let Some(id) = side.thread_id.clone().filter(|id| !forking(model, id)) else { return Command::done() };
+    let Some(side) = model.side_chat.as_ref() else {
+        return Command::done();
+    };
+    let Some(id) = side.thread_id.clone().filter(|id| !forking(model, id)) else {
+        return Command::done();
+    };
     let parent = side.parent_id.clone();
-    let title = model.thread_shell(&id).map_or_else(|| SIDE_CHAT_TITLE.to_owned(), |t| t.title.clone());
+    let title = model
+        .thread_shell(&id)
+        .map_or_else(|| SIDE_CHAT_TITLE.to_owned(), |t| t.title.clone());
     update::append_to_draft(model, &parent, reference(&title, &id));
     model.toast("success", "Added the side chat to the message.");
     render()
@@ -430,15 +626,33 @@ mod tests {
 
     #[test]
     fn a_quote_is_a_block_quote_before_the_question() {
-        let quote = SideQuote { item_id: None, text: "first line\n\nthird line\n".into() };
-        assert_eq!(message_text(Some(&quote), " why? "), "> first line\n>\n> third line\n\nwhy?");
+        let quote = SideQuote {
+            item_id: None,
+            text: "first line\n\nthird line\n".into(),
+        };
+        assert_eq!(
+            message_text(Some(&quote), " why? "),
+            "> first line\n>\n> third line\n\nwhy?"
+        );
         assert_eq!(message_text(None, "why?"), "why?");
-        assert_eq!(message_text(Some(&SideQuote { item_id: None, text: "  ".into() }), "why?"), "why?");
+        assert_eq!(
+            message_text(
+                Some(&SideQuote {
+                    item_id: None,
+                    text: "  ".into()
+                }),
+                "why?"
+            ),
+            "why?"
+        );
     }
 
     #[test]
     fn the_reference_names_the_tool_and_thread() {
         let r = reference("Side chat", "t-9");
-        assert!(r.contains("threadId: t-9") && r.contains(r#"thread_read({"threadId":"t-9"})"#), "{r}");
+        assert!(
+            r.contains("threadId: t-9") && r.contains(r#"thread_read({"threadId":"t-9"})"#),
+            "{r}"
+        );
     }
 }

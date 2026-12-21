@@ -11,6 +11,11 @@
   {
    "provider": "claude-work",
    "model": "claude-opus-5"
+  },
+  {
+   "provider": "claudeAgent",
+   "model": "glm-5.3",
+   "service": "zai"
   }
  ],
  "providerModelPreferences": {
@@ -30,7 +35,17 @@
    "modelOrder": [
     "claude-fable-5",
     "claude-opus-5"
-   ]
+   ],
+   "services": {
+    "zai": {
+     "hiddenModels": [
+      "glm-5-air"
+     ],
+     "modelOrder": [
+      "glm-5.3"
+     ]
+    }
+   }
   },
   "claude-work": {
    "hiddenModels": [
@@ -39,6 +54,15 @@
    "modelOrder": []
   }
  },
+ "modelGroupOrder": [
+  {
+   "provider": "claudeAgent",
+   "service": "zai"
+  },
+  {
+   "provider": "codex"
+  }
+ ],
  "worktreeCleanup": {
   "mode": "custom",
   "rules": {
@@ -440,6 +464,14 @@
  "sourceControlWriterModelSelection": {
   "instanceId": "claudeAgent",
   "model": "claude-haiku-5"
+ },
+ "commitMessageModelSelection": {
+  "instanceId": "claudeAgent",
+  "model": "deepseek-chat",
+  "modelService": {
+   "id": "deepseek",
+   "revision": 2
+  }
  },
  "reviewGuidesEnabled": true,
  "reviewGuideModelSelection": {

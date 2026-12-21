@@ -26,15 +26,11 @@ test -n "$requirement" && codesign --verify --deep --strict -R "=$requirement" .
 4. In a fresh test account, pair with build A, save a draft, and repeat the same
    update to build B. Confirm zero Keychain prompts during the update.
 
-For Iced, build both releases with `just desktop-package` and check their
-designated requirements the same way. In the older ad-hoc Iced build, pair
-with two servers and save a draft on each. During the first signed launch,
-deny one legacy item, check for **Keychain Access Needed**, and use **Retry**
-to finish the import. Check that both servers and their drafts are restored
-and the iroh server sees the same paired device.
+For Raven, build both releases with `just desktop-package` and check their
+designated requirements the same way.
 
-On a later launch, use **Allow Once** if Iced asks for access to its store
-key. Switch servers, reconnect, and open the terminal list. Iced should only
+On a later launch, use **Allow Once** if Raven asks for access to its store
+key. Switch servers, reconnect, and open the terminal list. Raven should only
 request access to the store key once for the launch. Grant **Always Allow**
 on a subsequent launch, install build B, and check that all servers reconnect
 without another approval. Confirm the native Mac app can still restore its
@@ -591,9 +587,7 @@ saved servers.
 its harness) runs each scenario against the real Claude Code and `codex`, as
 this user. `codex` is found on PATH (or `DOMOVOI_CODEX_BINARY`). Claude Code
 runs through the real `claude-agent-acp`: the one `DOMOVOI_CLAUDE_ACP_BINARY`
-names, else the one this user's Domovoi installed under `~/.domovoi`
-(`DOMOVOI_CLAUDE_DRIVER=stream-json` runs the driver it replaced, with the
-`claude` on PATH or `DOMOVOI_CLAUDE_BINARY`). Signed in with a claude.ai
+names, else the one this user's Domovoi installed under `~/.domovoi`. Signed in with a claude.ai
 subscription, Claude's turns run only where
 `DOMOVOI_LIVE_CLAUDE_SUBSCRIPTION` allows (`attended`; `always` for the
 scheduled run). A test runs only when its provider's model is
@@ -1727,3 +1721,101 @@ lint flags on the server's binaries with no finding in the files changed here,
 depend on load (`remote_access::an_app_on_this_machine_signs_in_by_writing_a_file`
 and `provider_turns::antigravity_reports_limits_skills_titles_and_batches`);
 each passes when run alone. The server's `clippy -D clippy::disallowed_types` check passes.
+
+## Parity gaps closed on 2026-12-19
+
+The server fixes and their tests are listed in
+[upstream-t3code.md](upstream-t3code.md#open-findings-closed-later). The client
+gaps took `just parity` from 54 to 0.
+
+- **Terminals workspace** on macOS and Android, beside the iOS and Raven ones.
+  Every client sends `OpenHostTerminals` and `CloseHostTerminals` as the screen
+  comes and goes; `client_replay::a_reopened_terminals_workspace_reattaches_what_was_open`
+  covers the core. Walked by hand against a debug server with a scratch home. On
+  macOS: create, type, leave and return, Watch, Stop and Remove. On an Android
+  emulator: the same, and Take control, Open fresh shell and a thread's own
+  terminal. Not walked: two clients on one shell, Rename, and Raven.
+- **Git file diffs** on Android (`git.changes` screenshot, and an emulator on a
+  real repository) and Raven (`verify_git_diffs` in the UI fixture, which also
+  checks that the pane redraws when the number of changed files stays the same).
+- **Notices** show their Markdown and warning colour on macOS, iOS and Android
+  (`thread.notices` screenshot on Android; seen by hand on all three).
+
+Until 2026-12-20, Raven's UI fixture stopped at an older failure, "A streaming reply moved a reader
+who had scrolled up"; `fc0da4f` stops there too.
+
+## Raven held to the parity check on 2026-12-20
+
+Raven, the only app for Windows and Linux, was exempt from `just parity` and
+missed 441 events and fields. It is enforced now and reports 0.
+`tools/parity-allowlist.toml` names what it leaves out and why.
+
+- **UI fixture** (`--ui-fixture`, macOS only): runs to its end. It presses each new
+  pane's controls and checks the event sent, and saves a picture of each pane.
+  It draws from made-up views, so no server answers it.
+- **By hand on macOS**, against a debug server with a scratch home, a throwaway
+  repository and the test suite's scripted `pi`: local sign-in, adding a project,
+  a turn with approvals and a question, the Git pane's diff, commit, a push that
+  a hook refused (its reason is shown) and one that went through, the model
+  picker, and the Usage and Scheduled pages. Not walked: pull requests, issues,
+  the artifact gallery, and running a scheduled task.
+- **What the check cannot see:** it matches names, not behaviour, and knows
+  nothing of the operating system (next section).
+- **Not checked:** Raven on a real Windows or Linux desktop; merging a pull
+  request or publishing a review on a real repository.
+
+## Raven on Windows and Linux
+
+2026-12-20, all from a Mac. Raven did not compile for either system, its System
+appearance was always dark there, and on Windows it registered no links or app ID
+and the full installer still packaged the removed WinUI app.
+
+- **Compiles with no warning**, tests included, for `x86_64-pc-windows-gnu` and
+  `x86_64-unknown-linux-gnu` (`cargo-zigbuild check`, which links nothing).
+- **The smoke run** (`DOMOVOI_SMOKE=1`, what `just windows-smoke` starts), on macOS
+  against a scratch server: exit 0 with a fresh code; exit 1 with a wrong code,
+  with no server there, and with no server named.
+- **The installer's definition**: the pinned WiX compiles and links both flavors,
+  without the UI and util extensions. Only Windows can write the MSI.
+- **Raven's library** configures, builds and installs on macOS with the options
+  the packaging script passes.
+- **Not checked, needs Windows:** `just windows-check`, `just windows-test`,
+  `just windows-smoke`, `just windows-installers`, `just windows-installer-cycle`;
+  a `domovoi://` link, a notification, and switching between light and dark.
+- **Not checked, needs a Linux desktop:** the app itself, and following the
+  portal's light or dark setting.
+
+## Toolkit, MCP servers, thread moves and notifications on 2026-12-20
+
+The plan rows G2, G3 and G5 of [t3code-parity-plan.md](t3code-parity-plan.md) in
+part, three T3 Code findings, and the 25 gaps the iPhone's notification work had
+opened for the other clients. `just parity` is at 0 again.
+
+- **Automated:** the workspace's tests, `just check`, `just rpc-groups`, the server
+  compiled for Linux and Windows (`cargo-zigbuild check`), Android's unit and
+  screenshot tests and lint, Raven's UI fixture, and builds of the Mac and iOS
+  apps.
+- **Each agent's MCP servers**, with the scripted agents: a command and an address
+  with a secret, a skill off, then a thread's switch taken at its next turn in the
+  same conversation, and the secret in no file but the secret store
+  (`agent_tools::*` and `claude_acp::a_session_has_the_users_servers_and_is_resumed_with_changed_ones`
+  in `provider_turns`).
+- **The Mac app's Tools page**, against a scratch server with two servers and a
+  skill off (`DOMOVOI_SETTINGS_SNAPSHOTS=1`): it shows them as saved. Nothing was
+  pressed.
+- **Real programs, without a model's reply:** Codex 0.177.3 reloads a thread with
+  changed servers (against a fake model); Pi 1.10.0 connects a local server and
+  hides a skill; OpenCode 2.6.0 takes a server for a folder and drops it again.
+- **Two RPC groups fail in one call each, as they did before this work:**
+  `admin-server` (`server.reclaimDatabaseSpace` succeeds where a failure was
+  recorded) and `workspace-projects` (`projects.createNew` with a broken
+  `git init`).
+- **Not checked: needs Linux.** Agents ending with a killed server, the
+  systemd-oomd policy, and the memory reading's pressure figures.
+- **Not checked: needs a device or desktop.** UnifiedPush to a real phone,
+  notifications in Raven on Windows and Linux, answering from a notification by
+  hand on the Mac and Android, the machine warning on a machine that really is
+  short, and the Tools and Move screens walked by hand in a running app.
+- **Not checked: needs a paid provider.** A real Claude, Codex, OpenCode or Pi turn
+  that uses one of the user's MCP servers.
+- **Windows** is warned of disk space only: memory pressure is not read there.

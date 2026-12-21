@@ -8,14 +8,14 @@
 //! read once, into its type. Any other row is decoded as the model does it:
 //! the result is the same either way.
 
+use domovoi_model::typed::{
+    DomainEvent, EventBody, EventId, NodeId, ProviderDriverKind, ProviderInstanceId, RawEventId,
+    RecordKind, RunId, StoredRecord, ThreadChange, ThreadId, Timestamp, TurnItem,
+};
 use serde::Deserialize;
 use serde::de::Error;
 use std::borrow::Cow;
 use std::sync::Arc;
-use domovoi_model::typed::{
-    DomainEvent, EventBody, EventId, NodeId, ProviderDriverKind, ProviderInstanceId, RawEventId, RecordKind, RunId, StoredRecord, ThreadChange,
-    ThreadId, Timestamp, TurnItem,
-};
 
 /// What comes before an event's record in its JSON, when the record is the last thing in it.
 pub(super) const PAYLOAD_KEY: &str = ",\"payload\":";
@@ -107,8 +107,11 @@ struct Envelope<'a> {
 /// read straight into their types.
 fn event_written_here(text: &str) -> serde_json::Result<DomainEvent> {
     // In the envelope's strings a quote is written `\"`: the first `,"payload":` is the key.
-    let at = memchr::memmem::find(text.as_bytes(), PAYLOAD_KEY.as_bytes()).ok_or_else(|| serde_json::Error::custom("no record"))?;
-    let record = text[at + PAYLOAD_KEY.len()..].strip_suffix('}').ok_or_else(|| serde_json::Error::custom("not an object"))?;
+    let at = memchr::memmem::find(text.as_bytes(), PAYLOAD_KEY.as_bytes())
+        .ok_or_else(|| serde_json::Error::custom("no record"))?;
+    let record = text[at + PAYLOAD_KEY.len()..]
+        .strip_suffix('}')
+        .ok_or_else(|| serde_json::Error::custom("not an object"))?;
     let mut envelope_text = String::with_capacity(at + 1);
     envelope_text.push_str(&text[..at]);
     envelope_text.push('}');
@@ -129,32 +132,60 @@ fn event_written_here(text: &str) -> serde_json::Result<DomainEvent> {
 /// What an event of type `event_type` says, from the JSON of the record it carries.
 fn body(event_type: &str, record: &str) -> serde_json::Result<EventBody> {
     if let Some(change) = ThreadChange::of_event_type(event_type) {
-        return Ok(EventBody::Thread { change, thread: serde_json::from_str(record)? });
+        return Ok(EventBody::Thread {
+            change,
+            thread: serde_json::from_str(record)?,
+        });
     }
     Ok(match event_type {
-        "thread.pull-request-link-updated" => EventBody::ThreadPullRequestLinkUpdated(serde_json::from_str(record)?),
+        "thread.pull-request-link-updated" => {
+            EventBody::ThreadPullRequestLinkUpdated(serde_json::from_str(record)?)
+        }
         "run.created" => EventBody::RunCreated(serde_json::from_str(record)?),
         "run.updated" => EventBody::RunUpdated(serde_json::from_str(record)?),
-        "run.background-work-cancelled" => EventBody::RunBackgroundWorkCancelled(serde_json::from_str(record)?),
+        "run.background-work-cancelled" => {
+            EventBody::RunBackgroundWorkCancelled(serde_json::from_str(record)?)
+        }
+        "run.output-submitted" => EventBody::RunOutputSubmitted(serde_json::from_str(record)?),
         "run-attempt.created" => EventBody::RunAttemptCreated(serde_json::from_str(record)?),
         "run-attempt.updated" => EventBody::RunAttemptUpdated(serde_json::from_str(record)?),
         "node.updated" => EventBody::NodeUpdated(serde_json::from_str(record)?),
         "subagent.updated" => EventBody::SubagentUpdated(serde_json::from_str(record)?),
-        "provider-session.attached" => EventBody::ProviderSessionAttached(serde_json::from_str(record)?),
-        "provider-session.updated" => EventBody::ProviderSessionUpdated(serde_json::from_str(record)?),
-        "provider-session.detached" => EventBody::ProviderSessionDetached(serde_json::from_str(record)?),
-        "provider-thread.updated" => EventBody::ProviderThreadUpdated(serde_json::from_str(record)?),
+        "provider-session.attached" => {
+            EventBody::ProviderSessionAttached(serde_json::from_str(record)?)
+        }
+        "provider-session.updated" => {
+            EventBody::ProviderSessionUpdated(serde_json::from_str(record)?)
+        }
+        "provider-session.detached" => {
+            EventBody::ProviderSessionDetached(serde_json::from_str(record)?)
+        }
+        "provider-thread.updated" => {
+            EventBody::ProviderThreadUpdated(serde_json::from_str(record)?)
+        }
         "provider-turn.updated" => EventBody::ProviderTurnUpdated(serde_json::from_str(record)?),
-        "runtime-request.updated" => EventBody::RuntimeRequestUpdated(serde_json::from_str(record)?),
+        "runtime-request.updated" => {
+            EventBody::RuntimeRequestUpdated(serde_json::from_str(record)?)
+        }
         "message.updated" => EventBody::MessageUpdated(serde_json::from_str(record)?),
         "turn-item.updated" => EventBody::TurnItemUpdated(turn_item(record)?),
         "plan.updated" => EventBody::PlanUpdated(serde_json::from_str(record)?),
-        "checkpoint-scope.created" => EventBody::CheckpointScopeCreated(serde_json::from_str(record)?),
+        "checkpoint-scope.created" => {
+            EventBody::CheckpointScopeCreated(serde_json::from_str(record)?)
+        }
         "checkpoint.captured" => EventBody::CheckpointCaptured(serde_json::from_str(record)?),
-        "checkpoint.rollback-requested" => EventBody::CheckpointRollbackRequested(serde_json::from_str(record)?),
-        "context-handoff.updated" => EventBody::ContextHandoffUpdated(serde_json::from_str(record)?),
-        "context-transfer.created" => EventBody::ContextTransferCreated(serde_json::from_str(record)?),
-        "context-transfer.updated" => EventBody::ContextTransferUpdated(serde_json::from_str(record)?),
+        "checkpoint.rollback-requested" => {
+            EventBody::CheckpointRollbackRequested(serde_json::from_str(record)?)
+        }
+        "context-handoff.updated" => {
+            EventBody::ContextHandoffUpdated(serde_json::from_str(record)?)
+        }
+        "context-transfer.created" => {
+            EventBody::ContextTransferCreated(serde_json::from_str(record)?)
+        }
+        "context-transfer.updated" => {
+            EventBody::ContextTransferUpdated(serde_json::from_str(record)?)
+        }
         _ => return Err(serde_json::Error::custom("not an event this build knows")),
     })
 }
@@ -175,16 +206,46 @@ mod tests {
         let plan = json!({ "id": "p1", "threadId": "t1", "runId": null, "nodeId": "n1", "kind": "todo_list", "status": "active", "steps": [] });
         let events = [
             ("thread.created", thread("t1", "p")),
-            ("thread.archived", with(thread("t1", "p"), json!({ "archivedAt": AT, "opens": { "openedAt": 1.5, "score": 2, "picks": [] } }))),
+            (
+                "thread.archived",
+                with(
+                    thread("t1", "p"),
+                    json!({ "archivedAt": AT, "opens": { "openedAt": 1.5, "score": 2, "picks": [] } }),
+                ),
+            ),
             ("run.created", run("t1", "r1", "queued")),
-            ("message.updated", message("t1", "m1", "assistant", "say \"hi\" — ,\"payload\":{ \u{1F600}", true)),
-            ("turn-item.updated", assistant_item("t1", "i1", "m1", 3, "text", false)),
-            ("turn-item.updated", json!({ "id": "i2", "threadId": "t1", "ordinal": 4, "status": "completed", "updatedAt": AT, "type": "dynamic_tool",
-                "toolName": "t", "input": { "deep": [1, 2.5, null, { "type": "x" }] }, "output": null })),
-            ("turn-item.updated", json!({ "type": "a type of a newer server", "id": "i3", "threadId": "t1", "ordinal": 5, "status": "completed", "updatedAt": AT, "more": 1 })),
+            (
+                "message.updated",
+                message(
+                    "t1",
+                    "m1",
+                    "assistant",
+                    "say \"hi\" — ,\"payload\":{ \u{1F600}",
+                    true,
+                ),
+            ),
+            (
+                "turn-item.updated",
+                assistant_item("t1", "i1", "m1", 3, "text", false),
+            ),
+            (
+                "turn-item.updated",
+                json!({ "id": "i2", "threadId": "t1", "ordinal": 4, "status": "completed", "updatedAt": AT, "type": "dynamic_tool",
+                "toolName": "t", "input": { "deep": [1, 2.5, null, { "type": "x" }] }, "output": null }),
+            ),
+            (
+                "turn-item.updated",
+                json!({ "type": "a type of a newer server", "id": "i3", "threadId": "t1", "ordinal": 5, "status": "completed", "updatedAt": AT, "more": 1 }),
+            ),
             ("plan.updated", plan),
-            ("checkpoint.rollback-requested", json!({ "scopeId": "s", "checkpointId": "c", "requestedAt": AT })),
-            ("provider-session.detached", json!({ "providerSessionId": "s", "detachedAt": AT })),
+            (
+                "checkpoint.rollback-requested",
+                json!({ "scopeId": "s", "checkpointId": "c", "requestedAt": AT }),
+            ),
+            (
+                "provider-session.detached",
+                json!({ "providerSessionId": "s", "detachedAt": AT }),
+            ),
         ];
         for (event_type, payload) in events {
             // As the server writes it, and as it reads back what it wrote.
@@ -192,7 +253,11 @@ mod tests {
             let by_model: DomainEvent = serde_json::from_str(&given).unwrap();
             let written = serde_json::to_string(&by_model).unwrap();
             for text in [&given, &written] {
-                assert_eq!(event_written_here(text).unwrap(), by_model, "{event_type}: {text}");
+                assert_eq!(
+                    event_written_here(text).unwrap(),
+                    by_model,
+                    "{event_type}: {text}"
+                );
                 assert_eq!(event(text).unwrap(), by_model);
             }
         }
@@ -213,7 +278,10 @@ mod tests {
             assert!(event_written_here(&text).is_err(), "{text}");
             assert_eq!(event(&text).unwrap(), serde_json::from_str::<DomainEvent>(&text).unwrap());
         }
-        assert!(event("{\"type\":\"run.created\"}").is_err(), "an event the model does not read is not read here either");
+        assert!(
+            event("{\"type\":\"run.created\"}").is_err(),
+            "an event the model does not read is not read here either"
+        );
     }
 
     #[test]
@@ -231,7 +299,10 @@ mod tests {
             let given = with(shared.clone(), own).to_string();
             let by_model: TurnItem = serde_json::from_str(&given).unwrap();
             let written = serde_json::to_string(&by_model).unwrap();
-            assert!(written.starts_with("{\"type\":") || by_model.item_type() == "something newer", "a typed item is written with its type first: {written}");
+            assert!(
+                written.starts_with("{\"type\":") || by_model.item_type() == "something newer",
+                "a typed item is written with its type first: {written}"
+            );
             assert_eq!(turn_item(&given).unwrap(), by_model);
             assert_eq!(turn_item(&written).unwrap(), by_model, "{written}");
             if by_model.item_type() != "something newer" {

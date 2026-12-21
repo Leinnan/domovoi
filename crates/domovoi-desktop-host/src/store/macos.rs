@@ -1,4 +1,4 @@
-//! Iced's macOS release store. The login Keychain holds only the encryption
+//! The macOS encrypted store. The login Keychain holds only the encryption
 //! key. After startup, credential operations use the key already in memory.
 
 use std::collections::BTreeMap;
@@ -19,7 +19,6 @@ use security_framework::os::macos::keychain::{SecKeychain, SecPreferencesDomain}
 
 use super::{DEVICE_KEY_NAME, encode_hex, parse_secret_key, read_store_file};
 
-const KEYCHAIN_SERVICE: &str = "com.crayen.domovoi.desktop";
 const FILE_NAME: &str = "credentials.enc";
 const PENDING_FILE_NAME: &str = ".credentials-pending.enc";
 const FILE_HEADER: &[u8] = b"DOMOVOI\x01";
@@ -49,8 +48,14 @@ pub(super) struct EncryptedStore {
 }
 
 impl EncryptedStore {
-    pub(super) fn open(dir: &Path, legacy_service: &str) -> Result<Self> {
-        Self::open_with(dir, &LoginKeychain { legacy_service })
+    pub(super) fn open(dir: &Path, service: &str) -> Result<Self> {
+        Self::open_with(
+            dir,
+            &LoginKeychain {
+                service,
+                legacy_service: service,
+            },
+        )
     }
 
     fn open_with(dir: &Path, keychain: &impl Keychain) -> Result<Self> {
@@ -266,13 +271,14 @@ trait Keychain {
 }
 
 struct LoginKeychain<'a> {
+    service: &'a str,
     legacy_service: &'a str,
 }
 
 impl Keychain for LoginKeychain<'_> {
     fn read_key(&self, account: &str) -> Result<Option<[u8; 32]>> {
         let bytes = keychain_lookup(
-            keyring::Entry::new(KEYCHAIN_SERVICE, account).and_then(|entry| entry.get_secret()),
+            keyring::Entry::new(self.service, account).and_then(|entry| entry.get_secret()),
         )?;
         bytes
             .map(|value| value.try_into().map_err(|_| StoreOpenError::InvalidData))
@@ -282,7 +288,7 @@ impl Keychain for LoginKeychain<'_> {
     fn add_key(&self, account: &str, key: &[u8; 32]) -> Result<()> {
         // Add only. The key must never be replaced after creating a file.
         SecKeychain::default_for_domain(SecPreferencesDomain::User)
-            .and_then(|keychain| keychain.add_generic_password(KEYCHAIN_SERVICE, account, key))
+            .and_then(|keychain| keychain.add_generic_password(self.service, account, key))
             .map_err(|error| {
                 tracing::debug!(
                     status = error.code(),

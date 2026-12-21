@@ -8,7 +8,10 @@
 //! [`requests`] keeps what the user answers an agent's `request_secret`
 //! card with, apart from the settings' secrets.
 
-#![expect(clippy::disallowed_types, reason = "a provider instance's `config`, an open record whose credential fields are moved here")]
+#![expect(
+    clippy::disallowed_types,
+    reason = "a provider instance's `config`, an open record whose credential fields are moved here"
+)]
 
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -25,7 +28,9 @@ fn fields(driver: &str) -> &'static [&'static str] {
 }
 
 fn dir_in(userdata: &Path, instance: &str) -> PathBuf {
-    userdata.join("secrets").join(crate::util::sha256_hex(instance.as_bytes()))
+    userdata
+        .join("secrets")
+        .join(crate::util::sha256_hex(instance.as_bytes()))
 }
 
 fn file_in(userdata: &Path, instance: &str, field: &str) -> PathBuf {
@@ -46,11 +51,23 @@ pub fn resolve(instance: &str, field: &str, value: &Value) -> Result<String, Str
     resolve_in(&crate::antigravity::state_dir(), instance, field, value)
 }
 
-pub fn resolve_in(userdata: &Path, instance: &str, field: &str, value: &Value) -> Result<String, String> {
+pub fn resolve_in(
+    userdata: &Path,
+    instance: &str,
+    field: &str,
+    value: &Value,
+) -> Result<String, String> {
     match value {
-        Value::String(s) if s == REDACTED => Ok(std::fs::read_to_string(file_in(userdata, instance, field)).unwrap_or_default()),
+        Value::String(s) if s == REDACTED => {
+            Ok(std::fs::read_to_string(file_in(userdata, instance, field)).unwrap_or_default())
+        }
         Value::String(s) => Ok(s.trim().to_owned()),
-        Value::Object(reference) if reference.contains_key("provider") => Err(reference["provider"].as_str().unwrap_or("secret provider").to_owned()),
+        Value::Object(reference) if reference.contains_key("provider") => {
+            Err(reference["provider"]
+                .as_str()
+                .unwrap_or("secret provider")
+                .to_owned())
+        }
         _ => Ok(String::new()),
     }
 }
@@ -59,36 +76,68 @@ pub fn resolve_in(userdata: &Path, instance: &str, field: &str, value: &Value) -
 /// provider instance moved to the secret store and [`REDACTED`] in its
 /// place; an emptied one removed. Instances no longer in the settings
 /// leave the store too.
-pub fn stash(userdata: &Path, settings: crate::settings::Settings) -> crate::settings::Settings {
+pub fn stash(
+    userdata: &Path,
+    settings: crate::settings::Settings,
+) -> Result<crate::settings::Settings, String> {
     let mut document = settings.document();
-    let Some(instances) = document.get_mut("providerInstances").and_then(Value::as_object_mut) else { return settings };
     let mut changed = false;
-    for (id, instance) in instances.iter_mut() {
-        let driver = instance["driver"].as_str().unwrap_or_default().to_owned();
-        let Some(config) = instance.get_mut("config").and_then(Value::as_object_mut) else { continue };
-        for field in fields(&driver) {
-            match config.get(*field) {
-                Some(Value::String(s)) if s == REDACTED => {}
-                Some(Value::String(s)) if s.trim().is_empty() => {
-                    let _ = std::fs::remove_file(file_in(userdata, id, field));
-                }
-                Some(Value::String(s)) => {
-                    let value = s.trim().to_owned();
-                    match write(userdata, id, field, &value) {
-                        Ok(()) => {
-                            config.insert((*field).to_owned(), Value::String(REDACTED.to_owned()));
-                            changed = true;
-                        }
-                        Err(e) => tracing::error!(instance = %id, "could not save a provider credential: {e}"),
+    let mut kept: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    // The DeepSeek key of earlier releases is kept until it has moved to
+    // its model service (`crate::model_services::migrate`).
+    kept.insert(crate::util::sha256_hex(
+        "claudeCodeModelProvider".as_bytes(),
+    ));
+
+    let mut instances = document
+        .get_mut("providerInstances")
+        .and_then(Value::as_object_mut);
+    if let Some(instances) = instances.as_deref_mut() {
+        kept.extend(
+            instances
+                .keys()
+                .map(|id| crate::util::sha256_hex(id.as_bytes())),
+        );
+        for (id, instance) in instances.iter_mut() {
+            let driver = instance["driver"].as_str().unwrap_or_default().to_owned();
+            let Some(config) = instance.get_mut("config").and_then(Value::as_object_mut) else {
+                continue;
+            };
+            for field in fields(&driver) {
+                match config.get(*field) {
+                    Some(Value::String(s)) if s == REDACTED => {}
+                    Some(Value::String(s)) if s.trim().is_empty() => {
+                        let _ = std::fs::remove_file(file_in(userdata, id, field));
                     }
+                    Some(Value::String(s)) => {
+                        let value = s.trim().to_owned();
+                        match write(userdata, id, field, &value) {
+                            Ok(()) => {
+                                config.insert(
+                                    (*field).to_owned(),
+                                    Value::String(REDACTED.to_owned()),
+                                );
+                                changed = true;
+                            }
+                            Err(e) => {
+                                return Err(format!(
+                                    "Could not store a credential for {id} in the server's secret store: {e}. The credentials were not saved."
+                                ));
+                            }
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
     }
-    // A removed instance's credentials go with it.
-    if let Ok(entries) = std::fs::read_dir(userdata.join("secrets")) {
-        let kept: std::collections::HashSet<String> = instances.keys().map(|id| crate::util::sha256_hex(id.as_bytes())).collect();
+    // A removed instance's credentials go with it. Settings with no
+    // instances leave the store untouched, as before.
+    let prune = document
+        .get("providerInstances")
+        .is_some_and(Value::is_object);
+    if prune && let Ok(entries) = std::fs::read_dir(userdata.join("secrets")) {
         for entry in entries.flatten() {
             if !kept.contains(&*entry.file_name().to_string_lossy()) {
                 let _ = std::fs::remove_dir_all(entry.path());
@@ -96,12 +145,12 @@ pub fn stash(userdata: &Path, settings: crate::settings::Settings) -> crate::set
         }
     }
     if !changed {
-        return settings;
+        return Ok(settings);
     }
-    match document {
+    Ok(match document {
         Value::Object(fields) => crate::settings::Settings::from_document(fields),
         _ => settings,
-    }
+    })
 }
 
 /// Answers to `request_secret` cards. A saved
@@ -138,8 +187,12 @@ pub mod requests {
                 Refused::StoreFailed => "Could not store the secret.",
                 Refused::InvalidRef => "That secretRef is not valid.",
                 Refused::ReadFailed => "Could not read the secret.",
-                Refused::RefUnavailable => "That secretRef was already used or does not exist. Ask the user again with request_secret.",
-                Refused::RefExpired => "That secretRef expired. Ask the user again with request_secret.",
+                Refused::RefUnavailable => {
+                    "That secretRef was already used or does not exist. Ask the user again with request_secret."
+                }
+                Refused::RefExpired => {
+                    "That secretRef expired. Ask the user again with request_secret."
+                }
                 Refused::ConsumeFailed => "Could not use that secretRef. Try again.",
             }
         }
@@ -200,18 +253,28 @@ pub mod requests {
 
     fn tag(userdata: &Path, message: &str) -> std::io::Result<String> {
         let key = salt(userdata)?;
-        let mut mac = <hmac::Hmac<sha2::Sha256> as KeyInit>::new_from_slice(&key).map_err(std::io::Error::other)?;
+        let mut mac = <hmac::Hmac<sha2::Sha256> as KeyInit>::new_from_slice(&key)
+            .map_err(std::io::Error::other)?;
         mac.update(message.as_bytes());
         Ok(hex::encode(mac.finalize().into_bytes())[..32].to_owned())
     }
 
     /// The ref of a card: only this server can make it, from the thread and card ids.
-    pub fn ref_for(userdata: &Path, thread_id: &str, turn_item_id: &str) -> std::io::Result<String> {
-        Ok(format!("{REF_PREFIX}{}", tag(userdata, &format!("{thread_id}\u{0}{turn_item_id}"))?))
+    pub fn ref_for(
+        userdata: &Path,
+        thread_id: &str,
+        turn_item_id: &str,
+    ) -> std::io::Result<String> {
+        Ok(format!(
+            "{REF_PREFIX}{}",
+            tag(userdata, &format!("{thread_id}\u{0}{turn_item_id}"))?
+        ))
     }
 
     fn hex_of(secret_ref: &str) -> Option<&str> {
-        secret_ref.strip_prefix(REF_PREFIX).filter(|h| h.len() == 32 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        secret_ref
+            .strip_prefix(REF_PREFIX)
+            .filter(|h| h.len() == 32 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
     }
 
     fn value_file(userdata: &Path, secret_ref: &str) -> Option<PathBuf> {
@@ -224,20 +287,37 @@ pub mod requests {
 
     /// Keeps a card's answer. A value already saved for the card (an earlier
     /// answer whose recording failed) is kept, so racing answers never overwrite one.
-    pub fn save(userdata: &Path, thread_id: &str, turn_item_id: &str, project_id: &str, value: &str) -> Result<(), Refused> {
+    pub fn save(
+        userdata: &Path,
+        thread_id: &str,
+        turn_item_id: &str,
+        project_id: &str,
+        value: &str,
+    ) -> Result<(), Refused> {
         let _guard = crate::util::locked(&LOCK);
         sweep_locked(userdata);
-        let secret_ref = ref_for(userdata, thread_id, turn_item_id).map_err(|_| Refused::StoreFailed)?;
+        let secret_ref =
+            ref_for(userdata, thread_id, turn_item_id).map_err(|_| Refused::StoreFailed)?;
         let file = value_file(userdata, &secret_ref).ok_or(Refused::StoreFailed)?;
-        let stored = serde_json::to_vec(&Stored { project_id: project_id.to_owned(), value: value.to_owned(), saved_at: now_ms() }).map_err(|_| Refused::StoreFailed)?;
+        let stored = serde_json::to_vec(&Stored {
+            project_id: project_id.to_owned(),
+            value: value.to_owned(),
+            saved_at: now_ms(),
+        })
+        .map_err(|_| Refused::StoreFailed)?;
         owner_only_dir(&dir(userdata)).map_err(|_| Refused::StoreFailed)?;
-        create_new(&file, &stored).map(|_| ()).map_err(|_| Refused::StoreFailed)
+        create_new(&file, &stored)
+            .map(|_| ())
+            .map_err(|_| Refused::StoreFailed)
     }
 
     /// Forgets a card's answer (its recording failed, or no one can receive it).
     pub fn forget(userdata: &Path, thread_id: &str, turn_item_id: &str) {
         let _guard = crate::util::locked(&LOCK);
-        if let Some(file) = ref_for(userdata, thread_id, turn_item_id).ok().and_then(|r| value_file(userdata, &r)) {
+        if let Some(file) = ref_for(userdata, thread_id, turn_item_id)
+            .ok()
+            .and_then(|r| value_file(userdata, &r))
+        {
             let _ = std::fs::remove_file(file);
         }
     }
@@ -245,14 +325,22 @@ pub mod requests {
     /// The card's ref, while its answer is kept.
     pub fn saved_ref(userdata: &Path, thread_id: &str, turn_item_id: &str) -> Option<String> {
         let secret_ref = ref_for(userdata, thread_id, turn_item_id).ok()?;
-        value_file(userdata, &secret_ref)?.is_file().then_some(secret_ref)
+        value_file(userdata, &secret_ref)?
+            .is_file()
+            .then_some(secret_ref)
     }
 
-    fn read_locked(userdata: &Path, secret_ref: &str, project_id: &str) -> Result<(PathBuf, String), Refused> {
+    fn read_locked(
+        userdata: &Path,
+        secret_ref: &str,
+        project_id: &str,
+    ) -> Result<(PathBuf, String), Refused> {
         let file = value_file(userdata, secret_ref).ok_or(Refused::InvalidRef)?;
         let bytes = match std::fs::read(&file) {
             Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Refused::RefUnavailable),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(Refused::RefUnavailable);
+            }
             Err(_) => return Err(Refused::ReadFailed),
         };
         let stored: Stored = serde_json::from_slice(&bytes).map_err(|_| Refused::RefUnavailable)?;
@@ -277,9 +365,15 @@ pub mod requests {
 
     /// Moves a saved `file` card's value to an owner-only file and returns
     /// its path. A retry gets the file the first call wrote.
-    pub fn save_to_file(userdata: &Path, thread_id: &str, turn_item_id: &str, project_id: &str) -> Result<PathBuf, Refused> {
+    pub fn save_to_file(
+        userdata: &Path,
+        thread_id: &str,
+        turn_item_id: &str,
+        project_id: &str,
+    ) -> Result<PathBuf, Refused> {
         let _guard = crate::util::locked(&LOCK);
-        let secret_ref = ref_for(userdata, thread_id, turn_item_id).map_err(|_| Refused::StoreFailed)?;
+        let secret_ref =
+            ref_for(userdata, thread_id, turn_item_id).map_err(|_| Refused::StoreFailed)?;
         let hex = hex_of(&secret_ref).ok_or(Refused::StoreFailed)?.to_owned();
         let target = files_dir(userdata).join(&hex);
         if !target.is_file() {
@@ -296,10 +390,19 @@ pub mod requests {
 
     /// Writes a secret the user pasted in chat to an owner-only file and
     /// returns its path; a retry with the same key gets the same file, unchanged.
-    pub fn save_pasted(userdata: &Path, thread_id: &str, request_key: &str, value: &str) -> Result<PathBuf, Refused> {
+    pub fn save_pasted(
+        userdata: &Path,
+        thread_id: &str,
+        request_key: &str,
+        value: &str,
+    ) -> Result<PathBuf, Refused> {
         let _guard = crate::util::locked(&LOCK);
         sweep_locked(userdata);
-        let hex = tag(userdata, &format!("{thread_id}\u{0}pasted\u{0}{request_key}")).map_err(|_| Refused::StoreFailed)?;
+        let hex = tag(
+            userdata,
+            &format!("{thread_id}\u{0}pasted\u{0}{request_key}"),
+        )
+        .map_err(|_| Refused::StoreFailed)?;
         let target = files_dir(userdata).join(hex);
         owner_only_dir(&files_dir(userdata)).map_err(|_| Refused::StoreFailed)?;
         create_new(&target, value.as_bytes()).map_err(|_| Refused::StoreFailed)?;
@@ -310,15 +413,24 @@ pub mod requests {
     fn sweep_locked(userdata: &Path) {
         let now = now_ms();
         let old = |path: &Path| {
-            std::fs::metadata(path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age.as_millis() as i64 > TTL_MS)
+            std::fs::metadata(path)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age.as_millis() as i64 > TTL_MS)
         };
         for folder in [dir(userdata), files_dir(userdata)] {
-            let Ok(entries) = std::fs::read_dir(&folder) else { continue };
+            let Ok(entries) = std::fs::read_dir(&folder) else {
+                continue;
+            };
             for entry in entries.flatten() {
                 let path = entry.path();
                 let name = entry.file_name().to_string_lossy().into_owned();
                 let expired = if name.ends_with(".bin") {
-                    std::fs::read(&path).ok().and_then(|b| serde_json::from_slice::<Stored>(&b).ok()).is_none_or(|s| now - s.saved_at > TTL_MS)
+                    std::fs::read(&path)
+                        .ok()
+                        .and_then(|b| serde_json::from_slice::<Stored>(&b).ok())
+                        .is_none_or(|s| now - s.saved_at > TTL_MS)
                 } else {
                     path.is_file() && name != "salt" && old(&path)
                 };
@@ -335,41 +447,83 @@ pub mod requests {
 
         #[test]
         fn a_ref_is_spent_once_and_only_by_its_project() {
-            let userdata = std::env::temp_dir().join(format!("domovoi-secret-requests-{}", crate::util::new_uuid()));
+            let userdata = std::env::temp_dir().join(format!(
+                "domovoi-secret-requests-{}",
+                crate::util::new_uuid()
+            ));
             assert_eq!(saved_ref(&userdata, "t1", "i1"), None);
             save(&userdata, "t1", "i1", "p1", "hunter2").unwrap();
             // A second answer keeps the first value.
             save(&userdata, "t1", "i1", "p1", "other").unwrap();
             let secret_ref = saved_ref(&userdata, "t1", "i1").unwrap();
-            assert!(secret_ref.starts_with("secret-ref:") && secret_ref.len() == 11 + 32, "{secret_ref}");
-            assert_ne!(Some(secret_ref.clone()), ref_for(&userdata, "t1", "i2").ok());
-            assert_eq!(consume(&userdata, "secret-ref:nothex", "p1"), Err(Refused::InvalidRef));
-            assert_eq!(consume(&userdata, &secret_ref, "p2"), Err(Refused::RefUnavailable));
+            assert!(
+                secret_ref.starts_with("secret-ref:") && secret_ref.len() == 11 + 32,
+                "{secret_ref}"
+            );
+            assert_ne!(
+                Some(secret_ref.clone()),
+                ref_for(&userdata, "t1", "i2").ok()
+            );
+            assert_eq!(
+                consume(&userdata, "secret-ref:nothex", "p1"),
+                Err(Refused::InvalidRef)
+            );
+            assert_eq!(
+                consume(&userdata, &secret_ref, "p2"),
+                Err(Refused::RefUnavailable)
+            );
             assert_eq!(consume(&userdata, &secret_ref, "p1").unwrap(), "hunter2");
-            assert_eq!(consume(&userdata, &secret_ref, "p1"), Err(Refused::RefUnavailable));
+            assert_eq!(
+                consume(&userdata, &secret_ref, "p1"),
+                Err(Refused::RefUnavailable)
+            );
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                assert_eq!(std::fs::metadata(dir(&userdata)).unwrap().permissions().mode() & 0o777, 0o700);
+                assert_eq!(
+                    std::fs::metadata(dir(&userdata))
+                        .unwrap()
+                        .permissions()
+                        .mode()
+                        & 0o777,
+                    0o700
+                );
             }
             let _ = std::fs::remove_dir_all(&userdata);
         }
 
         #[test]
         fn a_file_card_moves_its_value_to_a_file_once() {
-            let userdata = std::env::temp_dir().join(format!("domovoi-secret-requests-{}", crate::util::new_uuid()));
+            let userdata = std::env::temp_dir().join(format!(
+                "domovoi-secret-requests-{}",
+                crate::util::new_uuid()
+            ));
             save(&userdata, "t1", "i1", "p1", "pin 1234").unwrap();
             let file = save_to_file(&userdata, "t1", "i1", "p1").unwrap();
             assert_eq!(std::fs::read_to_string(&file).unwrap(), "pin 1234");
-            assert_eq!(saved_ref(&userdata, "t1", "i1"), None, "the stored copy is gone");
-            assert_eq!(save_to_file(&userdata, "t1", "i1", "p1").unwrap(), file, "a retry gets the same file");
+            assert_eq!(
+                saved_ref(&userdata, "t1", "i1"),
+                None,
+                "the stored copy is gone"
+            );
+            assert_eq!(
+                save_to_file(&userdata, "t1", "i1", "p1").unwrap(),
+                file,
+                "a retry gets the same file"
+            );
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+                assert_eq!(
+                    std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
             }
             let pasted = save_pasted(&userdata, "t1", "k", "pw").unwrap();
-            assert_eq!(save_pasted(&userdata, "t1", "k", "changed").unwrap(), pasted);
+            assert_eq!(
+                save_pasted(&userdata, "t1", "k", "changed").unwrap(),
+                pasted
+            );
             assert_eq!(std::fs::read_to_string(&pasted).unwrap(), "pw");
             let _ = std::fs::remove_dir_all(&userdata);
         }
@@ -386,7 +540,10 @@ fn server_secrets(userdata: &Path) -> PathBuf {
 /// stable across releases so a saved key survives upgrades.
 fn tracker_secret(tracker: &str) -> String {
     use base64::Engine;
-    format!("issue-tracker-{}-token", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(tracker))
+    format!(
+        "issue-tracker-{}-token",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(tracker)
+    )
 }
 
 /// A server secret by its name, if one is stored.
@@ -446,17 +603,28 @@ mod tests {
 
     #[test]
     fn a_tracker_credential_is_kept_apart_and_can_be_forgotten() {
-        let userdata = std::env::temp_dir().join(format!("domovoi-tracker-secrets-{}", crate::util::new_uuid()));
+        let userdata = std::env::temp_dir().join(format!(
+            "domovoi-tracker-secrets-{}",
+            crate::util::new_uuid()
+        ));
         assert_eq!(tracker_secret("linear"), "issue-tracker-bGluZWFy-token");
         assert_eq!(tracker_token(&userdata, "linear").unwrap(), None);
         set_tracker_token(&userdata, "linear", "lin_api_1").unwrap();
-        assert_eq!(tracker_token(&userdata, "linear").unwrap().as_deref(), Some("lin_api_1"));
+        assert_eq!(
+            tracker_token(&userdata, "linear").unwrap().as_deref(),
+            Some("lin_api_1")
+        );
         // Saving provider settings prunes `secrets/`, not the server's own.
-        let Value::Object(doc) = json!({ "providerInstances": {} }) else { unreachable!() };
+        let Value::Object(doc) = json!({ "providerInstances": {} }) else {
+            unreachable!()
+        };
         std::fs::create_dir_all(userdata.join("secrets").join("gone")).unwrap();
-        stash(&userdata, crate::settings::Settings::from_document(doc));
+        stash(&userdata, crate::settings::Settings::from_document(doc)).unwrap();
         assert!(!userdata.join("secrets").join("gone").exists());
-        assert_eq!(tracker_token(&userdata, "linear").unwrap().as_deref(), Some("lin_api_1"));
+        assert_eq!(
+            tracker_token(&userdata, "linear").unwrap().as_deref(),
+            Some("lin_api_1")
+        );
         remove_tracker_token(&userdata, "linear").unwrap();
         remove_tracker_token(&userdata, "linear").unwrap();
         assert_eq!(tracker_token(&userdata, "linear").unwrap(), None);
@@ -464,27 +632,81 @@ mod tests {
     }
 
     #[test]
+    fn a_settings_save_keeps_the_deepseek_key_that_has_not_moved_yet() {
+        let userdata = std::env::temp_dir().join(format!(
+            "domovoi-claude-provider-secrets-{}",
+            crate::util::new_uuid()
+        ));
+        let legacy = crate::model_services::migrate::legacy_secret_dir(&userdata);
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("deepseekApiKey"), "sk-deepseek-secret").unwrap();
+        stash(
+            &userdata,
+            crate::settings::Settings::from_document(Default::default()),
+        )
+        .unwrap();
+        assert!(legacy.join("deepseekApiKey").exists());
+        let _ = std::fs::remove_dir_all(&userdata);
+    }
+
+    #[test]
     fn credentials_leave_the_settings_and_come_back_for_the_agent() {
-        let userdata = std::env::temp_dir().join(format!("domovoi-secrets-{}", crate::util::new_uuid()));
+        let userdata =
+            std::env::temp_dir().join(format!("domovoi-secrets-{}", crate::util::new_uuid()));
         std::fs::create_dir_all(&userdata).unwrap();
         let doc = json!({ "providerInstances": { "ag": { "driver": "antigravity", "config": { "authMethod": "gemini-api-key", "apiKey": " k-123 " } } } });
-        let Value::Object(doc) = doc else { unreachable!() };
-        let saved = stash(&userdata, crate::settings::Settings::from_document(doc));
+        let Value::Object(doc) = doc else {
+            unreachable!()
+        };
+        let saved = stash(&userdata, crate::settings::Settings::from_document(doc)).unwrap();
         let config = saved.document()["providerInstances"]["ag"]["config"].clone();
         assert_eq!(config["apiKey"], REDACTED, "{config}");
-        assert_eq!(resolve_in(&userdata, "ag", "apiKey", &config["apiKey"]).unwrap(), "k-123");
+        assert_eq!(
+            resolve_in(&userdata, "ag", "apiKey", &config["apiKey"]).unwrap(),
+            "k-123"
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(file_in(&userdata, "ag", "apiKey")).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(
+                std::fs::metadata(file_in(&userdata, "ag", "apiKey"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
         }
         // Sent back unchanged: still the saved key. Emptied: gone.
-        let again = stash(&userdata, saved.clone());
-        assert_eq!(resolve_in(&userdata, "ag", "apiKey", &again.document()["providerInstances"]["ag"]["config"]["apiKey"]).unwrap(), "k-123");
-        let Value::Object(cleared) = json!({ "providerInstances": { "ag": { "driver": "antigravity", "config": { "apiKey": "" } } } }) else { unreachable!() };
-        stash(&userdata, crate::settings::Settings::from_document(cleared));
-        assert_eq!(resolve_in(&userdata, "ag", "apiKey", &json!(REDACTED)).unwrap(), "");
-        assert_eq!(resolve_in(&userdata, "ag", "apiKey", &json!({ "provider": "op", "reference": "x" })), Err("op".into()));
+        let again = stash(&userdata, saved.clone()).unwrap();
+        assert_eq!(
+            resolve_in(
+                &userdata,
+                "ag",
+                "apiKey",
+                &again.document()["providerInstances"]["ag"]["config"]["apiKey"]
+            )
+            .unwrap(),
+            "k-123"
+        );
+        let Value::Object(cleared) = json!({ "providerInstances": { "ag": { "driver": "antigravity", "config": { "apiKey": "" } } } })
+        else {
+            unreachable!()
+        };
+        stash(&userdata, crate::settings::Settings::from_document(cleared)).unwrap();
+        assert_eq!(
+            resolve_in(&userdata, "ag", "apiKey", &json!(REDACTED)).unwrap(),
+            ""
+        );
+        assert_eq!(
+            resolve_in(
+                &userdata,
+                "ag",
+                "apiKey",
+                &json!({ "provider": "op", "reference": "x" })
+            ),
+            Err("op".into())
+        );
         let _ = std::fs::remove_dir_all(&userdata);
     }
 }

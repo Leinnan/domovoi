@@ -3,10 +3,10 @@
 //! `subscribeWorktreeSetup`, and cancellation while it runs.
 
 use crate::rpc::Never;
+use domovoi_model::typed::Timestamp;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
-use domovoi_model::typed::Timestamp;
 use tokio::sync::broadcast;
 
 /// A step of provisioning a worktree (`WorktreeSetupStageId`).
@@ -20,7 +20,13 @@ pub enum StageId {
     Agent,
 }
 
-pub const STAGES: [StageId; 5] = [StageId::Fetch, StageId::Checkout, StageId::Submodules, StageId::SetupScript, StageId::Agent];
+pub const STAGES: [StageId; 5] = [
+    StageId::Fetch,
+    StageId::Checkout,
+    StageId::Submodules,
+    StageId::SetupScript,
+    StageId::Agent,
+];
 
 /// How far a step is (`WorktreeSetupStageStatus`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -86,7 +92,11 @@ pub struct Tracker {
 
 pub fn tracker() -> &'static Tracker {
     static T: OnceLock<Tracker> = OnceLock::new();
-    T.get_or_init(|| Tracker { records: Mutex::default(), cancelled: Mutex::default(), tx: broadcast::channel(256).0 })
+    T.get_or_init(|| Tracker {
+        records: Mutex::default(),
+        cancelled: Mutex::default(),
+        tx: broadcast::channel(256).0,
+    })
 }
 
 fn now() -> Timestamp {
@@ -96,7 +106,9 @@ fn now() -> Timestamp {
 impl Tracker {
     fn update(&self, thread_id: &str, f: impl FnOnce(&mut Snapshot)) {
         let mut records = crate::util::locked(&self.records);
-        let Some(r) = records.get_mut(thread_id) else { return };
+        let Some(r) = records.get_mut(thread_id) else {
+            return;
+        };
         f(r);
         r.sequence += 1;
         let _ = self.tx.send((thread_id.to_owned(), r.clone()));
@@ -105,7 +117,15 @@ impl Tracker {
     pub fn start(&self, thread_id: &str, branch: Option<&str>, base_ref: Option<&str>) {
         let stages = STAGES
             .iter()
-            .map(|&id| Stage { id, status: StageStatus::Pending, started_at: None, ended_at: None, percent: None, detail: None, tail: [] })
+            .map(|&id| Stage {
+                id,
+                status: StageStatus::Pending,
+                started_at: None,
+                ended_at: None,
+                percent: None,
+                detail: None,
+                tail: [],
+            })
             .collect();
         let record = Snapshot {
             thread_id: thread_id.to_owned(),
@@ -132,7 +152,13 @@ impl Tracker {
                 if status == StageStatus::Running && s.started_at.is_none() {
                     s.started_at = Some(now.clone());
                 }
-                if matches!(status, StageStatus::Done | StageStatus::Skipped | StageStatus::Warning | StageStatus::Failed) {
+                if matches!(
+                    status,
+                    StageStatus::Done
+                        | StageStatus::Skipped
+                        | StageStatus::Warning
+                        | StageStatus::Failed
+                ) {
                     s.ended_at = Some(now);
                 }
                 s.status = status;
@@ -158,7 +184,11 @@ impl Tracker {
                 match s.status {
                     StageStatus::Pending => s.status = StageStatus::Skipped,
                     StageStatus::Running => {
-                        s.status = if phase == Phase::Failed { StageStatus::Failed } else { StageStatus::Done };
+                        s.status = if phase == Phase::Failed {
+                            StageStatus::Failed
+                        } else {
+                            StageStatus::Done
+                        };
                         s.ended_at = Some(now.clone());
                     }
                     _ => {}
@@ -173,7 +203,9 @@ impl Tracker {
 
     /// Requests cancellation of a running setup; false when none is running.
     pub fn cancel(&self, thread_id: &str) -> bool {
-        let running = crate::util::locked(&self.records).get(thread_id).is_some_and(|r| r.phase == Phase::Running);
+        let running = crate::util::locked(&self.records)
+            .get(thread_id)
+            .is_some_and(|r| r.phase == Phase::Running);
         if running {
             crate::util::locked(&self.cancelled).insert(thread_id.to_owned());
         }
@@ -214,12 +246,28 @@ mod tests {
         t.stage("wt-1", StageId::Fetch, StageStatus::Skipped);
         t.stage("wt-1", StageId::Checkout, StageStatus::Running);
         let running = json!(t.current("wt-1").unwrap());
-        assert_eq!((&running["stages"][1]["status"], running["stages"][1]["startedAt"].is_string(), &running["stages"][1]["endedAt"]), (&json!("running"), true, &json!(null)));
+        assert_eq!(
+            (
+                &running["stages"][1]["status"],
+                running["stages"][1]["startedAt"].is_string(),
+                &running["stages"][1]["endedAt"]
+            ),
+            (&json!("running"), true, &json!(null))
+        );
         t.finish("wt-1", Phase::Done, None);
         let r = t.current("wt-1").unwrap();
         assert_eq!(r.phase, Phase::Done);
         let status: Vec<StageStatus> = r.stages.iter().map(|s| s.status).collect();
-        assert_eq!(status, [StageStatus::Skipped, StageStatus::Done, StageStatus::Skipped, StageStatus::Skipped, StageStatus::Skipped]);
+        assert_eq!(
+            status,
+            [
+                StageStatus::Skipped,
+                StageStatus::Done,
+                StageStatus::Skipped,
+                StageStatus::Skipped,
+                StageStatus::Skipped
+            ]
+        );
         assert_eq!(r.sequence, 4, "start, two stages, finish");
         assert!(!t.cancel("wt-1"), "only running setups cancel");
 
@@ -230,11 +278,31 @@ mod tests {
         t.finish("wt-2", Phase::Failed, Some("it broke"));
         let failed = json!(t.current("wt-2").unwrap());
         assert_eq!(
-            (&failed["phase"], &failed["error"], &failed["worktreePath"], &failed["branch"], &failed["baseRef"]),
-            (&json!("failed"), &json!("it broke"), &json!("/w/x"), &json!("feature/x"), &json!(null))
+            (
+                &failed["phase"],
+                &failed["error"],
+                &failed["worktreePath"],
+                &failed["branch"],
+                &failed["baseRef"]
+            ),
+            (
+                &json!("failed"),
+                &json!("it broke"),
+                &json!("/w/x"),
+                &json!("feature/x"),
+                &json!(null)
+            )
         );
-        let status: Vec<&str> = failed["stages"].as_array().unwrap().iter().map(|s| s["status"].as_str().unwrap()).collect();
-        assert_eq!(status, ["skipped", "failed", "warning", "skipped", "skipped"]);
+        let status: Vec<&str> = failed["stages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["status"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            status,
+            ["skipped", "failed", "warning", "skipped", "skipped"]
+        );
         assert_eq!(json!(Phase::Cancelled), json!("cancelled"));
     }
 }

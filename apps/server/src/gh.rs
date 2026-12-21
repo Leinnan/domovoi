@@ -12,6 +12,7 @@
 //! has the pieces such a description is made of. What GitHub's pull requests
 //! become for a client is in `rpc::source_control::github`.
 
+use domovoi_model::typed::PullRequestState;
 use lenient::{Fields, Loose};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -19,7 +20,6 @@ use std::collections::HashMap;
 use std::process::Stdio;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use domovoi_model::typed::PullRequestState;
 use tokio::io::AsyncWriteExt;
 
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -46,18 +46,23 @@ pub struct GhError {
 
 impl GhError {
     pub fn failed(detail: impl Into<String>) -> Self {
-        GhError { reason: GhReason::Failed, detail: detail.into() }
+        GhError {
+            reason: GhReason::Failed,
+            detail: detail.into(),
+        }
     }
     pub fn is_unusable(&self) -> bool {
-        matches!(self.reason, GhReason::MissingTool | GhReason::Unauthenticated)
+        matches!(
+            self.reason,
+            GhReason::MissingTool | GhReason::Unauthenticated
+        )
     }
 }
 
 /// t3code's `UNAVAILABLE_REQUIREMENT` for GitHub.
 pub const REQUIREMENT_MISSING: &str =
     "The GitHub CLI is missing on the Domovoi server. Install gh there, then run gh auth login.";
-pub const REQUIREMENT_UNAUTHENTICATED: &str =
-    "The Domovoi server has no working GitHub credential for this host. Run gh auth login on that server, then check the connection again.";
+pub const REQUIREMENT_UNAUTHENTICATED: &str = "The Domovoi server has no working GitHub credential for this host. Run gh auth login on that server, then check the connection again.";
 
 fn binary() -> String {
     std::env::var("DOMOVOI_GH_BINARY").unwrap_or_else(|_| "gh".into())
@@ -75,7 +80,10 @@ pub fn classify(stderr: &str) -> GhError {
         GhReason::Unauthenticated
     } else if lower.contains("rate limit") || lower.contains("http 429") {
         GhReason::RateLimited
-    } else if lower.contains("http 404") || lower.contains("could not resolve to a") || lower.contains("not found") {
+    } else if lower.contains("http 404")
+        || lower.contains("could not resolve to a")
+        || lower.contains("not found")
+    {
         GhReason::NotFound
     } else if lower.contains("http 403") || lower.contains("forbidden") {
         GhReason::Forbidden
@@ -86,13 +94,23 @@ pub fn classify(stderr: &str) -> GhError {
         .lines()
         .map(str::trim)
         .find(|l| !l.is_empty())
-        .map(|l| l.trim_start_matches("gh: ").chars().take(500).collect::<String>())
+        .map(|l| {
+            l.trim_start_matches("gh: ")
+                .chars()
+                .take(500)
+                .collect::<String>()
+        })
         .unwrap_or_else(|| "The GitHub CLI command failed.".into());
     GhError { reason, detail }
 }
 
 /// Runs `gh` against `host`; returns stdout.
-pub async fn run(cwd: Option<&str>, host: &str, args: &[&str], stdin: Option<&str>) -> Result<String, GhError> {
+pub async fn run(
+    cwd: Option<&str>,
+    host: &str,
+    args: &[&str],
+    stdin: Option<&str>,
+) -> Result<String, GhError> {
     let mut cmd = crate::process::command(binary());
     cmd.args(args)
         .env("GH_HOST", host)
@@ -100,7 +118,11 @@ pub async fn run(cwd: Option<&str>, host: &str, args: &[&str], stdin: Option<&st
         .env("GH_NO_UPDATE_NOTIFIER", "1")
         .env("GH_SPINNER_DISABLED", "1")
         .env("NO_COLOR", "1")
-        .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -108,7 +130,10 @@ pub async fn run(cwd: Option<&str>, host: &str, args: &[&str], stdin: Option<&st
         cmd.current_dir(cwd);
     }
     let mut child = cmd.spawn().map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => GhError { reason: GhReason::MissingTool, detail: "The GitHub CLI (gh) is not installed.".into() },
+        std::io::ErrorKind::NotFound => GhError {
+            reason: GhReason::MissingTool,
+            detail: "The GitHub CLI (gh) is not installed.".into(),
+        },
         _ => GhError::failed(format!("The GitHub CLI could not be started: {e}")),
     })?;
     let _tree = crate::process::Tree::of(child.id());
@@ -129,9 +154,14 @@ pub async fn run(cwd: Option<&str>, host: &str, args: &[&str], stdin: Option<&st
 
 /// Runs `gh` and reads the JSON it prints as a `T`: the caller's description
 /// of that command's answer.
-pub async fn run_json<T: DeserializeOwned>(cwd: Option<&str>, host: &str, args: &[&str]) -> Result<T, GhError> {
+pub async fn run_json<T: DeserializeOwned>(
+    cwd: Option<&str>,
+    host: &str,
+    args: &[&str],
+) -> Result<T, GhError> {
     let out = run(cwd, host, args, None).await?;
-    serde_json::from_str(&out).map_err(|_| GhError::failed("The GitHub CLI answered with unreadable JSON."))
+    serde_json::from_str(&out)
+        .map_err(|_| GhError::failed("The GitHub CLI answered with unreadable JSON."))
 }
 
 /// A variable of a GraphQL request, as `gh api graphql` is given it.
@@ -164,7 +194,10 @@ struct GraphqlAnswer<T> {
 
 impl<T: Default> Default for GraphqlAnswer<T> {
     fn default() -> Self {
-        GraphqlAnswer { errors: Loose(None), data: Fields(T::default()) }
+        GraphqlAnswer {
+            errors: Loose(None),
+            data: Fields(T::default()),
+        }
     }
 }
 
@@ -177,8 +210,18 @@ struct GraphqlError {
 }
 
 /// `gh api graphql` with its variables; the answer's `data` is read as a `T`.
-pub async fn graphql<T: DeserializeOwned + Default>(cwd: Option<&str>, host: &str, query: &str, vars: &[(&str, Var<'_>)]) -> Result<T, GhError> {
-    let mut args: Vec<String> = vec!["api".into(), "graphql".into(), "-f".into(), format!("query={query}")];
+pub async fn graphql<T: DeserializeOwned + Default>(
+    cwd: Option<&str>,
+    host: &str,
+    query: &str,
+    vars: &[(&str, Var<'_>)],
+) -> Result<T, GhError> {
+    let mut args: Vec<String> = vec![
+        "api".into(),
+        "graphql".into(),
+        "-f".into(),
+        format!("query={query}"),
+    ];
     for (k, v) in vars {
         match v {
             Var::Text(s) => args.extend(["-f".into(), format!("{k}={s}")]),
@@ -189,7 +232,11 @@ pub async fn graphql<T: DeserializeOwned + Default>(cwd: Option<&str>, host: &st
     let answer: Fields<GraphqlAnswer<T>> = run_json(cwd, host, &refs).await?;
     let GraphqlAnswer { errors, data } = answer.0;
     if let Some(err) = errors.0.and_then(|errors| errors.into_iter().next()) {
-        let mut e = classify(err.message.as_deref().unwrap_or("GitHub refused the request."));
+        let mut e = classify(
+            err.message
+                .as_deref()
+                .unwrap_or("GitHub refused the request."),
+        );
         match err.kind.as_deref() {
             Some("NOT_FOUND") => e.reason = GhReason::NotFound,
             Some("FORBIDDEN") => e.reason = GhReason::Forbidden,
@@ -221,28 +268,48 @@ enum UserId {
 
 /// `(accountId, viewer)` of the signed-in account (cached per host).
 pub async fn identity(cwd: Option<&str>, host: &str) -> Result<(String, String), GhError> {
-    if let Some((at, id, login)) = VIEWERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert_with(HashMap::new).get(host).cloned() {
+    if let Some((at, id, login)) = VIEWERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get_or_insert_with(HashMap::new)
+        .get(host)
+        .cloned()
+    {
         if at.elapsed() < VIEWER_TTL {
             return Ok((id, login));
         }
     }
     let user: Fields<User> = run_json(cwd, host, &["api", "user"]).await?;
-    let login = user.login.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+    let login = user
+        .login
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     let id = match &user.id.0 {
         Some(UserId::Number(n)) => Some(n.to_string()),
         Some(UserId::Text(s)) if !s.is_empty() => Some(s.clone()),
         _ => None,
     };
     let (Some(id), Some(login)) = (id, login) else {
-        return Err(GhError { reason: GhReason::Unauthenticated, detail: "The signed-in account could not be verified.".into() });
+        return Err(GhError {
+            reason: GhReason::Unauthenticated,
+            detail: "The signed-in account could not be verified.".into(),
+        });
     };
-    VIEWERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert_with(HashMap::new).insert(host.to_owned(), (Instant::now(), id.clone(), login.clone()));
+    VIEWERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get_or_insert_with(HashMap::new)
+        .insert(host.to_owned(), (Instant::now(), id.clone(), login.clone()));
     Ok((id, login))
 }
 
 /// Forgets cached viewers (`pullRequests.invalidate` without a reference).
 pub fn forget_identities() {
-    *VIEWERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    *VIEWERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 }
 
 /// Whether a pull request is open, closed or merged, from GitHub's `state`
@@ -333,7 +400,10 @@ pub mod lenient {
                 fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<T, D::Error> {
                     deserializer.deserialize_any(self)
                 }
-                fn visit_newtype_struct<D: Deserializer<'de>>(self, deserializer: D) -> Result<T, D::Error> {
+                fn visit_newtype_struct<D: Deserializer<'de>>(
+                    self,
+                    deserializer: D,
+                ) -> Result<T, D::Error> {
                     deserializer.deserialize_any(self)
                 }
                 fn visit_bool<E>(self, _: bool) -> Result<T, E> {
@@ -362,7 +432,9 @@ pub mod lenient {
                 }
             }
 
-            deserializer.deserialize_any(ObjectOrNothing(PhantomData)).map(Fields)
+            deserializer
+                .deserialize_any(ObjectOrNothing(PhantomData))
+                .map(Fields)
         }
     }
 
@@ -378,7 +450,9 @@ pub mod lenient {
     /// For a field whose presence matters: `Some` when the JSON has the key,
     /// whatever its value (`null` included), and the field's default (`None`)
     /// when it has not.
-    pub fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(deserializer: D) -> Result<Option<T>, D::Error> {
+    pub fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<T>, D::Error> {
         T::deserialize(deserializer).map(Some)
     }
 
@@ -395,7 +469,10 @@ pub mod lenient {
 
     /// A string without the white space around it, or nothing for a blank one.
     pub fn trimmed(text: &Loose<String>) -> Option<String> {
-        text.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
+        text.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
     }
 }
 
@@ -407,17 +484,35 @@ mod tests {
 
     #[test]
     fn classifies_gh_failures() {
-        assert_eq!(classify("To get started with GitHub CLI, please run:  gh auth login").reason, GhReason::Unauthenticated);
-        assert_eq!(classify("GraphQL: Could not resolve to a PullRequest with the number of 9.").reason, GhReason::NotFound);
-        assert_eq!(classify("HTTP 403: Resource not accessible by integration").reason, GhReason::Forbidden);
-        assert_eq!(classify("API rate limit exceeded for user").reason, GhReason::RateLimited);
+        assert_eq!(
+            classify("To get started with GitHub CLI, please run:  gh auth login").reason,
+            GhReason::Unauthenticated
+        );
+        assert_eq!(
+            classify("GraphQL: Could not resolve to a PullRequest with the number of 9.").reason,
+            GhReason::NotFound
+        );
+        assert_eq!(
+            classify("HTTP 403: Resource not accessible by integration").reason,
+            GhReason::Forbidden
+        );
+        assert_eq!(
+            classify("API rate limit exceeded for user").reason,
+            GhReason::RateLimited
+        );
         assert_eq!(classify("something odd\nmore").detail, "something odd");
     }
 
     #[test]
     fn a_merged_pull_request_is_merged_whatever_its_state() {
-        assert_eq!(state(Some("OPEN"), Some("2026-01-03T00:00:00Z")), PullRequestState::Merged);
-        assert_eq!(state(Some(" closed "), Some("  ")), PullRequestState::Closed);
+        assert_eq!(
+            state(Some("OPEN"), Some("2026-01-03T00:00:00Z")),
+            PullRequestState::Merged
+        );
+        assert_eq!(
+            state(Some(" closed "), Some("  ")),
+            PullRequestState::Closed
+        );
         assert_eq!(state(Some("merged"), None), PullRequestState::Merged);
         assert_eq!(state(None, None), PullRequestState::Open);
     }
@@ -446,26 +541,53 @@ mod tests {
 
     #[test]
     fn json_is_read_as_indexing_reads_it() {
-        let row = read(json!({ "name": "a", "count": 3, "on": true, "closedAt": null, "inner": { "login": "x", "more": 1 }, "list": [{ "login": "y" }, "z", null] }));
+        let row = read(
+            json!({ "name": "a", "count": 3, "on": true, "closedAt": null, "inner": { "login": "x", "more": 1 }, "list": [{ "login": "y" }, "z", null] }),
+        );
         assert_eq!(row.name.as_deref(), Some("a"));
         assert_eq!((row.count.0, row.on.0), (Some(3), Some(true)));
-        assert_eq!(row.closed_at, Some(Loose(None)), "the key is there, its value is null");
+        assert_eq!(
+            row.closed_at,
+            Some(Loose(None)),
+            "the key is there, its value is null"
+        );
         assert_eq!(row.inner.login.as_deref(), Some("x"));
-        assert_eq!(rows(&row.list).map(|inner| inner.login.as_deref()).collect::<Vec<_>>(), [Some("y"), None, None]);
+        assert_eq!(
+            rows(&row.list)
+                .map(|inner| inner.login.as_deref())
+                .collect::<Vec<_>>(),
+            [Some("y"), None, None]
+        );
 
         // Values of other types are as good as absent, as `as_str` and its like have it.
-        let odd = read(json!({ "name": 5, "count": -1, "on": "yes", "inner": [1, 2], "list": { "login": "y" } }));
+        let odd = read(
+            json!({ "name": 5, "count": -1, "on": "yes", "inner": [1, 2], "list": { "login": "y" } }),
+        );
         assert_eq!(odd, Row::default());
-        assert_eq!(read(json!({ "count": 1.0 })).count.0, None, "a float is no count");
+        assert_eq!(
+            read(json!({ "count": 1.0 })).count.0,
+            None,
+            "a float is no count"
+        );
         // Anything but an object has no field.
-        for value in [json!(null), json!("text"), json!(5), json!(["a", 1, true]), json!(true)] {
+        for value in [
+            json!(null),
+            json!("text"),
+            json!(5),
+            json!(["a", 1, true]),
+            json!(true),
+        ] {
             assert_eq!(read(value), Row::default());
         }
     }
 
     #[test]
     fn a_scalar_is_handed_on_as_it_came() {
-        let read = |value: serde_json::Value| serde_json::from_value::<Loose<lenient::Scalar>>(value).unwrap().0;
+        let read = |value: serde_json::Value| {
+            serde_json::from_value::<Loose<lenient::Scalar>>(value)
+                .unwrap()
+                .0
+        };
         for value in [json!("PRRT_1"), json!(5), json!(1.5), json!(true)] {
             assert_eq!(json!(read(value.clone())), value);
         }
@@ -476,17 +598,37 @@ mod tests {
 
     #[test]
     fn a_graphql_answer_carries_its_data_or_its_first_error() {
-        let read = |value: serde_json::Value| serde_json::from_value::<Fields<GraphqlAnswer<Inner>>>(value).unwrap().0;
-        assert_eq!(read(json!({ "data": { "login": "x" } })).data.login.as_deref(), Some("x"));
-        let refused = read(json!({ "errors": [{ "type": "NOT_FOUND", "message": "gone" }, { "message": "second" }], "data": null }));
+        let read = |value: serde_json::Value| {
+            serde_json::from_value::<Fields<GraphqlAnswer<Inner>>>(value)
+                .unwrap()
+                .0
+        };
+        assert_eq!(
+            read(json!({ "data": { "login": "x" } }))
+                .data
+                .login
+                .as_deref(),
+            Some("x")
+        );
+        let refused = read(
+            json!({ "errors": [{ "type": "NOT_FOUND", "message": "gone" }, { "message": "second" }], "data": null }),
+        );
         let first = refused.errors.0.unwrap().remove(0);
-        assert_eq!((first.kind.as_deref(), first.message.as_deref()), (Some("NOT_FOUND"), Some("gone")));
+        assert_eq!(
+            (first.kind.as_deref(), first.message.as_deref()),
+            (Some("NOT_FOUND"), Some("gone"))
+        );
         assert!(read(json!([1])).errors.is_none());
     }
 
     #[test]
     fn an_account_id_is_a_number_or_a_string() {
-        let id = |value: serde_json::Value| match serde_json::from_value::<Fields<User>>(value).unwrap().0.id.0 {
+        let id = |value: serde_json::Value| match serde_json::from_value::<Fields<User>>(value)
+            .unwrap()
+            .0
+            .id
+            .0
+        {
             Some(UserId::Number(n)) => n.to_string(),
             Some(UserId::Text(s)) => s,
             None => "none".into(),

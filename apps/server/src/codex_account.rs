@@ -11,7 +11,11 @@
 //! a usage limit, a handoff) runs on billing by use, unless
 //! `codexSubscriptionUse` says otherwise.
 
-#![expect(clippy::disallowed_types, clippy::disallowed_macros, reason = "Codex's `account/read` request and its answer, read as it sends it")]
+#![expect(
+    clippy::disallowed_types,
+    clippy::disallowed_macros,
+    reason = "Codex's `account/read` request and its answer, read as it sends it"
+)]
 
 use crate::jsonrpc::RpcClient;
 use domovoi_model::typed::{ServerSettings, SubscriptionUse};
@@ -57,12 +61,17 @@ static SUBSCRIPTION_USE: std::sync::RwLock<Option<SubscriptionUse>> = std::sync:
 
 /// Remembers `codexSubscriptionUse` of settings as loaded or saved.
 pub fn remember_settings(settings: &ServerSettings) {
-    *SUBSCRIPTION_USE.write().unwrap_or_else(|e| e.into_inner()) = settings.codex_subscription_use.clone();
+    *SUBSCRIPTION_USE.write().unwrap_or_else(|e| e.into_inner()) =
+        settings.codex_subscription_use.clone();
 }
 
 /// `codexSubscriptionUse`: `attended` unless settings say otherwise.
 pub fn subscription_use() -> SubscriptionUse {
-    SUBSCRIPTION_USE.read().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or(SubscriptionUse::Attended)
+    SUBSCRIPTION_USE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .unwrap_or(SubscriptionUse::Attended)
 }
 
 /// The kind of account an `account/read` answer names.
@@ -86,7 +95,11 @@ pub async fn read(rpc: &RpcClient) -> Kind {
         Err(_) => Kind::Unknown,
     };
     if kind != Kind::Unknown {
-        *crate::util::locked(&KEPT) = Some(Kept { kind, asked: true, at: Instant::now() });
+        *crate::util::locked(&KEPT) = Some(Kept {
+            kind,
+            asked: true,
+            at: Instant::now(),
+        });
     }
     kind
 }
@@ -103,7 +116,11 @@ pub fn remember_status(auth_type: Option<&str>) {
     };
     let mut kept = crate::util::locked(&KEPT);
     let asked = kept.as_ref().is_some_and(|k| k.asked && k.kind == kind);
-    *kept = Some(Kept { kind, asked, at: Instant::now() });
+    *kept = Some(Kept {
+        kind,
+        asked,
+        at: Instant::now(),
+    });
 }
 
 /// The last answer is no longer trusted (Codex said the account changed).
@@ -113,7 +130,10 @@ pub fn forget() {
 
 /// The account as last heard of.
 pub fn kept() -> Kind {
-    crate::util::locked(&KEPT).as_ref().map(|k| k.kind).unwrap_or_default()
+    crate::util::locked(&KEPT)
+        .as_ref()
+        .map(|k| k.kind)
+        .unwrap_or_default()
 }
 
 /// Whether Codex itself has said who is signed in since the last change.
@@ -134,7 +154,9 @@ pub async fn allows_now(attended: bool) -> Result<(), String> {
     if subscription_use().allows(attended) {
         return Ok(());
     }
-    let fresh = crate::util::locked(&KEPT).as_ref().is_some_and(|k| k.at.elapsed() < FRESH);
+    let fresh = crate::util::locked(&KEPT)
+        .as_ref()
+        .is_some_and(|k| k.at.elapsed() < FRESH);
     if !fresh {
         crate::providers::codex_sign_in_now().await;
     }
@@ -150,7 +172,12 @@ pub fn allows_under(kind: Kind, setting: &SubscriptionUse, attended: bool) -> Re
     match kind {
         Kind::ByUse => Ok(()),
         // Where the turns a person sends do run, the refused work was not one of them.
-        Kind::Plan => Err(if setting.allows(true) { PLAN_UNATTENDED } else { PLAN_REFUSED }.to_owned()),
+        Kind::Plan => Err(if setting.allows(true) {
+            PLAN_UNATTENDED
+        } else {
+            PLAN_REFUSED
+        }
+        .to_owned()),
         Kind::SignedOut => Err(SIGNED_OUT.to_owned()),
         Kind::Unknown => Err(NOT_KNOWN.to_owned()),
     }
@@ -163,27 +190,75 @@ mod tests {
 
     #[test]
     fn a_plan_pays_only_for_what_the_setting_names() {
-        let runs = |kind, setting: &SubscriptionUse| (allows_under(kind, setting, true).is_ok(), allows_under(kind, setting, false).is_ok());
-        assert_eq!(runs(Kind::Plan, &Attended), (true, false), "a person's turn, not what the server starts");
+        let runs = |kind, setting: &SubscriptionUse| {
+            (
+                allows_under(kind, setting, true).is_ok(),
+                allows_under(kind, setting, false).is_ok(),
+            )
+        };
+        assert_eq!(
+            runs(Kind::Plan, &Attended),
+            (true, false),
+            "a person's turn, not what the server starts"
+        );
         assert_eq!(runs(Kind::Plan, &Never), (false, false));
         assert_eq!(runs(Kind::Plan, &Always), (true, true));
         for setting in [Never, Attended, Always] {
-            assert_eq!(runs(Kind::ByUse, &setting), (true, true), "billing by use is never held back");
+            assert_eq!(
+                runs(Kind::ByUse, &setting),
+                (true, true),
+                "billing by use is never held back"
+            );
         }
-        assert_eq!(runs(Kind::Unknown, &Attended), (true, false), "an account nobody named is taken for a plan");
+        assert_eq!(
+            runs(Kind::Unknown, &Attended),
+            (true, false),
+            "an account nobody named is taken for a plan"
+        );
         assert_eq!(runs(Kind::SignedOut, &Never), (false, false));
-        assert_eq!(allows_under(Kind::Plan, &Attended, false).unwrap_err(), PLAN_UNATTENDED);
-        assert_eq!(allows_under(Kind::Plan, &Never, true).unwrap_err(), PLAN_REFUSED);
-        assert_eq!(allows_under(Kind::Plan, &SubscriptionUse::from("sometimes"), true).unwrap_err(), PLAN_REFUSED, "a value this build does not know allows nothing");
+        assert_eq!(
+            allows_under(Kind::Plan, &Attended, false).unwrap_err(),
+            PLAN_UNATTENDED
+        );
+        assert_eq!(
+            allows_under(Kind::Plan, &Never, true).unwrap_err(),
+            PLAN_REFUSED
+        );
+        assert_eq!(
+            allows_under(Kind::Plan, &SubscriptionUse::from("sometimes"), true).unwrap_err(),
+            PLAN_REFUSED,
+            "a value this build does not know allows nothing"
+        );
     }
 
     #[test]
     fn the_account_is_read_from_what_codex_answers() {
-        assert_eq!(kind_of(&json!({ "account": { "type": "chatgpt", "planType": "plus" }, "requiresOpenaiAuth": true })), Kind::Plan);
-        assert_eq!(kind_of(&json!({ "account": { "type": "apiKey" } })), Kind::ByUse);
-        assert_eq!(kind_of(&json!({ "account": { "type": "amazonBedrock" } })), Kind::ByUse);
-        assert_eq!(kind_of(&json!({ "account": null, "requiresOpenaiAuth": true })), Kind::SignedOut);
-        assert_eq!(kind_of(&json!({ "account": { "type": "somethingNew" } })), Kind::Unknown);
-        assert_eq!(kind_of(&json!({})), Kind::Unknown, "no answer about the account is not a signed-out one");
+        assert_eq!(
+            kind_of(
+                &json!({ "account": { "type": "chatgpt", "planType": "plus" }, "requiresOpenaiAuth": true })
+            ),
+            Kind::Plan
+        );
+        assert_eq!(
+            kind_of(&json!({ "account": { "type": "apiKey" } })),
+            Kind::ByUse
+        );
+        assert_eq!(
+            kind_of(&json!({ "account": { "type": "amazonBedrock" } })),
+            Kind::ByUse
+        );
+        assert_eq!(
+            kind_of(&json!({ "account": null, "requiresOpenaiAuth": true })),
+            Kind::SignedOut
+        );
+        assert_eq!(
+            kind_of(&json!({ "account": { "type": "somethingNew" } })),
+            Kind::Unknown
+        );
+        assert_eq!(
+            kind_of(&json!({})),
+            Kind::Unknown,
+            "no answer about the account is not a signed-out one"
+        );
     }
 }

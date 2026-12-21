@@ -11,6 +11,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.heading
+import com.crayen.domovoi.app.DiffChangeKind
 import com.crayen.domovoi.app.DiffFileView
 import android.content.res.Configuration
 import androidx.compose.foundation.focusable
@@ -55,6 +56,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -82,9 +84,9 @@ private fun kindLabel(kind: String) = when (kind) {
 internal fun diffFileSpoken(file: DiffFileView): String {
     val old = file.oldPath?.takeIf { it.isNotEmpty() && it != file.path }
     val change = when (file.change) {
-        "added" -> "Added"
-        "deleted" -> "Deleted"
-        "binary" -> "Binary"
+        DiffChangeKind.ADDED -> "Added"
+        DiffChangeKind.DELETED -> "Deleted"
+        DiffChangeKind.BINARY -> "Binary"
         else -> null
     }
     return listOfNotNull(if (old != null) "$old renamed to ${file.path}" else file.path, change, "${file.additions} added", "${file.deletions} removed").joinToString(", ")
@@ -236,6 +238,7 @@ private fun QuestionForm(request: RequestView, send: (Event) -> Unit) {
     val other = draft.other
     var page by draft.page
     val haptics = LocalHapticFeedback.current
+    val uri = LocalUriHandler.current
     val keys = remember(request.id) { FocusRequester() }
     val configuration = LocalConfiguration.current
     fun values(q: QuestionView): List<String> {
@@ -284,6 +287,7 @@ private fun QuestionForm(request: RequestView, send: (Event) -> Unit) {
                     style = MaterialTheme.typography.labelMedium, color = tint, fontWeight = FontWeight.SemiBold,
                 )
                 Text(q.question, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
+                if (q.link.isNotEmpty()) FilledTonalButton(onClick = { uri.openUri(q.link) }) { Text("Open sign-in page") }
                 q.options.forEachIndexed { index, option ->
                     val on = chosen[q.id]?.contains(option.value) == true
                     // One element a row for TalkBack: a checkbox (several can be chosen) or a radio button (one),

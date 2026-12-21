@@ -26,6 +26,24 @@ func color(_ value: Int32, foreground: Bool) -> Color? {
     return Color(white: gray)
 }
 
+/// One terminal row as styled text: the shared core's spans, in the
+/// monospaced terminal font at `fontSize`.
+func terminalAttributed(_ line: TerminalLineView, fontSize: CGFloat) -> AttributedString {
+    var out = AttributedString()
+    for span in line.spans {
+        var piece = AttributedString(span.text)
+        var fg = color(span.fg, foreground: true)
+        var bg = color(span.bg, foreground: false)
+        if span.inverse { swap(&fg, &bg) }
+        piece.foregroundColor = fg ?? Color.primary
+        if let bg { piece.backgroundColor = bg }
+        if span.bold { piece.font = .system(size: fontSize, weight: .bold, design: .monospaced) }
+        if span.underline { piece.underlineStyle = .single }
+        out.append(piece)
+    }
+    return out
+}
+
 extension TerminalScreenView {
     /// What's on screen as plain text, without trailing blanks or blank
     /// lines at the end: for Copy and Select Text.

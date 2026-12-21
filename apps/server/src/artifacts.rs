@@ -104,12 +104,19 @@ pub fn normalize_kind(kind: &str) -> &'static str {
 /// Creates a new artifact or appends a new version to an existing one.
 pub fn upsert(store: &Store, input: UpsertInput<'_>) -> Result<(ArtifactSummary, u32), String> {
     if input.content.len() > MAX_CONTENT_BYTES {
-        return Err(format!("Artifact content exceeds the {} MiB limit.", MAX_CONTENT_BYTES / (1024 * 1024)));
+        return Err(format!(
+            "Artifact content exceeds the {} MiB limit.",
+            MAX_CONTENT_BYTES / (1024 * 1024)
+        ));
     }
     let now = crate::time_fmt::iso_now();
     let kind = normalize_kind(input.kind);
     let title = input.title.trim();
-    let title = if title.is_empty() { "Untitled artifact" } else { title };
+    let title = if title.is_empty() {
+        "Untitled artifact"
+    } else {
+        title
+    };
     let id = input
         .id
         .map(str::trim)
@@ -192,57 +199,95 @@ pub fn upsert(store: &Store, input: UpsertInput<'_>) -> Result<(ArtifactSummary,
 }
 
 pub fn list_for_thread(store: &Store, thread_id: &str) -> Result<Vec<ArtifactSummary>, String> {
-    store
-        .db()
-        .read(|conn| {
-            let mut st = conn.prepare_cached(
-                "SELECT id, thread_id, project_id, title, kind, language, source_path, hosted_url, latest_version, created_at, updated_at
-                 FROM artifacts WHERE thread_id = ?1 ORDER BY updated_at DESC",
-            )?;
-            let rows = st.query_map(params![thread_id], |row| {
-                Ok(ArtifactSummary {
-                    id: row.get(0)?,
-                    thread_id: row.get(1)?,
-                    project_id: row.get(2)?,
-                    title: row.get(3)?,
-                    kind: row.get(4)?,
-                    language: row.get(5)?,
-                    source_path: row.get(6)?,
-                    hosted_url: row.get(7)?,
-                    latest_version: row.get::<_, i64>(8)? as u32,
-                    created_at: row.get(9)?,
-                    updated_at: row.get(10)?,
-                })
-            })?;
-            rows.collect::<Result<Vec<_>, _>>()
-        })
-        .map_err(|e| format!("Could not list artifacts: {e}"))
+    list_thread_artifacts(store, thread_id, artifact_summary)
 }
 
-pub fn read_version(store: &Store, artifact_id: &str, requested_version: Option<u32>) -> Result<Option<ArtifactDetail>, String> {
+pub(crate) fn list_gallery_artifacts(
+    store: &Store,
+    thread_id: &str,
+) -> Result<Vec<domovoi_model::artifacts::GalleryArtifact>, String> {
+    list_thread_artifacts(store, thread_id, |row| {
+        let summary = artifact_summary(row)?;
+        Ok(domovoi_model::artifacts::GalleryArtifact {
+            id: summary.id,
+            title: summary.title,
+            kind: summary.kind,
+            language: summary.language.unwrap_or_default(),
+            latest_version: summary.latest_version,
+            version_count: row.get(11)?,
+            item_id: row.get::<_, Option<String>>(12)?.unwrap_or_default(),
+            path: summary.source_path,
+            hosted_url: summary.hosted_url,
+            streaming: false,
+        })
+    })
+}
+
+fn artifact_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<ArtifactSummary> {
+    Ok(ArtifactSummary {
+        id: row.get(0)?,
+        thread_id: row.get(1)?,
+        project_id: row.get(2)?,
+        title: row.get(3)?,
+        kind: row.get(4)?,
+        language: row.get(5)?,
+        source_path: row.get(6)?,
+        hosted_url: row.get(7)?,
+        latest_version: row.get::<_, i64>(8)? as u32,
+        created_at: row.get(9)?,
+        updated_at: row.get(10)?,
+    })
+}
+
+fn list_thread_artifacts<T>(
+    store: &Store,
+    thread_id: &str,
+    map: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> Result<Vec<T>, String> {
+    store.db().read(|conn| {
+        let mut st = conn.prepare_cached(
+            "SELECT id, thread_id, project_id, title, kind, language, source_path, hosted_url, latest_version, created_at, updated_at,
+                    (SELECT count(*) FROM artifact_versions WHERE artifact_id = artifacts.id),
+                    (SELECT turn_item_id FROM artifact_versions WHERE artifact_id = artifacts.id AND version = artifacts.latest_version)
+             FROM artifacts WHERE thread_id = ?1 ORDER BY updated_at DESC, id ASC",
+        )?;
+        let rows = st.query_map(params![thread_id], map)?;
+        rows.collect::<Result<Vec<_>, _>>()
+    }).map_err(|error| format!("Could not list artifacts: {error}"))
+}
+
+pub fn read_version(
+    store: &Store,
+    artifact_id: &str,
+    requested_version: Option<u32>,
+) -> Result<Option<ArtifactDetail>, String> {
+    read_artifact_version(store, None, artifact_id, requested_version)
+}
+
+pub(crate) fn read_thread_version(
+    store: &Store,
+    thread_id: &str,
+    artifact_id: &str,
+    requested_version: Option<u32>,
+) -> Result<Option<ArtifactDetail>, String> {
+    read_artifact_version(store, Some(thread_id), artifact_id, requested_version)
+}
+
+fn read_artifact_version(
+    store: &Store,
+    thread_id: Option<&str>,
+    artifact_id: &str,
+    requested_version: Option<u32>,
+) -> Result<Option<ArtifactDetail>, String> {
     store
         .db()
         .read(|conn| {
             let summary: Option<ArtifactSummary> = conn
                 .query_row(
                     "SELECT id, thread_id, project_id, title, kind, language, source_path, hosted_url, latest_version, created_at, updated_at
-                     FROM artifacts WHERE id = ?1",
-                    params![artifact_id],
-                    |row| {
-                        Ok(ArtifactSummary {
-                            id: row.get(0)?,
-                            thread_id: row.get(1)?,
-                            project_id: row.get(2)?,
-                            title: row.get(3)?,
-                            kind: row.get(4)?,
-                            language: row.get(5)?,
-                            source_path: row.get(6)?,
-                            hosted_url: row.get(7)?,
-                            latest_version: row.get::<_, i64>(8)? as u32,
-                            created_at: row.get(9)?,
-                            updated_at: row.get(10)?,
-                        })
-                    },
+                     FROM artifacts WHERE id = ?1 AND (?2 IS NULL OR thread_id = ?2)",
+                    params![artifact_id, thread_id],
+                    artifact_summary,
                 )
                 .optional()?;
             let Some(artifact) = summary else { return Ok(None) };
@@ -287,8 +332,14 @@ struct BundleClaims {
 
 /// Issues a signed URL for a workspace HTML artifact so relative CSS, JS, JSON,
 /// and image assets inside the same worktree resolve cleanly over HTTP & iroh.
-pub fn issue_bundle(userdata: &Path, cwd: &str, relative_path: &str) -> Result<AssetCreateUrlResult, attachments::Failure> {
-    let err = |message: &str| attachments::Failure::AssetUrl { message: message.to_owned() };
+pub fn issue_bundle(
+    userdata: &Path,
+    cwd: &str,
+    relative_path: &str,
+) -> Result<AssetCreateUrlResult, attachments::Failure> {
+    let err = |message: &str| attachments::Failure::AssetUrl {
+        message: message.to_owned(),
+    };
     let root = std::fs::canonicalize(cwd).map_err(|_| err("Workspace folder not found."))?;
     let target = root.join(relative_path);
     let resolved = std::fs::canonicalize(&target).map_err(|_| err("Artifact file not found."))?;
@@ -307,7 +358,8 @@ pub fn issue_bundle(userdata: &Path, cwd: &str, relative_path: &str) -> Result<A
         base_dir: base_dir.to_string_lossy().into_owned(),
         expires_at,
     };
-    let token = attachments::sign_asset_claims(userdata, &claims).map_err(|_| err("Could not sign artifact URL."))?;
+    let token = attachments::sign_asset_claims(userdata, &claims)
+        .map_err(|_| err("Could not sign artifact URL."))?;
     let encoded_name = crate::util::encode_uri_component(file_name);
     Ok(AssetCreateUrlResult {
         relative_url: format!("{ROUTE_PREFIX_BUNDLE}/{token}/{encoded_name}"),
@@ -320,7 +372,13 @@ pub fn issue_bundle(userdata: &Path, cwd: &str, relative_path: &str) -> Result<A
 }
 
 fn mime_for_path(path: &Path) -> &'static str {
-    match path.extension().and_then(|s| s.to_str()).unwrap_or_default().to_ascii_lowercase().as_str() {
+    match path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
         "html" | "htm" => "text/html; charset=utf-8",
         "css" => "text/css; charset=utf-8",
         "js" | "mjs" => "application/javascript; charset=utf-8",
@@ -343,7 +401,11 @@ fn mime_for_path(path: &Path) -> &'static str {
 
 /// Reads a single file from a signed workspace artifact bundle, strictly
 /// confined to the original canonical workspace root.
-pub fn read_bundle(userdata: &Path, token: &str, rel_path: &str) -> Option<(&'static str, Vec<u8>)> {
+pub fn read_bundle(
+    userdata: &Path,
+    token: &str,
+    rel_path: &str,
+) -> Option<(&'static str, Vec<u8>)> {
     let claims: BundleClaims = attachments::verify_asset_claims(userdata, token)?;
     if claims.kind != BUNDLE_KIND || claims.expires_at <= crate::time_fmt::now_millis() {
         return None;
@@ -395,7 +457,9 @@ struct CachedReact {
 static REACT_CACHE: Mutex<VecDeque<CachedReact>> = Mutex::new(VecDeque::new());
 
 fn react_cache() -> std::sync::MutexGuard<'static, VecDeque<CachedReact>> {
-    REACT_CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    REACT_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn build_react_document(source: &str, dark: bool) -> Vec<u8> {
@@ -420,12 +484,19 @@ fn build_react_document(source: &str, dark: bool) -> Vec<u8> {
     .into_bytes()
 }
 
-pub fn issue_react_preview(userdata: &Path, source: &str, dark: bool) -> Result<AssetCreateUrlResult, attachments::Failure> {
-    let err = |message: &str| attachments::Failure::AssetUrl { message: message.to_owned() };
+pub fn issue_react_preview(
+    userdata: &Path,
+    source: &str,
+    dark: bool,
+) -> Result<AssetCreateUrlResult, attachments::Failure> {
+    let err = |message: &str| attachments::Failure::AssetUrl {
+        message: message.to_owned(),
+    };
     if source.trim().is_empty() || source.len() > MAX_CONTENT_BYTES {
         return Err(err("This React artifact is empty or too large to preview."));
     }
-    let digest = sha256_hex(format!("{}\0{source}", if dark { "dark" } else { "light" }).as_bytes());
+    let digest =
+        sha256_hex(format!("{}\0{source}", if dark { "dark" } else { "light" }).as_bytes());
     {
         let mut cache = react_cache();
         if let Some(pos) = cache.iter().position(|e| e.digest == digest) {
@@ -435,18 +506,27 @@ pub fn issue_react_preview(userdata: &Path, source: &str, dark: bool) -> Result<
         } else {
             let html = build_react_document(source, dark);
             while cache.len() >= REACT_CACHE_ENTRIES
-                || cache.iter().map(|e| e.html.len()).sum::<usize>() + html.len() > REACT_CACHE_BYTES
+                || cache.iter().map(|e| e.html.len()).sum::<usize>() + html.len()
+                    > REACT_CACHE_BYTES
             {
                 if cache.pop_front().is_none() {
                     break;
                 }
             }
-            cache.push_back(CachedReact { digest: digest.clone(), html });
+            cache.push_back(CachedReact {
+                digest: digest.clone(),
+                html,
+            });
         }
     }
     let expires_at = crate::time_fmt::now_millis() + TTL_MS;
-    let claims = ReactClaims { kind: REACT_KIND.into(), digest, expires_at };
-    let token = attachments::sign_asset_claims(userdata, &claims).map_err(|_| err("Could not sign React preview URL."))?;
+    let claims = ReactClaims {
+        kind: REACT_KIND.into(),
+        digest,
+        expires_at,
+    };
+    let token = attachments::sign_asset_claims(userdata, &claims)
+        .map_err(|_| err("Could not sign React preview URL."))?;
     Ok(AssetCreateUrlResult {
         relative_url: format!("{ROUTE_PREFIX_REACT}/{token}"),
         expires_at: expires_at.into(),
@@ -472,7 +552,10 @@ pub fn read_react_preview(userdata: &Path, token: &str) -> Option<Vec<u8>> {
 
 pub fn read_runtime_asset(file: &str) -> Option<(&'static str, &'static [u8])> {
     match file {
-        "runtime.js" => Some(("application/javascript; charset=utf-8", RUNTIME_JS.as_bytes())),
+        "runtime.js" => Some((
+            "application/javascript; charset=utf-8",
+            RUNTIME_JS.as_bytes(),
+        )),
         "runtime.css" => Some(("text/css; charset=utf-8", RUNTIME_CSS.as_bytes())),
         _ => None,
     }
@@ -527,35 +610,63 @@ mod tests {
         assert_eq!(n2, 2);
 
         // Cross-thread overwrite is rejected.
-        assert!(upsert(
-            &store,
-            UpsertInput {
-                id: Some("dash"),
-                thread_id: "t2",
-                project_id: "p1",
-                title: "Hijack",
-                kind: "html",
-                language: None,
-                source_path: None,
-                hosted_url: None,
-                run_id: None,
-                turn_item_id: None,
-                summary: None,
-                content: "x",
-            },
-        )
-        .is_err());
+        assert!(
+            upsert(
+                &store,
+                UpsertInput {
+                    id: Some("dash"),
+                    thread_id: "t2",
+                    project_id: "p1",
+                    title: "Hijack",
+                    kind: "html",
+                    language: None,
+                    source_path: None,
+                    hosted_url: None,
+                    run_id: None,
+                    turn_item_id: None,
+                    summary: None,
+                    content: "x",
+                },
+            )
+            .is_err()
+        );
 
         let listed = list_for_thread(&store, "t1").expect("list");
         assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].hosted_url.as_deref(), Some("https://claude.ai/artifact/abc"));
+        assert_eq!(
+            listed[0].hosted_url.as_deref(),
+            Some("https://claude.ai/artifact/abc")
+        );
         assert_eq!(listed[0].source_path.as_deref(), Some("dash.html"));
 
-        let d1 = read_version(&store, "dash", Some(1)).expect("read v1").expect("exists");
+        let gallery = list_gallery_artifacts(&store, "t1").expect("gallery");
+        assert_eq!(
+            (gallery[0].latest_version, gallery[0].version_count),
+            (2, 2)
+        );
+        assert_eq!(gallery[0].item_id, "i2");
+        assert!(
+            read_thread_version(&store, "t2", "dash", Some(1))
+                .expect("scoped read")
+                .is_none()
+        );
+        assert_eq!(
+            read_thread_version(&store, "t1", "dash", Some(1))
+                .expect("scoped read")
+                .expect("owned")
+                .version,
+            1
+        );
+
+        let d1 = read_version(&store, "dash", Some(1))
+            .expect("read v1")
+            .expect("exists");
         assert_eq!(d1.content, "<html><body>v1</body></html>");
         assert_eq!(d1.versions.len(), 2);
 
-        let d_latest = read_version(&store, "dash", None).expect("read latest").expect("exists");
+        let d_latest = read_version(&store, "dash", None)
+            .expect("read latest")
+            .expect("exists");
         assert_eq!(d_latest.version, 2);
         assert_eq!(d_latest.content, "<html><body>v2</body></html>");
     }
@@ -568,12 +679,20 @@ mod tests {
         let sub = work.join("demo");
         std::fs::create_dir_all(&userdata).expect("userdata");
         std::fs::create_dir_all(&sub).expect("sub");
-        std::fs::write(sub.join("index.html"), "<html><link rel=stylesheet href=style.css></html>").expect("html");
+        std::fs::write(
+            sub.join("index.html"),
+            "<html><link rel=stylesheet href=style.css></html>",
+        )
+        .expect("html");
         std::fs::write(sub.join("style.css"), "body { color: red; }").expect("css");
         std::fs::write(dir.join("secret.txt"), "top-secret").expect("secret");
 
-        let issued = issue_bundle(&userdata, work.to_str().expect("utf8"), "demo/index.html").expect("bundle");
-        let rest = issued.relative_url.strip_prefix(&format!("{ROUTE_PREFIX_BUNDLE}/")).expect("prefix");
+        let issued = issue_bundle(&userdata, work.to_str().expect("utf8"), "demo/index.html")
+            .expect("bundle");
+        let rest = issued
+            .relative_url
+            .strip_prefix(&format!("{ROUTE_PREFIX_BUNDLE}/"))
+            .expect("prefix");
         let (token, entry) = rest.split_once('/').expect("token/entry");
         assert_eq!(entry, "index.html");
 
@@ -596,8 +715,16 @@ mod tests {
     fn react_preview_escapes_script_close_and_serves_runtime() {
         let dir = std::env::temp_dir().join(format!("domovoi-react-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("dir");
-        let asset = issue_react_preview(&dir, "export default function App() { return <div></script>Hi</div>; }", true).expect("react");
-        let token = asset.relative_url.strip_prefix(&format!("{ROUTE_PREFIX_REACT}/")).expect("prefix");
+        let asset = issue_react_preview(
+            &dir,
+            "export default function App() { return <div></script>Hi</div>; }",
+            true,
+        )
+        .expect("react");
+        let token = asset
+            .relative_url
+            .strip_prefix(&format!("{ROUTE_PREFIX_REACT}/"))
+            .expect("prefix");
         let html = String::from_utf8(read_react_preview(&dir, token).expect("html")).expect("utf8");
         assert!(html.contains("class=\"dark\""));
         assert!(html.contains("<\\/script>"));

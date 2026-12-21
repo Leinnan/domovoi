@@ -9,6 +9,8 @@
 //   when it changes).
 // - Domovoi's agent MCP tools over Streamable HTTP (DOMOVOI_MCP_URL and
 //   DOMOVOI_MCP_TOKEN), registered as `mcp__<server>__<tool>`.
+// - The user's own MCP servers (DOMOVOI_PI_TOOLS), through pi's own support for
+//   them, and the skills switched off. Their tools ask as any other does.
 // - `$skill` chips, a service-tier command, and a notice for an untrusted folder.
 // - Account limits: what a provider says of the plan's limits with a request
 //   pi made anyway, passed to Domovoi as a status. Only the fields named in
@@ -28,6 +30,7 @@ const URL_ENV = "DOMOVOI_MCP_URL";
 const TOKEN_ENV = "DOMOVOI_MCP_TOKEN";
 const INSTRUCTIONS_ENV = "DOMOVOI_MCP_INSTRUCTIONS";
 const RUNTIME_MODE_ENV = "DOMOVOI_PI_RUNTIME_MODE";
+const TOOLS_ENV = "DOMOVOI_PI_TOOLS";
 const EXTENSION_PATH_ENV = "DOMOVOI_PI_EXTENSION_PATH";
 const SERVER = "__DOMOVOI_MCP_SERVER__";
 const SERVICE_TIER_COMMAND = "domovoi-service-tier";
@@ -278,7 +281,54 @@ function createMcpClient(endpoint: string, token: string) {
   };
 }
 
+interface UserTools {
+  readonly servers: Record<string, unknown>;
+  readonly disabledSkills: ReadonlyArray<string>;
+}
+
+// Read once and taken out of the environment, which every command the agent
+// runs inherits; kept for when a session replacement runs this factory again.
+function userTools(): UserTools {
+  const key = Symbol.for("domovoi.pi.tools");
+  const kept = globalThis as { [key]?: UserTools };
+  const text = process.env[TOOLS_ENV];
+  delete process.env[TOOLS_ENV];
+  if (text) kept[key] = JSON.parse(text) as UserTools;
+  return kept[key] ?? { servers: {}, disabledSkills: [] };
+}
+
+function offerUserTools(pi: ExtensionAPI) {
+  const { servers, disabledSkills } = userTools();
+  const problems: string[] = [];
+  const register = (pi as { registerMcpServer?: (name: string, config: unknown) => void }).registerMcpServer;
+  for (const [name, config] of Object.entries(servers)) {
+    if (typeof register !== "function") {
+      problems.push(`The MCP server ${name} was left out: this version of pi cannot take one from Domovoi. Update pi.`);
+      continue;
+    }
+    try {
+      register.call(pi, name, config);
+    } catch {
+      // Its message could repeat the configuration.
+      problems.push(`The MCP server ${name} was left out: pi refused it.`);
+    }
+  }
+  pi.on("session_start", (_event, ctx) => {
+    for (const problem of problems.splice(0)) ctx.ui.notify(problem, "warning");
+  });
+  if (disabledSkills.length === 0) return;
+  const off = new Set(disabledSkills.map((name) => name.toLowerCase()));
+  pi.on("before_agent_start", (event) => {
+    const skills = event.systemPromptOptions?.skills as Array<{ name: string }> | undefined;
+    if (!Array.isArray(skills)) return;
+    for (let at = skills.length - 1; at >= 0; at--) {
+      if (off.has(skills[at]!.name.toLowerCase())) skills.splice(at, 1);
+    }
+  });
+}
+
 export default async function domovoiExtension(pi: ExtensionAPI) {
+  offerUserTools(pi);
   // RPC has no trust prompt, so pi skips an untrusted folder's own resources.
   // Session replacement reruns this factory, so check each session's first
   // turn. An explicit --no-approve is deliberate and stays quiet.

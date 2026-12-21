@@ -203,8 +203,7 @@ struct TerminalScreenIOS: View {
 
     /// The keyboard for a screen: a tap on the pane that isn't selected
     /// selects it first, so keys go where the user tapped.
-    private func typingBinding(_ screen: TerminalScreenView, pane: Bool, selected: Bool) -> Binding<Bool> {
-        Binding(get: { typing && selected }, set: { now in
+    private func typingBinding(_ screen: TerminalScreenView, pane: Bool, selected: Bool) -> Binding<Bool> {        Binding(get: { typing && selected }, set: { now in
             typing = now
             if now, pane, !selected { core.update(.selectTerminal(terminalId: screen.id)) }
         })
@@ -260,20 +259,9 @@ struct TerminalScreenIOS: View {
         }
     }
 
-    private func attributed(_ line: TerminalLineView) -> AttributedString {
-        var out = AttributedString()
-        for span in line.spans {
-            var piece = AttributedString(span.text)
-            var fg = color(span.fg, foreground: true)
-            var bg = color(span.bg, foreground: false)
-            if span.inverse { swap(&fg, &bg) }
-            piece.foregroundColor = fg ?? Color.primary
-            if let bg { piece.backgroundColor = bg }
-            if span.bold { piece.font = Font(UIFont.monospacedSystemFont(ofSize: fontSize, weight: .bold)) }
-            if span.underline { piece.underlineStyle = .single }
-            out.append(piece)
-        }
-        return out
+    /// The line as styled text; shared with the host's workspace screen.
+    func attributed(_ line: TerminalLineView) -> AttributedString {
+        terminalAttributed(line, fontSize: fontSize)
     }
 }
 
@@ -460,18 +448,10 @@ struct TerminalKeyInput: UIViewRepresentable {
             bar.axis = .horizontal
             bar.spacing = Space.tight
             bar.translatesAutoresizingMaskIntoConstraints = false
-            let font = UIFontMetrics(forTextStyle: .body).scaledFont(for: .monospacedSystemFont(ofSize: 15, weight: .medium), maximumPointSize: 22)
             for (title, name, spoken) in Self.keys {
-                let button = UIButton(type: .system)
-                button.setTitle(title, for: .normal)
-                button.titleLabel?.font = font
-                button.titleLabel?.adjustsFontForContentSizeCategory = true
-                button.backgroundColor = .tertiarySystemBackground
-                button.layer.cornerRadius = Radius.chip
-                button.accessibilityLabel = spoken
+                let button = keyButton(title, spoken: spoken)
                 button.addAction(UIAction { [weak self] _ in self?.press(name) }, for: .touchUpInside)
                 button.widthAnchor.constraint(greaterThanOrEqualToConstant: Size.tap).isActive = true
-                button.contentEdgeInsets = UIEdgeInsets(top: 0, left: Space.m, bottom: 0, right: Space.m)
                 if name == "ctrl" { ctrlButton = button }
                 bar.addArrangedSubview(button)
             }
@@ -492,6 +472,33 @@ struct TerminalKeyInput: UIViewRepresentable {
             return container
         }()
 
+        private func keyButton(_ title: String, spoken: String) -> UIButton {
+            var configuration = UIButton.Configuration.plain()
+            configuration.title = title
+            configuration.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: Space.m, bottom: 0, trailing: Space.m)
+            configuration.background.backgroundColor = .tertiarySystemBackground
+            configuration.background.cornerRadius = Radius.chip
+            let button = UIButton(configuration: configuration)
+            button.accessibilityLabel = spoken
+            button.configurationUpdateHandler = { button in
+                var configuration = button.configuration ?? .plain()
+                let font = UIFontMetrics(forTextStyle: .body)
+                    .scaledFont(for: .monospacedSystemFont(ofSize: 15, weight: .medium), maximumPointSize: 22, compatibleWith: button.traitCollection)
+                configuration.title = title
+                configuration.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
+                    var attributes = attributes
+                    attributes.font = font
+                    return attributes
+                }
+                configuration.background.backgroundColor = button.isSelected
+                    ? .tintColor.withAlphaComponent(0.35)
+                    : .tertiarySystemBackground
+                button.configuration = configuration
+            }
+            button.setNeedsUpdateConfiguration()
+            return button
+        }
+
         private func press(_ name: String) {
             switch name {
             case "ctrl": setCtrl(!ctrl)
@@ -509,7 +516,7 @@ struct TerminalKeyInput: UIViewRepresentable {
 
         private func setCtrl(_ on: Bool) {
             ctrl = on
-            ctrlButton?.backgroundColor = on ? .tintColor.withAlphaComponent(0.35) : .tertiarySystemBackground
+            ctrlButton?.isSelected = on
             ctrlButton?.accessibilityTraits = on ? [.button, .selected] : .button
             ctrlButton?.accessibilityValue = on ? "On" : "Off"
         }

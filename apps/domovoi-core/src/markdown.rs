@@ -6,7 +6,10 @@ use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use std::ops::Range;
 
 fn block(kind: &str) -> MarkdownBlock {
-    MarkdownBlock { kind: kind.into(), ..Default::default() }
+    MarkdownBlock {
+        kind: kind.into(),
+        ..Default::default()
+    }
 }
 
 /// Inline source collected between a block's start and end.
@@ -26,11 +29,20 @@ impl Capture {
     }
 
     fn take(&mut self, src: &str) -> (String, Vec<MarkdownRun>) {
-        let text = self.range.take().map(|r| src[r].trim().to_owned()).unwrap_or_default();
+        let text = self
+            .range
+            .take()
+            .map(|r| src[r].trim().to_owned())
+            .unwrap_or_default();
         let mut runs = std::mem::take(&mut self.runs);
         if let [run] = runs.as_slice()
-            && !run.bold && !run.italic && !run.strike && !run.code && run.link.is_none()
-            && run.workspace_link.is_none() && run.text == text
+            && !run.bold
+            && !run.italic
+            && !run.strike
+            && !run.code
+            && run.link.is_none()
+            && run.workspace_link.is_none()
+            && run.text == text
         {
             runs.clear();
         }
@@ -44,7 +56,9 @@ impl Capture {
             });
             let mut start = 0;
             for matched in LINKS.find_iter(text) {
-                let url = matched.as_str().trim_end_matches(['.', ',', ':', ';', '!', '?', ')', ']']);
+                let url = matched
+                    .as_str()
+                    .trim_end_matches(['.', ',', ':', ';', '!', '?', ')', ']']);
                 let end = matched.start() + url.len();
                 if end == matched.start() {
                     continue;
@@ -69,8 +83,12 @@ impl Capture {
         run.code = code;
         // Merge adjacent events with the same attributes without dropping whitespace.
         if let Some(last) = self.runs.last_mut()
-            && last.bold == run.bold && last.italic == run.italic && last.strike == run.strike
-            && last.code == run.code && last.link == run.link && last.workspace_link == run.workspace_link
+            && last.bold == run.bold
+            && last.italic == run.italic
+            && last.strike == run.strike
+            && last.code == run.code
+            && last.link == run.link
+            && last.workspace_link == run.workspace_link
         {
             last.text.push_str(text);
         } else {
@@ -105,7 +123,10 @@ pub fn parse_streaming(prev: Option<&Prefix>, src: &str) -> (Vec<MarkdownBlock>,
     let head = blocks.len();
     blocks.extend(tail);
     let next = match boundary {
-        Some((at, count)) if !src[base..base + at].contains('[') => Some(Prefix { text: src[..base + at].to_owned(), blocks: blocks[..head + count].to_vec() }),
+        Some((at, count)) if !src[base..base + at].contains('[') => Some(Prefix {
+            text: src[..base + at].to_owned(),
+            blocks: blocks[..head + count].to_vec(),
+        }),
         _ => prev.cloned(),
     };
     (blocks, next)
@@ -152,13 +173,19 @@ fn parse_marking(src: &str) -> (Vec<MarkdownBlock>, Option<(usize, usize)>) {
     let mut in_head = false;
     let mut cell = Capture::default();
 
-    let flush_item = |cap: &mut Capture, lists: &mut Vec<(bool, u64)>, started: &mut Vec<bool>, quote_depth: usize, out: &mut Vec<MarkdownBlock>| {
+    let flush_item = |cap: &mut Capture,
+                      lists: &mut Vec<(bool, u64)>,
+                      started: &mut Vec<bool>,
+                      quote_depth: usize,
+                      out: &mut Vec<MarkdownBlock>| {
         let (text, runs) = cap.take(src);
         let task = cap.task.take();
         if text.is_empty() && task.is_none() {
             return;
         }
-        let Some(continuation) = started.last_mut() else { return };
+        let Some(continuation) = started.last_mut() else {
+            return;
+        };
         let mut b = block("list_item");
         b.text = text;
         b.runs = runs;
@@ -177,7 +204,12 @@ fn parse_marking(src: &str) -> (Vec<MarkdownBlock>, Option<(usize, usize)>) {
         out.push(b);
     };
 
-    for (event, range) in Parser::new_ext(src, Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS).into_offset_iter() {
+    for (event, range) in Parser::new_ext(
+        src,
+        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS,
+    )
+    .into_offset_iter()
+    {
         match &event {
             Event::Start(tag) => {
                 if depth == 0 {
@@ -188,7 +220,11 @@ fn parse_marking(src: &str) -> (Vec<MarkdownBlock>, Option<(usize, usize)>) {
                     }
                     top_kind_safe = matches!(
                         tag,
-                        Tag::Paragraph | Tag::Heading { .. } | Tag::Table(_) | Tag::BlockQuote(_) | Tag::CodeBlock(CodeBlockKind::Fenced(_))
+                        Tag::Paragraph
+                            | Tag::Heading { .. }
+                            | Tag::Table(_)
+                            | Tag::BlockQuote(_)
+                            | Tag::CodeBlock(CodeBlockKind::Fenced(_))
                     );
                 }
                 depth += 1;
@@ -218,7 +254,8 @@ fn parse_marking(src: &str) -> (Vec<MarkdownBlock>, Option<(usize, usize)>) {
                     if c.text.ends_with('\n') {
                         c.text.pop();
                     }
-                    c.fence_closed = fence_end > 0 && has_closing_fence(&src[range.start..fence_end]);
+                    c.fence_closed =
+                        fence_end > 0 && has_closing_fence(&src[range.start..fence_end]);
                     if !(c.fence_closed && c.language.eq_ignore_ascii_case("mermaid")) {
                         c.spans = crate::highlight::highlight(&c.text, &c.language);
                     }
@@ -231,13 +268,23 @@ fn parse_marking(src: &str) -> (Vec<MarkdownBlock>, Option<(usize, usize)>) {
         let capture = if row.is_some() { &mut cell } else { &mut cap };
         let style = styles.last().expect("base inline style");
         match &event {
-            Event::Start(tag @ (Tag::Strong | Tag::Emphasis | Tag::Strikethrough | Tag::Link { .. } | Tag::Image { .. })) => {
+            Event::Start(
+                tag @ (Tag::Strong
+                | Tag::Emphasis
+                | Tag::Strikethrough
+                | Tag::Link { .. }
+                | Tag::Image { .. }),
+            ) => {
                 let mut next = style.clone();
                 match tag {
                     Tag::Strong => next.bold = true,
                     Tag::Emphasis => next.italic = true,
                     Tag::Strikethrough => next.strike = true,
-                    Tag::Link { dest_url, .. } if dest_url.starts_with("https://") || dest_url.starts_with("http://") || dest_url.starts_with("mailto:") => {
+                    Tag::Link { dest_url, .. }
+                        if dest_url.starts_with("https://")
+                            || dest_url.starts_with("http://")
+                            || dest_url.starts_with("mailto:") =>
+                    {
                         next.link = Some(dest_url.to_string());
                     }
                     Tag::Link { dest_url, .. } => {
@@ -247,7 +294,13 @@ fn parse_marking(src: &str) -> (Vec<MarkdownBlock>, Option<(usize, usize)>) {
                 }
                 styles.push(next);
             }
-            Event::End(TagEnd::Strong | TagEnd::Emphasis | TagEnd::Strikethrough | TagEnd::Link | TagEnd::Image) => {
+            Event::End(
+                TagEnd::Strong
+                | TagEnd::Emphasis
+                | TagEnd::Strikethrough
+                | TagEnd::Link
+                | TagEnd::Image,
+            ) => {
                 styles.pop();
             }
             Event::Text(t) | Event::InlineHtml(t) => capture.run(t, style, false),
@@ -260,14 +313,24 @@ fn parse_marking(src: &str) -> (Vec<MarkdownBlock>, Option<(usize, usize)>) {
         match event {
             Event::Start(Tag::CodeBlock(kind)) => {
                 if !item_started.is_empty() {
-                    flush_item(&mut cap, &mut lists, &mut item_started, quote_depth, &mut out);
+                    flush_item(
+                        &mut cap,
+                        &mut lists,
+                        &mut item_started,
+                        quote_depth,
+                        &mut out,
+                    );
                 }
                 let mut c = block("code");
                 fence_end = 0;
                 c.quote_depth = quote_depth as u32;
                 if let CodeBlockKind::Fenced(info) = kind {
                     fence_end = range.end;
-                    c.language = info.split_whitespace().next().unwrap_or_default().to_owned();
+                    c.language = info
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned();
                 }
                 code = Some(c);
             }
@@ -281,7 +344,13 @@ fn parse_marking(src: &str) -> (Vec<MarkdownBlock>, Option<(usize, usize)>) {
             }
             Event::Start(Tag::List(start)) => {
                 if !item_started.is_empty() {
-                    flush_item(&mut cap, &mut lists, &mut item_started, quote_depth, &mut out);
+                    flush_item(
+                        &mut cap,
+                        &mut lists,
+                        &mut item_started,
+                        quote_depth,
+                        &mut out,
+                    );
                 }
                 lists.push((start.is_some(), start.unwrap_or(1)));
             }
@@ -290,21 +359,37 @@ fn parse_marking(src: &str) -> (Vec<MarkdownBlock>, Option<(usize, usize)>) {
             }
             Event::Start(Tag::Item) => item_started.push(false),
             Event::End(TagEnd::Item) => {
-                flush_item(&mut cap, &mut lists, &mut item_started, quote_depth, &mut out);
+                flush_item(
+                    &mut cap,
+                    &mut lists,
+                    &mut item_started,
+                    quote_depth,
+                    &mut out,
+                );
                 item_started.pop();
             }
             Event::Start(Tag::BlockQuote(_)) => quote_depth += 1,
             Event::End(TagEnd::Paragraph) if item_started.is_empty() => {
                 let (text, runs) = cap.take(src);
                 if !text.is_empty() {
-                    let mut b = block(if quote_depth > 0 { "quote" } else { "paragraph" });
+                    let mut b = block(if quote_depth > 0 {
+                        "quote"
+                    } else {
+                        "paragraph"
+                    });
                     b.text = text;
                     b.runs = runs;
                     b.quote_depth = quote_depth as u32;
                     out.push(b);
                 }
             }
-            Event::End(TagEnd::Paragraph) => flush_item(&mut cap, &mut lists, &mut item_started, quote_depth, &mut out),
+            Event::End(TagEnd::Paragraph) => flush_item(
+                &mut cap,
+                &mut lists,
+                &mut item_started,
+                quote_depth,
+                &mut out,
+            ),
             Event::End(TagEnd::BlockQuote(_)) => quote_depth -= 1,
             Event::Html(html) => {
                 let mut b = block("html_source");
@@ -312,11 +397,19 @@ fn parse_marking(src: &str) -> (Vec<MarkdownBlock>, Option<(usize, usize)>) {
                 out.push(b);
             }
             Event::Rule => out.push(block("rule")),
-            Event::Start(Tag::Table(columns)) => alignments = columns.into_iter().map(|align| match align {
-                pulldown_cmark::Alignment::Right => "right",
-                pulldown_cmark::Alignment::Center => "center",
-                _ => "left",
-            }.to_owned()).collect(),
+            Event::Start(Tag::Table(columns)) => {
+                alignments = columns
+                    .into_iter()
+                    .map(|align| {
+                        match align {
+                            pulldown_cmark::Alignment::Right => "right",
+                            pulldown_cmark::Alignment::Center => "center",
+                            _ => "left",
+                        }
+                        .to_owned()
+                    })
+                    .collect()
+            }
             Event::Start(Tag::TableHead) => {
                 in_head = true;
                 row = Some((vec![], true));
@@ -324,13 +417,27 @@ fn parse_marking(src: &str) -> (Vec<MarkdownBlock>, Option<(usize, usize)>) {
             Event::End(TagEnd::TableHead) => {
                 in_head = false;
                 if let Some((cells, header)) = row.take() {
-                    out.push(MarkdownBlock { kind: "table_row".into(), cells, header, cell_runs: std::mem::take(&mut cell_runs), alignments: alignments.clone(), ..Default::default() });
+                    out.push(MarkdownBlock {
+                        kind: "table_row".into(),
+                        cells,
+                        header,
+                        cell_runs: std::mem::take(&mut cell_runs),
+                        alignments: alignments.clone(),
+                        ..Default::default()
+                    });
                 }
             }
             Event::Start(Tag::TableRow) => row = Some((vec![], in_head)),
             Event::End(TagEnd::TableRow) => {
                 if let Some((cells, header)) = row.take() {
-                    out.push(MarkdownBlock { kind: "table_row".into(), cells, header, cell_runs: std::mem::take(&mut cell_runs), alignments: alignments.clone(), ..Default::default() });
+                    out.push(MarkdownBlock {
+                        kind: "table_row".into(),
+                        cells,
+                        header,
+                        cell_runs: std::mem::take(&mut cell_runs),
+                        alignments: alignments.clone(),
+                        ..Default::default()
+                    });
                 }
             }
             Event::Start(Tag::TableCell) => cell = Capture::default(),
@@ -341,14 +448,26 @@ fn parse_marking(src: &str) -> (Vec<MarkdownBlock>, Option<(usize, usize)>) {
                     cells.push(text);
                 }
             }
-            Event::Text(_) | Event::Code(_) | Event::InlineMath(_) | Event::InlineHtml(_) | Event::SoftBreak | Event::HardBreak | Event::FootnoteReference(_) => {
+            Event::Text(_)
+            | Event::Code(_)
+            | Event::InlineMath(_)
+            | Event::InlineHtml(_)
+            | Event::SoftBreak
+            | Event::HardBreak
+            | Event::FootnoteReference(_) => {
                 if row.is_some() {
                     cell.add(range);
                 } else {
                     cap.add(range);
                 }
             }
-            Event::Start(Tag::Emphasis | Tag::Strong | Tag::Strikethrough | Tag::Link { .. } | Tag::Image { .. }) => {
+            Event::Start(
+                Tag::Emphasis
+                | Tag::Strong
+                | Tag::Strikethrough
+                | Tag::Link { .. }
+                | Tag::Image { .. },
+            ) => {
                 if row.is_some() {
                     cell.add(range);
                 } else {
@@ -367,11 +486,17 @@ fn parse_marking(src: &str) -> (Vec<MarkdownBlock>, Option<(usize, usize)>) {
 /// pulldown closes an unterminated fence at EOF too. Check the actual source.
 fn has_closing_fence(source: &str) -> bool {
     let mut lines = source.lines();
-    let Some(open) = lines.next() else { return false };
+    let Some(open) = lines.next() else {
+        return false;
+    };
     let open = open.trim_start();
-    let Some(marker @ ('`' | '~')) = open.chars().next() else { return false };
+    let Some(marker @ ('`' | '~')) = open.chars().next() else {
+        return false;
+    };
     let length = open.chars().take_while(|c| *c == marker).count();
-    let Some(close) = lines.rfind(|line| !line.trim().is_empty()) else { return false };
+    let Some(close) = lines.rfind(|line| !line.trim().is_empty()) else {
+        return false;
+    };
     let close = close.trim_matches(|c: char| c.is_whitespace() || c == '>');
     close.len() >= length && close.chars().all(|c| c == marker)
 }
@@ -393,12 +518,29 @@ mod tests {
         let md = "# Title\n\nSome **bold** and `code`.\n\n- one\n- two with [link](http://x)\n  1. nested\n\n```rust\nfn main() {}\n```\n\n> quoted\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n---\n";
         let b = parse(md);
         let kinds: Vec<&str> = b.iter().map(|b| b.kind.as_str()).collect();
-        assert_eq!(kinds, ["heading", "paragraph", "list_item", "list_item", "list_item", "code", "quote", "table_row", "table_row", "rule"]);
+        assert_eq!(
+            kinds,
+            [
+                "heading",
+                "paragraph",
+                "list_item",
+                "list_item",
+                "list_item",
+                "code",
+                "quote",
+                "table_row",
+                "table_row",
+                "rule"
+            ]
+        );
         assert_eq!(b[0].text, "Title");
         assert_eq!(b[1].text, "Some **bold** and `code`.");
         assert_eq!(b[3].text, "two with [link](http://x)");
         assert_eq!((b[4].ordered, b[4].level, b[4].number), (true, 1, 1));
-        assert_eq!((b[5].language.as_str(), b[5].text.as_str()), ("rust", "fn main() {}"));
+        assert_eq!(
+            (b[5].language.as_str(), b[5].text.as_str()),
+            ("rust", "fn main() {}")
+        );
         assert_eq!(b[7].cells, ["a", "b"]);
         assert!(b[7].header && !b[8].header);
     }
@@ -412,9 +554,21 @@ mod tests {
 
     #[test]
     fn styled_runs_and_block_metadata() {
-        let blocks = parse("**bold *and italic*** and [a reference][ref]  \nnext\n\n[ref]: https://example.com\n\n- [x] done\n\n  continued\n\n> > nested\n\n| left | right |\n|:---|---:|\n| a | `b` |");
-        assert!(blocks[0].runs.iter().any(|r| r.bold && r.italic && r.text == "and italic"));
-        assert!(blocks[0].runs.iter().any(|r| r.link.as_deref() == Some("https://example.com")));
+        let blocks = parse(
+            "**bold *and italic*** and [a reference][ref]  \nnext\n\n[ref]: https://example.com\n\n- [x] done\n\n  continued\n\n> > nested\n\n| left | right |\n|:---|---:|\n| a | `b` |",
+        );
+        assert!(
+            blocks[0]
+                .runs
+                .iter()
+                .any(|r| r.bold && r.italic && r.text == "and italic")
+        );
+        assert!(
+            blocks[0]
+                .runs
+                .iter()
+                .any(|r| r.link.as_deref() == Some("https://example.com"))
+        );
         assert!(blocks[0].runs.iter().any(|r| r.text.contains('\n')));
         assert_eq!(blocks[1].task_checked, Some(true));
         assert!(blocks[2].continuation);
@@ -436,11 +590,27 @@ mod tests {
         "* x\n\n  ```sh\n  ls\n\n  pwd\n  ```\n\n* y\n\nDone. Héllo — ünïcode ✓\n\n<div>\nhtml\n\n</div>\n\nTail",
     ];
 
+    /// The shared artifact scan numbers its blocks exactly as this parser
+    /// does: an inline artifact's id is its block's place in the row.
+    #[test]
+    fn artifact_blocks_are_numbered_like_the_transcript_blocks() {
+        use crate::artifacts::is_html_document;
+        for doc in DOCS {
+            let blocks = parse(doc);
+            let scan = domovoi_model::artifacts::scan_blocks(doc);
+            let core: Vec<&str> = blocks.iter().map(|b| b.kind.as_str()).collect();
+            let shared: Vec<&str> = scan.iter().map(|b| b.kind).collect();
+            assert_eq!(shared, core, "{doc:?} ({})", is_html_document(doc));
+        }
+    }
+
     #[test]
     fn streaming_parse_equals_full_parse_at_every_length() {
         for doc in DOCS {
             let mut prefix: Option<Prefix> = None;
-            let cuts: Vec<usize> = (0..=doc.len()).filter(|&i| doc.is_char_boundary(i)).collect();
+            let cuts: Vec<usize> = (0..=doc.len())
+                .filter(|&i| doc.is_char_boundary(i))
+                .collect();
             for &cut in &cuts {
                 let text = &doc[..cut];
                 let (blocks, next) = parse_streaming(prefix.as_ref(), text);

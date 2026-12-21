@@ -82,7 +82,7 @@ enum class ComposerOption { Model, Effort, Permissions, Plan }
 
 /** Model, effort, permissions and plan mode for the next message (`ComposerOptionsSheet`). */
 @Composable
-fun ComposerOptionsSheet(core: Core, focus: ComposerOption, onDismiss: () -> Unit) {
+fun ComposerOptionsSheet(core: Core, focus: ComposerOption, manageModels: () -> Unit, onDismiss: () -> Unit) {
     val composer by core.view.composer.watch()
     val tints = LocalTints.current
     var confirmFull by remember { mutableStateOf(false) }
@@ -174,20 +174,25 @@ fun ComposerOptionsSheet(core: Core, focus: ComposerOption, onDismiss: () -> Uni
                     }
                 }
             }
-            item("model-h") { Header("Model", Modifier.padding(horizontal = Space.l, vertical = Space.s)) }
+            item("model-h") {
+                Row(Modifier.fillMaxWidth().padding(start = Space.l, end = Space.s), verticalAlignment = Alignment.CenterVertically) {
+                    Header("Model", Modifier.weight(1f).padding(vertical = Space.s))
+                    TextButton(onClick = { onDismiss(); manageModels() }) { Text("Manage models") }
+                }
+            }
             if (composer.modelCount > 8u || composer.modelQuery.isNotEmpty()) {
                 item("model-search") {
                     ModelSearchField(composer.modelQuery, onChange = { core.update(Event.SetModelQuery(it)) }) {
                         // Enter takes the first model shown.
                         (composer.favoriteModels.firstOrNull() ?: composer.modelGroups.firstNotNullOfOrNull { it.models.firstOrNull() })?.let { row ->
-                            core.update(Event.SelectModel(row.option.instanceId, row.option.model))
+                            core.update(selectEvent(row.option))
                             onDismiss()
                         }
                     }
                 }
             }
-            modelItems(composer, core::update) { instance, model ->
-                core.update(Event.SelectModel(instance, model))
+            modelItems(composer, core::update) { option ->
+                core.update(selectEvent(option))
                 onDismiss()
             }
             item("end") { Spacer(Modifier.height(Space.xl)) }
@@ -243,34 +248,44 @@ private fun TraitRow(t: TraitView, set: (String) -> Unit) {
     }
 }
 
+private fun selectEvent(option: com.crayen.domovoi.app.ModelOption): Event {
+    val service = option.modelServiceId
+    val revision = option.modelServiceRevision
+    return if (service != null && revision != null) {
+        Event.SelectModelService(option.instanceId, option.model, service, revision)
+    } else {
+        Event.SelectModel(option.instanceId, option.model)
+    }
+}
+
 /** Favorites first, then the other models by provider; "Show N hidden" under a provider with hidden models. */
 private fun LazyListScope.modelItems(
     composer: com.crayen.domovoi.app.ComposerView,
     update: (Event) -> Unit,
-    pick: (String, String) -> Unit,
+    pick: (com.crayen.domovoi.app.ModelOption) -> Unit,
 ) {
-    val selected = composer.selectedModel?.let { it.instanceId to it.model }
     val searching = composer.modelQuery.isNotEmpty()
     if (composer.favoriteModels.isNotEmpty()) {
         item("g/favorites") { GroupHeader("Favorites", "ready") }
         for (row in composer.favoriteModels) {
-            item("f/${row.option.instanceId}/${row.option.model}") { ModelRow(row, selected, update, pick) }
+            item("f/${row.option.instanceId}/${row.option.model}/${row.option.modelServiceId}") { ModelRow(row, update, pick) }
         }
     }
+    // An agent has a section for each model service it can run on: `key` tells them apart.
     for (group in composer.modelGroups) {
-        item("g/${group.instanceId}") { GroupHeader(group.provider, group.status) }
+        item("g/${group.key}") { GroupHeader(group.provider, group.status) }
         // A provider that isn't ready says why (it may list no models at all).
         if (group.message.isNotEmpty()) {
-            item("w/${group.instanceId}") {
+            item("w/${group.key}") {
                 Text(group.message, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(horizontal = Space.l, vertical = Space.xs))
             }
         }
         for (row in group.models) {
-            item("m/${row.option.instanceId}/${row.option.model}") { ModelRow(row, selected, update, pick) }
+            item("m/${row.option.instanceId}/${row.option.model}/${row.option.modelServiceId}") { ModelRow(row, update, pick) }
         }
         if (group.hiddenCount > 0u && !searching) {
-            item("h/${group.instanceId}") {
+            item("h/${group.key}") {
                 TextButton(onClick = { update(Event.SetShowHiddenModels(!composer.showHiddenModels)) }, modifier = Modifier.padding(horizontal = Space.s)) {
                     Text(if (composer.showHiddenModels) "Hide hidden models" else "Show ${group.hiddenCount} hidden")
                 }
@@ -298,16 +313,16 @@ private fun GroupHeader(title: String, status: String) {
 @Composable
 private fun ModelRow(
     row: com.crayen.domovoi.app.ModelRowView,
-    selected: Pair<String, String>?,
     update: (Event) -> Unit,
-    pick: (String, String) -> Unit,
+    pick: (com.crayen.domovoi.app.ModelOption) -> Unit,
 ) {
-    // The core marks the chosen row (also one chosen by an alias).
-    val on = row.chosen || selected == (row.option.instanceId to row.option.model)
+    // The core marks the chosen row (also one chosen by an alias, and only
+    // the one on the selected service).
+    val on = row.chosen
     val haptics = LocalHapticFeedback.current
     var menu by remember { mutableStateOf(false) }
-    val favorite = { value: Boolean -> update(Event.SetModelFavorite(row.option.instanceId, row.option.model, value)) }
-    val hide = { value: Boolean -> update(Event.SetModelHidden(row.option.instanceId, row.option.model, value)) }
+    val favorite = { value: Boolean -> update(Event.SetModelFavorite(row.option.instanceId, row.option.modelServiceId.orEmpty(), row.option.model, value)) }
+    val hide = { value: Boolean -> update(Event.SetModelHidden(row.option.instanceId, row.option.modelServiceId.orEmpty(), row.option.model, value)) }
     Box {
         ListItem(
             headlineContent = { Text(row.name, fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal) },
@@ -338,7 +353,7 @@ private fun ModelRow(
                     )
                 }
                 .combinedClickable(
-                    onClick = { pick(row.option.instanceId, row.option.model) },
+                    onClick = { pick(row.option) },
                     onLongClick = { haptics.performHapticFeedback(HapticFeedbackType.LongPress); menu = true },
                     onLongClickLabel = "More actions",
                 ),
@@ -360,7 +375,7 @@ private fun ModelRow(
 
 /** The model search; kept here so typing doesn't wait for the core. */
 @Composable
-private fun ModelSearchField(query: String, onChange: (String) -> Unit, onSubmit: () -> Unit) {
+internal fun ModelSearchField(query: String, onChange: (String) -> Unit, onSubmit: () -> Unit) {
     var text by remember { mutableStateOf(query) }
     LaunchedEffect(query) { if (query.isEmpty()) text = "" }
     val set = { value: String -> text = value; onChange(value) }

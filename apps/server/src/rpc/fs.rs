@@ -4,14 +4,14 @@
 use super::shell::{RecordOrNot, text_or_empty};
 use crate::state::ConnCtx;
 use crate::workspace::{BrowseFailure, Failure, FileFailure};
+use domovoi_model::typed::{
+    AssetCreateUrlResult, FilesystemBrowseEntry, FilesystemBrowseResult, LfsObjectState,
+    ProjectFetchLfsObjectResult, ProjectFileLfs, ProjectReadFileResult,
+};
 use domovoi_rpc::Router;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use domovoi_model::typed::{
-    AssetCreateUrlResult, FilesystemBrowseEntry, FilesystemBrowseResult, LfsObjectState, ProjectFetchLfsObjectResult, ProjectFileLfs,
-    ProjectReadFileResult,
-};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -35,7 +35,11 @@ fn browse_error(input: &BrowseInput, message: &str, missing: bool) -> Failure {
 /// when it ends in `/`), filtered by the typed prefix, hidden entries excluded.
 async fn browse(_ctx: Arc<ConnCtx>, input: BrowseInput) -> Result<FilesystemBrowseResult, Failure> {
     // A `\\?\C:\…` path takes no `/`, which the client may add.
-    let expanded = crate::util::plain_path(Path::new(&crate::util::expand_home(&input.partial_path.replacen('~', "/HOME", 1)))).to_string_lossy().into_owned();
+    let expanded = crate::util::plain_path(Path::new(&crate::util::expand_home(
+        &input.partial_path.replacen('~', "/HOME", 1),
+    )))
+    .to_string_lossy()
+    .into_owned();
     let raw = if Path::new(&expanded).is_absolute() {
         PathBuf::from(&expanded)
     } else {
@@ -53,15 +57,22 @@ async fn browse(_ctx: Arc<ConnCtx>, input: BrowseInput) -> Result<FilesystemBrow
         }
     };
     // A trailing separator (`\` too on Windows) lists the folder itself.
-    let (dir, prefix) = if input.partial_path.ends_with(std::path::is_separator) || raw.as_os_str().is_empty() {
-        (raw, String::new())
-    } else {
-        (raw.parent().map(Path::to_path_buf).unwrap_or(raw.clone()),
-         raw.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
-    };
+    let (dir, prefix) =
+        if input.partial_path.ends_with(std::path::is_separator) || raw.as_os_str().is_empty() {
+            (raw, String::new())
+        } else {
+            (
+                raw.parent().map(Path::to_path_buf).unwrap_or(raw.clone()),
+                raw.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+            )
+        };
     let read = match std::fs::read_dir(&dir) {
         Ok(r) => r,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(browse_error(&input, "Directory does not exist.", true)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(browse_error(&input, "Directory does not exist.", true));
+        }
         Err(e) => return Err(browse_error(&input, &e.to_string(), false)),
     };
     let mut entries: Vec<(String, String)> = read
@@ -75,10 +86,23 @@ async fn browse(_ctx: Arc<ConnCtx>, input: BrowseInput) -> Result<FilesystemBrow
         .collect();
     entries.sort();
     // A root keeps its separator: `C:` alone is drive C's current folder.
-    let parent = if dir.parent().is_none() { dir.to_string_lossy().into_owned() } else { dir.to_string_lossy().trim_end_matches(std::path::is_separator).to_owned() };
+    let parent = if dir.parent().is_none() {
+        dir.to_string_lossy().into_owned()
+    } else {
+        dir.to_string_lossy()
+            .trim_end_matches(std::path::is_separator)
+            .to_owned()
+    };
     Ok(FilesystemBrowseResult {
-        parent_path: if parent.is_empty() { "/".to_owned() } else { parent },
-        entries: entries.into_iter().map(|(name, full_path)| FilesystemBrowseEntry { name, full_path }).collect(),
+        parent_path: if parent.is_empty() {
+            "/".to_owned()
+        } else {
+            parent
+        },
+        entries: entries
+            .into_iter()
+            .map(|(name, full_path)| FilesystemBrowseEntry { name, full_path })
+            .collect(),
     })
 }
 
@@ -95,35 +119,70 @@ struct ReadFileInput {
 
 const MAX_READ_BYTES: usize = 1 << 20;
 
-async fn read_file(ctx: Arc<ConnCtx>, input: ReadFileInput) -> Result<ProjectReadFileResult, Failure> {
-    let err = |failure: FileFailure, message: String| Failure::ReadFile { cwd: input.cwd.clone(), relative_path: input.relative_path.clone(), failure, message };
-    let root = std::fs::canonicalize(&input.cwd).map_err(|e| err(FileFailure::OperationFailed, e.to_string()))?;
+async fn read_file(
+    ctx: Arc<ConnCtx>,
+    input: ReadFileInput,
+) -> Result<ProjectReadFileResult, Failure> {
+    let err = |failure: FileFailure, message: String| Failure::ReadFile {
+        cwd: input.cwd.clone(),
+        relative_path: input.relative_path.clone(),
+        failure,
+        message,
+    };
+    let root = std::fs::canonicalize(&input.cwd)
+        .map_err(|e| err(FileFailure::OperationFailed, e.to_string()))?;
     let target = root.join(&input.relative_path);
     let resolved = match std::fs::canonicalize(&target) {
         Ok(p) => p,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && input.allow_missing => {
-            return Ok(ProjectReadFileResult { relative_path: input.relative_path, contents: String::new(), byte_length: 0, truncated: false, image_url: None, exists: Some(false), lfs: None });
+            return Ok(ProjectReadFileResult {
+                relative_path: input.relative_path,
+                contents: String::new(),
+                byte_length: 0,
+                truncated: false,
+                image_url: None,
+                exists: Some(false),
+                lfs: None,
+            });
         }
         Err(e) => return Err(err(FileFailure::OperationFailed, e.to_string())),
     };
     if !resolved.starts_with(&root) {
-        return Err(err(FileFailure::ResolvedPathOutsideRoot, "Path resolves outside the project.".into()));
+        return Err(err(
+            FileFailure::ResolvedPathOutsideRoot,
+            "Path resolves outside the project.".into(),
+        ));
     }
     if !resolved.is_file() {
         return Err(err(FileFailure::PathNotFile, "Not a file.".into()));
     }
     if input.preview_images
-        && let Some(preview) = read_preview(&ctx.state.paths.userdata, &root, &resolved, &input.relative_path)
-            .await
-            .map_err(|message| err(FileFailure::OperationFailed, message))?
+        && let Some(preview) = read_preview(
+            &ctx.state.paths.userdata,
+            &root,
+            &resolved,
+            &input.relative_path,
+        )
+        .await
+        .map_err(|message| err(FileFailure::OperationFailed, message))?
     {
         return Ok(preview);
     }
-    let bytes = std::fs::read(&resolved).map_err(|e| err(FileFailure::OperationFailed, e.to_string()))?;
+    let bytes =
+        std::fs::read(&resolved).map_err(|e| err(FileFailure::OperationFailed, e.to_string()))?;
     let truncated = bytes.len() > MAX_READ_BYTES;
     let slice = &bytes[..bytes.len().min(MAX_READ_BYTES)];
-    let contents = String::from_utf8(slice.to_vec()).map_err(|_| err(FileFailure::BinaryFile, "Binary file.".into()))?;
-    Ok(ProjectReadFileResult { relative_path: input.relative_path, contents, byte_length: bytes.len() as u64, truncated, image_url: None, exists: Some(true), lfs: None })
+    let contents = String::from_utf8(slice.to_vec())
+        .map_err(|_| err(FileFailure::BinaryFile, "Binary file.".into()))?;
+    Ok(ProjectReadFileResult {
+        relative_path: input.relative_path,
+        contents,
+        byte_length: bytes.len() as u64,
+        truncated,
+        image_url: None,
+        exists: Some(true),
+        lfs: None,
+    })
 }
 
 /// Text as `projects.readFile` gives it (at most 1 MiB); empty for a binary file.
@@ -138,12 +197,26 @@ fn text_of(bytes: &[u8]) -> (String, bool) {
 /// A `previewImages` read (Domovoi's clients): an image's link, and for a
 /// file kept in Git LFS its object (from the repository's cache) and state.
 /// `None`: an ordinary file, read as t3code reads it.
-async fn read_preview(userdata: &Path, root: &Path, resolved: &Path, relative_path: &str) -> Result<Option<ProjectReadFileResult>, String> {
+async fn read_preview(
+    userdata: &Path,
+    root: &Path,
+    resolved: &Path,
+    relative_path: &str,
+) -> Result<Option<ProjectReadFileResult>, String> {
     let directory = resolved.parent().unwrap_or(root);
-    let name = resolved.file_name().and_then(|n| n.to_str()).unwrap_or(relative_path);
-    let head = crate::lfs::head(resolved).await.map_err(|e| e.to_string())?;
+    let name = resolved
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(relative_path);
+    let head = crate::lfs::head(resolved)
+        .await
+        .map_err(|e| e.to_string())?;
     let pointer = crate::lfs::parse_pointer(&head);
-    let reply = |contents: String, byte_length: u64, truncated: bool, image_url: Option<String>, lfs: Option<ProjectFileLfs>| ProjectReadFileResult {
+    let reply = |contents: String,
+                 byte_length: u64,
+                 truncated: bool,
+                 image_url: Option<String>,
+                 lfs: Option<ProjectFileLfs>| ProjectReadFileResult {
         relative_path: relative_path.to_owned(),
         contents,
         byte_length,
@@ -154,17 +227,37 @@ async fn read_preview(userdata: &Path, root: &Path, resolved: &Path, relative_pa
     };
     // A pointer whose object isn't shown: its text, and why.
     let unresolved = |pointer: &crate::lfs::Pointer, state: LfsObjectState| {
-        let lfs = ProjectFileLfs { oid: pointer.oid.clone(), size: pointer.size, state };
-        reply(String::from_utf8_lossy(&head).into_owned(), pointer.size, false, None, Some(lfs))
+        let lfs = ProjectFileLfs {
+            oid: pointer.oid.clone(),
+            size: pointer.size,
+            state,
+        };
+        reply(
+            String::from_utf8_lossy(&head).into_owned(),
+            pointer.size,
+            false,
+            None,
+            Some(lfs),
+        )
     };
     match crate::file_images::issue(userdata, root, resolved, relative_path).await {
         Ok(Some(image)) => {
             let lfs = if pointer.is_some() || crate::lfs::tracked(directory, name).await {
-                Some(ProjectFileLfs { oid: image.digest, size: image.byte_length, state: LfsObjectState::Cached })
+                Some(ProjectFileLfs {
+                    oid: image.digest,
+                    size: image.byte_length,
+                    state: LfsObjectState::Cached,
+                })
             } else {
                 None
             };
-            return Ok(Some(reply(String::new(), image.byte_length, false, Some(image.url), lfs)));
+            return Ok(Some(reply(
+                String::new(),
+                image.byte_length,
+                false,
+                Some(image.url),
+                lfs,
+            )));
         }
         Ok(None) => {}
         Err(crate::file_images::ImageError::Lfs(state)) => {
@@ -174,21 +267,38 @@ async fn read_preview(userdata: &Path, root: &Path, resolved: &Path, relative_pa
         Err(crate::file_images::ImageError::Message(message)) => return Err(message),
     }
     if let Some(pointer) = pointer {
-        return Ok(Some(match crate::lfs::read_object(directory, &pointer, crate::file_images::MAX_BYTES).await {
-            Ok(object) => {
-                let (contents, truncated) = text_of(&object);
-                let lfs = ProjectFileLfs { oid: pointer.oid, size: pointer.size, state: LfsObjectState::Cached };
-                reply(contents, pointer.size, truncated, None, Some(lfs))
-            }
-            Err(state) => unresolved(&pointer, state),
-        }));
+        return Ok(Some(
+            match crate::lfs::read_object(directory, &pointer, crate::file_images::MAX_BYTES).await
+            {
+                Ok(object) => {
+                    let (contents, truncated) = text_of(&object);
+                    let lfs = ProjectFileLfs {
+                        oid: pointer.oid,
+                        size: pointer.size,
+                        state: LfsObjectState::Cached,
+                    };
+                    reply(contents, pointer.size, truncated, None, Some(lfs))
+                }
+                Err(state) => unresolved(&pointer, state),
+            },
+        ));
     }
     // Kept in LFS and checked out: the file is the object.
     if crate::lfs::tracked(directory, name).await {
         let bytes = tokio::fs::read(resolved).await.map_err(|e| e.to_string())?;
         let (contents, truncated) = text_of(&bytes);
-        let lfs = ProjectFileLfs { oid: crate::util::sha256_hex(&bytes), size: bytes.len() as u64, state: LfsObjectState::Cached };
-        return Ok(Some(reply(contents, bytes.len() as u64, truncated, None, Some(lfs))));
+        let lfs = ProjectFileLfs {
+            oid: crate::util::sha256_hex(&bytes),
+            size: bytes.len() as u64,
+            state: LfsObjectState::Cached,
+        };
+        return Ok(Some(reply(
+            contents,
+            bytes.len() as u64,
+            truncated,
+            None,
+            Some(lfs),
+        )));
     }
     Ok(None)
 }
@@ -203,26 +313,54 @@ struct FetchLfsObjectInput {
 /// Domovoi's own `projects.fetchLfsObject`: downloads a Git LFS file's
 /// object into the repository's cache (the working tree is left as it is),
 /// so its preview shows the object.
-async fn fetch_lfs_object(_ctx: Arc<ConnCtx>, input: FetchLfsObjectInput) -> Result<ProjectFetchLfsObjectResult, Failure> {
-    let err = |failure: FileFailure, message: String| Failure::ReadFile { cwd: input.cwd.clone(), relative_path: input.relative_path.clone(), failure, message };
-    let root = std::fs::canonicalize(&input.cwd).map_err(|e| err(FileFailure::OperationFailed, e.to_string()))?;
-    let resolved = std::fs::canonicalize(root.join(&input.relative_path)).map_err(|e| err(FileFailure::OperationFailed, e.to_string()))?;
+async fn fetch_lfs_object(
+    _ctx: Arc<ConnCtx>,
+    input: FetchLfsObjectInput,
+) -> Result<ProjectFetchLfsObjectResult, Failure> {
+    let err = |failure: FileFailure, message: String| Failure::ReadFile {
+        cwd: input.cwd.clone(),
+        relative_path: input.relative_path.clone(),
+        failure,
+        message,
+    };
+    let root = std::fs::canonicalize(&input.cwd)
+        .map_err(|e| err(FileFailure::OperationFailed, e.to_string()))?;
+    let resolved = std::fs::canonicalize(root.join(&input.relative_path))
+        .map_err(|e| err(FileFailure::OperationFailed, e.to_string()))?;
     if !resolved.starts_with(&root) {
-        return Err(err(FileFailure::ResolvedPathOutsideRoot, "Path resolves outside the project.".into()));
+        return Err(err(
+            FileFailure::ResolvedPathOutsideRoot,
+            "Path resolves outside the project.".into(),
+        ));
     }
     if !resolved.is_file() {
         return Err(err(FileFailure::PathNotFile, "Not a file.".into()));
     }
     let directory = resolved.parent().unwrap_or(&root);
-    let name = resolved.file_name().and_then(|n| n.to_str()).unwrap_or(&input.relative_path);
-    let head = crate::lfs::head(&resolved).await.map_err(|e| err(FileFailure::OperationFailed, e.to_string()))?;
+    let name = resolved
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(&input.relative_path);
+    let head = crate::lfs::head(&resolved)
+        .await
+        .map_err(|e| err(FileFailure::OperationFailed, e.to_string()))?;
     let state = match crate::lfs::parse_pointer(&head) {
-        Some(pointer) => crate::lfs::fetch(directory, name, &pointer).await.map_err(|message| err(FileFailure::OperationFailed, message))?,
+        Some(pointer) => crate::lfs::fetch(directory, name, &pointer)
+            .await
+            .map_err(|message| err(FileFailure::OperationFailed, message))?,
         // Checked out already: the file is the object.
         None if crate::lfs::tracked(directory, name).await => LfsObjectState::Cached,
-        None => return Err(err(FileFailure::OperationFailed, "This file isn't kept in Git LFS.".into())),
+        None => {
+            return Err(err(
+                FileFailure::OperationFailed,
+                "This file isn't kept in Git LFS.".into(),
+            ));
+        }
     };
-    Ok(ProjectFetchLfsObjectResult { relative_path: input.relative_path, state })
+    Ok(ProjectFetchLfsObjectResult {
+        relative_path: input.relative_path,
+        state,
+    })
 }
 
 /// `AssetCreateUrlInput` for attachments and project image assets.
@@ -261,14 +399,23 @@ struct AssetResource {
 }
 
 /// An unresolved icon uses the existing missing asset response.
-async fn create_asset_url(ctx: Arc<ConnCtx>, RecordOrNot(input): RecordOrNot<CreateAssetUrlInput>) -> Result<AssetCreateUrlResult, crate::attachments::Failure> {
+async fn create_asset_url(
+    ctx: Arc<ConnCtx>,
+    RecordOrNot(input): RecordOrNot<CreateAssetUrlInput>,
+) -> Result<AssetCreateUrlResult, crate::attachments::Failure> {
     let RecordOrNot(resource) = input.resource;
     let userdata = ctx.state.paths.userdata.clone();
     if resource.tag == "attachment" {
         let id = resource.attachment_id;
-        return tokio::task::spawn_blocking(move || crate::attachments::issue_asset_url(&userdata, &id))
-            .await
-            .unwrap_or_else(|_| Err(crate::attachments::Failure::AssetUrl { message: "Could not read the attachment.".into() }));
+        return tokio::task::spawn_blocking(move || {
+            crate::attachments::issue_asset_url(&userdata, &id)
+        })
+        .await
+        .unwrap_or_else(|_| {
+            Err(crate::attachments::Failure::AssetUrl {
+                message: "Could not read the attachment.".into(),
+            })
+        });
     }
     // An image an agent looked at, anywhere on this machine.
     if resource.tag == "media-file"
@@ -281,30 +428,69 @@ async fn create_asset_url(ctx: Arc<ConnCtx>, RecordOrNot(input): RecordOrNot<Cre
     if resource.tag == "tool-output-image" {
         let store = ctx.state.store.clone();
         let (thread_id, item_id, index) = (resource.thread_id, resource.item_id, resource.index);
-        return tokio::task::spawn_blocking(move || crate::tool_images::issue(&userdata, &store, &thread_id, &item_id, index))
-            .await
-            .unwrap_or_else(|_| Err(crate::attachments::Failure::AssetUrl { message: "Tool output image was not found.".into() }));
+        return tokio::task::spawn_blocking(move || {
+            crate::tool_images::issue(&userdata, &store, &thread_id, &item_id, index)
+        })
+        .await
+        .unwrap_or_else(|_| {
+            Err(crate::attachments::Failure::AssetUrl {
+                message: "Tool output image was not found.".into(),
+            })
+        });
     }
     if resource.tag == "mermaid-diagram" {
-        return crate::diagrams::issue(&ctx.state.paths.userdata, &resource.source, resource.theme == "dark").await;
+        return crate::diagrams::issue(
+            &ctx.state.paths.userdata,
+            &resource.source,
+            resource.theme == "dark",
+        )
+        .await;
     }
     if resource.tag == "mermaid-diagram-svg" {
-        return crate::diagrams::issue_svg(&ctx.state.paths.userdata, &resource.source, resource.theme == "dark").await;
+        return crate::diagrams::issue_svg(
+            &ctx.state.paths.userdata,
+            &resource.source,
+            resource.theme == "dark",
+        )
+        .await;
     }
     if resource.tag == "artifact-bundle" {
-        return crate::artifacts::issue_bundle(&ctx.state.paths.userdata, &resource.cwd, &resource.path);
+        return crate::artifacts::issue_bundle(
+            &ctx.state.paths.userdata,
+            &resource.cwd,
+            &resource.path,
+        );
     }
     if resource.tag == "artifact-react" {
-        return crate::artifacts::issue_react_preview(&ctx.state.paths.userdata, &resource.source, resource.theme == "dark");
+        return crate::artifacts::issue_react_preview(
+            &ctx.state.paths.userdata,
+            &resource.source,
+            resource.theme == "dark",
+        );
     }
-    if matches!(resource.tag.as_str(), "project-favicon" | "draft-workspace-file")
-        && let Ok(projects) = ctx.state.store.list_projects()
-        && let Some(project) = projects.into_iter().find(|project| project.workspace_root == resource.cwd)
+    if matches!(
+        resource.tag.as_str(),
+        "project-favicon" | "draft-workspace-file"
+    ) && let Ok(projects) = ctx.state.store.list_projects()
+        && let Some(project) = projects
+            .into_iter()
+            .find(|project| crate::util::same_folder(&project.workspace_root, &resource.cwd))
     {
         let thumbnail = resource.tag == "draft-workspace-file";
-        let selected = if thumbnail { Some(resource.path.as_str()) } else { project.favicon_path.as_deref() };
+        let selected = if thumbnail {
+            Some(resource.path.as_str())
+        } else {
+            project.favicon_path.as_deref()
+        };
         let automatic = !thumbnail && !crate::managed::is_scratch_root(&project.workspace_root);
-        if let Some(asset) = crate::project_icons::asset(&ctx.state.paths.userdata, &project.workspace_root, selected, automatic).await {
+        if let Some(asset) = crate::project_icons::asset(
+            &ctx.state.paths.userdata,
+            &project.workspace_root,
+            selected,
+            automatic,
+        )
+        .await
+        {
             return Ok(asset);
         }
     }

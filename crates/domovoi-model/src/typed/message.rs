@@ -2,7 +2,9 @@
 
 use super::attachment::ChatAttachment;
 use super::common::{Actor, CreationSource, IdleCompaction, LinkedThread, Timestamp};
-use super::ids::{GuestMessageId, GuestShareId, MessageId, NodeId, RunId, ScheduledTaskId, ThreadId};
+use super::ids::{
+    GuestMessageId, GuestShareId, MessageId, NodeId, RunId, ScheduledTaskId, ThreadId,
+};
 use super::macros::string_enum;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

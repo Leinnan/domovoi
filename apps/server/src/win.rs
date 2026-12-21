@@ -9,18 +9,23 @@ use std::path::Path;
 
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, LocalFree, STILL_ACTIVE};
 use windows_sys::Win32::Security::Authorization::{
-    EXPLICIT_ACCESS_W, GetNamedSecurityInfoW, SE_FILE_OBJECT, SET_ACCESS, SetEntriesInAclW, SetNamedSecurityInfoW, TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_W,
+    EXPLICIT_ACCESS_W, GetNamedSecurityInfoW, SE_FILE_OBJECT, SET_ACCESS, SetEntriesInAclW,
+    SetNamedSecurityInfoW, TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_W,
 };
 use windows_sys::Win32::Security::{
-    ACCESS_ALLOWED_ACE, ACL, ACL_SIZE_INFORMATION, AclSizeInformation, DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetAclInformation, GetTokenInformation, NO_INHERITANCE,
-    OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SUB_CONTAINERS_AND_OBJECTS_INHERIT, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    ACCESS_ALLOWED_ACE, ACL, ACL_SIZE_INFORMATION, AclSizeInformation, DACL_SECURITY_INFORMATION,
+    EqualSid, GetAce, GetAclInformation, GetTokenInformation, NO_INHERITANCE,
+    OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    SUB_CONTAINERS_AND_OBJECTS_INHERIT, TOKEN_QUERY, TOKEN_USER, TokenUser,
 };
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetExitCodeProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE, TerminateProcess,
+    GetCurrentProcess, GetExitCodeProcess, OpenProcess, OpenProcessToken,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE, TerminateProcess,
 };
 
 /// `s` as a NUL-terminated UTF-16 string.
@@ -46,7 +51,11 @@ unsafe impl Sync for Owned {}
 fn open_process(pid: u32, access: u32) -> io::Result<Owned> {
     // SAFETY: plain call; a null handle is the failure.
     let handle = unsafe { OpenProcess(access, 0, pid) };
-    if handle.is_null() { Err(io::Error::last_os_error()) } else { Ok(Owned(handle)) }
+    if handle.is_null() {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(Owned(handle))
+    }
 }
 
 /// A job object: the processes in it, and every process they start, end
@@ -65,7 +74,12 @@ impl Job {
         let job = Job(Owned(handle));
         // SAFETY: an all-zero JOBOBJECT_EXTENDED_LIMIT_INFORMATION is "no limits".
         let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | if breakaway { JOB_OBJECT_LIMIT_BREAKAWAY_OK } else { 0 };
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            | if breakaway {
+                JOB_OBJECT_LIMIT_BREAKAWAY_OK
+            } else {
+                0
+            };
         // SAFETY: `info` is the structure this information class takes, with its size.
         let ok = unsafe {
             SetInformationJobObject(
@@ -85,7 +99,11 @@ impl Job {
     pub fn assign(&self, pid: u32) -> io::Result<()> {
         let process = open_process(pid, PROCESS_SET_QUOTA | PROCESS_TERMINATE)?;
         // SAFETY: both handles are open.
-        if unsafe { AssignProcessToJobObject(self.0.0, process.0) } == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+        if unsafe { AssignProcessToJobObject(self.0.0, process.0) } == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
     }
 
     /// Ends every process in the job now.
@@ -97,10 +115,16 @@ impl Job {
     /// Whether the process `pid` is in this job.
     #[cfg(test)]
     pub fn holds(&self, pid: u32) -> bool {
-        let Ok(process) = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION) else { return false };
+        let Ok(process) = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION) else {
+            return false;
+        };
         let mut inside = 0;
         // SAFETY: both handles are open and `inside` is a valid out pointer.
-        unsafe { windows_sys::Win32::System::JobObjects::IsProcessInJob(process.0, self.0.0, &mut inside) != 0 && inside != 0 }
+        unsafe {
+            windows_sys::Win32::System::JobObjects::IsProcessInJob(process.0, self.0.0, &mut inside)
+                != 0
+                && inside != 0
+        }
     }
 }
 
@@ -118,7 +142,11 @@ pub fn process_alive(pid: u32) -> bool {
 pub fn terminate_process(pid: u32) -> io::Result<()> {
     let process = open_process(pid, PROCESS_TERMINATE)?;
     // SAFETY: the handle is open with terminate access.
-    if unsafe { TerminateProcess(process.0, 1) } == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+    if unsafe { TerminateProcess(process.0, 1) } == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
 }
 
 /// The SID of the user this process runs as.
@@ -135,7 +163,9 @@ fn current_user_sid() -> io::Result<Vec<u8>> {
     // u64s, so the TOKEN_USER at its start is aligned.
     let mut buf = vec![0u64; (len as usize).div_ceil(8)];
     // SAFETY: `buf` holds `len` bytes.
-    if unsafe { GetTokenInformation(token.0, TokenUser, buf.as_mut_ptr().cast(), len, &mut len) } == 0 {
+    if unsafe { GetTokenInformation(token.0, TokenUser, buf.as_mut_ptr().cast(), len, &mut len) }
+        == 0
+    {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: the call wrote a TOKEN_USER at the start of `buf`, its SID inside `buf`.
@@ -167,15 +197,37 @@ impl Drop for Descriptor {
 
 fn descriptor(path: &Path, what: u32) -> io::Result<Descriptor> {
     let name = wide(path);
-    let mut d = Descriptor { sd: std::ptr::null_mut(), owner: std::ptr::null_mut(), dacl: std::ptr::null_mut() };
+    let mut d = Descriptor {
+        sd: std::ptr::null_mut(),
+        owner: std::ptr::null_mut(),
+        dacl: std::ptr::null_mut(),
+    };
     // SAFETY: valid name and out pointers; the descriptor is freed by `Descriptor`.
-    let err = unsafe { GetNamedSecurityInfoW(name.as_ptr(), SE_FILE_OBJECT, what, &mut d.owner, std::ptr::null_mut(), &mut d.dacl, std::ptr::null_mut(), &mut d.sd) };
-    if err != ERROR_SUCCESS { Err(io::Error::from_raw_os_error(err as i32)) } else { Ok(d) }
+    let err = unsafe {
+        GetNamedSecurityInfoW(
+            name.as_ptr(),
+            SE_FILE_OBJECT,
+            what,
+            &mut d.owner,
+            std::ptr::null_mut(),
+            &mut d.dacl,
+            std::ptr::null_mut(),
+            &mut d.sd,
+        )
+    };
+    if err != ERROR_SUCCESS {
+        Err(io::Error::from_raw_os_error(err as i32))
+    } else {
+        Ok(d)
+    }
 }
 
 /// Whether `path` is owned by the user this process runs as.
 pub fn owned_by_current_user(path: &Path) -> bool {
-    let (Ok(me), Ok(d)) = (current_user_sid(), descriptor(path, OWNER_SECURITY_INFORMATION)) else {
+    let (Ok(me), Ok(d)) = (
+        current_user_sid(),
+        descriptor(path, OWNER_SECURITY_INFORMATION),
+    ) else {
         return false;
     };
     // SAFETY: both point at valid SIDs.
@@ -190,8 +242,17 @@ pub fn restrict_to_current_user(path: &Path) -> io::Result<()> {
     let entry = EXPLICIT_ACCESS_W {
         grfAccessPermissions: windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS,
         grfAccessMode: SET_ACCESS,
-        grfInheritance: if path.is_dir() { SUB_CONTAINERS_AND_OBJECTS_INHERIT } else { NO_INHERITANCE },
-        Trustee: TRUSTEE_W { TrusteeForm: TRUSTEE_IS_SID, TrusteeType: TRUSTEE_IS_USER, ptstrName: me.as_mut_ptr().cast(), ..Default::default() },
+        grfInheritance: if path.is_dir() {
+            SUB_CONTAINERS_AND_OBJECTS_INHERIT
+        } else {
+            NO_INHERITANCE
+        },
+        Trustee: TRUSTEE_W {
+            TrusteeForm: TRUSTEE_IS_SID,
+            TrusteeType: TRUSTEE_IS_USER,
+            ptstrName: me.as_mut_ptr().cast(),
+            ..Default::default()
+        },
     };
     let mut acl: *mut ACL = std::ptr::null_mut();
     // SAFETY: one valid entry and no old ACL; the new one is freed below.
@@ -214,7 +275,11 @@ pub fn restrict_to_current_user(path: &Path) -> io::Result<()> {
     };
     // SAFETY: SetEntriesInAclW allocated it with LocalAlloc.
     unsafe { LocalFree(acl.cast()) };
-    if err != ERROR_SUCCESS { Err(io::Error::from_raw_os_error(err as i32)) } else { Ok(()) }
+    if err != ERROR_SUCCESS {
+        Err(io::Error::from_raw_os_error(err as i32))
+    } else {
+        Ok(())
+    }
 }
 
 /// A security descriptor that gives this user everything and nobody else
@@ -223,7 +288,10 @@ pub struct OwnerOnly(PSECURITY_DESCRIPTOR);
 
 impl OwnerOnly {
     pub fn new() -> io::Result<OwnerOnly> {
-        use windows_sys::Win32::Security::Authorization::{ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
+        use windows_sys::Win32::Security::Authorization::{
+            ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+            SDDL_REVISION_1,
+        };
         let sid = current_user_sid()?;
         let mut text: windows_sys::core::PWSTR = std::ptr::null_mut();
         // SAFETY: a valid SID and out pointer; the string is freed below.
@@ -231,13 +299,23 @@ impl OwnerOnly {
             return Err(io::Error::last_os_error());
         }
         // SAFETY: the call wrote a NUL-terminated string at `text`.
-        let sid = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, (0..).take_while(|&i| *text.add(i) != 0).count()) });
+        let sid = String::from_utf16_lossy(unsafe {
+            std::slice::from_raw_parts(text, (0..).take_while(|&i| *text.add(i) != 0).count())
+        });
         // SAFETY: allocated with LocalAlloc by the call above.
         unsafe { LocalFree(text.cast()) };
         let sddl = wide(format!("D:P(A;;GA;;;{sid})"));
         let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
         // SAFETY: a valid SDDL string and out pointer; `OwnerOnly` frees the descriptor.
-        if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut sd, std::ptr::null_mut()) } == 0 {
+        if unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                std::ptr::null_mut(),
+            )
+        } == 0
+        {
             return Err(io::Error::last_os_error());
         }
         Ok(OwnerOnly(sd))
@@ -246,7 +324,8 @@ impl OwnerOnly {
     /// Attributes for a `Create…` call; valid while `self` lives.
     pub fn attributes(&self) -> windows_sys::Win32::Security::SECURITY_ATTRIBUTES {
         windows_sys::Win32::Security::SECURITY_ATTRIBUTES {
-            nLength: std::mem::size_of::<windows_sys::Win32::Security::SECURITY_ATTRIBUTES>() as u32,
+            nLength: std::mem::size_of::<windows_sys::Win32::Security::SECURITY_ATTRIBUTES>()
+                as u32,
             lpSecurityDescriptor: self.0,
             bInheritHandle: 0,
         }
@@ -265,14 +344,28 @@ impl Drop for OwnerOnly {
 /// existing file; otherwise one is truncated, and given that ACL too.
 pub fn create_private(path: &Path, new_only: bool) -> io::Result<std::fs::File> {
     use std::os::windows::io::FromRawHandle;
-    use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GENERIC_WRITE, GetLastError, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::Storage::FileSystem::{CREATE_ALWAYS, CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL};
+    use windows_sys::Win32::Foundation::{
+        ERROR_ALREADY_EXISTS, GENERIC_WRITE, GetLastError, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CREATE_ALWAYS, CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL,
+    };
     let owner_only = OwnerOnly::new()?;
     let attributes = owner_only.attributes();
     let name = wide(path);
     let disposition = if new_only { CREATE_NEW } else { CREATE_ALWAYS };
     // SAFETY: a valid name and attributes that outlive the call; the handle goes to a `File`.
-    let handle = unsafe { CreateFileW(name.as_ptr(), GENERIC_WRITE, 0, &attributes, disposition, FILE_ATTRIBUTE_NORMAL, std::ptr::null_mut()) };
+    let handle = unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            GENERIC_WRITE,
+            0,
+            &attributes,
+            disposition,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        )
+    };
     if handle == INVALID_HANDLE_VALUE {
         return Err(io::Error::last_os_error());
     }
@@ -296,9 +389,21 @@ pub fn only_current_user_can_access(path: &Path) -> Option<bool> {
         // A null DACL lets everyone in.
         return Some(false);
     }
-    let mut size = ACL_SIZE_INFORMATION { AceCount: 0, AclBytesInUse: 0, AclBytesFree: 0 };
+    let mut size = ACL_SIZE_INFORMATION {
+        AceCount: 0,
+        AclBytesInUse: 0,
+        AclBytesFree: 0,
+    };
     // SAFETY: `size` is the structure this class fills, with its size.
-    if unsafe { GetAclInformation(d.dacl, (&raw mut size).cast(), std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32, AclSizeInformation) } == 0 {
+    if unsafe {
+        GetAclInformation(
+            d.dacl,
+            (&raw mut size).cast(),
+            std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+            AclSizeInformation,
+        )
+    } == 0
+    {
         return None;
     }
     for i in 0..size.AceCount {
@@ -330,21 +435,29 @@ pub struct AwakeGuard {
 
 impl AwakeGuard {
     pub fn hold() -> io::Result<AwakeGuard> {
-        use windows_sys::Win32::System::Power::{ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetThreadExecutionState};
+        use windows_sys::Win32::System::Power::{
+            ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
+        };
         let (release, wait) = std::sync::mpsc::channel::<()>();
         let (started, ready) = std::sync::mpsc::channel::<bool>();
-        let thread = std::thread::Builder::new().name("domovoi-keep-awake".into()).spawn(move || {
-            // SAFETY: plain calls; 0 is the failure.
-            let held = unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) } != 0;
-            let _ = started.send(held);
-            if held {
-                let _ = wait.recv();
-                // SAFETY: as above: back to "sleep when idle".
-                unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
-            }
-        })?;
+        let thread = std::thread::Builder::new()
+            .name("domovoi-keep-awake".into())
+            .spawn(move || {
+                // SAFETY: plain calls; 0 is the failure.
+                let held =
+                    unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) } != 0;
+                let _ = started.send(held);
+                if held {
+                    let _ = wait.recv();
+                    // SAFETY: as above: back to "sleep when idle".
+                    unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
+                }
+            })?;
         if ready.recv().unwrap_or(false) {
-            Ok(AwakeGuard { release: Some(release), thread: Some(thread) })
+            Ok(AwakeGuard {
+                release: Some(release),
+                thread: Some(thread),
+            })
         } else {
             let _ = thread.join();
             Err(io::Error::other("SetThreadExecutionState refused"))
@@ -366,26 +479,54 @@ pub fn free_space(path: &Path) -> Option<u64> {
     let name = wide(path);
     let mut free = 0u64;
     // SAFETY: valid name and out pointer; the totals aren't asked for.
-    let ok = unsafe { windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(name.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) };
+    let ok = unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+            name.as_ptr(),
+            &mut free,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
     (ok != 0).then_some(free)
 }
 
 /// The TCP ports listened on at a loopback or wildcard address (what a local
 /// dev server listens at), with the process listening: IPv4 and IPv6.
 pub fn local_tcp_listeners() -> Vec<(u16, u32)> {
-    use windows_sys::Win32::NetworkManagement::IpHelper::{GetExtendedTcpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetExtendedTcpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID,
+        TCP_TABLE_OWNER_PID_LISTENER,
+    };
     use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 
     fn table(family: u16) -> Option<Vec<u64>> {
         let mut len = 0u32;
         // SAFETY: asking for the size only.
-        unsafe { GetExtendedTcpTable(std::ptr::null_mut(), &mut len, 0, u32::from(family), TCP_TABLE_OWNER_PID_LISTENER, 0) };
+        unsafe {
+            GetExtendedTcpTable(
+                std::ptr::null_mut(),
+                &mut len,
+                0,
+                u32::from(family),
+                TCP_TABLE_OWNER_PID_LISTENER,
+                0,
+            )
+        };
         // Retried: the table can grow between the two calls.
         for _ in 0..4 {
             let mut buf = vec![0u64; (len as usize).div_ceil(8) + 64];
             let mut size = (buf.len() * 8) as u32;
             // SAFETY: `buf` holds `size` bytes, aligned for the table.
-            let err = unsafe { GetExtendedTcpTable(buf.as_mut_ptr().cast(), &mut size, 0, u32::from(family), TCP_TABLE_OWNER_PID_LISTENER, 0) };
+            let err = unsafe {
+                GetExtendedTcpTable(
+                    buf.as_mut_ptr().cast(),
+                    &mut size,
+                    0,
+                    u32::from(family),
+                    TCP_TABLE_OWNER_PID_LISTENER,
+                    0,
+                )
+            };
             if err == ERROR_SUCCESS {
                 return Some(buf);
             }
@@ -404,13 +545,25 @@ pub fn local_tcp_listeners() -> Vec<(u16, u32)> {
     let port = |raw: u32| u16::from_be(raw as u16);
     // Addresses are in network order: the first octet is the first byte.
     let local_v4 = |addr: u32| addr == 0 || addr.to_ne_bytes()[0] == 127;
-    let local_v6 = |addr: &[u8; 16]| addr.iter().all(|b| *b == 0) || addr[..15].iter().all(|b| *b == 0) && addr[15] == 1;
+    let local_v6 = |addr: &[u8; 16]| {
+        addr.iter().all(|b| *b == 0) || addr[..15].iter().all(|b| *b == 0) && addr[15] == 1
+    };
     let mut out = Vec::new();
     if let Some(buf) = table(AF_INET) {
-        out.extend(rows::<MIB_TCPROW_OWNER_PID>(&buf).iter().filter(|r| local_v4(r.dwLocalAddr)).map(|r| (port(r.dwLocalPort), r.dwOwningPid)));
+        out.extend(
+            rows::<MIB_TCPROW_OWNER_PID>(&buf)
+                .iter()
+                .filter(|r| local_v4(r.dwLocalAddr))
+                .map(|r| (port(r.dwLocalPort), r.dwOwningPid)),
+        );
     }
     if let Some(buf) = table(AF_INET6) {
-        out.extend(rows::<MIB_TCP6ROW_OWNER_PID>(&buf).iter().filter(|r| local_v6(&r.ucLocalAddr)).map(|r| (port(r.dwLocalPort), r.dwOwningPid)));
+        out.extend(
+            rows::<MIB_TCP6ROW_OWNER_PID>(&buf)
+                .iter()
+                .filter(|r| local_v6(&r.ucLocalAddr))
+                .map(|r| (port(r.dwLocalPort), r.dwOwningPid)),
+        );
     }
     out.sort_unstable();
     out.dedup();
@@ -419,13 +572,27 @@ pub fn local_tcp_listeners() -> Vec<(u16, u32)> {
 
 /// A string value from the registry (`REG_SZ`, or `REG_EXPAND_SZ` with its
 /// `%VARIABLES%` expanded). `None` when it isn't there.
-pub fn registry_string(root: windows_sys::Win32::System::Registry::HKEY, key: &str, value: &str) -> Option<String> {
+pub fn registry_string(
+    root: windows_sys::Win32::System::Registry::HKEY,
+    key: &str,
+    value: &str,
+) -> Option<String> {
     use windows_sys::Win32::System::Registry::{RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RegGetValueW};
     let (key, value) = (wide(key), wide(value));
     let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ;
     let mut len = 0u32;
     // SAFETY: asking for the size only.
-    let err = unsafe { RegGetValueW(root, key.as_ptr(), value.as_ptr(), flags, std::ptr::null_mut(), std::ptr::null_mut(), &mut len) };
+    let err = unsafe {
+        RegGetValueW(
+            root,
+            key.as_ptr(),
+            value.as_ptr(),
+            flags,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut len,
+        )
+    };
     if err != ERROR_SUCCESS {
         return None;
     }
@@ -434,7 +601,17 @@ pub fn registry_string(root: windows_sys::Win32::System::Registry::HKEY, key: &s
         let mut buf = vec![0u16; (len as usize).div_ceil(2) + 1];
         let mut size = (buf.len() * 2) as u32;
         // SAFETY: `buf` holds `size` bytes.
-        let err = unsafe { RegGetValueW(root, key.as_ptr(), value.as_ptr(), flags, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut size) };
+        let err = unsafe {
+            RegGetValueW(
+                root,
+                key.as_ptr(),
+                value.as_ptr(),
+                flags,
+                std::ptr::null_mut(),
+                buf.as_mut_ptr().cast(),
+                &mut size,
+            )
+        };
         if err == ERROR_SUCCESS {
             let chars = (size as usize / 2).min(buf.len());
             let end = buf[..chars].iter().position(|&c| c == 0).unwrap_or(chars);
@@ -445,11 +622,28 @@ pub fn registry_string(root: windows_sys::Win32::System::Registry::HKEY, key: &s
     None
 }
 
+/// An open file's volume and its index there: the Windows device and inode.
+pub fn file_id(file: &std::fs::File) -> Option<(u64, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    // SAFETY: the struct is plain data, for which zeroes are valid.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: the handle is open for the call, and `info` a valid out pointer.
+    let read = unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) };
+    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    (read != 0).then_some((u64::from(info.dwVolumeSerialNumber), index))
+}
+
 /// Whether `path` is a symlink or junction (any reparse point), which the
 /// no-follow opens refuse.
 pub fn is_reparse_point(path: &Path) -> bool {
     use std::os::windows::fs::MetadataExt;
-    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_attributes() & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT != 0)
+    std::fs::symlink_metadata(path).is_ok_and(|m| {
+        m.file_attributes() & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+            != 0
+    })
 }
 
 #[cfg(test)]
@@ -459,8 +653,16 @@ mod tests {
     /// The pids of the processes `parent` started.
     fn children_of(parent: u32) -> Vec<u32> {
         let mut sys = sysinfo::System::new().expect("process list");
-        sys.refresh_processes_specifics(sysinfo::ProcessesToUpdate::All, true, sysinfo::ProcessRefreshKind::nothing());
-        sys.processes().values().filter(|p| p.parent().map(sysinfo::Pid::as_u32) == Some(parent)).map(|p| p.pid().as_u32()).collect()
+        sys.refresh_processes_specifics(
+            sysinfo::ProcessesToUpdate::All,
+            true,
+            sysinfo::ProcessRefreshKind::nothing(),
+        );
+        sys.processes()
+            .values()
+            .filter(|p| p.parent().map(sysinfo::Pid::as_u32) == Some(parent))
+            .map(|p| p.pid().as_u32())
+            .collect()
     }
 
     /// A secret file is this user's alone from its creation, in a folder
@@ -471,11 +673,24 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("domovoi-private-{}", crate::util::new_uuid()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("secret");
-        create_private(&path, true).unwrap().write_all(b"first").unwrap();
+        create_private(&path, true)
+            .unwrap()
+            .write_all(b"first")
+            .unwrap();
         assert_eq!(only_current_user_can_access(&path), Some(true));
-        assert_eq!(only_current_user_can_access(&dir), Some(false), "the folder itself lets others in");
-        assert_eq!(create_private(&path, true).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
-        create_private(&path, false).unwrap().write_all(b"2").unwrap();
+        assert_eq!(
+            only_current_user_can_access(&dir),
+            Some(false),
+            "the folder itself lets others in"
+        );
+        assert_eq!(
+            create_private(&path, true).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        create_private(&path, false)
+            .unwrap()
+            .write_all(b"2")
+            .unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"2");
         assert_eq!(only_current_user_can_access(&path), Some(true));
         std::fs::remove_dir_all(&dir).unwrap();
@@ -485,7 +700,10 @@ mod tests {
     /// agent's job too, so it ends with it, wherever this server runs.
     #[test]
     fn a_job_holds_what_its_process_starts() {
-        let mut child = crate::process::blocking_command("cmd").args(["/C", "ping -n 30 127.0.0.1 >NUL"]).spawn().expect("cmd starts");
+        let mut child = crate::process::blocking_command("cmd")
+            .args(["/C", "ping -n 30 127.0.0.1 >NUL"])
+            .spawn()
+            .expect("cmd starts");
         let job = Job::new(false).expect("a job");
         job.assign(child.id()).expect("assigned");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -496,7 +714,10 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "cmd started no ping");
             std::thread::sleep(std::time::Duration::from_millis(50));
         };
-        assert!(job.holds(grandchild), "ping, started by cmd inside the job, is in the job");
+        assert!(
+            job.holds(grandchild),
+            "ping, started by cmd inside the job, is in the job"
+        );
         drop(job);
         child.wait().expect("waited");
         std::thread::sleep(std::time::Duration::from_millis(300));
@@ -506,13 +727,20 @@ mod tests {
     #[test]
     fn a_job_ends_its_process_when_closed() {
         let started = std::time::Instant::now();
-        let mut child = crate::process::blocking_command("cmd").args(["/C", "ping -n 30 127.0.0.1 >NUL"]).spawn().expect("cmd starts");
+        let mut child = crate::process::blocking_command("cmd")
+            .args(["/C", "ping -n 30 127.0.0.1 >NUL"])
+            .spawn()
+            .expect("cmd starts");
         let job = Job::new(false).expect("a job");
         job.assign(child.id()).expect("assigned");
         assert!(process_alive(child.id()));
         drop(job);
         child.wait().expect("waited");
-        assert!(started.elapsed() < std::time::Duration::from_secs(10), "ended by the job, not by finishing ({:?})", started.elapsed());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "ended by the job, not by finishing ({:?})",
+            started.elapsed()
+        );
     }
 
     #[test]
@@ -521,7 +749,11 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("dir");
         let file = dir.join("secret");
         std::fs::write(&file, b"x").expect("written");
-        assert_eq!(only_current_user_can_access(&file), Some(false), "inherits the temp folder's entries");
+        assert_eq!(
+            only_current_user_can_access(&file),
+            Some(false),
+            "inherits the temp folder's entries"
+        );
         restrict_to_current_user(&file).expect("restricted");
         assert_eq!(only_current_user_can_access(&file), Some(true));
         assert!(owned_by_current_user(&file));

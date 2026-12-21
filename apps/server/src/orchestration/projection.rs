@@ -9,7 +9,10 @@ pub fn thread(store: &Store, thread_id: &str) -> Result<Option<Thread>, StoreErr
     store.load_thread(thread_id)
 }
 
-pub fn thread_projection(store: &Store, thread_id: &str) -> Result<Option<ThreadProjection>, StoreError> {
+pub fn thread_projection(
+    store: &Store,
+    thread_id: &str,
+) -> Result<Option<ThreadProjection>, StoreError> {
     Ok(thread(store, thread_id)?.map(|t| t.projection()))
 }
 

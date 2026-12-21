@@ -1,6 +1,38 @@
 import App
 import SwiftUI
 
+/// The server's machine is nearly out of memory or disk.
+struct MachineWarningBanner: View {
+    @ObservedObject var core: Core
+
+    static func showing(_ core: Core) -> Bool { core.view.connection.machineWarning != nil }
+
+    var body: some View {
+        if let warning = core.view.connection.machineWarning {
+            HStack(alignment: .center, spacing: Space.s) {
+                Image(systemName: "exclamationmark.triangle")
+                    .foregroundStyle(Tint.caution)
+                    .iconColumn(Size.rowIcon)
+                VStack(alignment: .leading, spacing: Space.xxs) {
+                    Text(warning.title).font(.footnote.weight(.semibold))
+                    Text(warning.detail).font(TypeRole.meta).lineLimit(4).foregroundStyle(.secondary)
+                }
+                .accessibilityElement(children: .combine)
+                Spacer(minLength: 0)
+                Button("Hide") { core.update(.hideMachineWarning) }
+                    .font(.footnote.weight(.semibold))
+                    .glassButton()
+                    .accessibilityHint("Until this has passed")
+            }
+            .padding(.horizontal, Space.l)
+            .padding(.vertical, Space.m)
+            .glassPanel(tint: Tint.caution)
+            .padding(.horizontal, Space.s)
+            .transition(.opacity)
+        }
+    }
+}
+
 /// What the connection is doing when it isn't simply connected: no network,
 /// waiting to retry (with a countdown and Retry Now), trying, or
 /// disconnected by the user (with Connect).

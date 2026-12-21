@@ -4,9 +4,26 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.padding
 import androidx.compose.ui.unit.dp
+import com.crayen.domovoi.app.ChangedFileView
+import com.crayen.domovoi.app.DiffChangeKind
+import com.crayen.domovoi.app.DiffFileView
+import com.crayen.domovoi.app.DiffHunkView
+import com.crayen.domovoi.app.DiffLineKind
+import com.crayen.domovoi.app.DiffLineView
+import com.crayen.domovoi.app.GitFileDiffView
+import com.crayen.domovoi.app.NoticeView
+import com.crayen.domovoi.app.TerminalLineView
+import com.crayen.domovoi.app.TerminalScreenView
+import com.crayen.domovoi.app.TerminalSpanView
+import com.crayen.domovoi.app.TranscriptRowKind
+import com.crayen.domovoi.app.WorkspaceTerminalEntryView
+import com.crayen.domovoi.app.WorkspaceTerminalsView
+import com.crayen.domovoi.app.CommitDraftView
 import com.crayen.domovoi.app.ImageView
 import com.crayen.domovoi.app.MarkdownBlock
 import com.crayen.domovoi.app.ThreadScheduledTaskView
+import com.crayen.domovoi.app.ThreadChange
+import com.crayen.domovoi.app.ViewDelta
 import com.crayen.domovoi.ui.common.ImageTiles
 import com.crayen.domovoi.ui.common.MarkdownBlocks
 import com.crayen.domovoi.ui.thread.ThreadScheduledTasks
@@ -27,15 +44,21 @@ import com.crayen.domovoi.ui.nav.Navigator
 import com.crayen.domovoi.ui.nav.Screen
 import com.crayen.domovoi.ui.settings.AccessScreen
 import com.crayen.domovoi.ui.settings.MaintenanceScreen
+import com.crayen.domovoi.ui.settings.AgentToolsScreen
+import com.crayen.domovoi.ui.settings.ModelsSettingsScreen
+import com.crayen.domovoi.ui.settings.NotificationSettingsScreen
 import com.crayen.domovoi.ui.settings.ProvidersScreen
 import com.crayen.domovoi.ui.settings.ScheduledTasksScreen
 import com.crayen.domovoi.ui.settings.ServerSettingsScreen
 import com.crayen.domovoi.ui.settings.SettingsScreen
+import com.crayen.domovoi.ui.terminal.HostTerminalsScreen
 import com.crayen.domovoi.ui.theme.DomovoiTheme
 import com.crayen.domovoi.ui.thread.NewThreadScreen
 import com.crayen.domovoi.ui.thread.ThreadScreen
 import com.crayen.domovoi.ui.threads.ThreadListPane
+import com.crayen.domovoi.ui.tools.CommitDraftFields
 import com.crayen.domovoi.ui.tools.FilesScreen
+import com.crayen.domovoi.ui.tools.GitChangedFile
 import com.crayen.domovoi.ui.tools.ProjectWorkScreen
 import com.crayen.domovoi.ui.tools.PullRequestInspectorScreen
 import com.crayen.domovoi.ui.tools.UsageScreen
@@ -128,9 +151,15 @@ class ScreenshotTest {
 
     @Test fun settings() = shot("settings", Fixtures.named("session1.settings")) { SettingsScreen(it, Nowhere) }
 
+    @Test fun notificationSettings() = shot("settings.notifications", Fixtures.named("session1.settings")) { NotificationSettingsScreen(it, onBack = {}) }
+
     @Test fun serverSettings() = shot("settings.server", Fixtures.named("session1.settings")) { ServerSettingsScreen(it, onBack = {}) }
 
-    @Test fun providers() = shot("settings.providers", Fixtures.named("session1.providers-refreshed")) { ProvidersScreen(it, onBack = {}) }
+    @Test fun providers() = shot("settings.providers", Fixtures.named("session1.providers-refreshed")) { ProvidersScreen(it, onBack = {}, openTerminals = {}) }
+
+    @Test fun models() = shot("settings.models", Fixtures.named("session1.models-page")) { ModelsSettingsScreen(it, onBack = {}) }
+
+    @Test fun tools() = shot("settings.tools", Fixtures.named("session1.tools-page")) { AgentToolsScreen(it, onBack = {}) }
 
     @Test fun scheduledTasks() = shot("settings.scheduled-tasks", Fixtures.named("session1.scheduled-tasks.2")) { ScheduledTasksScreen(it, onBack = {}, openThread = {}) }
 
@@ -140,13 +169,18 @@ class ScreenshotTest {
 
     // ---- the whole app ----
 
-    @Test fun app() = shot("app", listed) { AppRoot(it) }
+    @Test fun app() = shot("app", appStart) { AppRoot(it) }
 
-    @Test fun appOnATablet() = shot("app.tablet", listed, qualifiers = TABLET) { AppRoot(it) }
+    @Test fun appOnATablet() = shot("app.tablet", appStart, qualifiers = TABLET) { AppRoot(it) }
 
-    @Test fun appOnATabletDark() = shot("app.tablet.dark", listed, qualifiers = TABLET, dark = true) { AppRoot(it) }
+    @Test fun appOnATabletDark() = shot("app.tablet.dark", appStart, qualifiers = TABLET, dark = true) { AppRoot(it) }
 
     private val listed get() = Fixtures.named("session1.replayed")
+    // The replay ends in a thread. These screenshots exercise the app's list on launch.
+    private val appStart get() = ViewDelta.bincodeDeserialize(listed).let { view ->
+        view.copy(route = "empty", thread = ThreadChange.Closed, sidebar = view.sidebar?.copy(selectedThreadId = null))
+            .bincodeSerialize()
+    }
     private val worked get() = Fixtures.named("session1.thread-shown.2")
     private val approval get() = Fixtures.first("a command waiting for approval") { view -> view.thread.value?.pendingRequests.orEmpty().any { it.kind == "command" } }
     private val question get() = Fixtures.first("a question to answer") { view -> view.thread.value?.pendingRequests.orEmpty().any { it.kind == "user_input" && it.questions.isNotEmpty() } }
@@ -161,6 +195,40 @@ class ScreenshotTest {
      * Pieces of a thread the walks have no step for (a table, a task list, images, the scheduled
      * tasks tied to a thread), drawn from views made here.
      */
+    // The Git view's commit fields: ready to commit, being written, and after a failure.
+    @Test fun commitFields() = shot("git.commit", worked) { core ->
+        val written = CommitDraftView(
+            commitWorkspace = "/w", commitRevision = 0u, commitSubject = "Add notes", commitDescription = "- the first\n- the second",
+            commitLocked = false, canCommit = true, commitGenerateOffered = true, canGenerateCommit = true,
+            commitGenerateHint = null, commitGenerating = null, commitConfirming = false, commitError = null,
+        )
+        Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            CommitDraftFields(written, core::update)
+            CommitDraftFields(written.copy(commitLocked = true, canCommit = false, canGenerateCommit = false, commitGenerating = "Claude · Haiku"), core::update)
+            CommitDraftFields(
+                written.copy(
+                    commitSubject = "", commitDescription = "", canCommit = false, canGenerateCommit = false,
+                    commitGenerateHint = "Choose a commit message model in Settings → Source control.",
+                    commitError = "Claude could not write a commit message. Try again, or write it yourself.",
+                ),
+                core::update,
+            )
+        }
+    }
+
+    @Test fun commitReplace() = shot("git.commit.confirming", worked) { core ->
+        Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            CommitDraftFields(
+                CommitDraftView(
+                    commitWorkspace = "/w", commitRevision = 0u, commitSubject = "Add notes", commitDescription = "",
+                    commitLocked = false, canCommit = true, commitGenerateOffered = true, canGenerateCommit = true,
+                    commitGenerateHint = null, commitGenerating = null, commitConfirming = true, commitError = null,
+                ),
+                core::update,
+            )
+        }
+    }
+
     @Test fun threadPieces() = shot("thread.pieces", worked) { core ->
         Column(Modifier.fillMaxSize().padding(vertical = 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             ThreadScheduledTasks(listOf(task("Nightly tests", runState = "Running")), emptyList(), core::update, onOpen = {}, onEdit = {})
@@ -186,6 +254,74 @@ class ScreenshotTest {
                 ImageTiles(List(5) { ImageView("shot-$it.png", "", "", "", 0u, 0u) })
             }
         }
+    }
+
+    // ---- the Terminals workspace ----
+
+    @Test fun hostTerminals() = shot("host-terminals", workspace()) { HostTerminalsScreen(it, onBack = {}, openThreadTerminal = {}) }
+
+    @Test fun hostTerminalsLargestText() = shot("host-terminals.largest-text", workspace(), fontScale = 2f) { HostTerminalsScreen(it, onBack = {}, openThreadTerminal = {}) }
+
+    @Test fun hostTerminalWatched() = shot("host-terminals.watching", workspace()) { HostTerminalsScreen(it, onBack = {}, openThreadTerminal = {}, startInShell = true) }
+
+    @Test fun hostTerminalEnded() = shot("host-terminals.ended", workspace(running = false)) { HostTerminalsScreen(it, onBack = {}, openThreadTerminal = {}, startInShell = true) }
+
+    private fun workspace(running: Boolean = true): ByteArray {
+        val view = ViewDelta.bincodeDeserialize(worked)
+        val shell = WorkspaceTerminalEntryView(
+            id = "shell", name = "Build", title = "cargo", threadId = null, subtitle = "/w/domovoi", running = running, exitCode = if (running) null else 1,
+            hasSavedScreen = !running, open = true, watching = running, selected = true, updatedAt = "",
+        )
+        val lines = listOf("~/domovoi % cargo build", "   Compiling domovoi-server v0.1.0", "    Finished `dev` profile in 36.62s", "~/domovoi % ")
+        val screen = TerminalScreenView(
+            id = "shell", watching = running, restored = false, hasSavedScreen = !running, rows = 24u, cols = 80u,
+            lines = lines.map { TerminalLineView(listOf(TerminalSpanView(it, fg = -1, bg = -1, bold = false, italic = false, underline = false, inverse = false))) },
+            cursorRow = 3u, cursorCol = 12u, cursorVisible = running, exited = !running, status = if (running) "running" else "exited", scrollbackOffset = 0u, scrollbackMax = 0u,
+        )
+        val ofThread = shell.copy(id = "t", name = "Terminal 1", title = null, threadId = "t1", running = true, exitCode = null, open = false, watching = false, selected = false)
+        return view.copy(
+            workspaceTerminals = WorkspaceTerminalsView(available = true, asked = true, entries = listOf(shell, ofThread), selected = "shell", screens = listOf(screen)),
+        ).bincodeSerialize()
+    }
+
+    // ---- changes in the Git screen ----
+
+    @Test fun gitChangedFiles() = shot("git.changes", worked) { core ->
+        val lines = listOf(
+            DiffLineView(DiffLineKind.CTX, 1u, 1u, "fn main() {"),
+            DiffLineView(DiffLineKind.DEL, 2u, null, "    println!(\"hi\");"),
+            DiffLineView(DiffLineKind.ADD, null, 2u, "    println!(\"hello\");"),
+            DiffLineView(DiffLineKind.CTX, 3u, 3u, "}"),
+        )
+        val file = DiffFileView("src/main.rs", null, DiffChangeKind.MODIFIED, 1u, 1u, listOf(DiffHunkView("@@ -1,3 +1,3 @@", lines)), viewed = false)
+        fun state(path: String) = GitFileDiffView(path, expanded = true, loading = false, error = null, file = null, truncated = false)
+        Column(Modifier.fillMaxSize().padding(vertical = 16.dp)) {
+            for (diff in listOf(
+                state("src/main.rs").copy(file = file, truncated = true),
+                state("src/lib.rs").copy(loading = true),
+                state("src/gone.rs").copy(error = "The server could not read this file."),
+                state("logo.png").copy(file = file.copy(path = "logo.png", change = DiffChangeKind.BINARY, hunks = emptyList())),
+                state("data.json").copy(truncated = true),
+                state("README.md").copy(expanded = false),
+            )) GitChangedFile(ChangedFileView(diff.path, 1u, 1u), diff, core::update)
+        }
+    }
+
+    // ---- notices ----
+
+    @Test fun notices() = shot("thread.notices", noticed) { Thread(it) }
+
+    private val noticed get() = ViewDelta.bincodeDeserialize(worked).let { view ->
+        val page = view.thread as ThreadChange.Page
+        val from = page.value.rows.last()
+        fun notice(id: String, title: String, tone: String, blocks: List<MarkdownBlock>, truncated: Boolean = false) = from.copy(
+            id = id, kind = TranscriptRowKind.NOTICE, notice = NoticeView("Claude Code", tone), title = title, text = "words", blocks = blocks, truncated = truncated, streaming = false,
+        )
+        val rows = listOf(
+            notice("n1", "Notice from Claude Code", "info", listOf(block("paragraph", "Reconnected to the session."))),
+            notice("n2", "Warning from Claude Code", "warning", listOf(block("paragraph", "This command deletes files."), block("list_item", "build/"), block("list_item", "dist/")), truncated = true),
+        )
+        view.copy(thread = ThreadChange.Page(page.value.copy(order = page.value.order.orEmpty() + rows.map { it.id }, rows = page.value.rows + rows))).bincodeSerialize()
     }
 
     private fun block(kind: String, text: String, cells: List<String> = emptyList(), header: Boolean = false, taskChecked: Boolean? = null) = MarkdownBlock(

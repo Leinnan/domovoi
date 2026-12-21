@@ -98,7 +98,11 @@ pub struct SnapShot {
 
 /// What assistive technology could read in a captured window.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "format", rename_all = "kebab-case", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "format",
+    rename_all = "kebab-case",
+    rename_all_fields = "camelCase"
+)]
 pub enum SnapShotAccessibility {
     FlatText {
         text: String,

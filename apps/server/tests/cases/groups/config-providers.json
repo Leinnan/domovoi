@@ -1,7 +1,6 @@
 {
  "fixture": true,
  "env": {
-  "DOMOVOI_CLAUDE_BINARY": "$DIR/bin/claude",
   "DOMOVOI_CODEX_BINARY": "$DIR/bin/codex"
  },
  "cases": [
@@ -132,64 +131,6 @@
     "instanceId": "codex"
    },
    "sh": "echo 'codex-cli 0.166.0' > state/codex-version; echo 'Logged in using ChatGPT' > state/codex-auth"
-  },
-  {
-   "tag": "server.refreshProviders",
-   "payload": {
-    "instanceId": "claudeAgent"
-   },
-   "sh": "echo '{\"loggedIn\": true, \"subscriptionType\": \"pro\"}' > state/claude-auth",
-   "note": "no authMethod"
-  },
-  {
-   "tag": "server.refreshProviders",
-   "payload": {
-    "instanceId": "claudeAgent"
-   },
-   "sh": "echo '{\"loggedIn\": true, \"authMethod\": \"console\", \"subscriptionType\": \"team\"}' > state/claude-auth"
-  },
-  {
-   "tag": "server.refreshProviders",
-   "payload": {
-    "instanceId": "claudeAgent"
-   },
-   "sh": "echo '{\"loggedIn\": true, \"authMethod\": \"apiKey\"}' > state/claude-auth"
-  },
-  {
-   "tag": "server.refreshProviders",
-   "payload": {
-    "instanceId": "claudeAgent"
-   },
-   "sh": "echo '{\"loggedIn\": false}' > state/claude-auth"
-  },
-  {
-   "tag": "server.refreshProviders",
-   "payload": {
-    "instanceId": "claudeAgent"
-   },
-   "sh": "echo 'not json' > state/claude-auth"
-  },
-  {
-   "tag": "server.refreshProviders",
-   "payload": {
-    "instanceId": "claudeAgent"
-   },
-   "sh": "rm state/claude-auth"
-  },
-  {
-   "tag": "server.refreshProviders",
-   "payload": {
-    "instanceId": "claudeAgent"
-   },
-   "sh": "rm state/claude-version",
-   "note": "nothing runs"
-  },
-  {
-   "tag": "server.refreshProviders",
-   "payload": {
-    "instanceId": "claudeAgent"
-   },
-   "sh": "echo '2.1.319 (Claude Code)' > state/claude-version; echo '{\"loggedIn\": true, \"authMethod\": \"claude.ai\", \"subscriptionType\": \"max\"}' > state/claude-auth"
   },
   {
    "tag": "server.refreshProviders",
@@ -516,8 +457,7 @@
    "payload": {
     "instanceId": "claudeAgent"
    },
-   "expect": "failure",
-   "error": "ProviderSetupError"
+   "expect": "chunk"
   },
   {
    "tag": "provider.auth.subscribe",
@@ -541,14 +481,6 @@
    "tag": "provider.install.start",
    "payload": {
     "instanceId": "nope"
-   },
-   "expect": "failure",
-   "error": "ProviderSetupError"
-  },
-  {
-   "tag": "provider.install.start",
-   "payload": {
-    "instanceId": "claudeAgent"
    },
    "expect": "failure",
    "error": "ProviderSetupError"
@@ -605,9 +537,7 @@
    "tag": "provider.install.remove",
    "payload": {
     "instanceId": "claudeAgent"
-   },
-   "expect": "failure",
-   "error": "ProviderSetupError"
+   }
   },
   {
    "tag": "provider.install.remove",
@@ -710,8 +640,7 @@
    "payload": {
     "instanceId": "claudeAgent"
    },
-   "expect": "failure",
-   "error": "ProviderSetupError"
+   "expect": "chunk"
   },
   {
    "tag": "provider.install.subscribe",

@@ -6,7 +6,7 @@
 #      kept.
 #   2. <version> again: refused (no downgrade), <version+1> still there.
 #   3. A deleted program file comes back with a repair (`msiexec /fa`).
-#   4. The Desktop feature added afterwards, as Apps & features does it.
+#   4. "Start at sign-in" taken out and added again, as Apps & features does it.
 #   5. The server-only MSI beside the full one: refused.
 #   6. Uninstall: the product, its files and its Run value go; the data stays.
 #   7. The server-only MSI, then the full one: it takes the server-only one's
@@ -94,7 +94,7 @@ Copy-Item -LiteralPath (Join-Path $DomovoiDist "Domovoi-Server-$version-windows-
 # dist\ keeps only this version's installers, and their sums.
 Write-DomovoiSums -Files (Get-ChildItem -LiteralPath $DomovoiDist -Filter *.msi | ForEach-Object FullName)
 
-$data = Join-Path $env:APPDATA "domovoi-windows"
+$data = Join-Path $env:APPDATA "domovoi-raven"
 $marker = Join-Path $data "cycle-marker"
 $hadData = Test-Path -LiteralPath $data
 try {
@@ -107,7 +107,7 @@ try {
     Assert-True ((Get-InstalledVersion $FullCode) -eq $next) "one Domovoi, at $next"
     Assert-True (Test-RunValue) "Start at sign-in is still on"
     Assert-True (Test-Path -LiteralPath $marker) "the app's data is kept"
-    Assert-True (Test-Path -LiteralPath (Join-Path $Folder "Domovoi.exe")) "Domovoi.exe is installed"
+    Assert-True (Test-Path -LiteralPath (Join-Path $Folder "domovoi-raven.exe")) "domovoi-raven.exe is installed"
 
     Write-Host "==> 2. Downgrade"
     Assert-True ((Invoke-Msiexec "2-downgrade" @("/i", "`"$old`"")) -ne 0) "$version over $next is refused"
@@ -119,11 +119,12 @@ try {
     Assert-True ((Invoke-Msiexec "3-repair" @("/fa", "`"$new`"")) -eq 0) "the repair runs"
     Assert-True (Test-Path -LiteralPath $launcher) "the deleted launcher is back"
 
-    Write-Host "==> 4. A feature added later"
+    Write-Host "==> 4. A feature changed later"
     $product = (Get-Installed $FullCode)[0]
-    Assert-True (-not (Test-Path -LiteralPath (Join-Path $Folder "domovoi-desktop.exe"))) "Domovoi Desktop is not installed by default"
-    Assert-True ((Invoke-Msiexec "4-add-desktop" @("/i", $product, "ADDLOCAL=Desktop")) -eq 0) "Desktop is added"
-    Assert-True (Test-Path -LiteralPath (Join-Path $Folder "domovoi-desktop.exe")) "domovoi-desktop.exe is installed"
+    Assert-True ((Invoke-Msiexec "4-remove-sign-in" @("/i", $product, "REMOVE=ServerAtSignIn")) -eq 0) "Start at sign-in is taken out"
+    Assert-True (-not (Test-RunValue)) "its Run value is gone"
+    Assert-True ((Invoke-Msiexec "4-add-sign-in" @("/i", $product, "ADDLOCAL=ServerAtSignIn")) -eq 0) "Start at sign-in is added"
+    Assert-True (Test-RunValue) "Start at sign-in is on again"
 
     Write-Host "==> 5. The server-only installer beside the full one"
     Assert-True ((Invoke-Msiexec "5-server-beside" @("/i", "`"$server`"")) -ne 0) "Domovoi Server is refused"

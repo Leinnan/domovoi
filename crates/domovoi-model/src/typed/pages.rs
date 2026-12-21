@@ -4,7 +4,9 @@
 //! `resourceTelemetry.ts`), token usage (`usage.ts`) and the sessions of
 //! other agents found on disk (`agentSessions.ts`).
 
-use super::common::{Actor, CreationSource, InteractionMode, ModelSelection, RuntimeMode, Timestamp, double_option};
+use super::common::{
+    Actor, CreationSource, InteractionMode, ModelSelection, RuntimeMode, Timestamp, double_option,
+};
 use super::ids::{ProjectId, ScheduledTaskId, ThreadId};
 use super::list::ForwardList;
 use super::macros::{string_enum, tagged_union_deserialize};
@@ -66,7 +68,11 @@ pub struct ScheduledTaskList {
     pub tasks: ForwardList<ScheduledTask>,
     /// The server's IANA zone, which fixed times are read in. The schema leaves
     /// it out on older servers; Domovoi writes `null` when it cannot name its zone.
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub time_zone: Option<Option<String>>,
 }
 
@@ -197,7 +203,11 @@ pub struct WebhookSchedule {
     /// The signature requests must carry; `null` when the URL token alone admits them.
     pub signature: Option<WebhookSignature>,
     /// Requests held offline for more than this many minutes are skipped; all run when unset.
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub max_delivery_age_minutes: Option<Option<u64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dedupe: Option<WebhookDedupe>,
@@ -548,15 +558,27 @@ pub struct StorageCleanupReportEntry {
     pub reason: String,
     pub path: Option<String>,
     /// `null` when left out; Domovoi always leaves it out.
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub project_path: Option<Option<String>>,
     pub thread_id: Option<ThreadId>,
     pub thread_title: Option<String>,
     /// `null` when left out; Domovoi leaves it out for a worktree no thread uses.
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub bytes: Option<Option<Number>>,
     /// `null` when left out; Domovoi counts files only for logs.
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub files: Option<Option<Number>>,
 }
 
@@ -635,6 +657,40 @@ pub struct HostResourcesSnapshot {
     pub total_memory_bytes: u64,
 }
 
+/// How short the machine is of something.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HostPressureLevel {
+    #[default]
+    None,
+    Elevated,
+    Severe,
+}
+
+/// Whether the machine the server runs on is short of memory or disk (`HostPressure`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostPressure {
+    pub memory: HostPressureLevel,
+    /// Free space where Domovoi keeps its data and worktrees.
+    pub disk: HostPressureLevel,
+    /// Free bytes on the fullest of those volumes, coarsely rounded.
+    pub disk_free_bytes: Option<u64>,
+    #[serde(default)]
+    pub severe_since: HostPressureSevereSince,
+}
+
+/// When each kind became severe, in milliseconds since the epoch: a new time
+/// is a new problem, so hiding a warning ends with the problem it was for.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostPressureSevereSince {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk: Option<u64>,
+}
+
 // ---- token usage ----
 
 /// What `server.getUsageSummary` answers (`UsageSummary`): the tokens the
@@ -667,7 +723,11 @@ pub struct UsageBucket {
     pub day: String,
     /// When the bucket's hour starts, for a summary by the hour. The schema
     /// leaves it out of a summary by the day; Domovoi writes `null` there.
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub hour_start: Option<Option<String>>,
     pub provider: UsageProviderKind,
     pub model: String,
@@ -846,7 +906,11 @@ pub struct AgentSessionProjectCandidate {
     pub last_active_at: Option<Timestamp>,
     pub already_imported: bool,
     /// The repository the directory is a checkout of; `null` outside git.
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub git: Option<Option<AgentSessionProjectGit>>,
 }
 

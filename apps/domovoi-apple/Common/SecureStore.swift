@@ -185,6 +185,22 @@ final class SecureStore: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
 
+        // Fast path: fetch all attributes + data in a single Keychain IPC call.
+        var batch = serviceQuery
+        batch[kSecReturnAttributes as String] = true
+        batch[kSecReturnData as String] = true
+        batch[kSecMatchLimit as String] = kSecMatchLimitAll
+        var batchResult: AnyObject?
+        let batchStatus = SecItemCopyMatching(batch as CFDictionary, &batchResult)
+        if batchStatus == errSecItemNotFound {
+            return migrateFileToKeychain()
+        }
+        if batchStatus == errSecSuccess, let items = batchResult as? [[String: Any]],
+           items.allSatisfy({ ($0[kSecAttrAccount as String] is String) && ($0[kSecValueData as String] as? Data).flatMap({ String(data: $0, encoding: .utf8) }) != nil }) {
+            return migrateFileToKeychain()
+        }
+
+        // Fallback: probe keys individually (handles legacy ACL prompts per item).
         var search = serviceQuery
         search[kSecReturnAttributes as String] = true
         search[kSecMatchLimit as String] = kSecMatchLimitAll

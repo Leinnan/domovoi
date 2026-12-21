@@ -260,13 +260,35 @@ struct TodoSteps: View {
 }
 
 /// A note in the conversation (context compacted, continued with another
-/// model); one with a summary opens to show it.
+/// model); one with a summary opens to show it. One addressed to the reader
+/// (`item.notice`) shows its words at once, a warning in its own color.
 struct NoticeRow: View {
     let item: ItemView
+    let preparedSegments: [PreparedMarkdownSegment]
+    let actions: TranscriptActions
     var onLayoutChange: (() -> Void)? = nil
 
     var body: some View {
-        if item.text.isEmpty {
+        if let notice = item.notice {
+            let warning = notice.tone == "warning"
+            VStack(alignment: .leading, spacing: Space.s) {
+                // The title says "Warning" too, so color alone doesn't tell.
+                Label(item.title, systemImage: warning ? "exclamationmark.triangle.fill" : "info.circle")
+                    .font(TypeRole.rowTitle)
+                    .foregroundStyle(warning ? AnyShapeStyle(Tint.caution) : AnyShapeStyle(.secondary))
+                if !item.blocks.isEmpty {
+                    MarkdownBlocks(preparedSegments: preparedSegments, blockCount: item.blocks.count, onLayoutChange: onLayoutChange)
+                }
+                if item.truncated {
+                    Button { actions.send(.expandItem(id: item.id)) } label: { Text("Show All").tapTarget() }
+                        .font(TypeRole.meta)
+                        .buttonStyle(.borderless)
+                }
+            }
+            .padding(Space.m)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .cardSurface(tint: warning ? Tint.caution : nil)
+        } else if item.text.isEmpty {
             // A card like the notices that open, its icon in the same place
             // (past the chevron column they have).
             HStack(alignment: .firstTextBaseline, spacing: Space.s) {

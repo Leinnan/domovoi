@@ -5,11 +5,14 @@ use domovoi_model::typed::{
     Actor, CreationSource, GitResolvePullRequestResult, PullRequestLink, PullRequestLinkSource,
     PullRequestPrepareInput, PullRequestPrepareResult, PullRequestState, PullRequestWatchPolicy,
     PullRequestWatchUntil, StackedPullRequest, ThreadShell,
-    command::{MessageDispatch, ThreadPullRequestLink, ThreadPullRequestUnlink, ThreadPullRequestWatch},
+    command::{
+        MessageDispatch, ThreadPullRequestLink, ThreadPullRequestUnlink, ThreadPullRequestWatch,
+    },
 };
 
 use crate::{
     app::Event,
+    commit_draft,
     model::{Connection, Model},
     requests,
     rpc::Route,
@@ -28,7 +31,8 @@ pub struct Sheet {
     ticket: String,
     template: Option<String>,
     draft: bool,
-    commit_message: Option<String>,
+    /// Opened from the Git view: its commit takes the message drafted there.
+    from_git: bool,
     selected: HashSet<String>,
     loading: bool,
     generation: Option<Generation>,
@@ -52,7 +56,9 @@ impl Sheet {
 
 /// Parses `(host, repository)` from a GitHub or GitLab pull/merge request URL.
 pub fn parse_pr_url(url: &str) -> Option<(String, String)> {
-    let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"))?;
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
     let (host, path) = rest.split_once('/')?;
     let path = path.split(['?', '#']).next().unwrap_or(path);
     if let Some((repo, _)) = path.split_once("/-/merge_requests/") {
@@ -129,7 +135,10 @@ pub fn available(model: &Model) -> bool {
             // Don't offer "Create PR" if this thread already has an open PR on its branch.
             let has_open_pr = shell.pull_requests.iter().flatten().any(|link| {
                 link.source != PullRequestLinkSource::StackDismissed
-                    && link.snapshot.as_ref().is_some_and(|s| s.state == PullRequestState::Open)
+                    && link
+                        .snapshot
+                        .as_ref()
+                        .is_some_and(|s| s.state == PullRequestState::Open)
             });
             !has_open_pr
         })
@@ -144,7 +153,9 @@ fn prepare(model: &mut Model, generate: bool) -> Cmd {
         cwd: sheet.cwd.clone(),
         base_branch: sheet.base.clone(),
         generate: Some(generate),
-        ticket_reference: generate.then(|| sheet.ticket.trim().to_owned()).filter(|key| !key.is_empty()),
+        ticket_reference: generate
+            .then(|| sheet.ticket.trim().to_owned())
+            .filter(|key| !key.is_empty()),
         template_path: sheet.template.clone(),
         file_paths: generate.then(|| selected_paths(sheet).map(str::to_owned).collect()),
     });
@@ -184,7 +195,7 @@ pub fn update(model: &mut Model, event: Event) -> Cmd {
                 ticket: String::new(),
                 template: None,
                 draft: false,
-                commit_message: None,
+                from_git: false,
                 selected: HashSet::new(),
                 loading: true,
                 generation: None,
@@ -241,7 +252,11 @@ pub fn update(model: &mut Model, event: Event) -> Cmd {
                     max_fix_attempts: 3,
                 }),
             };
-            let label = if watching { "Watch pull request" } else { "Stop following pull request" };
+            let label = if watching {
+                "Watch pull request"
+            } else {
+                "Stop following pull request"
+            };
             dispatch(model, command, label)
         }
         Event::UnlinkPullRequest { key } => {
@@ -273,7 +288,10 @@ pub fn update(model: &mut Model, event: Event) -> Cmd {
                 return Command::done();
             }
             let Some(cwd) = model.thread_cwd(&thread) else {
-                model.toast("error", "This thread has no working folder to resolve a pull request.");
+                model.toast(
+                    "error",
+                    "This thread has no working folder to resolve a pull request.",
+                );
                 return render();
             };
             call(
@@ -304,6 +322,16 @@ pub fn update(model: &mut Model, event: Event) -> Cmd {
             dispatch(model, command, "Hand review comments to agent")
         }
         event => {
+            let Some((cwd, writing)) = model
+                .pages
+                .pull_request_sheet
+                .as_ref()
+                .map(|sheet| (sheet.cwd.clone(), commits_while_writing(model, sheet)))
+            else {
+                return Command::done();
+            };
+            let busy = commit_draft::busy(model, &cwd);
+            let (drafted_subject, drafted_description) = commit_draft::message(model, &cwd);
             let Some(sheet) = model
                 .pages
                 .pull_request_sheet
@@ -326,15 +354,22 @@ pub fn update(model: &mut Model, event: Event) -> Cmd {
                             generation.body_edited = true;
                         }
                     }
-                    "ticket" if sheet.ticket != value && sheet.prepared.as_ref().is_some_and(|pr| pr.closing.is_empty()) => {
+                    "ticket"
+                        if sheet.ticket != value
+                            && sheet
+                                .prepared
+                                .as_ref()
+                                .is_some_and(|pr| pr.closing.is_empty()) =>
+                    {
                         sheet.ticket = value;
                         sheet.cancel_generation();
                     }
                     "base"
-                        if sheet.base.as_ref() != Some(&value) && sheet
-                            .prepared
-                            .as_ref()
-                            .is_some_and(|pr| pr.base_branches.contains(&value)) =>
+                        if sheet.base.as_ref() != Some(&value)
+                            && sheet
+                                .prepared
+                                .as_ref()
+                                .is_some_and(|pr| pr.base_branches.contains(&value)) =>
                     {
                         sheet.base = Some(value);
                         sheet.generation = None;
@@ -344,8 +379,11 @@ pub fn update(model: &mut Model, event: Event) -> Cmd {
                         return prepare(model, false);
                     }
                     "template"
-                        if sheet.template.as_ref() != Some(&value) && sheet.prepared.as_ref()
-                            .is_some_and(|pr| pr.template_paths.contains(&value)) =>
+                        if sheet.template.as_ref() != Some(&value)
+                            && sheet
+                                .prepared
+                                .as_ref()
+                                .is_some_and(|pr| pr.template_paths.contains(&value)) =>
                     {
                         sheet.template = Some(value);
                         sheet.generation = None;
@@ -369,8 +407,12 @@ pub fn update(model: &mut Model, event: Event) -> Cmd {
                     sheet.cancel_generation();
                 }
                 Event::GeneratePullRequestDraft
-                    if model.connection == Connection::Connected && !model.panel.git.busy
-                        && sheet.prepared.as_ref().is_some_and(|pr| can_generate(sheet, pr)) =>
+                    if model.connection == Connection::Connected
+                        && !busy
+                        && sheet
+                            .prepared
+                            .as_ref()
+                            .is_some_and(|pr| can_generate(sheet, pr)) =>
                 {
                     sheet.id = uuid();
                     sheet.generation = Some(Generation::default());
@@ -378,7 +420,7 @@ pub fn update(model: &mut Model, event: Event) -> Cmd {
                     return prepare(model, true);
                 }
                 Event::CreatePullRequest
-                    if model.connection == Connection::Connected && !model.panel.git.busy =>
+                    if model.connection == Connection::Connected && !busy && !writing =>
                 {
                     let Some(pr) = sheet.prepared.as_ref().filter(|pr| can_create(sheet, pr))
                     else {
@@ -392,14 +434,24 @@ pub fn update(model: &mut Model, event: Event) -> Cmd {
                         draft: Some(sheet.draft && pr.supports_draft),
                         base_branch: Some(pr.base_branch.clone()),
                     };
-                    let commit_message = sheet.commit_message.as_deref().unwrap_or(&pull_request.title);
+                    let message = match (sheet.from_git, drafted_subject.is_empty()) {
+                        (true, false) => (drafted_subject.as_str(), drafted_description.as_str()),
+                        (true, true) => (pull_request.title.as_str(), drafted_description.as_str()),
+                        (false, _) => (pull_request.title.as_str(), ""),
+                    };
                     let request = requests::git_create_reviewed_pull_request(
-                        &action_id, &sheet.cwd, &sheet.thread, pr.on_default_branch, &paths, &pull_request, commit_message,
+                        &action_id,
+                        &sheet.cwd,
+                        &sheet.thread,
+                        pr.on_default_branch,
+                        &paths,
+                        &pull_request,
+                        message,
                     );
+                    let (sends_draft, commits) = (sheet.from_git, !paths.is_empty());
                     sheet.action = Some(action_id.clone());
                     sheet.notice = None;
-                    model.panel.git.busy = true;
-                    model.panel.git.progress.clear();
+                    commit_draft::action_started(model, &cwd, &action_id, sends_draft, commits);
                     return call(model, request, Route::GitAction(action_id)).and(render());
                 }
                 _ => {}
@@ -407,6 +459,11 @@ pub fn update(model: &mut Model, event: Event) -> Cmd {
             render()
         }
     }
+}
+
+/// The sheet would commit files a message is being written for.
+fn commits_while_writing(model: &Model, sheet: &Sheet) -> bool {
+    !sheet.selected.is_empty() && commit_draft::generating(model, &sheet.cwd)
 }
 
 fn title<'a>(sheet: &'a Sheet, pr: &'a PullRequestPrepareResult) -> &'a str {
@@ -428,7 +485,10 @@ fn body(sheet: &Sheet, pr: &PullRequestPrepareResult) -> String {
 }
 
 fn selected_paths(sheet: &Sheet) -> impl Iterator<Item = &str> {
-    sheet.prepared.iter().flat_map(|pr| &pr.dirty_files)
+    sheet
+        .prepared
+        .iter()
+        .flat_map(|pr| &pr.dirty_files)
         .filter(|file| sheet.selected.contains(&file.path))
         .map(|file| file.path.as_str())
 }
@@ -443,8 +503,7 @@ fn ready(sheet: &Sheet, pr: &PullRequestPrepareResult) -> bool {
 }
 
 fn can_create(sheet: &Sheet, pr: &PullRequestPrepareResult) -> bool {
-    ready(sheet, pr)
-        && !title(sheet, pr).trim().is_empty()
+    ready(sheet, pr) && !title(sheet, pr).trim().is_empty()
 }
 
 fn can_generate(sheet: &Sheet, pr: &PullRequestPrepareResult) -> bool {
@@ -472,7 +531,9 @@ pub fn reply(
         return vec![];
     };
     let generation = if generate {
-        let Some(generation) = sheet.generation.take() else { return vec![] };
+        let Some(generation) = sheet.generation.take() else {
+            return vec![];
+        };
         Some(generation)
     } else {
         sheet.loading = false;
@@ -494,7 +555,10 @@ pub fn reply(
                 .selected
                 .retain(|path| pr.dirty_files.iter().any(|file| &file.path == path));
             if let Some(generation) = generation {
-                if pr.unavailable.is_none() && pr.existing.is_none() && pr.generation_error.is_none() {
+                if pr.unavailable.is_none()
+                    && pr.existing.is_none()
+                    && pr.generation_error.is_none()
+                {
                     match (pr.title.take(), pr.body.take()) {
                         (Some(title), Some(body)) => {
                             if !generation.title_edited {
@@ -504,7 +568,10 @@ pub fn reply(
                                 sheet.body = Some(body);
                             }
                         }
-                        _ => sheet.notice = Some("The model did not return a title and description.".into()),
+                        _ => {
+                            sheet.notice =
+                                Some("The model did not return a title and description.".into())
+                        }
                     }
                 }
                 // Generation replies may carry fallback text. Keep the seed already shown.
@@ -521,7 +588,10 @@ pub fn reply(
             sheet.notice = Some(error);
             if !generate {
                 sheet.base = sheet.prepared.as_ref().map(|pr| pr.base_branch.clone());
-                sheet.template = sheet.prepared.as_ref().and_then(|pr| pr.template_path.clone());
+                sheet.template = sheet
+                    .prepared
+                    .as_ref()
+                    .and_then(|pr| pr.template_path.clone());
             }
         }
     }
@@ -553,7 +623,10 @@ pub fn view(model: &Model, thread: &str) -> Option<PullRequestSheetView> {
         .filter(|sheet| sheet.thread == thread)?;
     let mut view = PullRequestSheetView {
         pr_sheet_loading: sheet.loading || sheet.action.is_some(),
-        pr_sheet_progress: sheet.action.as_ref().and_then(|_| model.panel.git.progress.last().cloned()),
+        pr_sheet_progress: sheet
+            .action
+            .as_ref()
+            .and_then(|_| model.panel.git.progress.last().cloned()),
         pr_sheet_generating: sheet.generation.is_some(),
         pr_sheet_notice: sheet.notice.clone(),
         ..Default::default()
@@ -569,8 +642,14 @@ pub fn view(model: &Model, thread: &str) -> Option<PullRequestSheetView> {
         view.pr_sheet_branch = pr.new_branch.clone().or_else(|| pr.branch.clone());
         view.pr_sheet_existing_url = pr.existing.as_ref().map(|existing| existing.url.clone());
         if pr.unavailable.is_none() && pr.existing.is_none() {
-            view.pr_sheet_linked_ticket = pr.closing.first().map(|closing| closing.display_key.clone());
-            view.pr_sheet_ticket = view.pr_sheet_linked_ticket.is_none().then(|| sheet.ticket.clone());
+            view.pr_sheet_linked_ticket = pr
+                .closing
+                .first()
+                .map(|closing| closing.display_key.clone());
+            view.pr_sheet_ticket = view
+                .pr_sheet_linked_ticket
+                .is_none()
+                .then(|| sheet.ticket.clone());
             view.pr_sheet_templates.clone_from(&pr.template_paths);
             view.pr_sheet_template.clone_from(&sheet.template);
         }
@@ -583,16 +662,21 @@ pub fn view(model: &Model, thread: &str) -> Option<PullRequestSheetView> {
             })
             .collect();
         view.pr_sheet_can_create = model.connection == Connection::Connected
-            && !model.panel.git.busy
+            && !commit_draft::busy(model, &sheet.cwd)
+            && !commits_while_writing(model, sheet)
             && can_create(sheet, pr);
         view.pr_sheet_can_generate = model.connection == Connection::Connected
-            && !model.panel.git.busy
+            && !commit_draft::busy(model, &sheet.cwd)
             && can_generate(sheet, pr);
     }
     Some(view)
 }
 
-pub fn resolve_link_reply(model: &mut Model, thread_id: &str, resolved: Result<GitResolvePullRequestResult, String>) -> Cmd {
+pub fn resolve_link_reply(
+    model: &mut Model,
+    thread_id: &str,
+    resolved: Result<GitResolvePullRequestResult, String>,
+) -> Cmd {
     let pr = match resolved {
         Ok(res) => res.pull_request,
         Err(err) => {
@@ -601,7 +685,10 @@ pub fn resolve_link_reply(model: &mut Model, thread_id: &str, resolved: Result<G
         }
     };
     let Some((host, repository)) = parse_pr_url(&pr.url) else {
-        model.toast("error", "Could not determine the repository from the pull request URL.");
+        model.toast(
+            "error",
+            "Could not determine the repository from the pull request URL.",
+        );
         return render();
     };
     let command = ThreadPullRequestLink {
@@ -635,10 +722,18 @@ pub fn status(shell: &ThreadShell) -> Option<PullRequestStatusView> {
         pr_status_state: link_state(link).to_owned(),
         pr_status_url: link.url.clone(),
         pr_status_checks: is_open
-            .then(|| snapshot.and_then(|s| s.checks_state.as_ref()?.as_ref()).map(|s| s.as_str().into()))
+            .then(|| {
+                snapshot
+                    .and_then(|s| s.checks_state.as_ref()?.as_ref())
+                    .map(|s| s.as_str().into())
+            })
             .flatten(),
         pr_status_review: is_open
-            .then(|| snapshot.and_then(|s| s.review_decision.as_ref()?.as_ref()).map(|s| s.as_str().into()))
+            .then(|| {
+                snapshot
+                    .and_then(|s| s.review_decision.as_ref()?.as_ref())
+                    .map(|s| s.as_str().into())
+            })
             .flatten(),
         pr_status_following: is_open && link.watch.is_some(),
         pr_status_unresolved_count: unresolved,
@@ -649,7 +744,9 @@ pub fn disconnected(model: &mut Model) {
     if let Some(sheet) = &mut model.pages.pull_request_sheet {
         if sheet.generation.is_some() {
             sheet.cancel_generation();
-            sheet.notice = Some("The connection dropped during generation. Try again once reconnected.".into());
+            sheet.notice = Some(
+                "The connection dropped during generation. Try again once reconnected.".into(),
+            );
         }
         if sheet.action.is_none() && !sheet.loading {
             return;
@@ -665,11 +762,15 @@ pub fn disconnected(model: &mut Model) {
     }
 }
 
-pub fn open_from_git(model: &mut Model, message: &str) -> Cmd {
+pub fn open_from_git(model: &mut Model) -> Cmd {
     let cmd = update(model, Event::PreparePullRequest);
-    if let Some(sheet) = model.pages.pull_request_sheet.as_mut().filter(|sheet| sheet.action.is_none()) {
-        let message = message.trim();
-        sheet.commit_message = (!message.is_empty()).then(|| message.to_owned());
+    if let Some(sheet) = model
+        .pages
+        .pull_request_sheet
+        .as_mut()
+        .filter(|sheet| sheet.action.is_none())
+    {
+        sheet.from_git = true;
     }
     cmd
 }

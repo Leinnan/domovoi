@@ -1,3 +1,4 @@
+import App
 import SwiftUI
 
 // The one scale of spacing, corner radii, tints and surfaces both apps draw
@@ -17,7 +18,11 @@ enum Space {
     static let xxl: CGFloat = 32
 
     /// The transcript's side margin: narrow on a phone.
-    static var gutter: CGFloat { Platform.isPhone ? l : xl }
+    #if os(iOS)
+    @MainActor static var gutter: CGFloat { Platform.isPhone ? l : xl }
+    #else
+    static let gutter: CGFloat = xl
+    #endif
 
     /// The reading column: the transcript and the composer under it are
     /// never wider than this, so their edges line up.
@@ -570,17 +575,26 @@ struct FileChangeRow: View {
     let added: Int
     let removed: Int
     var oldPath: String?
-    /// `added` | `deleted` | `renamed` | `binary`; `modified` or empty says nothing.
-    var change = ""
+    var change: DiffChangeKind = .modified
+
+    private var changeLabel: String {
+        switch change {
+        case .added: "Added"
+        case .deleted: "Deleted"
+        case .renamed: "Renamed"
+        case .binary: "Binary"
+        case .modified: ""
+        }
+    }
 
     var body: some View {
         HStack(spacing: Space.s) {
             Text(oldPath.map { "\($0) → \(path)" } ?? path).font(TypeRole.monoSmall).lineLimit(1).truncationMode(.middle)
             Spacer(minLength: Space.s)
-            if !change.isEmpty, change != "modified" {
-                Text(change.capitalized)
-                    .foregroundStyle(change == "added" ? Tint.diffAdd : change == "deleted" ? Tint.diffDel : .secondary)
-                    .badgeCapsule(tint: change == "added" ? Tint.diffAdd : change == "deleted" ? Tint.diffDel : nil)
+            if !changeLabel.isEmpty {
+                Text(changeLabel)
+                    .foregroundStyle(change == .added ? Tint.diffAdd : change == .deleted ? Tint.diffDel : .secondary)
+                    .badgeCapsule(tint: change == .added ? Tint.diffAdd : change == .deleted ? Tint.diffDel : nil)
             }
             if added > 0 { Text("+\(added)").foregroundStyle(Tint.diffAdd) }
             if removed > 0 { Text("−\(removed)").foregroundStyle(Tint.diffDel) }

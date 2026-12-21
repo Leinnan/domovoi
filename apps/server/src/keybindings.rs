@@ -4,23 +4,29 @@
 //! with t3code's defaults; clients get them compiled to shortcut objects and
 //! `when` ASTs, merged over the defaults for commands the file does not bind.
 
-#![expect(clippy::disallowed_types, reason = "the user's keybindings file: an entry is kept as written (an invalid one too) so a save rewrites the file whole")]
+#![expect(
+    clippy::disallowed_types,
+    reason = "the user's keybindings file: an entry is kept as written (an invalid one too) so a save rewrites the file whole"
+)]
 
 use crate::config_failure::Failure;
+use domovoi_model::typed::{
+    KeybindingShortcut, KeybindingWhenNode, KeybindingsInvalidEntryIssue,
+    KeybindingsMalformedConfigIssue, ResolvedKeybindingRule, ServerConfigIssue,
+    ServerConfigKeybindingsUpdatedPayload, ServerUpsertKeybindingResult,
+};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::path::Path;
-use domovoi_model::typed::{
-    KeybindingShortcut, KeybindingWhenNode, KeybindingsInvalidEntryIssue, KeybindingsMalformedConfigIssue, ResolvedKeybindingRule,
-    ServerConfigIssue, ServerConfigKeybindingsUpdatedPayload, ServerUpsertKeybindingResult,
-};
 
 const MAX_KEYBINDINGS: usize = 256;
 const MAX_WHEN_DEPTH: usize = 64;
 
 /// A string, or nothing for anything else.
 fn text_or_none<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
-    Ok(Value::deserialize(deserializer)?.as_str().map(str::to_owned))
+    Ok(Value::deserialize(deserializer)?
+        .as_str()
+        .map(str::to_owned))
 }
 
 /// One rule as the keybindings file spells it (`KeybindingRule`): a shortcut,
@@ -30,7 +36,11 @@ fn text_or_none<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Str
 pub struct KeybindingRule {
     pub key: String,
     pub command: String,
-    #[serde(default, deserialize_with = "text_or_none", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "text_or_none",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub when: Option<String>,
 }
 
@@ -52,7 +62,10 @@ impl Entry {
     }
 
     fn of_rule(rule: KeybindingRule) -> Entry {
-        Entry { written: serde_json::to_value(&rule).expect("a rule serializes"), rule: Some(rule) }
+        Entry {
+            written: serde_json::to_value(&rule).expect("a rule serializes"),
+            rule: Some(rule),
+        }
     }
 }
 
@@ -66,18 +79,25 @@ pub struct Resolved {
 
 impl From<Resolved> for ServerUpsertKeybindingResult {
     fn from(resolved: Resolved) -> Self {
-        ServerUpsertKeybindingResult { keybindings: resolved.keybindings.into(), issues: resolved.issues.into() }
+        ServerUpsertKeybindingResult {
+            keybindings: resolved.keybindings.into(),
+            issues: resolved.issues.into(),
+        }
     }
 }
 
 impl From<Resolved> for ServerConfigKeybindingsUpdatedPayload {
     fn from(resolved: Resolved) -> Self {
-        ServerConfigKeybindingsUpdatedPayload { keybindings: resolved.keybindings.into(), issues: resolved.issues.into() }
+        ServerConfigKeybindingsUpdatedPayload {
+            keybindings: resolved.keybindings.into(),
+            issues: resolved.issues.into(),
+        }
     }
 }
 
 pub fn default_rules() -> Vec<KeybindingRule> {
-    serde_json::from_str(crate::defaults::KEYBINDING_RULES).expect("bundled keybindings are valid JSON")
+    serde_json::from_str(crate::defaults::KEYBINDING_RULES)
+        .expect("bundled keybindings are valid JSON")
 }
 
 /// `parseKeybindingShortcut`.
@@ -116,7 +136,14 @@ pub fn parse_shortcut(value: &str) -> Option<KeybindingShortcut> {
             }
         }
     }
-    Some(KeybindingShortcut { key: key?, meta_key: meta, ctrl_key: ctrl, shift_key: shift, alt_key: alt, mod_key: m })
+    Some(KeybindingShortcut {
+        key: key?,
+        meta_key: meta,
+        ctrl_key: ctrl,
+        shift_key: shift,
+        alt_key: alt,
+        mod_key: m,
+    })
 }
 
 /// `encodeShortcut`: the normalized spelling of a shortcut.
@@ -126,7 +153,13 @@ fn encode_shortcut(s: &KeybindingShortcut) -> Option<String> {
         return None;
     }
     let mut parts: Vec<&str> = vec![];
-    for (flag, name) in [(s.mod_key, "mod"), (s.meta_key, "meta"), (s.ctrl_key, "ctrl"), (s.alt_key, "alt"), (s.shift_key, "shift")] {
+    for (flag, name) in [
+        (s.mod_key, "mod"),
+        (s.meta_key, "meta"),
+        (s.ctrl_key, "ctrl"),
+        (s.alt_key, "alt"),
+        (s.shift_key, "shift"),
+    ] {
         if flag {
             parts.push(name);
         }
@@ -221,7 +254,9 @@ pub fn parse_when(expr: &str) -> Option<KeybindingWhenNode> {
             }
             let mut node = self.primary(depth)?;
             for _ in 0..nots {
-                node = KeybindingWhenNode::Not { node: Box::new(node) };
+                node = KeybindingWhenNode::Not {
+                    node: Box::new(node),
+                };
             }
             Some(node)
         }
@@ -230,7 +265,10 @@ pub fn parse_when(expr: &str) -> Option<KeybindingWhenNode> {
             while self.t.get(self.i) == Some(&Tok::And) {
                 self.i += 1;
                 let right = self.unary(depth)?;
-                left = KeybindingWhenNode::And { left: Box::new(left), right: Box::new(right) };
+                left = KeybindingWhenNode::And {
+                    left: Box::new(left),
+                    right: Box::new(right),
+                };
             }
             Some(left)
         }
@@ -239,7 +277,10 @@ pub fn parse_when(expr: &str) -> Option<KeybindingWhenNode> {
             while self.t.get(self.i) == Some(&Tok::Or) {
                 self.i += 1;
                 let right = self.and(depth)?;
-                left = KeybindingWhenNode::Or { left: Box::new(left), right: Box::new(right) };
+                left = KeybindingWhenNode::Or {
+                    left: Box::new(left),
+                    right: Box::new(right),
+                };
             }
             Some(left)
         }
@@ -257,8 +298,12 @@ fn encode_when(n: &KeybindingWhenNode) -> String {
     match n {
         KeybindingWhenNode::Identifier { name } => name.clone(),
         KeybindingWhenNode::Not { node } => format!("!({})", encode_when(node)),
-        KeybindingWhenNode::And { left, right } => format!("({} && {})", encode_when(left), encode_when(right)),
-        KeybindingWhenNode::Or { left, right } => format!("({} || {})", encode_when(left), encode_when(right)),
+        KeybindingWhenNode::And { left, right } => {
+            format!("({} && {})", encode_when(left), encode_when(right))
+        }
+        KeybindingWhenNode::Or { left, right } => {
+            format!("({} || {})", encode_when(left), encode_when(right))
+        }
         KeybindingWhenNode::Other(_) => String::new(),
     }
 }
@@ -270,14 +315,24 @@ pub fn compile(rule: &KeybindingRule) -> Option<ResolvedKeybindingRule> {
         Some(when) => Some(parse_when(when)?),
         None => None,
     };
-    Some(ResolvedKeybindingRule { command: rule.command.as_str().into(), shortcut, when_ast })
+    Some(ResolvedKeybindingRule {
+        command: rule.command.as_str().into(),
+        shortcut,
+        when_ast,
+    })
 }
 
 /// `keybindingRuleIdentity`: rules compare by parsed form, not spelling
 /// (command, shortcut, condition).
 fn identity(rule: &KeybindingRule) -> (String, String, Option<String>) {
-    let key = parse_shortcut(&rule.key).and_then(|s| encode_shortcut(&s)).unwrap_or_else(|| rule.key.clone());
-    let when = rule.when.as_ref().map(|w| parse_when(w).map(|a| encode_when(&a)).unwrap_or_else(|| w.clone()));
+    let key = parse_shortcut(&rule.key)
+        .and_then(|s| encode_shortcut(&s))
+        .unwrap_or_else(|| rule.key.clone());
+    let when = rule.when.as_ref().map(|w| {
+        parse_when(w)
+            .map(|a| encode_when(&a))
+            .unwrap_or_else(|| w.clone())
+    });
     (rule.command.clone(), key, when)
 }
 
@@ -289,7 +344,9 @@ fn load_entries(path: &Path) -> Result<Vec<Entry>, String> {
             Ok(_) => Err("keybindings.json must contain an array of rules.".into()),
             Err(e) => Err(format!("keybindings.json is not valid JSON: {e}")),
         },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(default_rules().into_iter().map(Entry::of_rule).collect()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Ok(default_rules().into_iter().map(Entry::of_rule).collect())
+        }
         Err(e) => Err(e.to_string()),
     }
 }
@@ -297,13 +354,20 @@ fn load_entries(path: &Path) -> Result<Vec<Entry>, String> {
 /// The rules in the file this build can read, seeded with the defaults when it is missing.
 #[cfg(test)]
 fn load_rules(path: &Path) -> Result<Vec<KeybindingRule>, String> {
-    Ok(load_entries(path)?.into_iter().filter_map(|entry| entry.rule).collect())
+    Ok(load_entries(path)?
+        .into_iter()
+        .filter_map(|entry| entry.rule)
+        .collect())
 }
 
 fn write_entries(path: &Path, entries: &[Entry]) -> Result<(), String> {
     let written: Vec<&Value> = entries.iter().map(|entry| &entry.written).collect();
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_string_pretty(&written).expect("JSON values serialize")).map_err(|e| e.to_string())?;
+    std::fs::write(
+        &tmp,
+        serde_json::to_string_pretty(&written).expect("JSON values serialize"),
+    )
+    .map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
 
@@ -315,20 +379,32 @@ fn compiled_defaults() -> Vec<ResolvedKeybindingRule> {
 pub fn resolved(path: &Path) -> Resolved {
     match load_entries(path) {
         Ok(entries) => {
-            let custom: Vec<ResolvedKeybindingRule> = entries.iter().filter_map(|entry| entry.rule.as_ref().and_then(compile)).collect();
+            let custom: Vec<ResolvedKeybindingRule> = entries
+                .iter()
+                .filter_map(|entry| entry.rule.as_ref().and_then(compile))
+                .collect();
             let mut issues = vec![];
             let invalid = entries.len() - custom.len();
             if invalid > 0 {
-                issues.push(ServerConfigIssue::KeybindingsInvalidEntry(KeybindingsInvalidEntryIssue {
-                    message: format!("{invalid} keybinding rule(s) could not be parsed and were ignored."),
-                    index: 0.into(),
-                }));
+                issues.push(ServerConfigIssue::KeybindingsInvalidEntry(
+                    KeybindingsInvalidEntryIssue {
+                        message: format!(
+                            "{invalid} keybinding rule(s) could not be parsed and were ignored."
+                        ),
+                        index: 0.into(),
+                    },
+                ));
             }
-            Resolved { keybindings: merge_with_defaults(custom), issues }
+            Resolved {
+                keybindings: merge_with_defaults(custom),
+                issues,
+            }
         }
         Err(message) => Resolved {
             keybindings: compiled_defaults(),
-            issues: vec![ServerConfigIssue::KeybindingsMalformedConfig(KeybindingsMalformedConfigIssue { message })],
+            issues: vec![ServerConfigIssue::KeybindingsMalformedConfig(
+                KeybindingsMalformedConfigIssue { message },
+            )],
         },
     }
 }
@@ -339,15 +415,20 @@ fn merge_with_defaults(custom: Vec<ResolvedKeybindingRule>) -> Vec<ResolvedKeybi
     if custom.is_empty() {
         return defaults;
     }
-    let overridden: std::collections::HashSet<&str> = custom.iter().map(|b| b.command.as_str()).collect();
-    let mut merged: Vec<ResolvedKeybindingRule> = defaults.into_iter().filter(|b| !overridden.contains(b.command.as_str())).collect();
+    let overridden: std::collections::HashSet<&str> =
+        custom.iter().map(|b| b.command.as_str()).collect();
+    let mut merged: Vec<ResolvedKeybindingRule> = defaults
+        .into_iter()
+        .filter(|b| !overridden.contains(b.command.as_str()))
+        .collect();
     merged.extend(custom);
     let skip = merged.len().saturating_sub(MAX_KEYBINDINGS);
     merged.split_off(skip)
 }
 
 fn updates() -> &'static tokio::sync::broadcast::Sender<Resolved> {
-    static TX: std::sync::OnceLock<tokio::sync::broadcast::Sender<Resolved>> = std::sync::OnceLock::new();
+    static TX: std::sync::OnceLock<tokio::sync::broadcast::Sender<Resolved>> =
+        std::sync::OnceLock::new();
     TX.get_or_init(|| tokio::sync::broadcast::channel(16).0)
 }
 
@@ -357,11 +438,16 @@ pub fn subscribe() -> tokio::sync::broadcast::Receiver<Resolved> {
 }
 
 fn parse_error(path: &Path, detail: String) -> Failure {
-    Failure::Keybindings { config_path: path.to_string_lossy().into_owned(), detail }
+    Failure::Keybindings {
+        config_path: path.to_string_lossy().into_owned(),
+        detail,
+    }
 }
 
 /// The rule a request names, if it names one: an object whose `key` and `command` are strings.
-fn rule_or_none<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<KeybindingRule>, D::Error> {
+fn rule_or_none<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<KeybindingRule>, D::Error> {
     Ok(KeybindingRule::deserialize(Value::deserialize(deserializer)?).ok())
 }
 
@@ -388,7 +474,13 @@ pub fn upsert(path: &Path, input: &UpsertInput) -> Result<Resolved, Failure> {
     let entries = load_entries(path).map_err(|e| parse_error(path, e))?;
     let id = identity(&input.rule);
     let replace = input.replace.as_ref().map(identity);
-    let same = |entry: &Entry| entry.rule.as_ref().map(identity).is_some_and(|other| other == id || Some(other) == replace);
+    let same = |entry: &Entry| {
+        entry
+            .rule
+            .as_ref()
+            .map(identity)
+            .is_some_and(|other| other == id || Some(other) == replace)
+    };
     let mut next: Vec<Entry> = entries.into_iter().filter(|entry| !same(entry)).collect();
     next.push(Entry::of_rule(input.rule.clone()));
     let skip = next.len().saturating_sub(MAX_KEYBINDINGS);
@@ -399,7 +491,10 @@ pub fn upsert(path: &Path, input: &UpsertInput) -> Result<Resolved, Failure> {
 pub fn remove(path: &Path, rule: &KeybindingRule) -> Result<Resolved, Failure> {
     let entries = load_entries(path).map_err(|e| parse_error(path, e))?;
     let id = identity(rule);
-    let next: Vec<Entry> = entries.into_iter().filter(|entry| entry.rule.as_ref().map(identity) != Some(id.clone())).collect();
+    let next: Vec<Entry> = entries
+        .into_iter()
+        .filter(|entry| entry.rule.as_ref().map(identity) != Some(id.clone()))
+        .collect();
     store(path, &next)
 }
 
@@ -420,16 +515,27 @@ mod tests {
     fn compiled_defaults_match_the_bundled_resolved_defaults() {
         assert_eq!(compiled_defaults(), crate::defaults::keybindings());
         let bundled: Value = serde_json::from_str(crate::defaults::KEYBINDING_RULES).unwrap();
-        assert_eq!(json!(default_rules()), bundled, "a default rule is written to the file as it is bundled");
+        assert_eq!(
+            json!(default_rules()),
+            bundled,
+            "a default rule is written to the file as it is bundled"
+        );
     }
 
     #[test]
     fn shortcut_and_when_parsing() {
-        assert_eq!(json!(parse_shortcut("Cmd+Shift+K").unwrap()), json!({ "key": "k", "metaKey": true, "ctrlKey": false, "shiftKey": true, "altKey": false, "modKey": false }));
+        assert_eq!(
+            json!(parse_shortcut("Cmd+Shift+K").unwrap()),
+            json!({ "key": "k", "metaKey": true, "ctrlKey": false, "shiftKey": true, "altKey": false, "modKey": false })
+        );
         assert_eq!(parse_shortcut("mod++").unwrap().key, "+");
         assert_eq!(parse_shortcut("ctrl+space").unwrap().key, " ");
         assert!(parse_shortcut("a+b").is_none() && parse_shortcut("shift").is_none());
-        assert_eq!(parse_shortcut("").unwrap().key, "+", "as in t3code: an empty token list reads as the + key");
+        assert_eq!(
+            parse_shortcut("").unwrap().key,
+            "+",
+            "as in t3code: an empty token list reads as the + key"
+        );
         let ast = parse_when("a || !b && (c)").unwrap();
         assert_eq!(encode_when(&ast), "(a || (!(b) && c))");
         assert_eq!(
@@ -437,29 +543,64 @@ mod tests {
             json!({ "type": "or", "left": { "type": "identifier", "name": "a" },
                 "right": { "type": "and", "left": { "type": "not", "node": { "type": "identifier", "name": "b" } }, "right": { "type": "identifier", "name": "c" } } })
         );
-        assert!(parse_when("a &&").is_none() && parse_when("(a").is_none() && parse_when("a $ b").is_none());
+        assert!(
+            parse_when("a &&").is_none()
+                && parse_when("(a").is_none()
+                && parse_when("a $ b").is_none()
+        );
     }
 
     #[test]
     fn upsert_and_remove_compare_parsed_forms() {
-        let path = std::env::temp_dir().join(format!("domovoi-kb-{}.json", crate::util::new_uuid()));
-        let r = upsert(&path, &upsert_input(json!({ "key": "cmd+k", "command": "chat.new", "when": "a&&b" }))).unwrap();
-        assert!(r.keybindings.iter().any(|b| b.command.as_str() == "chat.new" && b.shortcut.key == "k" && b.shortcut.meta_key));
+        let path =
+            std::env::temp_dir().join(format!("domovoi-kb-{}.json", crate::util::new_uuid()));
+        let r = upsert(
+            &path,
+            &upsert_input(json!({ "key": "cmd+k", "command": "chat.new", "when": "a&&b" })),
+        )
+        .unwrap();
+        assert!(
+            r.keybindings
+                .iter()
+                .any(|b| b.command.as_str() == "chat.new"
+                    && b.shortcut.key == "k"
+                    && b.shortcut.meta_key)
+        );
         let before = load_rules(&path).unwrap().len();
-        upsert(&path, &upsert_input(json!({ "key": "meta+k", "command": "chat.new", "when": "a && b" }))).unwrap();
-        assert_eq!(load_rules(&path).unwrap().len(), before, "same rule in another spelling replaces it");
-        remove(&path, &rule(json!({ "key": "meta+K", "command": "chat.new", "when": "(a && b)" }))).unwrap();
+        upsert(
+            &path,
+            &upsert_input(json!({ "key": "meta+k", "command": "chat.new", "when": "a && b" })),
+        )
+        .unwrap();
+        assert_eq!(
+            load_rules(&path).unwrap().len(),
+            before,
+            "same rule in another spelling replaces it"
+        );
+        remove(
+            &path,
+            &rule(json!({ "key": "meta+K", "command": "chat.new", "when": "(a && b)" })),
+        )
+        .unwrap();
         assert_eq!(load_rules(&path).unwrap().len(), before - 1);
         std::fs::write(&path, "{").unwrap();
-        assert!(matches!(resolved(&path).issues[0], ServerConfigIssue::KeybindingsMalformedConfig(_)));
-        let failed = upsert(&path, &upsert_input(json!({ "key": "k", "command": "chat.new" }))).unwrap_err();
+        assert!(matches!(
+            resolved(&path).issues[0],
+            ServerConfigIssue::KeybindingsMalformedConfig(_)
+        ));
+        let failed = upsert(
+            &path,
+            &upsert_input(json!({ "key": "k", "command": "chat.new" })),
+        )
+        .unwrap_err();
         assert!(matches!(failed, Failure::Keybindings { .. }));
         let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     fn entries_that_are_no_rules_stay_in_the_file_and_are_reported() {
-        let path = std::env::temp_dir().join(format!("domovoi-kb-{}.json", crate::util::new_uuid()));
+        let path =
+            std::env::temp_dir().join(format!("domovoi-kb-{}.json", crate::util::new_uuid()));
         let file = json!([{ "key": "mod+j", "command": "chat.new", "comment": "mine" }, "nonsense", { "key": 5, "command": "chat.new" }, { "key": "a+b", "command": "chat.new" }]);
         std::fs::write(&path, file.to_string()).unwrap();
         let r = upsert(&path, &upsert_input(json!({ "key": "mod+y", "command": "diff.toggle", "when": 5, "replace": "nothing" }))).unwrap();
@@ -467,10 +608,15 @@ mod tests {
             json!(r.issues),
             json!([{ "kind": "keybindings.invalid-entry", "message": "3 keybinding rule(s) could not be parsed and were ignored.", "index": 0 }])
         );
-        let written: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let written: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         let mut expected = file.as_array().unwrap().clone();
         expected.push(json!({ "key": "mod+y", "command": "diff.toggle" }));
-        assert_eq!(written, json!(expected), "every entry as it was, extra keys included, then the new rule");
+        assert_eq!(
+            written,
+            json!(expected),
+            "every entry as it was, extra keys included, then the new rule"
+        );
         // A rule that cannot be compiled is still removed by its spelling.
         remove(&path, &rule(json!({ "key": "a+b", "command": "chat.new" }))).unwrap();
         assert_eq!(load_rules(&path).unwrap().len(), 2);

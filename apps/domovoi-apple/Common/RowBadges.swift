@@ -1,13 +1,43 @@
 import App
 import SwiftUI
 
-/// A thread row's marks: scheduled tasks, worktree, actionable plan (when not
+/// A thread row's marks: a secret it waits for, subagents, scheduled tasks, worktree, actionable plan (when not
 /// already stated in the row's status text), focused issue, and pull request (`#12`).
 struct ThreadRowBadges: View {
     let thread: ThreadRowView
     var selected: Bool = false
 
     var body: some View {
+        if thread.secretPending {
+            Image(systemName: "key.fill")
+                .foregroundStyle(selected ? .white : .pink)
+                .help("Needs a secret")
+        }
+        if thread.muted {
+            Image(systemName: "bell.slash")
+                .foregroundStyle(selected ? AnyShapeStyle(Color.white.opacity(0.85)) : AnyShapeStyle(.secondary))
+                .help("Notifications muted")
+        }
+        if thread.activeSubagentCount > 0 {
+            HStack(spacing: Space.xxs) {
+                Image(systemName: "person.2")
+                Text("\(thread.activeSubagentCount)").monospacedDigit()
+            }
+            .font(TypeRole.badge)
+            .foregroundStyle(selected ? AnyShapeStyle(Color.white.opacity(0.85)) : AnyShapeStyle(.secondary))
+            .fixedSize()
+            .help(thread.subagentLabel)
+        }
+        if thread.waitingChildCount > 0 {
+            HStack(spacing: Space.xxs) {
+                Image(systemName: "hand.raised.fill")
+                Text("\(thread.waitingChildCount)").monospacedDigit()
+            }
+            .font(TypeRole.badge)
+            .foregroundStyle(selected ? Color.white : Tint.caution)
+            .fixedSize()
+            .help(thread.waitingChildCount == 1 ? "1 child waiting on you" : "\(thread.waitingChildCount) children waiting on you")
+        }
         if thread.scheduledTaskCount > 0 {
             Image(systemName: "calendar.badge.clock")
                 .foregroundStyle(selected
@@ -135,9 +165,15 @@ extension ThreadRowView {
         return status == "failed" ? Tint.danger : status == "approval" ? Tint.caution : .secondary
     }
 
+    var subagentLabel: String { activeSubagentCount == 1 ? "1 subagent working" : "\(activeSubagentCount) subagents working" }
+
     /// The row's marks for VoiceOver ("pull request #12 merged").
     var spokenBadges: String {
-        [scheduledTaskCount > 0 ? (scheduledTaskCount == 1 ? (scheduledActive ? "scheduled" : "scheduled, paused") : "\(scheduledTaskCount) scheduled tasks") : "",
+        [secretPending ? "Needs a secret" : "",
+         muted ? "muted" : "",
+         activeSubagentCount > 0 ? subagentLabel : "",
+         waitingChildCount > 0 ? (waitingChildCount == 1 ? "1 child waiting" : "\(waitingChildCount) children waiting") : "",
+         scheduledTaskCount > 0 ? (scheduledTaskCount == 1 ? (scheduledActive ? "scheduled" : "scheduled, paused") : "\(scheduledTaskCount) scheduled tasks") : "",
          planReady && statusLabel != "Plan ready" ? "Plan ready" : "",
          inWorktree ? "in its own worktree" : "",
          !source.isEmpty ? "from \(source)" : "",

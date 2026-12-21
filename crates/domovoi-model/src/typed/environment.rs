@@ -117,13 +117,30 @@ impl ServerInstallation {
     /// The installation `sent` describes, if it is a member this build knows in full.
     fn known(sent: &Value) -> Option<Self> {
         let fields = sent.as_object()?;
-        let text = |key: &str| fields.get(key)?.as_str().filter(|text| !text.trim().is_empty()).map(str::to_owned);
+        let text = |key: &str| {
+            fields
+                .get(key)?
+                .as_str()
+                .filter(|text| !text.trim().is_empty())
+                .map(str::to_owned)
+        };
         match fields.get("kind")?.as_str()? {
-            "npx" => Some(Self::PackageRunner { kind: ServerPackageRunner::Npx }),
-            "pnpm-dlx" => Some(Self::PackageRunner { kind: ServerPackageRunner::PnpmDlx }),
-            "bunx" => Some(Self::PackageRunner { kind: ServerPackageRunner::Bunx }),
-            "npm-global" => Some(Self::NpmGlobal { prefix: text("prefix")? }),
-            "t3-launcher" => Some(Self::T3Launcher { launcher: text("launcher")?, base_dir: text("baseDir")? }),
+            "npx" => Some(Self::PackageRunner {
+                kind: ServerPackageRunner::Npx,
+            }),
+            "pnpm-dlx" => Some(Self::PackageRunner {
+                kind: ServerPackageRunner::PnpmDlx,
+            }),
+            "bunx" => Some(Self::PackageRunner {
+                kind: ServerPackageRunner::Bunx,
+            }),
+            "npm-global" => Some(Self::NpmGlobal {
+                prefix: text("prefix")?,
+            }),
+            "t3-launcher" => Some(Self::T3Launcher {
+                launcher: text("launcher")?,
+                base_dir: text("baseDir")?,
+            }),
             _ => None,
         }
     }
@@ -222,6 +239,10 @@ pub struct ExecutionEnvironmentCapabilities {
     /// The server offers OpenCode agent discovery and session context inspection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_code_session_controls: Option<bool>,
+    /// The server can go on with a Claude thread in Claude Code itself
+    /// (`domovoi.claude.continueInTerminal`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_continue_in_terminal: Option<bool>,
     /// The server honors `modelCatalogOnly` on a provider refresh.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_catalog_refresh: Option<bool>,
@@ -336,6 +357,13 @@ pub struct ExecutionEnvironmentCapabilities {
     /// The server publishes a pull request refresh when linked-thread answers change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linked_thread_refreshes: Option<bool>,
+    /// The server answers `orchestration.subscribePromptSuggestion`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_suggestions: Option<bool>,
+    /// The server answers `git.generateCommitMessage` and has the setting
+    /// `commitMessageModelSelection`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_message_generation: Option<bool>,
 }
 
 /// A server and the machine it runs on, as it describes itself

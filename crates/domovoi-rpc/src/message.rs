@@ -63,7 +63,9 @@ pub enum ExitEncoded {
         #[serde(default)]
         value: Value,
     },
-    Failure { cause: Vec<CauseEncoded> },
+    Failure {
+        cause: Vec<CauseEncoded>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

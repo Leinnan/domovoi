@@ -15,11 +15,14 @@
 use crate::rpc::shell::{RecordOrNot, count_or_zero, if_fits, list_if_list, text_or_empty};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use domovoi_model::typed::{
+    AssetCreateUrlResult, ChatAttachment, ImageAttachment, ImageSource,
+    PersistChatAttachmentsResult,
+};
 use hmac::{KeyInit, Mac};
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
-use domovoi_model::typed::{AssetCreateUrlResult, ChatAttachment, ImageAttachment, ImageSource, PersistChatAttachmentsResult};
 
 pub const UPLOAD_ROUTE_PREFIX: &str = "/api/attachments/upload";
 const UPLOAD_URL_TTL_MS: i64 = 10 * 60_000;
@@ -97,26 +100,44 @@ fn sign(key: &[u8], payload: &str) -> String {
     URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
 }
 
-pub(crate) fn sign_asset_claims(userdata: &Path, claims: &impl Serialize) -> std::io::Result<String> {
+pub(crate) fn sign_asset_claims(
+    userdata: &Path,
+    claims: &impl Serialize,
+) -> std::io::Result<String> {
     let key = signing_key(userdata)?;
     let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(claims)?);
     Ok(format!("{payload}.{}", sign(&key, &payload)))
 }
 
-pub(crate) fn verify_asset_claims<T: serde::de::DeserializeOwned>(userdata: &Path, token: &str) -> Option<T> {
+pub(crate) fn verify_asset_claims<T: serde::de::DeserializeOwned>(
+    userdata: &Path,
+    token: &str,
+) -> Option<T> {
     let (payload, signature) = token.split_once('.')?;
     let key = std::fs::read(userdata.join("attachment-signing-key")).ok()?;
     let mut mac = HmacSha256::new_from_slice(&key).ok()?;
     mac.update(payload.as_bytes());
-    mac.verify_slice(&URL_SAFE_NO_PAD.decode(signature).ok()?).ok()?;
+    mac.verify_slice(&URL_SAFE_NO_PAD.decode(signature).ok()?)
+        .ok()?;
     serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).ok()?).ok()
 }
 
 /// `attachmentFileExtension`: a short lowercase extension, else `.bin`.
 pub fn file_extension(name: &str) -> String {
-    let ext = Path::new(name).extension().map(|e| format!(".{}", e.to_string_lossy().to_lowercase())).unwrap_or_default();
-    let ok = ext.len() >= 2 && ext.len() <= 11 && ext[1..].chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
-    if ext == ".part" || !ok { ".bin".into() } else { ext }
+    let ext = Path::new(name)
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy().to_lowercase()))
+        .unwrap_or_default();
+    let ok = ext.len() >= 2
+        && ext.len() <= 11
+        && ext[1..]
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+    if ext == ".part" || !ok {
+        ".bin".into()
+    } else {
+        ext
+    }
 }
 
 /// `inferImageExtension` for the four uploadable image types.
@@ -138,7 +159,11 @@ pub fn image_extension(mime_type: &str, name: &str) -> String {
 fn id_suffix(extension: Option<&str>) -> String {
     match extension.map(|e| e.trim_start_matches('.').to_lowercase()) {
         None => String::new(),
-        Some(e) if !e.is_empty() && e.len() <= 10 && e.chars().all(|c| c.is_ascii_alphanumeric()) => format!("-{e}"),
+        Some(e)
+            if !e.is_empty() && e.len() <= 10 && e.chars().all(|c| c.is_ascii_alphanumeric()) =>
+        {
+            format!("-{e}")
+        }
         Some(_) => "-bin".into(),
     }
 }
@@ -153,8 +178,16 @@ pub fn thread_segment(thread_id: &str) -> Option<String> {
             s.push('-');
         }
     }
-    let collapsed = s.split('-').filter(|p| !p.is_empty()).collect::<Vec<_>>().join("-");
-    let mut seg: String = collapsed.trim_matches(|c| c == '-' || c == '_').chars().take(THREAD_SEGMENT_MAX_CHARS).collect();
+    let collapsed = s
+        .split('-')
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
+    let mut seg: String = collapsed
+        .trim_matches(|c| c == '-' || c == '_')
+        .chars()
+        .take(THREAD_SEGMENT_MAX_CHARS)
+        .collect();
     while seg.ends_with(['-', '_']) {
         seg.pop();
     }
@@ -170,7 +203,14 @@ pub fn deterministic_id(thread_id: &str, stable_key: &str) -> Option<String> {
     let seg = thread_segment(thread_id)?;
     let hashed = serde_json::to_string(&[thread_id, stable_key]).expect("plain data serializes");
     let hash = hex(&Sha256::digest(hashed.as_bytes()))[..32].to_owned();
-    Some(format!("{seg}-{}-{}-{}-{}-{}", &hash[..8], &hash[8..12], &hash[12..16], &hash[16..20], &hash[20..]))
+    Some(format!(
+        "{seg}-{}-{}-{}-{}-{}",
+        &hash[..8],
+        &hash[8..12],
+        &hash[12..16],
+        &hash[16..20],
+        &hash[20..]
+    ))
 }
 
 fn hex(b: &[u8]) -> String {
@@ -214,11 +254,18 @@ pub fn issue_upload_url(userdata: &Path, request: UploadRequest) -> Result<Uploa
     let attachment_type = request.attachment_type.unwrap_or_else(|| "image".into());
     let mime_type = request.mime_type;
     let mut name = request.name.unwrap_or_else(|| "attachment".into());
-    if attachment_type == "file" && is_svg(&mime_type, &name) && !name.to_lowercase().ends_with(".svg") {
+    if attachment_type == "file"
+        && is_svg(&mime_type, &name)
+        && !name.to_lowercase().ends_with(".svg")
+    {
         name.push_str(".svg");
     }
     let ext = (attachment_type == "file").then(|| file_extension(&name));
-    let attachment_id = format!("{PENDING}-{}{}", crate::util::new_uuid(), id_suffix(ext.as_deref()));
+    let attachment_id = format!(
+        "{PENDING}-{}{}",
+        crate::util::new_uuid(),
+        id_suffix(ext.as_deref())
+    );
     let expires_at = crate::time_fmt::now_millis() + UPLOAD_URL_TTL_MS;
     let claims = Claims {
         version: 1,
@@ -230,10 +277,17 @@ pub fn issue_upload_url(userdata: &Path, request: UploadRequest) -> Result<Uploa
         size_bytes: request.size_bytes,
         expires_at,
     };
-    let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).expect("plain data serializes"));
-    let key = signing_key(userdata).map_err(|e| Failure::SigningKey { cause: e.to_string() })?;
+    let payload =
+        URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).expect("plain data serializes"));
+    let key = signing_key(userdata).map_err(|e| Failure::SigningKey {
+        cause: e.to_string(),
+    })?;
     let signature = sign(&key, &payload);
-    Ok(UploadUrl { attachment_id, relative_url: format!("{UPLOAD_ROUTE_PREFIX}/{payload}.{signature}"), expires_at })
+    Ok(UploadUrl {
+        attachment_id,
+        relative_url: format!("{UPLOAD_ROUTE_PREFIX}/{payload}.{signature}"),
+        expires_at,
+    })
 }
 
 /// `validateAttachmentUploadToken`: a well-formed, correctly signed, unexpired token.
@@ -246,9 +300,13 @@ pub fn validate_token(userdata: &Path, token: &str) -> Option<Claims> {
     let key = signing_key(userdata).ok()?;
     let mut mac = HmacSha256::new_from_slice(&key).ok()?;
     mac.update(payload.as_bytes());
-    mac.verify_slice(&URL_SAFE_NO_PAD.decode(signature).ok()?).ok()?;
+    mac.verify_slice(&URL_SAFE_NO_PAD.decode(signature).ok()?)
+        .ok()?;
     let claims: Claims = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).ok()?).ok()?;
-    (claims.version == 1 && claims.kind == "attachment-upload" && claims.expires_at > crate::time_fmt::now_millis()).then_some(claims)
+    (claims.version == 1
+        && claims.kind == "attachment-upload"
+        && claims.expires_at > crate::time_fmt::now_millis())
+    .then_some(claims)
 }
 
 /// Where `assets.createUrl` serves an attachment from.
@@ -257,7 +315,9 @@ pub const ASSET_ROUTE_PREFIX: &str = "/api/assets/attachment";
 const ASSET_URL_TTL_MS: i64 = 7 * 24 * 60 * 60_000;
 
 /// The extensions attachments are usually stored with, tried before the folder is listed.
-const LIKELY_EXTENSIONS: [&str; 9] = ["png", "jpg", "jpeg", "gif", "webp", "heic", "pdf", "md", "txt"];
+const LIKELY_EXTENSIONS: [&str; 9] = [
+    "png", "jpg", "jpeg", "gif", "webp", "heic", "pdf", "md", "txt",
+];
 
 /// The stored file of an attachment id (`<id><ext>`), if any.
 pub fn stored_file(userdata: &Path, attachment_id: &str) -> Option<PathBuf> {
@@ -265,12 +325,22 @@ pub fn stored_file(userdata: &Path, attachment_id: &str) -> Option<PathBuf> {
         return None;
     }
     let dir = dir(userdata);
-    if let Some(found) = LIKELY_EXTENSIONS.iter().map(|ext| dir.join(format!("{attachment_id}.{ext}"))).find(|p| p.is_file()) {
+    if let Some(found) = LIKELY_EXTENSIONS
+        .iter()
+        .map(|ext| dir.join(format!("{attachment_id}.{ext}")))
+        .find(|p| p.is_file())
+    {
         return Some(found);
     }
-    std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find(|p| {
-        p.is_file() && p.file_stem().is_some_and(|s| s == attachment_id) && p.extension().is_some_and(|e| e != "part")
-    })
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.is_file()
+                && p.file_stem().is_some_and(|s| s == attachment_id)
+                && p.extension().is_some_and(|e| e != "part")
+        })
 }
 
 /// The type every client draws an attachment file as, when it is such an image.
@@ -288,16 +358,27 @@ fn web_image(file: &Path) -> Option<&'static str> {
 /// draws is served from the image store (`crate::blobs`), with a thumbnail;
 /// anything else by a signed URL that serves the stored file until it
 /// expires. Reads and may copy the file: run it off the async threads.
-pub fn issue_asset_url(userdata: &Path, attachment_id: &str) -> Result<AssetCreateUrlResult, Failure> {
-    let err = |m: &str| Failure::AssetUrl { message: m.to_owned() };
+pub fn issue_asset_url(
+    userdata: &Path,
+    attachment_id: &str,
+) -> Result<AssetCreateUrlResult, Failure> {
+    let err = |m: &str| Failure::AssetUrl {
+        message: m.to_owned(),
+    };
     let file = stored_file(userdata, attachment_id).ok_or_else(|| err("Attachment not found."))?;
     if let Some(mime) = web_image(&file)
         && let Ok(blob) = crate::blobs::put_file(userdata, &file, mime)
     {
-        return crate::blobs::asset(userdata, &blob, None, None).map_err(|_| err("Could not sign the URL."));
+        return crate::blobs::asset(userdata, &blob, None, None)
+            .map_err(|_| err("Could not sign the URL."));
     }
     let expires_at = crate::time_fmt::now_millis() + ASSET_URL_TTL_MS;
-    let claims = ReadClaims { version: 1, kind: "attachment-read".into(), attachment_id: attachment_id.to_owned(), expires_at };
+    let claims = ReadClaims {
+        version: 1,
+        kind: "attachment-read".into(),
+        attachment_id: attachment_id.to_owned(),
+        expires_at,
+    };
     let token = sign_asset_claims(userdata, &claims).map_err(|_| err("Could not sign the URL."))?;
     Ok(AssetCreateUrlResult {
         relative_url: format!("{ASSET_ROUTE_PREFIX}/{token}"),
@@ -312,11 +393,18 @@ pub fn issue_asset_url(userdata: &Path, attachment_id: &str) -> Result<AssetCrea
 /// The file and content type an attachment URL's token grants, while valid.
 pub fn read_asset(userdata: &Path, token: &str) -> Option<(PathBuf, &'static str)> {
     let claims: ReadClaims = verify_asset_claims(userdata, token)?;
-    if claims.version != 1 || claims.kind != "attachment-read" || claims.expires_at <= crate::time_fmt::now_millis() {
+    if claims.version != 1
+        || claims.kind != "attachment-read"
+        || claims.expires_at <= crate::time_fmt::now_millis()
+    {
         return None;
     }
     let file = stored_file(userdata, &claims.attachment_id)?;
-    let mime = match file.extension().and_then(|e| e.to_str()).unwrap_or_default() {
+    let mime = match file
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+    {
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
         "gif" => "image/gif",
@@ -333,20 +421,39 @@ pub fn read_asset(userdata: &Path, token: &str) -> Option<(PathBuf, &'static str
 /// upload of the same id is accepted only with identical bytes.
 pub fn store_upload(userdata: &Path, claims: &Claims, body: &[u8]) -> Result<(), (u16, String)> {
     if body.len() as u64 != claims.size_bytes {
-        return Err((400, format!("Body was {} bytes, expected {}.", body.len(), claims.size_bytes)));
+        return Err((
+            400,
+            format!(
+                "Body was {} bytes, expected {}.",
+                body.len(),
+                claims.size_bytes
+            ),
+        ));
     }
-    let ext = if claims.attachment_type == "file" { file_extension(&claims.name) } else { image_extension(&claims.mime_type, &claims.name) };
+    let ext = if claims.attachment_type == "file" {
+        file_extension(&claims.name)
+    } else {
+        image_extension(&claims.mime_type, &claims.name)
+    };
     let dir = dir(userdata);
     let final_path = dir.join(format!("{}{ext}", claims.attachment_id));
     let internal = |e: std::io::Error| (500, format!("Failed to persist upload: {e}"));
     std::fs::create_dir_all(&dir).map_err(internal)?;
-    let part = dir.join(format!("{}{ext}.{}.part", claims.attachment_id, crate::util::new_uuid()));
+    let part = dir.join(format!(
+        "{}{ext}.{}.part",
+        claims.attachment_id,
+        crate::util::new_uuid()
+    ));
     std::fs::write(&part, body).map_err(internal)?;
     let result = match std::fs::hard_link(&part, &final_path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             let existing = std::fs::read(&final_path).map_err(internal)?;
-            if Sha256::digest(&existing) == Sha256::digest(body) { Ok(()) } else { Err((409, "Attachment already uploaded.".into())) }
+            if Sha256::digest(&existing) == Sha256::digest(body) {
+                Ok(())
+            } else {
+                Err((409, "Attachment already uploaded.".into()))
+            }
         }
         Err(e) => Err(internal(e)),
     };
@@ -359,7 +466,9 @@ pub fn store_upload(userdata: &Path, claims: &Claims, body: &[u8]) -> Result<(),
 
 /// `deletePendingAttachment`: only uploads not yet adopted by a message.
 pub fn delete_pending(userdata: &Path, attachment_id: &str) {
-    let Some(rest) = attachment_id.strip_prefix(&format!("{PENDING}-")) else { return };
+    let Some(rest) = attachment_id.strip_prefix(&format!("{PENDING}-")) else {
+        return;
+    };
     if rest.contains(['/', '.', '\\']) {
         return;
     }
@@ -418,11 +527,18 @@ pub struct PersistRequest {
 
 fn uploads<'de, D: Deserializer<'de>>(sent: D) -> Result<Vec<Upload>, D::Error> {
     let sent: Option<Vec<RecordOrNot<Upload>>> = list_if_list(sent)?;
-    Ok(sent.unwrap_or_default().into_iter().map(|RecordOrNot(upload)| upload).collect())
+    Ok(sent
+        .unwrap_or_default()
+        .into_iter()
+        .map(|RecordOrNot(upload)| upload)
+        .collect())
 }
 
 /// `persistChatAttachments`: inline image data URLs written under stable ids.
-pub fn persist_chat_attachments(userdata: &Path, request: PersistRequest) -> Result<PersistChatAttachmentsResult, Failure> {
+pub fn persist_chat_attachments(
+    userdata: &Path,
+    request: PersistRequest,
+) -> Result<PersistChatAttachmentsResult, Failure> {
     let err = |message: String| Failure::Persist { message };
     let (thread_id, message_id) = (request.thread_id.as_str(), request.message_id.as_str());
     let mut attachments = vec![];
@@ -432,17 +548,32 @@ pub fn persist_chat_attachments(userdata: &Path, request: PersistRequest) -> Res
         let (data_mime, b64) = parse_data_url(&a.data_url)
             .filter(|(m, _)| *m == mime.to_lowercase())
             .ok_or_else(|| err(format!("Attachment {name} has an invalid image payload.")))?;
-        let bytes = STANDARD.decode(b64).map_err(|_| err(format!("Attachment {name} is not valid base64.")))?;
+        let bytes = STANDARD
+            .decode(b64)
+            .map_err(|_| err(format!("Attachment {name} is not valid base64.")))?;
         if bytes.len() as u64 != a.size_bytes.unwrap_or(u64::MAX) {
-            return Err(err(format!("Attachment {name} size does not match its payload.")));
+            return Err(err(format!(
+                "Attachment {name} size does not match its payload."
+            )));
         }
         let stable_key = format!("{message_id}:{index}:{}", hex(&Sha256::digest(&bytes)));
-        let id = deterministic_id(thread_id, &stable_key).ok_or_else(|| err("Could not allocate an attachment identifier.".into()))?;
+        let id = deterministic_id(thread_id, &stable_key)
+            .ok_or_else(|| err("Could not allocate an attachment identifier.".into()))?;
         let dir = dir(userdata);
-        std::fs::create_dir_all(&dir).map_err(|_| err(format!("Could not persist attachment {name}.")))?;
-        std::fs::write(dir.join(format!("{id}{}", image_extension(&data_mime, &name))), &bytes)
+        std::fs::create_dir_all(&dir)
             .map_err(|_| err(format!("Could not persist attachment {name}.")))?;
-        attachments.push(ChatAttachment::Image(ImageAttachment { id, name, mime_type: mime, size_bytes: bytes.len() as u64, source: a.source }));
+        std::fs::write(
+            dir.join(format!("{id}{}", image_extension(&data_mime, &name))),
+            &bytes,
+        )
+        .map_err(|_| err(format!("Could not persist attachment {name}.")))?;
+        attachments.push(ChatAttachment::Image(ImageAttachment {
+            id,
+            name,
+            mime_type: mime,
+            size_bytes: bytes.len() as u64,
+            source: a.source,
+        }));
     }
     Ok(PersistChatAttachmentsResult { attachments })
 }
@@ -470,11 +601,25 @@ mod tests {
         assert!(issue_asset_url(&u, "missing").is_err());
         assert!(issue_asset_url(&u, "../t1-abc").is_err());
         let issued = issue_asset_url(&u, "t1-abc").unwrap();
-        let token = issued.relative_url.strip_prefix(&format!("{ASSET_ROUTE_PREFIX}/")).unwrap().to_owned();
+        let token = issued
+            .relative_url
+            .strip_prefix(&format!("{ASSET_ROUTE_PREFIX}/"))
+            .unwrap()
+            .to_owned();
         let (file, mime) = read_asset(&u, &token).expect("valid");
-        assert_eq!((file.file_name().unwrap().to_str().unwrap(), mime), ("t1-abc.png", "image/png"));
+        assert_eq!(
+            (file.file_name().unwrap().to_str().unwrap(), mime),
+            ("t1-abc.png", "image/png")
+        );
         let (payload, sig) = token.split_once('.').unwrap();
-        assert!(read_asset(&u, &format!("{payload}.{}", sig.chars().rev().collect::<String>())).is_none(), "a forged signature");
+        assert!(
+            read_asset(
+                &u,
+                &format!("{payload}.{}", sig.chars().rev().collect::<String>())
+            )
+            .is_none(),
+            "a forged signature"
+        );
         // An upload token is not a read token.
         let up = issue_upload_url(&u, upload_request(json!({ "type": "file", "name": "a.md", "mimeType": "text/markdown", "sizeBytes": 1 }))).unwrap();
         let up = up.relative_url.rsplit('/').next().unwrap().to_owned();
@@ -487,7 +632,11 @@ mod tests {
         let issued = issue_upload_url(&u, upload_request(json!({ "type": "file", "name": "notes.MD", "mimeType": "text/markdown", "sizeBytes": 5 }))).unwrap();
         let id = issued.attachment_id.as_str();
         assert!(id.starts_with("pending-") && id.ends_with("-md"), "{id}");
-        let token = issued.relative_url.strip_prefix(&format!("{UPLOAD_ROUTE_PREFIX}/")).unwrap().to_owned();
+        let token = issued
+            .relative_url
+            .strip_prefix(&format!("{UPLOAD_ROUTE_PREFIX}/"))
+            .unwrap()
+            .to_owned();
         let claims = validate_token(&u, &token).expect("valid");
         assert_eq!(claims.attachment_id, id);
         let (payload, sig) = token.split_once('.').unwrap();
@@ -500,7 +649,10 @@ mod tests {
         store_upload(&u, &claims, b"hello").unwrap();
         store_upload(&u, &claims, b"hello").unwrap();
         assert_eq!(store_upload(&u, &claims, b"world").unwrap_err().0, 409);
-        assert_eq!(std::fs::read(dir(&u).join(format!("{id}.md"))).unwrap(), b"hello");
+        assert_eq!(
+            std::fs::read(dir(&u).join(format!("{id}.md"))).unwrap(),
+            b"hello"
+        );
         delete_pending(&u, id);
         assert!(!dir(&u).join(format!("{id}.md")).exists());
         std::fs::remove_dir_all(u).unwrap();
@@ -512,13 +664,19 @@ mod tests {
         let input = json!({ "threadId": "Thread 1!", "messageId": "m1", "attachments": [
             { "type": "image", "name": "a.png", "mimeType": "image/png", "sizeBytes": 3, "dataUrl": "data:image/png;base64,AQID" }
         ] });
-        let persist = |sent: &serde_json::Value| persist_chat_attachments(&u, serde_json::from_value(sent.clone()).unwrap()).map(|kept| json!(kept));
+        let persist = |sent: &serde_json::Value| {
+            persist_chat_attachments(&u, serde_json::from_value(sent.clone()).unwrap())
+                .map(|kept| json!(kept))
+        };
         let a = persist(&input).unwrap();
         let b = persist(&input).unwrap();
         assert_eq!(a, b, "retries keep ids");
         let id = a["attachments"][0]["id"].as_str().unwrap();
         assert!(id.starts_with("thread-1-"), "{id}");
-        assert_eq!(std::fs::read(dir(&u).join(format!("{id}.png"))).unwrap(), [1, 2, 3]);
+        assert_eq!(
+            std::fs::read(dir(&u).join(format!("{id}.png"))).unwrap(),
+            [1, 2, 3]
+        );
         let mut bad = input.clone();
         bad["attachments"][0]["sizeBytes"] = json!(4);
         assert_eq!(
@@ -540,25 +698,66 @@ mod tests {
     #[test]
     fn failures_are_written_as_tagged_errors() {
         assert_eq!(
-            json!(Failure::SigningKey { cause: "Is a directory (os error 21)".into() }),
+            json!(Failure::SigningKey {
+                cause: "Is a directory (os error 21)".into()
+            }),
             json!({ "_tag": "AttachmentUploadSigningKeyError", "cause": "Is a directory (os error 21)" })
         );
-        assert_eq!(json!(Failure::AssetUrl { message: "Attachment not found.".into() }), json!({ "_tag": "AssetUrlError", "message": "Attachment not found." }));
         assert_eq!(
-            json!(Failure::Persist { message: "Could not allocate an attachment identifier.".into() }),
+            json!(Failure::AssetUrl {
+                message: "Attachment not found.".into()
+            }),
+            json!({ "_tag": "AssetUrlError", "message": "Attachment not found." })
+        );
+        assert_eq!(
+            json!(Failure::Persist {
+                message: "Could not allocate an attachment identifier.".into()
+            }),
             json!({ "_tag": "PersistChatAttachmentsError", "message": "Could not allocate an attachment identifier." })
         );
     }
 
     #[test]
     fn what_is_asked_with_has_a_fallback_for_every_field() {
-        let asked: UploadRequest = serde_json::from_value(json!({ "type": 5, "name": null, "mimeType": [], "sizeBytes": "big" })).unwrap();
-        assert_eq!((asked.attachment_type, asked.name, asked.mime_type.as_str(), asked.size_bytes), (None, None, "", 0));
+        let asked: UploadRequest = serde_json::from_value(
+            json!({ "type": 5, "name": null, "mimeType": [], "sizeBytes": "big" }),
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                asked.attachment_type,
+                asked.name,
+                asked.mime_type.as_str(),
+                asked.size_bytes
+            ),
+            (None, None, "", 0)
+        );
         let asked: PersistRequest = serde_json::from_value(json!({ "threadId": 1, "attachments": [5, { "name": "a.png", "sizeBytes": 3, "source": { "kind": "other" } }] })).unwrap();
-        assert_eq!((asked.thread_id.as_str(), asked.message_id.as_str(), asked.attachments.len()), ("", "", 2));
-        assert_eq!((asked.attachments[0].name.as_deref(), asked.attachments[0].size_bytes), (None, None));
-        assert_eq!((asked.attachments[1].name.as_deref(), asked.attachments[1].size_bytes, &asked.attachments[1].source), (Some("a.png"), Some(3), &None));
-        let asked: PersistRequest = serde_json::from_value(json!({ "attachments": "none" })).unwrap();
+        assert_eq!(
+            (
+                asked.thread_id.as_str(),
+                asked.message_id.as_str(),
+                asked.attachments.len()
+            ),
+            ("", "", 2)
+        );
+        assert_eq!(
+            (
+                asked.attachments[0].name.as_deref(),
+                asked.attachments[0].size_bytes
+            ),
+            (None, None)
+        );
+        assert_eq!(
+            (
+                asked.attachments[1].name.as_deref(),
+                asked.attachments[1].size_bytes,
+                &asked.attachments[1].source
+            ),
+            (Some("a.png"), Some(3), &None)
+        );
+        let asked: PersistRequest =
+            serde_json::from_value(json!({ "attachments": "none" })).unwrap();
         assert!(asked.attachments.is_empty());
     }
 }

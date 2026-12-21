@@ -3,6 +3,7 @@ import Combine
 import Foundation
 import Observation
 import os
+import Serde
 import Shared
 @preconcurrency import UserNotifications
 #if os(macOS)
@@ -92,7 +93,7 @@ final class Core: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
         if let trace = threadSwitch, trace.threadID == threadID {
             threadSwitch = nil
             trace.mark("thread first layout", "lines \(visibleLines), scroll moves \(scrollMoves), at target \(atTarget)")
-            if view.panelOpen, view.panel.tab == "artifacts" {
+            if view.panelOpen, view.panel.tab == .artifacts {
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.threadSwitch == nil, self.isPresentingThread(threadID) else { return }
                     self.update(.threadTranscriptPresented(threadId: threadID))
@@ -104,6 +105,18 @@ final class Core: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
     /// A notification was tapped: the screen should show this thread even if
     /// it is already the selected one.
     let openedThread = PassthroughSubject<String, Never>()
+    #if os(iOS)
+    /// An explicit user action asked to open the artifact viewer for this thread.
+    let openedArtifact = PassthroughSubject<String, Never>()
+    /// Pending continuations for awaited headless `BackgroundAction` intents.
+    private var actionWaiters: [String: CheckedContinuation<ActivityActionOutcome, Never>] = [:]
+    /// Of those, the ones the core only queued for the connection: their threads, by action.
+    private var queuedActions: [String: (thread: String, waitsIn: String)] = [:]
+    #endif
+    #if os(macOS)
+    /// Answers given in a notification and not confirmed yet: their threads, by action.
+    private var notificationAnswers: [String: String] = [:]
+    #endif
 
     override init() {
         let store = SecureStore()
@@ -125,7 +138,21 @@ final class Core: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
                 let applyStart = Perf.now()
                 #endif
                 self.view.apply(update.value)
+                #if os(iOS)
+                self.settleQueuedActions()
+                if let result = self.view.connection.actionResult, result.status != "queued",
+                   let waiter = self.actionWaiters.removeValue(forKey: result.actionId) {
+                    let outcome: ActivityActionOutcome = switch result.status {
+                    case "succeeded": .succeeded(result.message)
+                    case "already_resolved": .alreadyResolved
+                    case "needs_app": .needsApp(result.message)
+                    default: .failed(result.message)
+                    }
+                    waiter.resume(returning: outcome)
+                }
+                #endif
                 #if os(macOS)
+                self.reportNotificationAnswer()
                 trace?.mark("thread view applied", "main actor \(Perf.ms(applyStart, Perf.now())) ms")
                 if let layout = self.lastTranscriptLayout {
                     if !self.isPresentingThread(layout.id) {
@@ -144,6 +171,15 @@ final class Core: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
             relaunch: { [weak self] in self?.relaunch() })
         #if os(macOS)
         notifications?.delegate = self
+        #if os(macOS)
+        notifications?.setNotificationCategories([
+            UNNotificationCategory(identifier: "APPROVAL", actions: [
+                UNNotificationAction(identifier: "ALLOW", title: "Allow", options: [.authenticationRequired]),
+                UNNotificationAction(identifier: "ALLOW_SESSION", title: "Allow for Session", options: [.authenticationRequired]),
+                UNNotificationAction(identifier: "DECLINE", title: "Decline", options: []),
+            ], intentIdentifiers: []),
+        ])
+        #endif
         #endif
         tick()
         // Every few seconds: unanswered sends time out on it. The core only
@@ -197,6 +233,7 @@ final class Core: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
             }
             return
         }
+        SidebarTrace.shared.mark("keychain ready")
         launched = true
         sendTimeZone()
         update(.launch(surface: "desktop", deviceLabel: Host.current().localizedName ?? "Mac", deviceOs: "macOS"))
@@ -205,6 +242,7 @@ final class Core: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
             update(event)
         }
         #else
+        SidebarTrace.shared.mark("launch")
         launched = true
         sendTimeZone()
         update(.launch(surface: "mobile", deviceLabel: UIDevice.current.name, deviceOs: "iOS"))
@@ -254,7 +292,7 @@ final class Core: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
             return
         }
         if case .selectThread(let id) = event {
-            let inspector = view.panelOpen ? view.panel.tab : "closed"
+            let inspector = view.panelOpen ? view.panel.tab.wire : "closed"
             let trace = ThreadSwitchTrace(threadID: id)
             trace.mark("thread selected", "inspector \(inspector)")
             threadSwitch = trace
@@ -268,6 +306,18 @@ final class Core: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
         #endif
         // swiftlint:disable:next force_try
         engine.send(try! event.bincodeSerialize())
+        #if os(iOS)
+        switch event {
+        case .openArtifact(let tid, _, _, _),
+             .openArtifactWorkspacePath(let tid, _, _),
+             .openArtifactFile(let tid, _):
+            openedArtifact.send(tid)
+        case .showPanel(let tab) where tab == "artifacts":
+            if let tid = view.threadId { openedArtifact.send(tid) }
+        default:
+            break
+        }
+        #endif
     }
 
     /// `update`, with `then` run here once the core has taken the event and
@@ -315,6 +365,15 @@ final class Core: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
             post(note)
             // swiftlint:disable:next force_try
             resolve(request.id, try! NotifyOutput.posted.bincodeSerialize())
+        case .copy(let copy):
+            #if os(macOS)
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(copy.text, forType: .string)
+            #else
+            UIPasteboard.general.string = copy.text
+            #endif
+            // swiftlint:disable:next force_try
+            resolve(request.id, try! CopyOutput.copied.bincodeSerialize())
         case .tunnel(let op):
             runTunnel(op, requestId: request.id)
         case .local(let op):
@@ -540,6 +599,10 @@ final class Core: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
 
     private func post(_ note: NotifyOperation) {
         #if os(iOS)
+        let prefs = DeviceNotificationPrefs.load()
+        if prefs.isPausedNow || prefs.isMuted(threadId: note.threadId) {
+            return
+        }
         // In the foreground, a tap of the phone says the same.
         if UIApplication.shared.applicationState == .active {
             UINotificationFeedbackGenerator().notificationOccurred(note.body == "Failed" ? .error : note.body == "Finished" ? .success : .warning)
@@ -549,6 +612,7 @@ final class Core: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
         let content = UNMutableNotificationContent()
         content.title = note.title
         content.body = note.body
+        content.threadIdentifier = note.threadId
         // Like a push: the server, and for an approval its request and the
         // Allow / Decline buttons.
         var info: [String: String] = ["threadId": note.threadId]
@@ -558,8 +622,48 @@ final class Core: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
             content.categoryIdentifier = "APPROVAL"
         }
         content.userInfo = info
-        content.sound = .default
-        let request = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
+        #if os(iOS)
+        let mode: DeviceAlertMode = if note.body == "Needs your answer" {
+            prefs.questions
+        } else if note.body == "Needs a secret" {
+            prefs.secrets
+        } else if note.requestId != nil || note.body.hasPrefix("Needs") {
+            prefs.approvals
+        } else if note.body == "Plan ready" {
+            prefs.planReady
+        } else if note.body == "Failed" || note.body == "Paused for rate limit" {
+            prefs.failures
+        } else {
+            prefs.completions
+        }
+        if mode == .off { return }
+        switch mode {
+        case .timeSensitive:
+            content.interruptionLevel = .timeSensitive
+            content.sound = .default
+        case .active:
+            content.interruptionLevel = .active
+            content.sound = .default
+        case .passive:
+            content.interruptionLevel = .passive
+        case .off:
+            return
+        }
+        let identifier = "thread:\(note.threadId)"
+        #else
+        // The core has applied this Mac's preferences; it says how loudly.
+        switch note.level {
+        case "time-sensitive":
+            content.interruptionLevel = .timeSensitive
+            content.sound = .default
+        case "passive":
+            content.interruptionLevel = .passive
+        default:
+            content.sound = .default
+        }
+        let identifier = UUID().uuidString
+        #endif
+        let request = UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
         // Asked once, the first time there is something to say; after that
         // only posted (or not, if the answer was no).
         center.getNotificationSettings { settings in
@@ -577,18 +681,75 @@ final class Core: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
     /// A notification was opened: `server` names the server for pushes;
     /// local notifications come from the current one.
     #if os(iOS)
-    /// Allow or Decline from an approval's notification: the core queues the
-    /// answer and reconnects; a background task keeps the app up long enough
-    /// to send it.
-    func respondFromNotification(thread: String, server: String?, request: String, decision: String) {
-        update(.respondFromNotification(environmentId: server ?? "", threadId: thread, requestId: request, decision: decision))
-        if UIApplication.shared.applicationState != .active { enterBackground() }
+    /// Executes an approval, question answer, or stop headlessly via
+    /// `POST /api/domovoi/push/action` (falling back to WS on older servers)
+    /// and awaits the confirmed outcome before returning.
+    func performBackgroundAction(_ answer: ActivityAnswer, timeout: Duration = .seconds(12)) async -> ActivityActionOutcome {
+        let actionId = answer.id
+        let (kind, questionId, text): (String, String?, String?) = switch answer.kind {
+        case .decision(let d): (d, nil, nil)
+        case .answer(let q, let t): ("answer", q, t)
+        case .stop: ("stop", nil, nil)
+        }
+        let outcome = await withCheckedContinuation { (cont: CheckedContinuation<ActivityActionOutcome, Never>) in
+            actionWaiters[actionId] = cont
+            queuedActions[actionId] = (answer.thread, kind == "stop" ? "working" : "approval")
+            update(.backgroundAction(
+                actionId: actionId,
+                environmentId: answer.server,
+                threadId: answer.thread,
+                requestId: answer.request.isEmpty ? nil : answer.request,
+                questionId: questionId,
+                kind: kind,
+                text: text
+            ))
+            if UIApplication.shared.applicationState != .active { enterBackground() }
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: timeout)
+                let queued = self?.queuedActions.removeValue(forKey: actionId) != nil
+                if let expired = self?.actionWaiters.removeValue(forKey: actionId) {
+                    expired.resume(returning: queued ? .needsApp("Not sent yet: open Domovoi") : .failed("Timed out"))
+                }
+            }
+        }
+        if case .succeeded = outcome {
+            clearDeliveredNotifications(forThread: answer.thread)
+        } else if case .alreadyResolved = outcome {
+            clearDeliveredNotifications(forThread: answer.thread)
+        }
+        return outcome
     }
 
-    /// Allow / Decline from a Live Activity: the thread's pending approval.
-    func respondToThread(thread: String, server: String?, decision: String) {
-        update(.respondToThread(environmentId: server ?? "", threadId: thread, decision: decision))
-        if UIApplication.shared.applicationState != .active { enterBackground() }
+    /// An action the core queued has arrived once the app is connected and its
+    /// thread no longer shows what the action ends.
+    private func settleQueuedActions() {
+        guard let result = view.connection.actionResult, let action = queuedActions[result.actionId] else { return }
+        guard result.status == "queued" else {
+            queuedActions[result.actionId] = nil
+            return
+        }
+        guard view.connection.state == "connected",
+              let row = view.sidebar.pickableRows.first(where: { $0.id == action.thread }), row.status != action.waitsIn
+        else { return }
+        queuedActions[result.actionId] = nil
+        actionWaiters.removeValue(forKey: result.actionId)?.resume(returning: .succeeded("Sent"))
+    }
+
+    /// Removes delivered local and APNs notifications belonging to `threadId`.
+    func clearDeliveredNotifications(forThread threadId: String) {
+        guard let center = notifications else { return }
+        center.getDeliveredNotifications { list in
+            let ids = list
+                .filter { $0.request.identifier == "thread:\(threadId)" || ($0.request.content.userInfo["threadId"] as? String) == threadId }
+                .map(\.request.identifier)
+            if !ids.isEmpty { center.removeDeliveredNotifications(withIdentifiers: ids) }
+        }
+    }
+
+    /// Sets the app icon badge to the exact count of threads waiting on the user.
+    func syncBadgeCount() {
+        let count = Int(view.sidebar.threadsNeedingAttention)
+        notifications?.setBadgeCount(max(0, count))
     }
 
     /// Stop from a Live Activity: the turn under way in that thread.
@@ -597,11 +758,6 @@ final class Core: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
         if UIApplication.shared.applicationState != .active { enterBackground() }
     }
 
-    /// A question answered by typing in its notification.
-    func answerFromNotification(thread: String, server: String?, request: String, question: String, text: String) {
-        update(.answerFromNotification(environmentId: server ?? "", threadId: thread, requestId: request, questionId: question, text: text))
-        if UIApplication.shared.applicationState != .active { enterBackground() }
-    }
     #endif
 
     /// Opens a terminal from the thread list's attention rows: at once while
@@ -624,6 +780,31 @@ final class Core: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
         openedThread.send(thread)
     }
 
+    #if os(macOS)
+    /// Allow or Decline on an approval's notification, without opening the app.
+    private func answerNotification(thread: String, server: String?, request: String, decision: String) {
+        let action = UUID().uuidString
+        notificationAnswers[action] = thread
+        update(.backgroundAction(
+            actionId: action, environmentId: server ?? "", threadId: thread, requestId: request,
+            questionId: nil, kind: decision, text: nil
+        ))
+    }
+
+    /// An answer that did not get through says so where it was given.
+    private func reportNotificationAnswer() {
+        guard !notificationAnswers.isEmpty, let result = view.connection.actionResult, result.status != "queued",
+              let thread = notificationAnswers.removeValue(forKey: result.actionId),
+              !result.ok, result.status != "already_resolved" else { return }
+        let content = UNMutableNotificationContent()
+        content.title = "Your answer was not sent"
+        content.body = result.message
+        content.threadIdentifier = thread
+        content.userInfo = ["threadId": thread]
+        notifications?.add(UNNotificationRequest(identifier: result.actionId, content: content, trigger: nil))
+    }
+    #endif
+
     // The completion-handler forms: with the async ones UIKit finishes the
     // response off the main thread and asserts (iOS). On iOS the app
     // delegate receives these (it must be the delegate before launch ends)
@@ -632,6 +813,22 @@ final class Core: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
         let info = response.notification.request.content.userInfo
         let thread = info["threadId"] as? String
         let server = info["environmentId"] as? String
+        #if os(macOS)
+        let request = info["requestId"] as? String
+        let decision: String? = switch response.actionIdentifier {
+        case "ALLOW": "accept"
+        case "ALLOW_SESSION": "acceptForSession"
+        case "DECLINE": "decline"
+        default: nil
+        }
+        if let thread, let request, let decision {
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { self.answerNotification(thread: thread, server: server, request: request, decision: decision) }
+                completionHandler()
+            }
+            return
+        }
+        #endif
         DispatchQueue.main.async {
             MainActor.assumeIsolated {
                 if let thread { self.openNotification(thread: thread, server: server) }
@@ -786,15 +983,17 @@ final class Core: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
         task.receive { result in
             guard current.task === task else { return }
             let next: @Sendable () -> Void = { read(task, requestId, engine, current, trace, failed: failed) }
-            let message: @Sendable (String) -> Void = { text in
+            let message: @Sendable (Data) -> Void = { utf8 in
                 let received = Perf.now()
-                if let trace, text.contains(trace) { print("<< \(text.prefix(1000))") }
-                // swiftlint:disable:next force_try
-                engine.resolve(requestId, try! SocketEvent.message(text: text).bincodeSerialize(), socketReceived: received, then: next)
+                if let trace {
+                    let preview = String(decoding: utf8.prefix(1000), as: UTF8.self)
+                    if preview.contains(trace) { print("<< \(preview)") }
+                }
+                engine.resolveSocketMessage(requestId, utf8, socketReceived: received, then: next)
             }
             switch result {
-            case .success(.string(let text)): message(text)
-            case .success(.data(let data)): message(String(decoding: data, as: UTF8.self))
+            case .success(.string(let text)): message(Data(text.utf8))
+            case .success(.data(let data)): message(data)
             case .success: next()
             case .failure(let error):
                 let reason = error.localizedDescription
@@ -906,7 +1105,6 @@ final class CoreEngine: @unchecked Sendable {
         queue.async {
             if self.threadSwitch != nil, let socketReceived {
                 self.lastSocketReceived = socketReceived
-                // The thread snapshot arriving for a pending switch renders immediately.
                 self.pendingImmediate = true
             }
             let effects = self.ffi.resolve(id: id, data: Data(output))
@@ -916,10 +1114,28 @@ final class CoreEngine: @unchecked Sendable {
         }
     }
 
+    /// Fast path for incoming socket text frames: passes raw UTF-8 bytes directly
+    /// to Rust without Swift bincode-serializing the string into a `[UInt8]`.
+    func resolveSocketMessage(_ id: UInt32, _ utf8: Data, socketReceived: UInt64? = nil, then: (@Sendable () -> Void)? = nil) {
+        queue.async {
+            if let trace = self.threadSwitch, let socketReceived {
+                let needle = Data(trace.threadID.utf8)
+                if utf8.range(of: needle) != nil {
+                    self.lastSocketReceived = socketReceived
+                    self.pendingImmediate = true
+                }
+            }
+            let effects = self.ffi.resolveSocketMessage(id: id, utf8: utf8)
+            self.checkReset()
+            self.process(effects)
+            then?()
+        }
+    }
+
     private func process(_ effects: Data) {
         dispatchPrecondition(condition: .onQueue(queue))
         // swiftlint:disable:next force_try
-        let requests = try! Requests.bincodeDeserialize(input: [UInt8](effects)).value
+        let requests = try! Requests.bincodeDeserialize(data: effects).value
         for request in requests {
             if firstSwitchView, let trace = threadSwitch,
                case .socket(.send(let frame)) = request.effect,
@@ -934,10 +1150,27 @@ final class CoreEngine: @unchecked Sendable {
                 pendingImmediate = false
                 scheduleView(immediate: immediate)
             case .store(let op):
+                if case .load(let key) = op, key.hasPrefix("cache:") {
+                    // Read large offline cache files asynchronously so `domovoi.core`
+                    // stays responsive for UI, keychain, and socket setup events.
+                    let reqId = request.id
+                    let start = Perf.now()
+                    cacheQueue.async { [weak self, store] in
+                        let loaded = store.load(key)
+                        SidebarTrace.shared.mark("cache loaded", "\(loaded?.utf8.count ?? 0) bytes, \(Perf.ms(start, Perf.now())) ms")
+                        guard let self else { return }
+                        // swiftlint:disable:next force_try
+                        let payload = try! StoreOutput.value(value: loaded).bincodeSerialize()
+                        self.queue.async {
+                            let effects = self.ffi.resolve(id: reqId, data: Data(payload))
+                            self.checkReset()
+                            self.process(effects)
+                        }
+                    }
+                    continue
+                }
                 let value: String?
                 switch op {
-                case .load(let key) where key.hasPrefix("cache:"):
-                    value = cacheQueue.sync { store.load(key) }
                 case .load(let key): value = store.load(key)
                 case .save(let key, let v) where key.hasPrefix("cache:"):
                     cacheQueue.async { [store] in
@@ -1044,8 +1277,11 @@ final class CoreEngine: @unchecked Sendable {
         // A panic while building the view: `bytes` is the new core's whole view.
         checkReset()
         // swiftlint:disable:next force_try
-        let delta: ViewDelta = try! .bincodeDeserialize(input: [UInt8](bytes))
+        let delta: ViewDelta = try! .bincodeDeserialize(data: bytes)
         let decoded = Perf.now()
+        if let sidebar = delta.sidebar, (!sidebar.projects.isEmpty || !sidebar.sections.isEmpty) {
+            SidebarTrace.shared.mark("sidebar decoded", "bytes \(bytes.count), decode \(Perf.ms(built, decoded)) ms, projects \(sidebar.projects.count), sections \(sidebar.sections.count)")
+        }
         if let envId = delta.connection?.activeEnvironmentId, envId != activeEnvironmentId {
             activeEnvironmentId = envId
             page.clearCache()
@@ -1079,6 +1315,12 @@ final class LiveView {
     private(set) var connection: ConnectionView
     private(set) var toast: ToastView?
     private(set) var sidebar: SidebarView
+    /// Narrow sidebar properties so views needing only selection, projects, or
+    /// waiting rows never redraw on unrelated sidebar row updates.
+    private(set) var sidebarSelectedThreadId: String?
+    private(set) var sidebarSelectedProjectId: String?
+    private(set) var sidebarWaitingRows: [ThreadRowView] = []
+    private(set) var sidebarRevision = 0
     private(set) var route: String
     private(set) var thread: ThreadPageView?
     /// The open thread's id, apart from the thread: views that only need
@@ -1110,6 +1352,8 @@ final class LiveView {
     private(set) var folderBrowser: FolderBrowserView
     /// Mermaid diagrams the server draws (`DiagramPreview`).
     private(set) var diagrams: [DiagramView]
+    /// The selected server's Terminals workspace.
+    private(set) var workspaceTerminals: WorkspaceTerminalsView
 
     // Narrow parts, each assigned only when it changes: views that need only
     // these don't redraw on every streamed token (the thread) or keystroke
@@ -1134,7 +1378,8 @@ final class LiveView {
               let route = first.route, let thread = first.thread, let composer = first.composer,
               let panel = first.panel, let palette = first.palette, let settings = first.settings,
               let issues = first.issues, let pullRequests = first.pullRequests, let usage = first.usage,
-              let agentSessions = first.agentSessions, let folderBrowser = first.folderBrowser
+              let agentSessions = first.agentSessions, let folderBrowser = first.folderBrowser,
+              let workspaceTerminals = first.workspaceTerminals
         else { preconditionFailure("the core's first view must carry every part") }
         self.connection = connection
         self.toast = toast
@@ -1155,6 +1400,8 @@ final class LiveView {
         self.agentSessions = agentSessions
         self.folderBrowser = folderBrowser
         diagrams = first.diagrams ?? []
+        self.workspaceTerminals = workspaceTerminals
+        narrowSidebar(sidebar)
         narrowThread(thread)
         narrowComposer(composer)
         panelOpen = panel.open
@@ -1174,6 +1421,21 @@ final class LiveView {
         if secretRequests != secrets { secretRequests = secrets }
     }
 
+    private func narrowSidebar(_ sidebar: SidebarView) {
+        if sidebarSelectedThreadId != sidebar.selectedThreadId {
+            sidebarSelectedThreadId = sidebar.selectedThreadId
+        }
+        if sidebarSelectedProjectId != sidebar.selectedProjectId {
+            sidebarSelectedProjectId = sidebar.selectedProjectId
+        }
+        let waiting = sidebar.grouping == "status"
+            ? []
+            : sidebar.projects.flatMap(\.threads).filter { $0.status == "approval" }
+        if sidebarWaitingRows != waiting {
+            sidebarWaitingRows = waiting
+        }
+    }
+
     private func narrowComposer(_ composer: ComposerView) {
         let menu = ComposerMenu(composer)
         if composerMenu != menu { composerMenu = menu }
@@ -1191,8 +1453,13 @@ final class LiveView {
         if let v = update.toast { toast = v }
         if let v = update.sidebar {
             sidebar = v
+            sidebarRevision &+= 1
+            narrowSidebar(v)
             let attention = Int(v.threadsNeedingAttention)
             if attentionCount != attention { attentionCount = attention }
+            if !v.projects.isEmpty || !v.sections.isEmpty {
+                SidebarTrace.shared.mark("sidebar applied")
+            }
         }
         if let v = update.route { route = v }
         if let v = update.thread {
@@ -1221,12 +1488,15 @@ final class LiveView {
         if let v = update.agentSessions { agentSessions = v }
         if let v = update.folderBrowser { folderBrowser = v }
         if let v = update.diagrams { diagrams = v }
+        if let v = update.workspaceTerminals { workspaceTerminals = v }
     }
 }
 
 /// The open thread without its rows: what titles, toolbars and menus show.
 struct ThreadHeader: Equatable {
     let machineHandoff: MachineHandoffView?
+    let threadMove: ThreadMoveView?
+    let tools: ThreadToolsView?
     let id: String
     let title: String
     let projectTitle: String
@@ -1237,6 +1507,7 @@ struct ThreadHeader: Equatable {
     /// The context window and the provider's limits, for the header meter.
     let usage: SessionUsageView?
     let canFork: Bool
+    let canContinueInClaudeCode: Bool
     let canMergeBack: Bool
     let parentTitle: String?
     let pinned: Bool
@@ -1250,6 +1521,7 @@ struct ThreadHeader: Equatable {
     let tasks: TaskProgressView?
     /// Subagents and side threads waiting on the user.
     let waitingChildren: [ThreadLinkView]
+    let bubbledRequests: [BubbledRequestView]
     let artifactCount: UInt32
     /// Scheduled tasks connected to this thread (bound or origin).
     let scheduledTasks: [ThreadScheduledTaskView]
@@ -1260,6 +1532,8 @@ struct ThreadHeader: Equatable {
 
     init(_ thread: ThreadPageView) {
         machineHandoff = thread.machineHandoff
+        threadMove = thread.threadMove
+        tools = thread.tools
         id = thread.id
         title = thread.title
         projectTitle = thread.projectTitle
@@ -1269,6 +1543,7 @@ struct ThreadHeader: Equatable {
         worktreePath = thread.worktreePath
         usage = thread.usage
         canFork = thread.canFork
+        canContinueInClaudeCode = thread.canContinueInClaudeCode
         canMergeBack = thread.canMergeBack
         parentTitle = thread.parent?.title
         pinned = thread.pinned
@@ -1280,6 +1555,7 @@ struct ThreadHeader: Equatable {
         plan = thread.plan
         tasks = thread.tasks
         waitingChildren = thread.waitingChildren
+        bubbledRequests = thread.bubbledRequests
         artifactCount = thread.artifactCount
         scheduledTasks = thread.scheduledTasks
         canAskSideChat = thread.canAskSideChat
@@ -1412,6 +1688,7 @@ struct ViewUpdate {
     var agentSessions: AgentSessionsView?
     var folderBrowser: FolderBrowserView?
     var diagrams: [DiagramView]?
+    var workspaceTerminals: WorkspaceTerminalsView?
     /// The thread's rows changed (not only its header).
     var rowsChanged = false
     var threadSwitch: ThreadSwitchTrace? = nil
@@ -1443,6 +1720,7 @@ struct ViewUpdate {
         if let v = later.agentSessions { out.agentSessions = v }
         if let v = later.folderBrowser { out.folderBrowser = v }
         if let v = later.diagrams { out.diagrams = v }
+        if let v = later.workspaceTerminals { out.workspaceTerminals = v }
         if let v = later.lines { out.lines = v }
         out.rowsChanged = rowsChanged || later.rowsChanged
         return out
@@ -1473,6 +1751,7 @@ struct ViewUpdate {
         agentSessions = delta.agentSessions
         folderBrowser = delta.folderBrowser
         diagrams = delta.diagrams
+        workspaceTerminals = delta.workspaceTerminals
     }
 }
 
@@ -1481,7 +1760,13 @@ struct ViewUpdate {
 /// LRU cache of recently viewed threads' `PreparedItem`s so switching back
 /// reuses prebuilt `AttributedString`s and `renderVersion`s in O(1).
 struct ThreadPageState {
+    #if os(iOS)
+    private static let maxCachedThreads = 4
+    private static let maxCachedRows = 2_000
+    #else
     private static let maxCachedThreads = 24
+    private static let maxCachedRows = 12_000
+    #endif
 
     private struct CachedThread {
         var preparedById: [String: PreparedItem]
@@ -1508,14 +1793,17 @@ struct ThreadPageState {
     }
 
     private mutating func parkCurrentIfLoaded() {
-        guard let current = page, !current.loading, !preparedItems.isEmpty else { return }
+        guard let current = page else { return }
+        recentCache.removeValue(forKey: current.id)
+        recentOrder.removeAll { $0 == current.id }
+        guard !current.loading, !preparedItems.isEmpty, preparedItems.count <= Self.maxCachedRows else { return }
         let byId = Dictionary(preparedItems.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
         recentCache[current.id] = CachedThread(preparedById: byId)
-        recentOrder.removeAll { $0 == current.id }
         recentOrder.append(current.id)
-        while recentOrder.count > Self.maxCachedThreads {
+        var rows = recentCache.values.reduce(0) { $0 + $1.preparedById.count }
+        while recentOrder.count > Self.maxCachedThreads || rows > Self.maxCachedRows {
             let evicted = recentOrder.removeFirst()
-            recentCache.removeValue(forKey: evicted)
+            rows -= recentCache.removeValue(forKey: evicted)?.preparedById.count ?? 0
         }
     }
 
@@ -1552,7 +1840,8 @@ struct ThreadPageState {
                 if sameThread {
                     cachedById = Dictionary(prepared.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
                 } else {
-                    cachedById = recentCache[next.id]?.preparedById ?? [:]
+                    cachedById = recentCache.removeValue(forKey: next.id)?.preparedById ?? [:]
+                    recentOrder.removeAll { $0 == next.id }
                 }
                 var rawById = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
                 var patchById: [String: ItemView] = [:]
@@ -1576,7 +1865,7 @@ struct ThreadPageState {
                     if let existing = cachedById[id], patchById[id] == nil || existing.item == row {
                         nextPrepared.append(existing)
                     } else {
-                        nextPrepared.append(PreparedItem(item: row, renderVersion: allocateVersion()))
+                        nextPrepared.append(PreparedItem(item: row, renderVersion: allocateVersion(), previous: cachedById[id]))
                     }
                 }
                 items = nextItems
@@ -1592,8 +1881,9 @@ struct ThreadPageState {
                     guard let i = index[row.id] else { continue }
                     let oldGroup = items[i].group
                     let oldSummary = items[i].groupSummary
+                    let oldPrepared = prepared[i]
                     items[i] = row
-                    let updatedPrepared = PreparedItem(item: row, renderVersion: allocateVersion())
+                    let updatedPrepared = PreparedItem(item: row, renderVersion: allocateVersion(), previous: oldPrepared)
                     prepared[i] = updatedPrepared
                     if oldGroup != row.group || oldSummary != row.groupSummary {
                         groupRebuildNeeded = true
@@ -1706,6 +1996,50 @@ final class ThreadSwitchTrace: Sendable {
     }
 }
 
+final class SidebarTrace: @unchecked Sendable {
+    static let shared = SidebarTrace()
+    private let id = Perf.signposter.makeSignpostID()
+    private let start = Perf.now()
+    private let lock = NSLock()
+    private var seen = Set<String>()
+    private static let printsTimings = ProcessInfo.processInfo.environment["DOMOVOI_SIDEBAR_PERF"] == "1"
+
+    func mark(_ name: StaticString, _ detail: String = "", once: Bool = true) {
+        let key = "\(name)"
+        if once {
+            lock.lock()
+            let inserted = seen.insert(key).inserted
+            lock.unlock()
+            if !inserted { return }
+        }
+        let elapsed = Perf.ms(start, Perf.now())
+        Perf.signposter.emitEvent(name, id: id, "+\(elapsed) ms \(detail)")
+        if Self.printsTimings { print("sidebar-perf \(name) +\(elapsed) ms \(detail)") }
+    }
+}
+
+extension ViewDelta {
+    static func bincodeDeserialize(data: Data) throws -> ViewDelta {
+        let deserializer = BincodeDeserializer(data: data)
+        let obj = try deserialize(deserializer: deserializer)
+        if deserializer.get_buffer_offset() < data.count {
+            throw DeserializationError.invalidInput(issue: "Some input bytes were not read")
+        }
+        return obj
+    }
+}
+
+extension Requests {
+    static func bincodeDeserialize(data: Data) throws -> Requests {
+        let deserializer = BincodeDeserializer(data: data)
+        let obj = try deserialize(deserializer: deserializer)
+        if deserializer.get_buffer_offset() < data.count {
+            throw DeserializationError.invalidInput(issue: "Some input bytes were not read")
+        }
+        return obj
+    }
+}
+
 enum Perf {
     static let signposter = OSSignposter(subsystem: "com.crayen.domovoi", category: "Perf")
     #if DEBUG
@@ -1726,4 +2060,66 @@ enum Perf {
         logger.notice("slow \(what, privacy: .public): \(ms(start, end), privacy: .public) ms \(detail, privacy: .public)")
         #endif
     }
+}
+
+// The core keeps these sets as enums; the shells still name them by the
+// strings their own views and menus use. These read the wire spelling back.
+extension TranscriptRowKind {
+    var wire: String {
+        switch self {
+        case .empty: ""
+        case .user: "user"
+        case .assistant: "assistant"
+        case .reasoning: "reasoning"
+        case .command: "command"
+        case .fileChange: "file_change"
+        case .tool: "tool"
+        case .approval: "approval"
+        case .question: "question"
+        case .plan: "plan"
+        case .checkpoint: "checkpoint"
+        case .error: "error"
+        case .notice: "notice"
+        case .todo: "todo"
+        case .artifact: "artifact"
+        case .subagent: "subagent"
+        }
+    }
+
+    static func == (lhs: TranscriptRowKind, rhs: String) -> Bool { lhs.wire == rhs }
+    static func != (lhs: TranscriptRowKind, rhs: String) -> Bool { lhs.wire != rhs }
+}
+
+extension PanelTab {
+    var wire: String {
+        switch self {
+        case .empty: ""
+        case .diff: "diff"
+        case .terminal: "terminal"
+        case .files: "files"
+        case .git: "git"
+        case .artifacts: "artifacts"
+        case .sideChat: "side-chat"
+        case .agents: "agents"
+        case .pullRequest: "pr"
+        }
+    }
+
+    static func == (lhs: PanelTab, rhs: String) -> Bool { lhs.wire == rhs }
+    static func != (lhs: PanelTab, rhs: String) -> Bool { lhs.wire != rhs }
+}
+
+extension DiffChangeKind {
+    var wire: String {
+        switch self {
+        case .modified: "modified"
+        case .added: "added"
+        case .deleted: "deleted"
+        case .renamed: "renamed"
+        case .binary: "binary"
+        }
+    }
+
+    static func == (lhs: DiffChangeKind, rhs: String) -> Bool { lhs.wire == rhs }
+    static func != (lhs: DiffChangeKind, rhs: String) -> Bool { lhs.wire != rhs }
 }

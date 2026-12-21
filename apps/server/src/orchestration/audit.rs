@@ -32,8 +32,22 @@ pub struct Group {
 struct Groups(BTreeMap<(&'static str, String), Group>);
 
 impl Groups {
-    fn row(&mut self, table: &'static str, kind: &str, text: &str, which: impl FnOnce() -> String, read: Result<(), String>) {
-        let group = self.0.entry((table, kind.to_owned())).or_insert_with(|| Group { table, kind: kind.to_owned(), ..Group::default() });
+    fn row(
+        &mut self,
+        table: &'static str,
+        kind: &str,
+        text: &str,
+        which: impl FnOnce() -> String,
+        read: Result<(), String>,
+    ) {
+        let group = self
+            .0
+            .entry((table, kind.to_owned()))
+            .or_insert_with(|| Group {
+                table,
+                kind: kind.to_owned(),
+                ..Group::default()
+            });
         group.rows += 1;
         group.bytes += text.len() as u64;
         if let Err(why) = read {
@@ -58,33 +72,68 @@ pub fn records(c: &rusqlite::Connection, events: bool) -> rusqlite::Result<Vec<G
     let mut rows = st.query([])?;
     while let Some(row) = rows.next()? {
         let (id, text) = (row.get_ref(0)?.as_str()?, row.get_ref(1)?.as_str()?);
-        groups.row("threads", "thread", text, || format!("thread {id}"), outcome(serde_json::from_str::<AppThread>(text)));
+        groups.row(
+            "threads",
+            "thread",
+            text,
+            || format!("thread {id}"),
+            outcome(serde_json::from_str::<AppThread>(text)),
+        );
     }
 
     let mut st = c.prepare("SELECT thread_id, kind, entity_id, record FROM thread_entities")?;
     let mut rows = st.query([])?;
     while let Some(row) = rows.next()? {
-        let (thread, kind, id, text) = (row.get_ref(0)?.as_str()?, row.get_ref(1)?.as_str()?, row.get_ref(2)?.as_str()?, row.get_ref(3)?.as_str()?);
+        let (thread, kind, id, text) = (
+            row.get_ref(0)?.as_str()?,
+            row.get_ref(1)?.as_str()?,
+            row.get_ref(2)?.as_str()?,
+            row.get_ref(3)?.as_str()?,
+        );
         let read = match RecordKind::of_collection(kind) {
             Some(record_kind) => outcome(stored::record(record_kind, text)),
             None => Err("a collection this build does not know".to_owned()),
         };
-        groups.row("thread_entities", kind, text, || format!("thread {thread}, {id}"), read);
+        groups.row(
+            "thread_entities",
+            kind,
+            text,
+            || format!("thread {thread}, {id}"),
+            read,
+        );
     }
 
     let mut st = c.prepare("SELECT id, shell FROM projects WHERE deleted = 0")?;
     let mut rows = st.query([])?;
     while let Some(row) = rows.next()? {
         let (id, text) = (row.get_ref(0)?.as_str()?, row.get_ref(1)?.as_str()?);
-        groups.row("projects", "project", text, || format!("project {id}"), outcome(serde_json::from_str::<ProjectShell>(text)));
+        groups.row(
+            "projects",
+            "project",
+            text,
+            || format!("project {id}"),
+            outcome(serde_json::from_str::<ProjectShell>(text)),
+        );
     }
 
     if events {
-        let mut st = c.prepare("SELECT sequence, type, payload FROM events WHERE aggregate_kind = 'thread'")?;
+        let mut st = c.prepare(
+            "SELECT sequence, type, payload FROM events WHERE aggregate_kind = 'thread'",
+        )?;
         let mut rows = st.query([])?;
         while let Some(row) = rows.next()? {
-            let (sequence, event_type, text): (i64, _, _) = (row.get(0)?, row.get_ref(1)?.as_str()?, row.get_ref(2)?.as_str()?);
-            groups.row("events", event_type, text, || format!("event {sequence}"), outcome(stored::event(text)));
+            let (sequence, event_type, text): (i64, _, _) = (
+                row.get(0)?,
+                row.get_ref(1)?.as_str()?,
+                row.get_ref(2)?.as_str()?,
+            );
+            groups.row(
+                "events",
+                event_type,
+                text,
+                || format!("event {sequence}"),
+                outcome(stored::event(text)),
+            );
         }
     }
     Ok(groups.0.into_values().collect())
@@ -113,12 +162,27 @@ mod tests {
         let without_events = db.read(|c| records(c, false)).unwrap();
         assert!(without_events.iter().all(|g| g.table != "events"));
         let groups = db.read(|c| records(c, true)).unwrap();
-        let of = |table: &str, kind: &str| groups.iter().find(|g| g.table == table && g.kind == kind).unwrap_or_else(|| panic!("no group {table}/{kind} in {groups:?}"));
+        let of = |table: &str, kind: &str| {
+            groups
+                .iter()
+                .find(|g| g.table == table && g.kind == kind)
+                .unwrap_or_else(|| panic!("no group {table}/{kind} in {groups:?}"))
+        };
         let items = of("thread_entities", "turnItems");
         assert_eq!((items.rows, items.unread, items.samples.len()), (2, 2, 2));
-        assert!(items.samples[0].starts_with("thread t1, i1: "), "{:?}", items.samples);
-        assert_eq!(items.bytes, "{\"type\":\"assistant_message\"}".len() as u64 + "not json".len() as u64);
-        assert_eq!(of("thread_entities", "widgets").samples, ["thread t1, w1: a collection this build does not know"]);
+        assert!(
+            items.samples[0].starts_with("thread t1, i1: "),
+            "{:?}",
+            items.samples
+        );
+        assert_eq!(
+            items.bytes,
+            "{\"type\":\"assistant_message\"}".len() as u64 + "not json".len() as u64
+        );
+        assert_eq!(
+            of("thread_entities", "widgets").samples,
+            ["thread t1, w1: a collection this build does not know"]
+        );
         assert_eq!(of("threads", "thread").unread, 1);
         assert_eq!(of("projects", "project").unread, 1);
         assert_eq!(of("events", "run.created").unread, 1);

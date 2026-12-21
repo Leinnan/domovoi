@@ -5,10 +5,11 @@ use super::commands::{Answers, Effect, Orchestrator, next_item_ordinal};
 use super::events::{Origin, enc};
 use crate::adapters::turn::{Shared, turn_item};
 use crate::store::Store;
-use std::sync::Arc;
 use domovoi_model::typed::{
-    EventBody, ExecutionNode, NodeStatus, ProviderFailure, ProviderFailureClass, Run, RunAttempt, RunAttemptStatus, RunStatus, Timestamp, TurnItemStatus,
+    EventBody, ExecutionNode, NodeStatus, ProviderFailure, ProviderFailureClass, Run, RunAttempt,
+    RunAttemptStatus, RunStatus, Timestamp, TurnItemStatus,
 };
+use std::sync::Arc;
 use tokio::sync::mpsc;
 
 /// Why provider work did not happen. The text is what a failed run shows.
@@ -38,34 +39,86 @@ impl From<&str> for ProviderError {
 /// Generic rather than `dyn`: its one implementation is known where the worker
 /// starts, and the futures are sent across tasks.
 pub trait ProviderHost: Send + Sync + 'static {
-    fn start_turn(&self, thread_id: &str, run_id: &str) -> impl Future<Output = Result<(), ProviderError>> + Send;
+    fn start_turn(
+        &self,
+        thread_id: &str,
+        run_id: &str,
+    ) -> impl Future<Output = Result<(), ProviderError>> + Send;
     /// `answers` is what the user gave a `user_input` request.
-    fn respond(&self, thread_id: &str, request_id: &str, decision: &str, answers: Option<Answers>) -> impl Future<Output = Result<(), ProviderError>> + Send;
-    fn interrupt(&self, thread_id: &str, run_id: &str) -> impl Future<Output = Result<(), ProviderError>> + Send;
+    fn respond(
+        &self,
+        thread_id: &str,
+        request_id: &str,
+        decision: &str,
+        answers: Option<Answers>,
+    ) -> impl Future<Output = Result<(), ProviderError>> + Send;
+    fn interrupt(
+        &self,
+        thread_id: &str,
+        run_id: &str,
+    ) -> impl Future<Output = Result<(), ProviderError>> + Send;
     fn runtime_mode_changed(&self, thread_id: &str) -> impl Future<Output = ()> + Send;
-    fn rollback_conversation(&self, thread_id: &str, checkpoint_id: &str) -> impl Future<Output = Result<(), ProviderError>> + Send;
+    fn rollback_conversation(
+        &self,
+        thread_id: &str,
+        checkpoint_id: &str,
+    ) -> impl Future<Output = Result<(), ProviderError>> + Send;
     /// Adds a message to the run's live provider turn.
-    fn steer(&self, thread_id: &str, run_id: &str, message_id: &str) -> impl Future<Output = Result<(), ProviderError>> + Send;
+    fn steer(
+        &self,
+        thread_id: &str,
+        run_id: &str,
+        message_id: &str,
+    ) -> impl Future<Output = Result<(), ProviderError>> + Send;
+    /// Ends the process of a thread that works in another folder from now on.
+    fn leave_folder(&self, thread_id: &str) -> impl Future<Output = ()> + Send;
     /// Stops one subagent of the thread's live turn.
-    fn stop_subagent(&self, thread_id: &str, native_id: &str) -> impl Future<Output = Result<(), ProviderError>> + Send;
+    fn stop_subagent(
+        &self,
+        thread_id: &str,
+        native_id: &str,
+    ) -> impl Future<Output = Result<(), ProviderError>> + Send;
 }
 
 /// Marks a run failed with a root `error` turn item the client renders.
-pub fn fail_run(store: &Store, thread_id: &str, run_id: &str, message: &str, class: ProviderFailureClass) {
+pub fn fail_run(
+    store: &Store,
+    thread_id: &str,
+    run_id: &str,
+    message: &str,
+    class: ProviderFailureClass,
+) {
     fail_run_with(store, thread_id, run_id, message, class, None);
 }
 
 /// [`fail_run`], with when the limit that stopped it resets (a `usage_limit` failure).
-pub fn fail_run_with(store: &Store, thread_id: &str, run_id: &str, message: &str, class: ProviderFailureClass, reset_at: Option<Timestamp>) {
-    let Ok(Some(run)) = store.record::<Run>(thread_id, run_id) else { return };
+pub fn fail_run_with(
+    store: &Store,
+    thread_id: &str,
+    run_id: &str,
+    message: &str,
+    class: ProviderFailureClass,
+    reset_at: Option<Timestamp>,
+) {
+    let Ok(Some(run)) = store.record::<Run>(thread_id, run_id) else {
+        return;
+    };
     let ts = Timestamp::from(crate::time_fmt::iso_now());
-    let o = Origin { provider_instance_id: Some(run.provider_instance_id.as_str().to_owned()), ..Default::default() };
+    let o = Origin {
+        provider_instance_id: Some(run.provider_instance_id.as_str().to_owned()),
+        ..Default::default()
+    };
     let ordinal = next_item_ordinal(store, thread_id, run.ordinal);
     if let Some(attempt) = &run.active_attempt_id {
-        let _ = store.update_record(thread_id, attempt.as_str(), &o, |attempt: &mut RunAttempt| {
-            attempt.status = RunAttemptStatus::Failed;
-            attempt.completed_at = Some(ts.clone());
-        });
+        let _ = store.update_record(
+            thread_id,
+            attempt.as_str(),
+            &o,
+            |attempt: &mut RunAttempt| {
+                attempt.status = RunAttemptStatus::Failed;
+                attempt.completed_at = Some(ts.clone());
+            },
+        );
     }
     if let Some(root) = &run.root_node_id {
         let _ = store.update_record(thread_id, root.as_str(), &o, |node: &mut ExecutionNode| {
@@ -104,7 +157,11 @@ pub fn fail_run_with(store: &Store, thread_id: &str, run_id: &str, message: &str
 /// (`Effect::is_ordered`) run one after another in the order queued, on a
 /// lane of their own; other threads' lanes, and unordered effects, run
 /// alongside. A lane ends once it has nothing queued or running.
-pub fn spawn<H: ProviderHost>(orchestrator: Arc<Orchestrator>, host: Arc<H>, rx: mpsc::UnboundedReceiver<Effect>) {
+pub fn spawn<H: ProviderHost>(
+    orchestrator: Arc<Orchestrator>,
+    host: Arc<H>,
+    rx: mpsc::UnboundedReceiver<Effect>,
+) {
     tokio::spawn(dispatch_effects(orchestrator, host, rx));
 }
 
@@ -114,7 +171,11 @@ struct Lane {
     pending: Arc<std::sync::atomic::AtomicUsize>,
 }
 
-async fn dispatch_effects<H: ProviderHost>(orch: Arc<Orchestrator>, host: Arc<H>, mut rx: mpsc::UnboundedReceiver<Effect>) {
+async fn dispatch_effects<H: ProviderHost>(
+    orch: Arc<Orchestrator>,
+    host: Arc<H>,
+    mut rx: mpsc::UnboundedReceiver<Effect>,
+) {
     use std::sync::atomic::Ordering;
     let mut lanes: std::collections::HashMap<String, Lane> = std::collections::HashMap::new();
     let mut tasks = tokio::task::JoinSet::new();
@@ -172,12 +233,26 @@ async fn run_effect<H: ProviderHost>(orch: &Orchestrator, host: &H, effect: Effe
             }
             if let Err(e) = host.start_turn(&thread_id, &run_id).await {
                 tracing::warn!(%thread_id, %run_id, "turn did not start: {e}");
-                fail_run(store, &thread_id, &run_id, &e.to_string(), ProviderFailureClass::ProviderError);
+                fail_run(
+                    store,
+                    &thread_id,
+                    &run_id,
+                    &e.to_string(),
+                    ProviderFailureClass::ProviderError,
+                );
                 finalize_run(orch, &thread_id, &run_id).await;
             }
         }
-        Effect::RespondToRequest { thread_id, request_id, decision, answers } => {
-            if let Err(e) = host.respond(&thread_id, &request_id, &decision, answers).await {
+        Effect::RespondToRequest {
+            thread_id,
+            request_id,
+            decision,
+            answers,
+        } => {
+            if let Err(e) = host
+                .respond(&thread_id, &request_id, &decision, answers)
+                .await
+            {
                 tracing::warn!(%thread_id, %request_id, "respond failed: {e}");
             }
         }
@@ -187,18 +262,33 @@ async fn run_effect<H: ProviderHost>(orch: &Orchestrator, host: &H, effect: Effe
             }
         }
         Effect::RuntimeModeChanged { thread_id } => host.runtime_mode_changed(&thread_id).await,
-        Effect::Steer { thread_id, run_id, message_id } => {
+        Effect::Steer {
+            thread_id,
+            run_id,
+            message_id,
+        } => {
             if let Err(e) = host.steer(&thread_id, &run_id, &message_id).await {
                 tracing::info!(%thread_id, %run_id, "steer not taken, queueing the message: {e}");
                 orch.requeue_steer(&thread_id, &message_id).await;
             }
         }
-        Effect::GenerateTitle { thread_id, request_id, regenerate } => super::naming::title(orch, &thread_id, &request_id, regenerate).await,
+        Effect::GenerateTitle {
+            thread_id,
+            request_id,
+            regenerate,
+        } => super::naming::title(orch, &thread_id, &request_id, regenerate).await,
         Effect::NameBranch { thread_id } => super::naming::branch(orch, &thread_id).await,
-        Effect::ThreadSettled { thread_id } => crate::project_scripts::thread_settled(&thread_id).await,
-        Effect::StopSubagent { thread_id, native_id } => {
+        Effect::ThreadSettled { thread_id } => {
+            crate::project_scripts::thread_settled(&thread_id).await
+        }
+        Effect::StopSubagent {
+            thread_id,
+            native_id,
+        } => {
             if let Err(e) = host.stop_subagent(&thread_id, &native_id).await {
-                tracing::info!(%thread_id, %native_id, "subagent not stopped: {e}");
+                tracing::warn!(%thread_id, %native_id, "subagent not stopped: {e}");
+                let message = format!("Could not stop subagent: {e}");
+                record_stop_subagent_notice(orch.store(), &thread_id, &native_id, &message);
             }
         }
         Effect::CloseTerminals { thread_id } => {
@@ -211,9 +301,26 @@ async fn run_effect<H: ProviderHost>(orch: &Orchestrator, host: &H, effect: Effe
             // What the thread's answers allowed goes with it too.
             crate::thread_permissions::forget(orch.store(), &thread_id);
         }
-        Effect::MoveThreadTasks { thread_id, project_id } => crate::scheduled_tasks::move_thread_tasks(orch.store(), &thread_id, &project_id),
-        Effect::Rollback { thread_id, checkpoint_id, restore_files, command_id } => {
-            super::rollback::run(orch, host, &thread_id, &checkpoint_id, restore_files, &command_id).await;
+        Effect::LeaveFolder { thread_id } => host.leave_folder(&thread_id).await,
+        Effect::MoveThreadTasks {
+            thread_id,
+            project_id,
+        } => crate::scheduled_tasks::move_thread_tasks(orch.store(), &thread_id, &project_id),
+        Effect::Rollback {
+            thread_id,
+            checkpoint_id,
+            restore_files,
+            command_id,
+        } => {
+            super::rollback::run(
+                orch,
+                host,
+                &thread_id,
+                &checkpoint_id,
+                restore_files,
+                &command_id,
+            )
+            .await;
         }
     }
 }
@@ -229,7 +336,10 @@ pub async fn finalize_run(orch: &Orchestrator, thread_id: &str, run_id: &str) {
     let store = orch.store();
     if let Some(run) = run_record(store, thread_id, run_id) {
         let checkpoint = super::checkpoints::capture_after_run(store, thread_id, &run).await;
-        let o = Origin { provider_instance_id: Some(run.provider_instance_id.as_str().to_owned()), ..Default::default() };
+        let o = Origin {
+            provider_instance_id: Some(run.provider_instance_id.as_str().to_owned()),
+            ..Default::default()
+        };
         let ts = Timestamp::from(crate::time_fmt::iso_now());
         // Decided on the run as it is now (the checkpoint took a while), not as it was read before.
         let mut completed_root = None;
@@ -249,14 +359,51 @@ pub async fn finalize_run(orch: &Orchestrator, thread_id: &str, run_id: &str) {
             true
         });
         if let Some(root) = completed_root {
-            let _ = store.update_record(thread_id, root.as_str(), &o, |node: &mut ExecutionNode| {
-                node.status = NodeStatus::Completed;
-                node.completed_at = Some(ts.clone());
-            });
+            let _ =
+                store.update_record(thread_id, root.as_str(), &o, |node: &mut ExecutionNode| {
+                    node.status = NodeStatus::Completed;
+                    node.completed_at = Some(ts.clone());
+                });
         }
     }
     let _ = orch.start_next_queued(thread_id).await;
     crate::mcp::deliver_completion(orch, thread_id, run_id).await;
+}
+
+/// Records a visible notice when stopping a single subagent fails.
+fn record_stop_subagent_notice(store: &Store, thread_id: &str, native_id: &str, message: &str) {
+    let Ok(outline) = store.thread_outline(thread_id) else {
+        return;
+    };
+    let Some(run) = outline.runs.iter().max_by_key(|r| r.ordinal) else {
+        return;
+    };
+    let ts = Timestamp::from(crate::time_fmt::iso_now());
+    let shared = Shared {
+        id: format!("turn-item:subagent-stop-err:{}", enc(native_id)).into(),
+        thread_id: thread_id.into(),
+        run_id: Some(run.id.clone()),
+        node_id: run.root_node_id.clone(),
+        provider_thread_id: run.provider_thread_id.clone(),
+        provider_turn_id: None,
+        native_item_ref: None,
+        parent_item_id: None,
+        ordinal: next_item_ordinal(store, thread_id, run.ordinal),
+        status: TurnItemStatus::Failed,
+        title: Some("Subagent stop failed".to_owned()),
+        started_at: Some(ts.clone()),
+        completed_at: Some(ts.clone()),
+        updated_at: ts,
+    };
+    let item = turn_item!(SystemNotice(SystemNoticeItem), shared, {
+        message: message.to_owned(),
+        source: Some("Domovoi".to_owned()),
+    });
+    let o = Origin {
+        provider_instance_id: Some(run.provider_instance_id.as_str().to_owned()),
+        ..Default::default()
+    };
+    let _ = store.append_event(thread_id, EventBody::TurnItemUpdated(item), &o);
 }
 
 #[cfg(test)]
@@ -276,12 +423,19 @@ mod tests {
     }
 
     impl ProviderHost for Recording {
+        async fn leave_folder(&self, _: &str) {}
         async fn start_turn(&self, thread_id: &str, run_id: &str) -> Result<(), ProviderError> {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             self.note(format!("start {thread_id} {run_id}"));
             Ok(())
         }
-        async fn respond(&self, _: &str, _: &str, _: &str, _: Option<Answers>) -> Result<(), ProviderError> {
+        async fn respond(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: Option<Answers>,
+        ) -> Result<(), ProviderError> {
             Ok(())
         }
         async fn interrupt(&self, thread_id: &str, run_id: &str) -> Result<(), ProviderError> {
@@ -305,8 +459,14 @@ mod tests {
         let (orch, rx) = Orchestrator::new(Store::new(Db::open_in_memory().unwrap()));
         let (orch, host) = (Arc::new(orch), Arc::new(Recording::default()));
         spawn(orch.clone(), host.clone(), rx);
-        let start = |t: &str| Effect::StartTurn { thread_id: t.into(), run_id: "r".into() };
-        let stop = |t: &str| Effect::Interrupt { thread_id: t.into(), run_id: "r".into() };
+        let start = |t: &str| Effect::StartTurn {
+            thread_id: t.into(),
+            run_id: "r".into(),
+        };
+        let stop = |t: &str| Effect::Interrupt {
+            thread_id: t.into(),
+            run_id: "r".into(),
+        };
         for _ in 0..3 {
             orch.send_effect(start("a"));
             orch.send_effect(stop("a"));
@@ -321,7 +481,14 @@ mod tests {
         .expect("every effect ran");
         let seen = host.0.lock().unwrap().clone();
         let a: Vec<_> = seen.iter().filter(|s| s.contains(" a ")).cloned().collect();
-        assert_eq!(a, ["start a r", "interrupt a r"].repeat(3), "thread a's effects in the order sent");
-        assert_eq!(seen[0], "interrupt b r", "thread b did not wait for thread a");
+        assert_eq!(
+            a,
+            ["start a r", "interrupt a r"].repeat(3),
+            "thread a's effects in the order sent"
+        );
+        assert_eq!(
+            seen[0], "interrupt b r",
+            "thread b did not wait for thread a"
+        );
     }
 }

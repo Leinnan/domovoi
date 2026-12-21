@@ -19,6 +19,16 @@ final class ComposerCommands {
 
     func focus() { focusToken &+= 1 }
 
+    /// Opening the model picker always starts with the whole catalogue. Do
+    /// this before it appears: changing it from `onAppear` let a recreated
+    /// picker send an event, receive a new list and recreate itself again.
+    func openModelPicker(core: Core) {
+        let composer = core.view.composer
+        if !composer.modelQuery.isEmpty { core.update(.setModelQuery(query: "")) }
+        if composer.showHiddenModels { core.update(.setShowHiddenModels(show: false)) }
+        open = .model
+    }
+
     /// Full access asks first; the others switch at once.
     func setPermissions(_ mode: String, core: Core) {
         if mode == "full-access" {
@@ -63,7 +73,11 @@ struct ComposerPane: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Space.s) {
-            if let mention = composer.mention, !mention.suggestions.isEmpty {
+            if let delegates = core.view.thread?.delegates, !delegates.isEmpty {
+                DelegatesStrip(delegates: delegates, send: { core.update($0) }, open: { core.update(.selectThread(threadId: $0)) })
+                    .padding(.horizontal, Space.s)
+            }
+            if let mention = composer.mention, !mention.items.isEmpty {
                 mentions(mention)
                     .transition(.opacity.combined(with: .move(edge: .bottom)))
             } else if !composer.skills.isEmpty {
@@ -81,12 +95,12 @@ struct ComposerPane: View {
         .padding(.bottom, Space.m)
         .frame(maxWidth: Space.column)
         .frame(maxWidth: .infinity)
-        .animation(.snappy, value: composer.mention?.suggestions.isEmpty ?? true)
+        .animation(.snappy, value: composer.mention?.items.isEmpty ?? true)
         .animation(.snappy, value: composer.slashCommands.isEmpty)
         .animation(.snappy, value: composer.skills.isEmpty)
         // `/model` asks for the model picker.
         .onChange(of: composer.modelPickerRequested) { old, new in
-            if new > old { commands.open = .model }
+            if new > old { commands.openModelPicker(core: core) }
         }
         .onChange(of: text) { _, value in
             if value != composer.draft { core.update(.setDraft(text: value)) }
@@ -96,8 +110,8 @@ struct ComposerPane: View {
             dictation.stop()
             reload()
             if let newId { ThreadHistory.shared.record(newId) }
-            // Keep keyboard focus in the sidebar while browsing chats with arrow keys or clicks;
-            // Return or ⌘L moves focus to the composer.
+            // A mouse click on a row focuses the composer itself; keyboard switches
+            // keep focus in the sidebar, where Return or ⌘L moves it to the composer.
             if !SidebarFocus.isSidebarFirstResponder {
                 commands.focus()
             }
@@ -125,11 +139,35 @@ struct ComposerPane: View {
 
     // MARK: Panel
 
+    @ViewBuilder
+    private var promptSuggestion: some View {
+        if let suggestion = composer.promptSuggestion, text.isEmpty, composer.mention == nil,
+           composer.skills.isEmpty, composer.slashCommands.isEmpty {
+            HStack(spacing: Space.xs) {
+                Button("Use suggestion") { core.update(.acceptPromptSuggestion) }
+                    .buttonStyle(.plain)
+                    .font(TypeRole.meta.weight(.semibold))
+                Text(suggestion)
+                    .font(TypeRole.meta)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                Spacer(minLength: 0)
+                Button { core.update(.dismissPromptSuggestion) } label: {
+                    Image(systemName: "xmark")
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Dismiss prompt suggestion")
+            }
+            .accessibilityElement(children: .contain)
+        }
+    }
+
     private var panel: some View {
         let shape = RoundedRectangle(cornerRadius: Radius.panel, style: .continuous)
         return VStack(alignment: .leading, spacing: Space.s) {
             ProviderNotice(core: core)
             if !composer.attachments.isEmpty { attachments }
+            promptSuggestion
             // Sizes itself to its text; starts flush with the + button.
             ComposerTextView(
                 text: $text,
@@ -358,7 +396,11 @@ struct ComposerPane: View {
     }
 
     private func toggle(_ option: ComposerOption) {
-        commands.open = commands.open == option ? nil : option
+        if commands.open != option, option == .model {
+            commands.openModelPicker(core: core)
+        } else {
+            commands.open = commands.open == option ? nil : option
+        }
     }
 
     private func shown(_ option: ComposerOption) -> Binding<Bool> {
@@ -483,16 +525,18 @@ struct ComposerPane: View {
 
     private func mentions(_ mention: MentionView) -> some View {
         VStack(alignment: .leading, spacing: Space.xxs) {
-            ForEach(Array(mention.suggestions.enumerated()), id: \.offset) { index, entry in
-                Button { core.update(.pickMention(path: entry.path)) } label: {
+            ForEach(Array(mention.items.enumerated()), id: \.offset) { index, item in
+                Button { core.update(.pickMention(id: item.id)) } label: {
                     HStack(spacing: Space.s) {
-                        Image(systemName: entry.directory ? "folder" : "doc")
-                            .foregroundStyle(.secondary)
+                        Image(systemName: item.symbol)
+                            .foregroundStyle(item.kind == "model" ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
                             .frame(width: 16)
-                        Text(entry.name)
-                        Text(entry.path).foregroundStyle(.secondary).lineLimit(1).truncationMode(.head)
+                        Text(item.label)
+                        Text(item.detail).foregroundStyle(.secondary).lineLimit(1).truncationMode(.head)
                         Spacer(minLength: 0)
                     }
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(item.spokenLabel)
                     .padding(.horizontal, Space.s)
                     .padding(.vertical, Space.tight)
                     .contentShape(Rectangle())
@@ -587,7 +631,11 @@ struct ComposerPane: View {
             core.update(.pickSlashCommand(name: first.name))
             return true
         }
-        if let mention = composer.mention, !mention.suggestions.isEmpty {
+        if text.isEmpty, composer.promptSuggestion != nil, key == .tab {
+            core.update(.acceptPromptSuggestion)
+            return true
+        }
+        if let mention = composer.mention, !mention.items.isEmpty {
             switch key {
             case .up:
                 core.update(.moveMention(delta: -1))
@@ -597,7 +645,7 @@ struct ComposerPane: View {
                 return true
             case .tab, .returnKey:
                 core.update(.setDraft(text: text))
-                core.update(.pickMention(path: ""))
+                core.update(.pickMention(id: ""))
                 return true
             case .escape:
                 core.update(.dismissMention)
@@ -612,9 +660,15 @@ struct ComposerPane: View {
             commands.togglePlan(core: core)
             return true
         case .escape:
-            guard commands.open != nil else { return false }
-            commands.open = nil
-            return true
+            if commands.open != nil {
+                commands.open = nil
+                return true
+            }
+            if text.isEmpty, composer.promptSuggestion != nil {
+                core.update(.dismissPromptSuggestion)
+                return true
+            }
+            return false
         case .upAtStart, .downAtEnd:
             // The thread's earlier messages, as a shell's history (no list open).
             guard composer.mention == nil, composer.slashCommands.isEmpty, composer.skills.isEmpty, core.view.threadId != nil else { return false }
@@ -855,7 +909,24 @@ private struct OptionPopover: View {
     private var composer: ComposerView { core.view.composer }
 
     @ViewBuilder var body: some View {
-        let list = ScrollView {
+        if option == .model {
+            MacModelList(
+                composer: composer,
+                update: { core.update($0) },
+                select: { model in choose(model) },
+                focusSearch: true
+            )
+            .frame(width: 360, height: 480)
+        } else {
+            scrollList
+                .frame(width: 360)
+                .frame(maxHeight: 480)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var scrollList: some View {
+        ScrollView {
             LazyVStack(alignment: .leading, spacing: Space.m) {
                 // Its own view: reading the thread here would redraw the whole
                 // popover (hundreds of model rows) on every streamed token.
@@ -871,10 +942,7 @@ private struct OptionPopover: View {
                 case .permissions:
                     PermissionCards(composer: composer) { commands.setPermissions($0, core: core) }
                 case .model:
-                    ModelList(composer: composer, update: { core.update($0) }, select: { model in
-                        core.update(.selectModel(instanceId: model.instanceId, model: model.model))
-                        commands.open = nil
-                    }, focusSearch: true)
+                    EmptyView()
                 case .plan where composer.showsInteractionMode || composer.interactionMode == "plan":
                     PlanCard(on: composer.interactionMode == "plan") { commands.togglePlan(core: core) }
                 case .plan:
@@ -886,14 +954,15 @@ private struct OptionPopover: View {
             .padding(Space.l)
         }
         .scrollBounceBehavior(.basedOnSize)
-        .frame(width: 360)
-        // Sized to its content, up to 480, except the model list: measuring
-        // that for its height would build every row of a long list.
-        if option == .model {
-            list.frame(height: 480)
+    }
+
+    private func choose(_ model: ModelOption) {
+        if let service = model.modelServiceId, let revision = model.modelServiceRevision {
+            core.update(.selectModelService(instanceId: model.instanceId, model: model.model, serviceId: service, serviceRevision: revision))
         } else {
-            list.frame(maxHeight: 480).fixedSize(horizontal: false, vertical: true)
+            core.update(.selectModel(instanceId: model.instanceId, model: model.model))
         }
+        commands.open = nil
     }
 
     private var workspace: some View {

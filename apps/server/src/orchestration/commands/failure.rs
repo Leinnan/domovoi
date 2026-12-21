@@ -4,9 +4,9 @@
 
 use crate::orchestration::context::NoForkSource;
 use crate::store::StoreError;
+use domovoi_model::typed::{CommandId, NodeId, PlanId, ProjectId, RunId, ThreadId, TurnItemId};
 use serde::Serialize;
 use serde::ser::SerializeMap;
-use domovoi_model::typed::{CommandId, NodeId, PlanId, ProjectId, RunId, ThreadId, TurnItemId};
 
 /// Why a handler refused a command, or could not carry it out. Its text is
 /// the `message` the client gets.
@@ -18,7 +18,10 @@ pub enum Refusal {
     #[error("Command  is not supported by domovoi-server yet.")]
     NoCommandType,
     #[error("Command {command_type} is not one domovoi-server can read: {reason}")]
-    Malformed { command_type: String, reason: String },
+    Malformed {
+        command_type: String,
+        reason: String,
+    },
     #[error("Command {0} is not supported by domovoi-server yet.")]
     Unsupported(String),
     #[error("Unknown thread {0}")]
@@ -31,7 +34,17 @@ pub enum Refusal {
     #[error("Thread {0} already exists.")]
     ThreadExists(ThreadId),
 
+    #[error("{0}")]
+    CannotMove(String),
+    #[error("This checkpoint was taken in {0}, where the thread no longer works.")]
+    RestoreOtherFolder(String),
+
     // Messages.
+    #[error("{0}")]
+    OutputSchema(String),
+    /// A turn the agent began itself, while the thread has a run.
+    #[error("The thread already has a run.")]
+    ThreadBusy,
     #[error("Proposed plan {plan} does not exist on thread {thread}.")]
     NoSuchPlan { plan: PlanId, thread: ThreadId },
     #[error("Proposed plan {0} is not active.")]
@@ -49,6 +62,10 @@ pub enum Refusal {
     #[error("The target run is not running a turn that can take more input.")]
     TargetNotSteerable,
 
+    // Model services.
+    #[error("{0}")]
+    ModelService(String),
+
     // The thread's own fields.
     #[error("A thread tag must be one line of at most 64 characters.")]
     InvalidTag,
@@ -57,7 +74,10 @@ pub enum Refusal {
     #[error("That run is not the thread's latest, stopped by a usage limit that resets then.")]
     NotUsageLimited,
     #[error("Thread {thread} cannot move to missing project {}.", quoted(.project.as_str()))]
-    AdoptMissingProject { thread: ThreadId, project: ProjectId },
+    AdoptMissingProject {
+        thread: ThreadId,
+        project: ProjectId,
+    },
     #[error("Thread {thread} does not work in {root}.")]
     AdoptOtherFolder { thread: ThreadId, root: String },
     #[error("Thread {0} is settled or archived and cannot watch pull requests.")]
@@ -72,6 +92,10 @@ pub enum Refusal {
     SubagentNotRunning,
     #[error("The provider gave this subagent no id to stop it by.")]
     SubagentWithoutNativeId,
+    #[error("Subagents from {0} cannot be stopped individually; stop the parent turn instead.")]
+    SubagentStopUnsupported(String),
+    #[error("Provider-native subagents are read-only; send a message to the parent thread instead.")]
+    ProviderSubagentReadOnly,
     #[error("Unknown runtime request.")]
     UnknownRuntimeRequest,
     #[error("The request is no longer pending.")]
@@ -116,7 +140,10 @@ impl Refusal {
     /// told as the older `OrchestrationDispatchCommandError`: a message and
     /// nothing else.
     fn is_untagged_by_command(&self) -> bool {
-        matches!(self, Refusal::AdoptMissingProject { .. } | Refusal::AdoptOtherFolder { .. })
+        matches!(
+            self,
+            Refusal::AdoptMissingProject { .. } | Refusal::AdoptOtherFolder { .. }
+        )
     }
 }
 
@@ -139,8 +166,16 @@ impl Serialize for DispatchFailure {
             error.serialize_entry("_tag", "OrchestrationDispatchCommandError")?;
         } else {
             error.serialize_entry("_tag", "OrchestrationV2DispatchCommandError")?;
-            error.serialize_entry("commandId", self.command_id.as_ref().map_or("unknown", CommandId::as_str))?;
-            error.serialize_entry("commandType", self.command_type.as_deref().unwrap_or("unknown"))?;
+            error.serialize_entry(
+                "commandId",
+                self.command_id
+                    .as_ref()
+                    .map_or("unknown", CommandId::as_str),
+            )?;
+            error.serialize_entry(
+                "commandType",
+                self.command_type.as_deref().unwrap_or("unknown"),
+            )?;
         }
         error.serialize_entry("message", &self.refusal.to_string())?;
         error.end()
@@ -162,6 +197,8 @@ pub enum LaunchRefusal {
     UnknownProject,
     #[error("Worktree {0} does not exist.")]
     NoSuchWorktree(String),
+    #[error("{0}")]
+    ModelService(String),
     /// The worktree could not be made; the text is git's, or the setup tracker's.
     #[error("{0}")]
     Worktree(String),
@@ -220,25 +257,54 @@ mod tests {
 
     #[test]
     fn failures_are_written_as_tagged_errors() {
-        let failure = DispatchFailure { command_id: Some("c1".into()), command_type: Some("thread.visit".into()), refusal: Refusal::UnknownThread("t9".into()) };
+        let failure = DispatchFailure {
+            command_id: Some("c1".into()),
+            command_type: Some("thread.visit".into()),
+            refusal: Refusal::UnknownThread("t9".into()),
+        };
         assert_eq!(
             json!(failure),
             json!({ "_tag": "OrchestrationV2DispatchCommandError", "commandId": "c1", "commandType": "thread.visit", "message": "Unknown thread t9" })
         );
-        let failure = DispatchFailure { command_id: None, command_type: None, refusal: Refusal::NoCommandId };
+        let failure = DispatchFailure {
+            command_id: None,
+            command_type: None,
+            refusal: Refusal::NoCommandId,
+        };
         assert_eq!(
             json!(failure),
             json!({ "_tag": "OrchestrationV2DispatchCommandError", "commandId": "unknown", "commandType": "unknown", "message": "commandId required" })
         );
-        let refusal = Refusal::AdoptMissingProject { thread: "t1".into(), project: "p \"2\"".into() };
-        let failure = DispatchFailure { command_id: Some("c1".into()), command_type: Some("thread.project.adopt-folder".into()), refusal };
+        let refusal = Refusal::AdoptMissingProject {
+            thread: "t1".into(),
+            project: "p \"2\"".into(),
+        };
+        let failure = DispatchFailure {
+            command_id: Some("c1".into()),
+            command_type: Some("thread.project.adopt-folder".into()),
+            refusal,
+        };
         assert_eq!(
             json!(failure),
             json!({ "_tag": "OrchestrationDispatchCommandError", "message": "Thread t1 cannot move to missing project \"p \\\"2\\\"\"." })
         );
-        let failure = LaunchFailure { command_id: Some("c1".into()), project_id: Some("p".into()), refusal: LaunchRefusal::UnknownProject };
-        assert_eq!(json!(failure), json!({ "_tag": "OrchestrationV2ThreadLaunchError", "commandId": "c1", "projectId": "p", "message": "Unknown project." }));
-        let failure = LaunchFailure { command_id: None, project_id: None, refusal: LaunchRefusal::NoCommandId };
-        assert_eq!(json!(failure), json!({ "_tag": "OrchestrationV2ThreadLaunchError", "commandId": null, "projectId": null, "message": "commandId required" }));
+        let failure = LaunchFailure {
+            command_id: Some("c1".into()),
+            project_id: Some("p".into()),
+            refusal: LaunchRefusal::UnknownProject,
+        };
+        assert_eq!(
+            json!(failure),
+            json!({ "_tag": "OrchestrationV2ThreadLaunchError", "commandId": "c1", "projectId": "p", "message": "Unknown project." })
+        );
+        let failure = LaunchFailure {
+            command_id: None,
+            project_id: None,
+            refusal: LaunchRefusal::NoCommandId,
+        };
+        assert_eq!(
+            json!(failure),
+            json!({ "_tag": "OrchestrationV2ThreadLaunchError", "commandId": null, "projectId": null, "message": "commandId required" })
+        );
     }
 }

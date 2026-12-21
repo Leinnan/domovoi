@@ -1,7 +1,7 @@
 //! Shared by the test crates: what domovoi-server makes of a request the core sent.
 
-use serde_json::Value;
 use domovoi_model::typed::{Command, ThreadLaunchInput};
+use serde_json::Value;
 
 /// Whether the server reads the request `frame` as the core wrote it. The
 /// server decodes what `orchestration.dispatchCommand` carries as a
@@ -14,14 +14,21 @@ pub fn read_by_the_server(frame: &Value) -> Result<(), String> {
     let sent = &frame["payload"];
     let back = match frame["tag"].as_str() {
         Some("orchestration.dispatchCommand") => match Command::from_value(sent.clone()) {
-            Ok(Command::Other(other)) => return Err(format!("`{}` is not a command type the server knows", other.type_name())),
+            Ok(Command::Other(other)) => {
+                return Err(format!(
+                    "`{}` is not a command type the server knows",
+                    other.type_name()
+                ));
+            }
             Ok(command) => serde_json::to_value(&command),
             Err(why) => return Err(format!("the server refuses {sent}: {why}")),
         },
-        Some("orchestration.launchThread") => match serde_json::from_value::<ThreadLaunchInput>(sent.clone()) {
-            Ok(launch) => serde_json::to_value(&launch),
-            Err(why) => return Err(format!("the server refuses the launch {sent}: {why}")),
-        },
+        Some("orchestration.launchThread") => {
+            match serde_json::from_value::<ThreadLaunchInput>(sent.clone()) {
+                Ok(launch) => serde_json::to_value(&launch),
+                Err(why) => return Err(format!("the server refuses the launch {sent}: {why}")),
+            }
+        }
         _ => return Ok(()),
     };
     match back {
@@ -37,7 +44,13 @@ pub fn uuids(text: &str) -> Vec<usize> {
     let mut found = vec![];
     let mut at = 0;
     while at + 36 <= bytes.len() {
-        let is = bytes[at..at + 36].iter().enumerate().all(|(n, byte)| if matches!(n, 8 | 13 | 18 | 23) { *byte == b'-' } else { byte.is_ascii_hexdigit() });
+        let is = bytes[at..at + 36].iter().enumerate().all(|(n, byte)| {
+            if matches!(n, 8 | 13 | 18 | 23) {
+                *byte == b'-'
+            } else {
+                byte.is_ascii_hexdigit()
+            }
+        });
         if is {
             found.push(at);
             at += 36;
@@ -53,9 +66,23 @@ pub fn canonical(value: &Value) -> String {
     match value {
         Value::Object(fields) => {
             let sorted: std::collections::BTreeMap<&String, &Value> = fields.iter().collect();
-            format!("{{{}}}", sorted.iter().map(|(key, value)| format!("{}:{}", Value::String((*key).clone()), canonical(value))).collect::<Vec<_>>().join(","))
+            format!(
+                "{{{}}}",
+                sorted
+                    .iter()
+                    .map(|(key, value)| format!(
+                        "{}:{}",
+                        Value::String((*key).clone()),
+                        canonical(value)
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )
         }
-        Value::Array(items) => format!("[{}]", items.iter().map(canonical).collect::<Vec<_>>().join(",")),
+        Value::Array(items) => format!(
+            "[{}]",
+            items.iter().map(canonical).collect::<Vec<_>>().join(",")
+        ),
         other => other.to_string(),
     }
 }

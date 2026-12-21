@@ -1,5 +1,5 @@
 # Domovoi's Windows installers (`just windows-installers`): the full MSI (the
-# WinUI app, the Iced app, the server) and the server-only MSI, with their
+# Raven desktop app and the server) and the server-only MSI, with their
 # SHA256SUMS. On a tag, or by hand. With the WINDOWS_CERT_PFX (base64) and
 # WINDOWS_CERT_PASSWORD secrets the programs and MSIs are signed; without
 # them they are not.

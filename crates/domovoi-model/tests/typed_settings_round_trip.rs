@@ -2,10 +2,10 @@
 //! and every settings sample written from what the Domovoi server sends, must decode
 //! into the typed record and encode back to exactly the JSON it came from.
 
+use domovoi_model::typed::{ModelFavorite, RuntimeMode, ServerSettings};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
-use domovoi_model::typed::{ModelFavorite, RuntimeMode, ServerSettings};
 
 const FIXTURES: [&str; 1] = ["session1"];
 
@@ -21,16 +21,26 @@ const PATCHED_SAMPLE: &str = "settings.domovoi-server-patched.json";
 const FULL_SAMPLE: &str = "server.updateSettings.json";
 
 /// How many settings `ServerSettings` defines.
-const SETTINGS_IN_SCHEMA: usize = 82;
+const SETTINGS_IN_SCHEMA: usize = 84;
 
 fn fixture(name: &str) -> Vec<Value> {
-    let path = format!("{}/../../fixtures/native/{name}/wire.ndjson", env!("CARGO_MANIFEST_DIR"));
-    std::fs::read_to_string(&path).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+    let path = format!(
+        "{}/../../fixtures/native/{name}/wire.ndjson",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    std::fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
 }
 
 fn json_file(path: &str) -> Value {
     let path = format!("{}/{path}", env!("CARGO_MANIFEST_DIR"));
-    serde_json::from_str(&std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{path}: {error}"))).unwrap()
+    serde_json::from_str(
+        &std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{path}: {error}")),
+    )
+    .unwrap()
 }
 
 fn sample(name: &str) -> Value {
@@ -49,22 +59,33 @@ fn recorded() -> Vec<(&'static str, Value)> {
             }
             let connection = line["conn"].as_i64().unwrap_or(0);
             if frame["_tag"] == "Request" {
-                requests.insert((connection, frame["id"].to_string()), frame["tag"].as_str().unwrap_or_default().to_owned());
+                requests.insert(
+                    (connection, frame["id"].to_string()),
+                    frame["tag"].as_str().unwrap_or_default().to_owned(),
+                );
                 continue;
             }
-            let Some(rpc) = requests.get(&(connection, frame["requestId"].to_string())) else { continue };
+            let Some(rpc) = requests.get(&(connection, frame["requestId"].to_string())) else {
+                continue;
+            };
             match (rpc.as_str(), frame["_tag"].as_str()) {
                 ("subscribeServerConfig", Some("Chunk")) => {
                     for item in frame["values"].as_array().unwrap() {
                         match item["type"].as_str() {
-                            Some("snapshot") => settings.push((SNAPSHOT, item["config"]["settings"].clone())),
-                            Some("settingsUpdated") => settings.push((SETTINGS_UPDATED, item["payload"]["settings"].clone())),
+                            Some("snapshot") => {
+                                settings.push((SNAPSHOT, item["config"]["settings"].clone()))
+                            }
+                            Some("settingsUpdated") => settings
+                                .push((SETTINGS_UPDATED, item["payload"]["settings"].clone())),
                             _ => {}
                         }
                     }
                 }
                 ("server.updateSettings", Some("Exit")) => {
-                    assert_eq!(frame["exit"]["_tag"], "Success", "the recorded settings update succeeded");
+                    assert_eq!(
+                        frame["exit"]["_tag"], "Success",
+                        "the recorded settings update succeeded"
+                    );
                     settings.push((UPDATE_EXIT, frame["exit"]["value"].clone()));
                 }
                 _ => {}
@@ -117,8 +138,15 @@ fn fallbacks(record: &impl Debug) -> Vec<String> {
         } else if character == '"' {
             in_string = true;
         } else if text[at..].starts_with("Other(") {
-            let from = text[..at].char_indices().rev().nth(40).map_or(0, |(start, _)| start);
-            let to = text[at..].char_indices().nth(60).map_or(text.len(), |(end, _)| at + end);
+            let from = text[..at]
+                .char_indices()
+                .rev()
+                .nth(40)
+                .map_or(0, |(start, _)| start);
+            let to = text[at..]
+                .char_indices()
+                .nth(60)
+                .map_or(text.len(), |(end, _)| at + end);
             found.push(format!("…{}…", &text[from..to]));
         }
     }
@@ -127,16 +155,24 @@ fn fallbacks(record: &impl Debug) -> Vec<String> {
 
 /// Decodes `sent` as settings and encodes them again; `Err` says how the round trip failed.
 fn round_trip(sent: &Value) -> Result<ServerSettings, String> {
-    let settings: ServerSettings = serde_json::from_value(sent.clone()).map_err(|error| format!("does not decode: {error}"))?;
+    let settings: ServerSettings = serde_json::from_value(sent.clone())
+        .map_err(|error| format!("does not decode: {error}"))?;
     let unknown = fallbacks(&settings);
     if !unknown.is_empty() {
-        return Err(format!("decodes into a fallback variant:\n    {}", unknown.join("\n    ")));
+        return Err(format!(
+            "decodes into a fallback variant:\n    {}",
+            unknown.join("\n    ")
+        ));
     }
-    let encoded = serde_json::to_value(&settings).map_err(|error| format!("does not encode: {error}"))?;
+    let encoded =
+        serde_json::to_value(&settings).map_err(|error| format!("does not encode: {error}"))?;
     if encoded != *sent {
         let mut lines = Vec::new();
         differences("", sent, &encoded, &mut lines);
-        return Err(format!("encodes differently:\n    {}", lines.join("\n    ")));
+        return Err(format!(
+            "encodes differently:\n    {}",
+            lines.join("\n    ")
+        ));
     }
     Ok(settings)
 }
@@ -149,7 +185,12 @@ fn recorded_settings_round_trip_through_their_type() {
     let mut failures: BTreeMap<String, usize> = BTreeMap::new();
     for (kind, sent) in recorded() {
         *checked.entry(kind).or_default() += 1;
-        sent_keys.extend(sent.as_object().expect("settings are an object").keys().cloned());
+        sent_keys.extend(
+            sent.as_object()
+                .expect("settings are an object")
+                .keys()
+                .cloned(),
+        );
         if let Err(why) = round_trip(&sent) {
             *failures.entry(format!("{kind} {why}")).or_default() += 1;
         }
@@ -161,13 +202,31 @@ fn recorded_settings_round_trip_through_their_type() {
     }
     // The full sample holds every setting of the schema, so what it has and no recording does was typed from the schema alone.
     let full = sample(FULL_SAMPLE);
-    let never_sent: Vec<&String> = full.as_object().unwrap().keys().filter(|key| !sent_keys.contains(*key)).collect();
-    println!("settings the recordings sent: {} of {SETTINGS_IN_SCHEMA}; never sent (verified against the schema only): {never_sent:?}", sent_keys.len());
+    let never_sent: Vec<&String> = full
+        .as_object()
+        .unwrap()
+        .keys()
+        .filter(|key| !sent_keys.contains(*key))
+        .collect();
+    println!(
+        "settings the recordings sent: {} of {SETTINGS_IN_SCHEMA}; never sent (verified against the schema only): {never_sent:?}",
+        sent_keys.len()
+    );
 
-    let report: Vec<String> = failures.iter().map(|(failure, count)| format!("{failure}\n    ({count} times)")).collect();
-    assert!(failures.is_empty(), "settings that do not round-trip:\n{}", report.join("\n"));
+    let report: Vec<String> = failures
+        .iter()
+        .map(|(failure, count)| format!("{failure}\n    ({count} times)"))
+        .collect();
+    assert!(
+        failures.is_empty(),
+        "settings that do not round-trip:\n{}",
+        report.join("\n")
+    );
     for kind in KINDS {
-        assert!(checked.get(kind).copied().unwrap_or(0) > 0, "the fixtures contain settings in `{kind}`, but none was checked");
+        assert!(
+            checked.get(kind).copied().unwrap_or(0) > 0,
+            "the fixtures contain settings in `{kind}`, but none was checked"
+        );
     }
 }
 
@@ -204,28 +263,96 @@ fn the_full_sample_sets_every_setting() {
 fn the_settings_a_client_reads_are_at_hand() {
     let settings = round_trip(&sample(FULL_SAMPLE)).unwrap();
 
-    let favorites: Vec<(&str, &str)> =
-        settings.favorites.iter().flatten().flatten().map(|ModelFavorite { provider, model }| (provider.as_str(), model.as_str())).collect();
-    assert_eq!(favorites, [("codex", "gpt-6-luna"), ("claudeAgent", "claude-fable-5"), ("claude-work", "claude-opus-5")]);
+    let favorites: Vec<(&str, &str, Option<&str>)> = settings
+        .favorites
+        .iter()
+        .flatten()
+        .flatten()
+        .map(
+            |ModelFavorite {
+                 provider,
+                 model,
+                 service,
+             }| (provider.as_str(), model.as_str(), service.as_deref()),
+        )
+        .collect();
+    assert_eq!(
+        favorites,
+        [
+            ("codex", "gpt-6-luna", None),
+            ("claudeAgent", "claude-fable-5", None),
+            ("claude-work", "claude-opus-5", None),
+            ("claudeAgent", "glm-5.3", Some("zai"))
+        ]
+    );
 
-    let preferences = settings.provider_model_preferences.as_ref().unwrap().as_ref().unwrap();
+    let preferences = settings
+        .provider_model_preferences
+        .as_ref()
+        .unwrap()
+        .as_ref()
+        .unwrap();
     let codex = &preferences["codex"];
-    assert_eq!(codex.hidden_models.as_deref(), Some(&["gpt-5-mini".to_owned(), "gpt-5-nano".to_owned()][..]));
+    assert_eq!(
+        codex.hidden_models.as_deref(),
+        Some(&["gpt-5-mini".to_owned(), "gpt-5-nano".to_owned()][..])
+    );
     assert_eq!(codex.model_order.as_ref().map(Vec::len), Some(3));
+    let on_zai = &preferences["claudeAgent"].services.as_ref().unwrap()["zai"];
+    assert_eq!(
+        on_zai.hidden_models.as_deref(),
+        Some(&["glm-5-air".to_owned()][..])
+    );
+    let sections = settings.model_group_order.as_ref().unwrap();
+    assert_eq!(
+        sections.as_ref().unwrap()[0].service.as_deref(),
+        Some("zai")
+    );
 
-    let selection = settings.default_model_selection.as_ref().unwrap().as_ref().unwrap();
-    assert_eq!((selection.instance_id.as_str(), selection.model.as_str()), ("codex", "gpt-6"));
-    assert_eq!(settings.default_runtime_mode, Some(RuntimeMode::AutoAcceptEdits));
+    let selection = settings
+        .default_model_selection
+        .as_ref()
+        .unwrap()
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        (selection.instance_id.as_str(), selection.model.as_str()),
+        ("codex", "gpt-6")
+    );
+    assert_eq!(
+        settings.default_runtime_mode,
+        Some(RuntimeMode::AutoAcceptEdits)
+    );
 
     assert_eq!(settings.new_worktrees_start_from_origin, Some(false));
     assert_eq!(settings.fast_worktree_checkout, Some(true));
-    assert_eq!(settings.worktrees_directory.as_deref(), Some("/Users/sam/worktrees"));
-    assert_eq!(settings.branch_naming_mode.as_ref().map(|mode| mode.as_str()), Some("semantic"));
+    assert_eq!(
+        settings.worktrees_directory.as_deref(),
+        Some("/Users/sam/worktrees")
+    );
+    assert_eq!(
+        settings
+            .branch_naming_mode
+            .as_ref()
+            .map(|mode| mode.as_str()),
+        Some("semantic")
+    );
     assert_eq!(settings.branch_name_prefix.as_deref(), Some("sam"));
-    assert_eq!(settings.sidebar_auto_settle_after_days.as_ref().unwrap().as_ref().and_then(|days| days.as_u64()), Some(3));
+    assert_eq!(
+        settings
+            .sidebar_auto_settle_after_days
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .and_then(|days| days.as_u64()),
+        Some(3)
+    );
     assert_eq!(settings.sidebar_auto_settle_on_merge, Some(false));
     assert_eq!(settings.sidebar_auto_settle_keep_pull_requests, Some(true));
-    assert_eq!(settings.add_project_base_directory.as_deref(), Some("/Users/sam/src"));
+    assert_eq!(
+        settings.add_project_base_directory.as_deref(),
+        Some("/Users/sam/src")
+    );
     assert_eq!(settings.default_auto_pull, Some(true));
     assert_eq!(settings.ghq_clone_layout, Some(true));
     assert_eq!(settings.keep_awake_while_agents_work, Some(false));
@@ -237,8 +364,22 @@ fn the_settings_a_client_reads_are_at_hand() {
 
     // The Domovoi server's own defaults: never-set favorites are `null`, and auto-settle is a number of days.
     let defaults = round_trip(&sample(DEFAULTS_SAMPLE)).unwrap();
-    assert_eq!((defaults.favorites, defaults.provider_model_preferences, defaults.default_model_selection), (Some(None), Some(None), Some(None)));
-    assert_eq!(defaults.sidebar_auto_settle_after_days.unwrap().unwrap().as_u64(), Some(7));
+    assert_eq!(
+        (
+            defaults.favorites,
+            defaults.provider_model_preferences,
+            defaults.default_model_selection
+        ),
+        (Some(None), Some(None), Some(None))
+    );
+    assert_eq!(
+        defaults
+            .sidebar_auto_settle_after_days
+            .unwrap()
+            .unwrap()
+            .as_u64(),
+        Some(7)
+    );
     assert_eq!(defaults.default_runtime_mode, Some(RuntimeMode::FullAccess));
 
     // After patches, the Domovoi server keeps a `null` the TypeScript server would leave out, and partial worktree rules.

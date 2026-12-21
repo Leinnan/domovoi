@@ -1,3 +1,4 @@
+import App
 import CoreImage
 import SwiftUI
 #if os(macOS)
@@ -17,13 +18,13 @@ enum Platform {
     }
 
     /// A phone (narrow margins), not an iPad or a Mac.
-    static var isPhone: Bool {
-        #if os(iOS)
+    #if os(iOS)
+    @MainActor static var isPhone: Bool {
         UIDevice.current.userInterfaceIdiom == .phone
-        #else
-        false
-        #endif
     }
+    #else
+    static let isPhone = false
+    #endif
 
     /// A light tap when a turn ends while the user is watching it.
     @MainActor static func turnFinished() {

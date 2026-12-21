@@ -101,7 +101,9 @@ impl TrayApp {
         match self.try_build() {
             Ok(()) => self.refresh(),
             Err(e) => {
-                tracing::warn!("No status bar icon: {e}; the server keeps running (stop it with Ctrl-C or `domovoi-server stop`)");
+                tracing::warn!(
+                    "No status bar icon: {e}; the server keeps running (stop it with Ctrl-C or `domovoi-server stop`)"
+                );
             }
         }
     }
@@ -127,10 +129,27 @@ impl TrayApp {
             menu,
         };
         let advanced = Submenu::with_id("advanced", "Advanced", true);
-        let version = item("version", &format!("Version {} ({})", env!("CARGO_PKG_VERSION"), env!("DOMOVOI_BUILD_COMMIT")), false);
+        let version = item(
+            "version",
+            &format!(
+                "Version {} ({})",
+                env!("CARGO_PKG_VERSION"),
+                env!("DOMOVOI_BUILD_COMMIT")
+            ),
+            false,
+        );
         let quit = item("quit", "Quit Domovoi Server", true);
         let e = |e: tray_icon::menu::Error| e.to_string();
-        advanced.append_items(&[&version, &items.endpoint, &items.copy_endpoint, &PredefinedMenuItem::separator(), &items.open_logs, &items.open_data]).map_err(e)?;
+        advanced
+            .append_items(&[
+                &version,
+                &items.endpoint,
+                &items.copy_endpoint,
+                &PredefinedMenuItem::separator(),
+                &items.open_logs,
+                &items.open_data,
+            ])
+            .map_err(e)?;
         items.devices.append(&items.no_devices).map_err(e)?;
         items
             .menu
@@ -149,7 +168,9 @@ impl TrayApp {
             ])
             .map_err(e)?;
         let style = current_style(IconKind::Off);
-        let builder = TrayIconBuilder::new().with_menu(Box::new(items.menu.clone())).with_tooltip("Domovoi Server");
+        let builder = TrayIconBuilder::new()
+            .with_menu(Box::new(items.menu.clone()))
+            .with_tooltip("Domovoi Server");
         let first = self.icon(IconKind::Off, style)?;
         // A template image is tinted by macOS for light and dark menu bars.
         #[cfg(target_os = "macos")]
@@ -175,7 +196,8 @@ impl TrayApp {
         if let Some(icon) = self.icons.get(&(kind, style)) {
             return Ok(icon.clone());
         }
-        let icon = Icon::from_rgba(icon::render(kind, style, ICON_SIZE), ICON_SIZE, ICON_SIZE).map_err(|e| e.to_string())?;
+        let icon = Icon::from_rgba(icon::render(kind, style, ICON_SIZE), ICON_SIZE, ICON_SIZE)
+            .map_err(|e| e.to_string())?;
         self.icons.insert((kind, style), icon.clone());
         Ok(icon)
     }
@@ -234,9 +256,12 @@ impl TrayApp {
     where
         Fut: Future<Output = TrayMessage> + Send,
     {
-        let Some(control) = self.control.clone() else { return };
+        let Some(control) = self.control.clone() else {
+            return;
+        };
         let notify = self.notify.clone();
-        self.handle.spawn(async move { notify(work(control).await) });
+        self.handle
+            .spawn(async move { notify(work(control).await) });
     }
 
     fn on_menu(&mut self, id: &str) {
@@ -244,10 +269,22 @@ impl TrayApp {
             "remote" => {
                 let on = self.shown.as_ref().is_some_and(|m| m.remote_checked);
                 self.busy = true;
-                self.spawn(move |control| async move { TrayMessage::RemoteSet(control.set_remote(!on).await) });
+                self.spawn(move |control| async move {
+                    TrayMessage::RemoteSet(control.set_remote(!on).await)
+                });
             }
-            "copy-link" => self.spawn(|control| async move { TrayMessage::Link { result: control.pairing_link().await, qr: false } }),
-            "show-qr" => self.spawn(|control| async move { TrayMessage::Link { result: control.pairing_link().await, qr: true } }),
+            "copy-link" => self.spawn(|control| async move {
+                TrayMessage::Link {
+                    result: control.pairing_link().await,
+                    qr: false,
+                }
+            }),
+            "show-qr" => self.spawn(|control| async move {
+                TrayMessage::Link {
+                    result: control.pairing_link().await,
+                    qr: true,
+                }
+            }),
             "copy-endpoint" => {
                 if let Some(id) = self.status.as_ref().map(|s| s.endpoint_id.clone()) {
                     match self.copy(&id) {
@@ -264,7 +301,11 @@ impl TrayApp {
                     self.login = control.launch_at_login();
                     match result {
                         Ok(Some(note)) => self.flash(format!("Launch at login: {note}")),
-                        Ok(None) => self.flash(if wanted { "Domovoi Server will start when you sign in".into() } else { "Domovoi Server will no longer start when you sign in".into() }),
+                        Ok(None) => self.flash(if wanted {
+                            "Domovoi Server will start when you sign in".into()
+                        } else {
+                            "Domovoi Server will no longer start when you sign in".into()
+                        }),
                         Err(e) => self.flash(format!("Launch at login: {e}")),
                     }
                 }
@@ -282,7 +323,9 @@ impl TrayApp {
             other => {
                 if let Some(device) = other.strip_prefix("revoke:") {
                     let device = device.to_owned();
-                    self.spawn(move |control| async move { TrayMessage::Revoked(control.revoke(&device)) });
+                    self.spawn(move |control| async move {
+                        TrayMessage::Revoked(control.revoke(&device))
+                    });
                 }
             }
         }
@@ -300,13 +343,18 @@ impl TrayApp {
         if self.clipboard.is_none() {
             self.clipboard = Some(arboard::Clipboard::new().map_err(|e| e.to_string())?);
         }
-        self.clipboard.as_mut().ok_or("no clipboard")?.set_text(text.to_owned()).map_err(|e| e.to_string())
+        self.clipboard
+            .as_mut()
+            .ok_or("no clipboard")?
+            .set_text(text.to_owned())
+            .map_err(|e| e.to_string())
     }
 
     /// Writes the link as a QR image only the user can read and opens it.
     fn show_qr(&mut self, link: &str) -> Result<(), String> {
         let png = icon::qr_png(link).ok_or("the link is too long for a QR code")?;
-        let path = std::env::temp_dir().join(format!("domovoi-pairing-{}.png", crate::util::new_uuid()));
+        let path =
+            std::env::temp_dir().join(format!("domovoi-pairing-{}.png", crate::util::new_uuid()));
         crate::remote::write_private(&path, &png).map_err(|e| e.to_string())?;
         self.qr_files.push((path.clone(), Instant::now()));
         open::that(&path).map_err(|e| e.to_string())
@@ -315,7 +363,11 @@ impl TrayApp {
     /// Once a second: expire the confirmation line and old QR images, and
     /// follow the bar's light or dark look.
     pub fn tick(&mut self) {
-        if self.flash.as_ref().is_some_and(|(_, at)| at.elapsed() > FLASH) {
+        if self
+            .flash
+            .as_ref()
+            .is_some_and(|(_, at)| at.elapsed() > FLASH)
+        {
             self.flash = None;
         }
         self.qr_files.retain(|(path, at)| {
@@ -339,7 +391,9 @@ impl TrayApp {
 
     /// Writes what the menu shows, for tests that cannot look at the screen.
     fn report(&self) {
-        let (Some(dir), Some(shown)) = (&self.test_dir, &self.shown) else { return };
+        let (Some(dir), Some(shown)) = (&self.test_dir, &self.shown) else {
+            return;
+        };
         let rect = self.tray.as_ref().and_then(TrayIcon::rect);
         /// What `state.json` says of the menu.
         #[derive(serde::Serialize)]
@@ -371,15 +425,29 @@ impl TrayApp {
             remote_enabled: shown.remote_enabled,
             launch_at_login: shown.launch_at_login,
             pairing_enabled: shown.pairing_enabled,
-            devices: shown.devices.iter().map(|d| ReportedDevice { id: &d.id, label: &d.label }).collect(),
+            devices: shown
+                .devices
+                .iter()
+                .map(|d| ReportedDevice {
+                    id: &d.id,
+                    label: &d.label,
+                })
+                .collect(),
             icon: format!("{:?}", self.shown_icon.map(|(kind, _)| kind)),
             tooltip: &shown.tooltip,
             icon_shown: self.tray.is_some(),
             icon_x: rect.map(|r| r.position.x),
             icon_width: rect.map(|r| r.size.width),
-            qr_files: self.qr_files.iter().map(|(p, _)| p.to_string_lossy().into_owned()).collect(),
+            qr_files: self
+                .qr_files
+                .iter()
+                .map(|(p, _)| p.to_string_lossy().into_owned())
+                .collect(),
         };
-        let _ = std::fs::write(dir.join("state.json"), serde_json::to_string(&state).unwrap_or_default());
+        let _ = std::fs::write(
+            dir.join("state.json"),
+            serde_json::to_string(&state).unwrap_or_default(),
+        );
     }
 
     fn cleanup(&mut self) {
@@ -390,7 +458,12 @@ impl TrayApp {
 
     /// Brings the menu and the icon in line with the current state.
     fn refresh(&mut self) {
-        let next = model(self.status.as_ref(), self.busy, self.flash.as_ref().map(|(text, _)| text.as_str()), self.login);
+        let next = model(
+            self.status.as_ref(),
+            self.busy,
+            self.flash.as_ref().map(|(text, _)| text.as_str()),
+            self.login,
+        );
         let style = current_style(next.icon);
         if self.shown_icon != Some((next.icon, style))
             && let Ok(icon) = self.icon(next.icon, style)
@@ -398,7 +471,11 @@ impl TrayApp {
         {
             // A coloured mark needs a plain image: macOS would tint a template's mark too.
             #[cfg(target_os = "macos")]
-            let set = if style == Style::Template { tray.set_icon_templated(Some(icon)) } else { tray.set_icon(Some(icon)) };
+            let set = if style == Style::Template {
+                tray.set_icon_templated(Some(icon))
+            } else {
+                tray.set_icon(Some(icon))
+            };
             #[cfg(not(target_os = "macos"))]
             let set = tray.set_icon(Some(icon));
             if set.is_ok() {
@@ -436,7 +513,9 @@ impl TrayApp {
         items.login.set_checked(next.launch_at_login);
         if let Some(status) = &self.status {
             let id = &status.endpoint_id;
-            items.endpoint.set_text(format!("Endpoint: {}…", &id[..id.len().min(16)]));
+            items
+                .endpoint
+                .set_text(format!("Endpoint: {}…", &id[..id.len().min(16)]));
         }
         if previous.map(|p| &p.devices) != Some(&next.devices) {
             for row in items.device_rows.drain(..) {
@@ -448,7 +527,12 @@ impl TrayApp {
             }
             for device in &next.devices {
                 let row = Submenu::new(&device.label, true);
-                let _ = row.append(&MenuItem::with_id(format!("revoke:{}", device.id), "Sign Out", true, None));
+                let _ = row.append(&MenuItem::with_id(
+                    format!("revoke:{}", device.id),
+                    "Sign Out",
+                    true,
+                    None,
+                ));
                 if items.devices.append(&row).is_ok() {
                     items.device_rows.push(row);
                 }
@@ -488,12 +572,21 @@ fn current_style(kind: IconKind) -> Style {
     }
     #[cfg(windows)]
     {
-        if super::windows::taskbar_is_dark() { Style::OnDark } else { Style::OnLight }
+        if super::windows::taskbar_is_dark() {
+            Style::OnDark
+        } else {
+            Style::OnLight
+        }
     }
     #[cfg(not(any(target_os = "macos", windows)))]
     {
         // GNOME's top bar is dark whatever the theme; other desktops' panels follow it.
-        let gnome = std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|d| d.to_ascii_uppercase().contains("GNOME"));
-        if gnome || !matches!(dark_light::detect(), Ok(dark_light::Mode::Light)) { Style::OnDark } else { Style::OnLight }
+        let gnome = std::env::var("XDG_CURRENT_DESKTOP")
+            .is_ok_and(|d| d.to_ascii_uppercase().contains("GNOME"));
+        if gnome || !matches!(dark_light::detect(), Ok(dark_light::Mode::Light)) {
+            Style::OnDark
+        } else {
+            Style::OnLight
+        }
     }
 }

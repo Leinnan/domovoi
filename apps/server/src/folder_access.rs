@@ -27,7 +27,10 @@ const LAST_RESTART: &str = "folderBlockRestartAt";
 static NOTICE: RwLock<Option<String>> = RwLock::new(None);
 
 pub fn notice() -> Option<String> {
-    NOTICE.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    NOTICE
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
 }
 
 /// What to do about the project folders' state.
@@ -99,7 +102,8 @@ fn message(root: &Path) -> String {
 fn app_bundle() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let app = exe.parent()?.parent()?.parent()?;
-    (app.extension().is_some_and(|e| e == "app") && exe.parent()?.ends_with("Contents/MacOS")).then(|| app.to_owned())
+    (app.extension().is_some_and(|e| e == "app") && exe.parent()?.ends_with("Contents/MacOS"))
+        .then(|| app.to_owned())
 }
 
 /// Opens `app` again once this process has exited (a fresh process gets a
@@ -129,7 +133,9 @@ fn relaunch_after_exit(app: &Path) -> std::io::Result<()> {
 }
 
 fn now_secs() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// Watches the project folders while the server runs (macOS only).
@@ -145,8 +151,20 @@ pub fn spawn(state: Arc<AppState>, shutdown: CancellationToken) {
                 () = shutdown.cancelled() => return,
                 _ = tick.tick() => {}
             }
-            let roots: Vec<PathBuf> = state.store.list_projects().unwrap_or_default().into_iter().map(|p| PathBuf::from(p.workspace_root)).collect();
-            let last = state.store.db().meta_get(LAST_RESTART).ok().flatten().and_then(|s| s.parse::<u64>().ok());
+            let roots: Vec<PathBuf> = state
+                .store
+                .list_projects()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|p| PathBuf::from(p.workspace_root))
+                .collect();
+            let last = state
+                .store
+                .db()
+                .meta_get(LAST_RESTART)
+                .ok()
+                .flatten()
+                .and_then(|s| s.parse::<u64>().ok());
             let recent = last.is_some_and(|t| now_secs().saturating_sub(t) < RESTART_GAP.as_secs());
             // Reading a folder macOS is deciding about can wait on a prompt.
             let Ok((w, action)) = tokio::task::spawn_blocking(move || {
@@ -162,7 +180,10 @@ pub fn spawn(state: Arc<AppState>, shutdown: CancellationToken) {
                 Action::Restart(root) => match app_bundle() {
                     Some(app) => {
                         tracing::warn!(folder = %root.display(), "macOS stopped this process reading a project folder; restarting");
-                        let _ = state.store.db().meta_set(LAST_RESTART, &now_secs().to_string());
+                        let _ = state
+                            .store
+                            .db()
+                            .meta_set(LAST_RESTART, &now_secs().to_string());
                         match relaunch_after_exit(&app) {
                             Ok(()) => {
                                 shutdown.cancel();
@@ -181,7 +202,9 @@ pub fn spawn(state: Arc<AppState>, shutdown: CancellationToken) {
                 Action::Nothing => None,
             };
             let changed = {
-                let mut current = NOTICE.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut current = NOTICE
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let changed = *current != notice;
                 if changed {
                     if let Some(n) = &notice {
@@ -222,10 +245,17 @@ mod tests {
         let (ok, gone) = (dir.join("ok"), dir.join("gone"));
         std::fs::create_dir_all(&ok).unwrap();
         let mut watch = Watch::default();
-        assert_eq!(watch.check(&[ok.clone(), gone.clone()], false), Action::Nothing, "a missing folder is not a block");
+        assert_eq!(
+            watch.check(&[ok.clone(), gone.clone()], false),
+            Action::Nothing,
+            "a missing folder is not a block"
+        );
         // Plain Unix permissions (EACCES) are not macOS refusing this process.
         std::fs::set_permissions(&ok, std::fs::Permissions::from_mode(0o000)).unwrap();
-        assert_eq!(watch.check(std::slice::from_ref(&ok), false), Action::Nothing);
+        assert_eq!(
+            watch.check(std::slice::from_ref(&ok), false),
+            Action::Nothing
+        );
         std::fs::set_permissions(&ok, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -235,9 +265,21 @@ mod tests {
         let root = || Some(PathBuf::from("/nowhere/project"));
         let p = PathBuf::from("/nowhere/project");
         assert_eq!(decide(root(), None, false), Action::Restart(p.clone()));
-        assert_eq!(decide(root(), None, true), Action::Notice(p.clone()), "again within the half hour");
-        assert_eq!(decide(None, root(), true), Action::Notice(p.clone()), "a restart did not clear it");
-        assert_eq!(decide(None, root(), false), Action::Nothing, "never readable, no recent restart: not ours to judge");
+        assert_eq!(
+            decide(root(), None, true),
+            Action::Notice(p.clone()),
+            "again within the half hour"
+        );
+        assert_eq!(
+            decide(None, root(), true),
+            Action::Notice(p.clone()),
+            "a restart did not clear it"
+        );
+        assert_eq!(
+            decide(None, root(), false),
+            Action::Nothing,
+            "never readable, no recent restart: not ours to judge"
+        );
         assert_eq!(decide(None, None, true), Action::Nothing);
     }
 
@@ -253,10 +295,20 @@ mod tests {
         };
         let mut providers = vec![provider("claudeAgent"), provider("codex")];
         apply(&mut providers);
-        assert!(providers.iter().all(|p| p.status == ServerProviderState::Ready));
+        assert!(
+            providers
+                .iter()
+                .all(|p| p.status == ServerProviderState::Ready)
+        );
         *NOTICE.write().unwrap() = Some(message(Path::new("/Users/me/Documents/app")));
         apply(&mut providers);
         *NOTICE.write().unwrap() = None;
-        assert!(providers.iter().all(|p| p.status == ServerProviderState::Error && p.message.as_deref().unwrap().contains("/Users/me/Documents/app")));
+        assert!(providers.iter().all(|p| {
+            p.status == ServerProviderState::Error
+                && p.message
+                    .as_deref()
+                    .unwrap()
+                    .contains("/Users/me/Documents/app")
+        }));
     }
 }

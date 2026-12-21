@@ -2,11 +2,11 @@
 //! the access list shows who is connected, and push skips devices whose app
 //! is in the foreground (it has a socket open and notifies itself).
 
+use crate::time_fmt::now_millis;
+use crate::util::locked;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use crate::util::locked;
-use crate::time_fmt::now_millis;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Default)]
@@ -34,7 +34,10 @@ pub struct Live {
 impl Connections {
     /// Connections that poke `pulse` whenever a socket opens or closes.
     pub fn new(pulse: Arc<tokio::sync::Notify>) -> Self {
-        Connections(Arc::new(Inner { pulse, ..Default::default() }))
+        Connections(Arc::new(Inner {
+            pulse,
+            ..Default::default()
+        }))
     }
 
     /// Forgets when sessions that no longer exist were last seen.
@@ -45,13 +48,23 @@ impl Connections {
     pub fn open(&self, token_hash: &str) -> Live {
         let id = self.0.next.fetch_add(1, Ordering::Relaxed);
         let cancel = CancellationToken::new();
-        locked(&self.0.open).entry(token_hash.to_owned()).or_default().push((id, cancel.clone()));
+        locked(&self.0.open)
+            .entry(token_hash.to_owned())
+            .or_default()
+            .push((id, cancel.clone()));
         self.touch(token_hash);
-        Live { cancel, conns: self.clone(), token_hash: token_hash.to_owned(), id }
+        Live {
+            cancel,
+            conns: self.clone(),
+            token_hash: token_hash.to_owned(),
+            id,
+        }
     }
 
     pub fn is_live(&self, token_hash: &str) -> bool {
-        locked(&self.0.open).get(token_hash).is_some_and(|v| !v.is_empty())
+        locked(&self.0.open)
+            .get(token_hash)
+            .is_some_and(|v| !v.is_empty())
     }
 
     pub fn last_seen(&self, token_hash: &str) -> Option<i64> {
@@ -78,7 +91,11 @@ impl Connections {
 
     /// Token hashes of sessions with a socket open.
     pub fn live_hashes(&self) -> Vec<String> {
-        locked(&self.0.open).iter().filter(|(_, v)| !v.is_empty()).map(|(hash, _)| hash.clone()).collect()
+        locked(&self.0.open)
+            .iter()
+            .filter(|(_, v)| !v.is_empty())
+            .map(|(hash, _)| hash.clone())
+            .collect()
     }
 
     fn touch(&self, token_hash: &str) {

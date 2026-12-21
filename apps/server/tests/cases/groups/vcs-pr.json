@@ -1,6 +1,6 @@
 {
   "env": { "GIT_AUTHOR_DATE": "2024-01-02T03:04:05Z", "GIT_COMMITTER_DATE": "2024-01-02T03:04:05Z",
-           "DOMOVOI_CODEX_BINARY": "$DIR/bin/broken-codex", "DOMOVOI_CLAUDE_BINARY": "$DIR/bin/no-claude" },
+           "DOMOVOI_CODEX_BINARY": "$DIR/bin/broken-codex", "DOMOVOI_CLAUDE_ACP_BINARY": "$DIR/bin/no-claude" },
   "cases": [
     { "tag": "git.resolvePullRequest", "payload": { "cwd": "$DIR/repos/local", "reference": "7" } },
     { "tag": "git.resolvePullRequest", "payload": { "cwd": "$DIR/repos/local", "reference": " #7 " }, "note": "a reference with spaces around it, which the schema does not allow, is trimmed" },
@@ -47,12 +47,13 @@
       "tag": "git.preparePullRequestThread", "payload": { "cwd": "$DIR/repos/trees", "reference": "7", "mode": "worktree" }, "note": "the branch is there, its worktree is not: in the folder the settings name" },
     { "tag": "vcs.listRefs", "payload": { "cwd": "$DIR/repos/trees" } },
 
-    { "tag": "git.runStackedAction", "payload": { "actionId": "a1", "cwd": "$DIR/repos/noremote", "action": "commit" }, "all": true, "expect": "failure", "error": "TextGenerationError", "note": "the Codex CLI does not start" },
-    { "tag": "server.updateSettings", "payload": { "patch": { "textGenerationModelSelection": { "instanceId": "claudeAgent", "model": "claude-haiku-5-5" } } } },
-    { "tag": "git.runStackedAction", "payload": { "actionId": "a2", "cwd": "$DIR/repos/noremote", "action": "commit" }, "all": true, "expect": "failure", "error": "TextGenerationError", "note": "the Claude CLI is not there" },
-    { "tag": "server.updateSettings", "payload": { "patch": { "textGenerationModelSelection": { "instanceId": "opencode", "model": "fake/m1" } } } },
-    { "tag": "git.runStackedAction", "payload": { "actionId": "a3", "cwd": "$DIR/repos/noremote", "action": "commit" }, "all": true, "expect": "failure", "error": "TextGenerationError", "note": "a provider that writes no text here" },
-    { "tag": "server.updateSettings", "payload": { "patch": { "textGenerationModelSelection": { "instanceId": "codex", "model": "" } } }, "note": "a model selection with no model, which the schema does not allow" },
-    { "tag": "git.runStackedAction", "payload": { "actionId": "a4", "cwd": "$DIR/repos/noremote", "action": "commit" }, "all": true, "expect": "failure", "error": "TextGenerationError", "note": "no model" }
+    { "tag": "server.updateSettings", "payload": { "patch": { "commitMessageModelSelection": { "instanceId": "codex", "model": "gpt-6-luna" } } } },
+    { "tag": "git.generateCommitMessage", "payload": { "cwd": "$DIR/repos/noremote" }, "expect": "failure", "error": "TextGenerationError", "note": "the Codex CLI does not start" },
+    { "tag": "server.updateSettings", "payload": { "patch": { "commitMessageModelSelection": { "instanceId": "claudeAgent", "model": "claude-haiku-5-5" } } } },
+    { "tag": "git.generateCommitMessage", "payload": { "cwd": "$DIR/repos/noremote" }, "expect": "failure", "error": "TextGenerationError", "note": "the Claude CLI is not there" },
+    { "tag": "server.updateSettings", "payload": { "patch": { "commitMessageModelSelection": { "instanceId": "opencode", "model": "fake/m1" } } } },
+    { "tag": "git.generateCommitMessage", "payload": { "cwd": "$DIR/repos/noremote" }, "expect": "failure", "error": "TextGenerationError", "note": "a provider that is not there" },
+    { "tag": "server.updateSettings", "payload": { "patch": { "commitMessageModelSelection": { "instanceId": "codex", "model": "" } } } },
+    { "tag": "git.generateCommitMessage", "payload": { "cwd": "$DIR/repos/noremote" }, "expect": "failure", "error": "TextGenerationError", "note": "no model" }
   ]
 }

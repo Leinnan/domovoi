@@ -25,16 +25,24 @@ use crate::orchestration::events::Origin;
 use crate::orchestration::projection;
 use crate::store::Store;
 use crate::test_records::{self, with};
+use domovoi_model::typed::{
+    Actor, ConversationMessage, CreationSource, EventBody, ExecutionNode, MessageRole, NodeKind,
+    NodeStatus, Run, Timestamp, TurnItemStatus,
+};
 use serde_json::json;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use domovoi_model::typed::{Actor, ConversationMessage, CreationSource, EventBody, ExecutionNode, MessageRole, NodeKind, NodeStatus, Run, Timestamp, TurnItemStatus};
 
 /// Counts the bytes this test binary allocates (growth of a reallocation
 /// counts as its new bytes), for `perf_bytes_allocated_by_streamed_deltas`.
 struct Counting;
 static ALLOCATED: AtomicU64 = AtomicU64::new(0);
+
+/// Cumulative allocation count for serial, ignored measurements.
+pub(crate) fn allocated_bytes() -> u64 {
+    ALLOCATED.load(Ordering::Relaxed)
+}
 
 // SAFETY: every call is forwarded unchanged to the system allocator.
 unsafe impl std::alloc::GlobalAlloc for Counting {
@@ -46,7 +54,10 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
         unsafe { std::alloc::System.dealloc(ptr, layout) }
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
-        ALLOCATED.fetch_add(new_size.saturating_sub(layout.size()) as u64, Ordering::Relaxed);
+        ALLOCATED.fetch_add(
+            new_size.saturating_sub(layout.size()) as u64,
+            Ordering::Relaxed,
+        );
         unsafe { std::alloc::System.realloc(ptr, layout, new_size) }
     }
 }
@@ -62,7 +73,11 @@ fn temp_store(name: &str) -> (Store, std::path::PathBuf) {
 }
 
 fn origin() -> Origin {
-    Origin { driver: Some("claudeAgent".into()), provider_instance_id: Some("claudeAgent".into()), command_id: None }
+    Origin {
+        driver: Some("claudeAgent".into()),
+        provider_instance_id: Some("claudeAgent".into()),
+        command_id: None,
+    }
 }
 
 fn at() -> Timestamp {
@@ -108,7 +123,11 @@ fn turn_item(thread: &str, id: &str, ordinal: u64, text: &str, streaming: bool) 
         native_item_ref: None,
         parent_item_id: None,
         ordinal,
-        status: if streaming { TurnItemStatus::Running } else { TurnItemStatus::Completed },
+        status: if streaming {
+            TurnItemStatus::Running
+        } else {
+            TurnItemStatus::Completed
+        },
         title: None,
         started_at: Some(at()),
         completed_at: None,
@@ -126,7 +145,17 @@ fn turn_item(thread: &str, id: &str, ordinal: u64, text: &str, streaming: bool) 
 
 /// A thread with `n` entities: half messages, half turn items, ~1 KB of text each.
 fn seed(store: &Store, thread: &str, n: usize) {
-    test_records::append(store, thread, "thread.created", with(test_records::thread(thread, "p1"), json!({ "title": "Perf" })), &origin()).expect("thread");
+    test_records::append(
+        store,
+        thread,
+        "thread.created",
+        with(
+            test_records::thread(thread, "p1"),
+            json!({ "title": "Perf" }),
+        ),
+        &origin(),
+    )
+    .expect("thread");
     fill(store, thread, n);
 }
 
@@ -136,8 +165,12 @@ fn fill(store: &Store, thread: &str, n: usize) {
     let text = "lorem ipsum ".repeat(85);
     for i in 0..n / 2 {
         let id = format!("{thread}-m{i}");
-        store.append_event(thread, message(thread, &id, &text, false), &o).expect("message");
-        store.append_event(thread, turn_item(thread, &id, i as u64, &text, false), &o).expect("item");
+        store
+            .append_event(thread, message(thread, &id, &text, false), &o)
+            .expect("message");
+        store
+            .append_event(thread, turn_item(thread, &id, i as u64, &text, false), &o)
+            .expect("item");
     }
 }
 
@@ -145,8 +178,16 @@ fn fill(store: &Store, thread: &str, n: usize) {
 fn flush(store: &Store, thread: &str, text: &str, streaming: bool) {
     let o = origin();
     let id = format!("{thread}-live");
-    store.append_event(thread, message(thread, &id, text, streaming), &o).expect("message");
-    store.append_event(thread, turn_item(thread, &id, 1_000_000, text, streaming), &o).expect("item");
+    store
+        .append_event(thread, message(thread, &id, text, streaming), &o)
+        .expect("message");
+    store
+        .append_event(
+            thread,
+            turn_item(thread, &id, 1_000_000, text, streaming),
+            &o,
+        )
+        .expect("item");
 }
 
 /// One measurement as `tools/perf.py` reads it: a name, a number and its unit.
@@ -177,7 +218,9 @@ fn perf_append_and_shell_by_thread_size() {
         let append = started.elapsed() / 2;
         let started = Instant::now();
         for _ in 0..reps {
-            let shell = projection::thread_shell(&store, "t1").expect("shell").expect("thread");
+            let shell = projection::thread_shell(&store, "t1")
+                .expect("shell")
+                .expect("thread");
             assert_eq!(shell.id.as_str(), "t1");
         }
         let shell = started.elapsed();
@@ -194,11 +237,25 @@ fn perf_append_and_shell_by_thread_size() {
         let cached = started.elapsed();
         println!(
             "perf n={n:>5}: append per event {}   thread_shell from SQL per call {}   flush + 10 subscribers' shells (cached) {}",
-            per_call(append, reps), per_call(shell, reps), per_call(cached, reps),
+            per_call(append, reps),
+            per_call(shell, reps),
+            per_call(cached, reps),
         );
-        report(&format!("store.append_event.{n}"), micros(append, reps), "us");
-        report(&format!("store.thread_shell_from_sql.{n}"), micros(shell, reps), "us");
-        report(&format!("store.flush_and_10_shells.{n}"), micros(cached, reps), "us");
+        report(
+            &format!("store.append_event.{n}"),
+            micros(append, reps),
+            "us",
+        );
+        report(
+            &format!("store.thread_shell_from_sql.{n}"),
+            micros(shell, reps),
+            "us",
+        );
+        report(
+            &format!("store.flush_and_10_shells.{n}"),
+            micros(cached, reps),
+            "us",
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }
@@ -221,12 +278,22 @@ fn perf_resume_after_other_threads_were_busy() {
         let started = Instant::now();
         let mut got = 0;
         for _ in 0..reps {
-            got = store.thread_events_after("t1", after, through).expect("events").len();
+            got = store
+                .thread_events_after("t1", after, through)
+                .expect("events")
+                .len();
         }
         assert_eq!(got, 50);
         let took = started.elapsed();
-        println!("perf other-thread events={noise:>6}: thread_events_after (50 of mine) {}", per_call(took, reps));
-        report(&format!("store.resume_behind.{noise}"), micros(took, reps), "us");
+        println!(
+            "perf other-thread events={noise:>6}: thread_events_after (50 of mine) {}",
+            per_call(took, reps)
+        );
+        report(
+            &format!("store.resume_behind.{noise}"),
+            micros(took, reps),
+            "us",
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }
@@ -238,7 +305,16 @@ fn perf_event_log_bytes_per_streamed_reply() {
     // schedule: every 120 ms, every 250 ms past 8 KiB, then the final event.
     let (store, dir) = temp_store("bytes");
     seed(&store, "t1", 10);
-    let before: i64 = store.db().with(|c| c.query_row("SELECT COALESCE(SUM(LENGTH(payload)), 0) FROM events", [], |r| r.get(0))).expect("bytes");
+    let before: i64 = store
+        .db()
+        .with(|c| {
+            c.query_row(
+                "SELECT COALESCE(SUM(LENGTH(payload)), 0) FROM events",
+                [],
+                |r| r.get(0),
+            )
+        })
+        .expect("bytes");
     let (total, rate) = (20_000usize, 200.0_f64);
     let mut t = 0.0_f64;
     let mut flushes = 0;
@@ -253,8 +329,26 @@ fn perf_event_log_bytes_per_streamed_reply() {
         }
         t += if len > 8 * 1024 { 0.25 } else { 0.12 };
     }
-    let after: i64 = store.db().with(|c| c.query_row("SELECT COALESCE(SUM(LENGTH(payload)), 0) FROM events", [], |r| r.get(0))).expect("bytes");
-    let page_bytes: i64 = store.db().with(|c| c.query_row("SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size()", [], |r| r.get(0))).expect("pages");
+    let after: i64 = store
+        .db()
+        .with(|c| {
+            c.query_row(
+                "SELECT COALESCE(SUM(LENGTH(payload)), 0) FROM events",
+                [],
+                |r| r.get(0),
+            )
+        })
+        .expect("bytes");
+    let page_bytes: i64 = store
+        .db()
+        .with(|c| {
+            c.query_row(
+                "SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size()",
+                [],
+                |r| r.get(0),
+            )
+        })
+        .expect("pages");
     println!(
         "perf streamed reply of {total} chars: {flushes} flushes, {} events, {:.1} MB of event payloads ({}x the reply), database {:.1} MB",
         flushes * 2,
@@ -262,21 +356,44 @@ fn perf_event_log_bytes_per_streamed_reply() {
         (after - before) / total as i64,
         page_bytes as f64 / 1e6,
     );
-    report("store.reply_20k.event_log_bytes", (after - before) as f64, "bytes");
+    report(
+        "store.reply_20k.event_log_bytes",
+        (after - before) as f64,
+        "bytes",
+    );
     let _ = std::fs::remove_dir_all(dir);
 }
 
 // ---- through the server's own code paths ----
 
 /// An orchestrator on `store`, with the project its threads launch in.
-fn orchestrator(store: Store) -> (Orchestrator, tokio::sync::mpsc::UnboundedReceiver<crate::orchestration::commands::Effect>) {
+fn orchestrator(
+    store: Store,
+) -> (
+    Orchestrator,
+    tokio::sync::mpsc::UnboundedReceiver<crate::orchestration::commands::Effect>,
+) {
     store
-        .create_project(crate::wire::shell::ProjectShell {
-            id: "p".into(), title: "p".into(), has_custom_title: false, workspace_root: std::env::temp_dir().to_string_lossy().into(),
-            repository_identity: None, default_model_selection: None, default_thread_env_mode: None, auto_pull: false,
-            favicon_path: None, project_icon: None, scripts: vec![], pinned_at: None, archived_at: None,
-            created_at: "t".into(), updated_at: "t".into(),
-        }, None)
+        .create_project(
+            crate::wire::shell::ProjectShell {
+                id: "p".into(),
+                title: "p".into(),
+                has_custom_title: false,
+                workspace_root: std::env::temp_dir().to_string_lossy().into(),
+                repository_identity: None,
+                default_model_selection: None,
+                default_thread_env_mode: None,
+                auto_pull: false,
+                favicon_path: None,
+                project_icon: None,
+                scripts: vec![],
+                pinned_at: None,
+                archived_at: None,
+                created_at: "t".into(),
+                updated_at: "t".into(),
+            },
+            None,
+        )
         .expect("project");
     Orchestrator::new(store)
 }
@@ -284,7 +401,11 @@ fn orchestrator(store: Store) -> (Orchestrator, tokio::sync::mpsc::UnboundedRece
 /// Launches thread `id` with a first message (so it has a run) and `n` more entities.
 async fn launched(o: &Orchestrator, id: &str, n: usize) {
     let mut launch = crate::test_records::launch(&format!("c-{id}"), id, "p", "codex", "hello");
-    launch.initial_message.as_mut().expect("a first message").message_id = Some(format!("m-{id}").into());
+    launch
+        .initial_message
+        .as_mut()
+        .expect("a first message")
+        .message_id = Some(format!("m-{id}").into());
     o.launch_thread(launch).await.expect("launch");
     fill(o.store(), id, n);
 }
@@ -302,7 +423,12 @@ fn count_commits(store: &Store) -> Arc<AtomicU64> {
     let seen = commits.clone();
     store
         .db()
-        .with(|c| c.commit_hook(Some(move || { seen.fetch_add(1, Ordering::Relaxed); false })))
+        .with(|c| {
+            c.commit_hook(Some(move || {
+                seen.fetch_add(1, Ordering::Relaxed);
+                false
+            }))
+        })
         .expect("commit hook");
     commits
 }
@@ -320,7 +446,12 @@ fn median_micros(times: &[Duration]) -> f64 {
 
 fn spread(mut times: Vec<Duration>) -> String {
     times.sort();
-    format!("p50 {:>8.1} µs  p99 {:>8.1} µs  max {:>8.1} µs", percentile(&times, 0.5), percentile(&times, 0.99), percentile(&times, 1.0))
+    format!(
+        "p50 {:>8.1} µs  p99 {:>8.1} µs  max {:>8.1} µs",
+        percentile(&times, 0.5),
+        percentile(&times, 0.99),
+        percentile(&times, 1.0)
+    )
 }
 
 /// One flush as `Turn::assistant` writes it: node, message and turn item.
@@ -344,9 +475,15 @@ fn flush3(store: &Store, thread: &str, text: &str) {
         started_at: Some(at()),
         completed_at: None,
     };
-    store.append_event(thread, EventBody::NodeUpdated(Box::new(node)), &o).expect("node");
-    store.append_event(thread, message(thread, &id, text, true), &o).expect("message");
-    store.append_event(thread, turn_item(thread, &id, 1_000_000, text, true), &o).expect("item");
+    store
+        .append_event(thread, EventBody::NodeUpdated(Box::new(node)), &o)
+        .expect("node");
+    store
+        .append_event(thread, message(thread, &id, text, true), &o)
+        .expect("message");
+    store
+        .append_event(thread, turn_item(thread, &id, 1_000_000, text, true), &o)
+        .expect("item");
 }
 
 #[tokio::test]
@@ -375,11 +512,21 @@ async fn perf_streamed_flush_through_turn() {
         }
         println!(
             "perf n={n:>5}: streamed flush through Turn {}   {:.1} events and {:.1} commits per flush",
-            per_call(spent, flushes), f64::from(events) / f64::from(flushes), commits.load(Ordering::Relaxed) as f64 / f64::from(flushes),
+            per_call(spent, flushes),
+            f64::from(events) / f64::from(flushes),
+            commits.load(Ordering::Relaxed) as f64 / f64::from(flushes),
         );
         report(&format!("turn.flush.{n}"), micros(spent, flushes), "us");
-        report(&format!("turn.events_per_flush.{n}"), f64::from(events) / f64::from(flushes), "count");
-        report(&format!("turn.commits_per_flush.{n}"), commits.load(Ordering::Relaxed) as f64 / f64::from(flushes), "count");
+        report(
+            &format!("turn.events_per_flush.{n}"),
+            f64::from(events) / f64::from(flushes),
+            "count",
+        );
+        report(
+            &format!("turn.commits_per_flush.{n}"),
+            commits.load(Ordering::Relaxed) as f64 / f64::from(flushes),
+            "count",
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }
@@ -398,17 +545,33 @@ async fn perf_command_latency_by_thread_size() {
             let visit = json!({ "type": "thread.visit", "commandId": format!("v{i}"), "threadId": "t1", "visitedAt": crate::time_fmt::iso_now() });
             // From the JSON a client sends, as before commands were typed: decoding is part of the cost.
             let started = Instant::now();
-            crate::rpc::shell::dispatch_command(&o, visit).await.expect("visit");
+            crate::rpc::shell::dispatch_command(&o, visit)
+                .await
+                .expect("visit");
             visits.push(started.elapsed());
             let send = json!({ "type": "message.dispatch", "commandId": format!("s{i}"), "threadId": "t1", "messageId": format!("q{i}"), "text": "more",
                 "attachments": [], "createdBy": "user", "creationSource": "web", "dispatchMode": { "type": "queue_after_active" } });
             let started = Instant::now();
-            crate::rpc::shell::dispatch_command(&o, send).await.expect("send");
+            crate::rpc::shell::dispatch_command(&o, send)
+                .await
+                .expect("send");
             sends.push(started.elapsed());
         }
-        report(&format!("command.thread_visit.{n}.p50"), median_micros(&visits), "us");
-        report(&format!("command.message_dispatch.{n}.p50"), median_micros(&sends), "us");
-        println!("perf n={n:>5}: thread.visit {}\n              message.dispatch {}", spread(visits), spread(sends));
+        report(
+            &format!("command.thread_visit.{n}.p50"),
+            median_micros(&visits),
+            "us",
+        );
+        report(
+            &format!("command.message_dispatch.{n}.p50"),
+            median_micros(&sends),
+            "us",
+        );
+        println!(
+            "perf n={n:>5}: thread.visit {}\n              message.dispatch {}",
+            spread(visits),
+            spread(sends)
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }
@@ -437,9 +600,19 @@ fn perf_appends_with_concurrent_turns() {
                 })
             })
             .collect();
-        let times: Vec<Duration> = workers.into_iter().flat_map(|w| w.join().expect("worker")).collect();
-        report(&format!("store.flush3_with_{turns}_turns.p50"), median_micros(&times), "us");
-        println!("perf {turns} turn(s) streaming at once, 1000-entity threads: one flush (3 events) {}", spread(times));
+        let times: Vec<Duration> = workers
+            .into_iter()
+            .flat_map(|w| w.join().expect("worker"))
+            .collect();
+        report(
+            &format!("store.flush3_with_{turns}_turns.p50"),
+            median_micros(&times),
+            "us",
+        );
+        println!(
+            "perf {turns} turn(s) streaming at once, 1000-entity threads: one flush (3 events) {}",
+            spread(times)
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }
@@ -452,7 +625,11 @@ fn perf_flush_with_a_shell_subscriber() {
     // whole before the subscriber hears of it; written event by event, the
     // subscriber can be reading the thread while the next event is applied.
     for n in [100usize, 1000, 5000] {
-        for (label, subscribed, batched) in [("no subscriber      ", false, true), ("subscriber, batched", true, true), ("subscriber, by event", true, false)] {
+        for (label, subscribed, batched) in [
+            ("no subscriber      ", false, true),
+            ("subscriber, batched", true, true),
+            ("subscriber, by event", true, false),
+        ] {
             let (store, dir) = temp_store("subscriber");
             seed(&store, "t1", n);
             let _ = store.thread_shell("t1").expect("shell");
@@ -485,11 +662,24 @@ fn perf_flush_with_a_shell_subscriber() {
                     took
                 })
                 .collect();
-            test_records::append(&store, "t1", "thread.deleted", with(test_records::thread("t1", "p1"), json!({ "deletedAt": test_records::AT })), &origin()).expect("end");
+            test_records::append(
+                &store,
+                "t1",
+                "thread.deleted",
+                with(
+                    test_records::thread("t1", "p1"),
+                    json!({ "deletedAt": test_records::AT }),
+                ),
+                &origin(),
+            )
+            .expect("end");
             if let Some(r) = reader {
                 r.join().expect("reader");
             }
-            println!("perf n={n:>5} {label}: one flush (3 events) {}", spread(times));
+            println!(
+                "perf n={n:>5} {label}: one flush (3 events) {}",
+                spread(times)
+            );
             let _ = std::fs::remove_dir_all(dir);
         }
     }
@@ -509,7 +699,10 @@ fn perf_shell_snapshot_of_many_threads() {
         assert_eq!(snap.threads.len(), 500);
     }
     let took = started.elapsed();
-    println!("perf shell snapshot, 500 threads of 40 entities: {:.1} ms", took.as_secs_f64() * 1e3 / f64::from(reps));
+    println!(
+        "perf shell snapshot, 500 threads of 40 entities: {:.1} ms",
+        took.as_secs_f64() * 1e3 / f64::from(reps)
+    );
     report("shell.snapshot_500_threads", micros(took, reps), "us");
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -517,12 +710,26 @@ fn perf_shell_snapshot_of_many_threads() {
 /// A project at `root`, for launches there.
 fn project_at(store: &Store, id: &str, root: &std::path::Path) {
     store
-        .create_project(crate::wire::shell::ProjectShell {
-            id: id.into(), title: id.into(), has_custom_title: false, workspace_root: root.to_string_lossy().into(),
-            repository_identity: None, default_model_selection: None, default_thread_env_mode: None, auto_pull: false,
-            favicon_path: None, project_icon: None, scripts: vec![], pinned_at: None, archived_at: None,
-            created_at: "t".into(), updated_at: "t".into(),
-        }, None)
+        .create_project(
+            crate::wire::shell::ProjectShell {
+                id: id.into(),
+                title: id.into(),
+                has_custom_title: false,
+                workspace_root: root.to_string_lossy().into(),
+                repository_identity: None,
+                default_model_selection: None,
+                default_thread_env_mode: None,
+                auto_pull: false,
+                favicon_path: None,
+                project_icon: None,
+                scripts: vec![],
+                pinned_at: None,
+                archived_at: None,
+                created_at: "t".into(),
+                updated_at: "t".into(),
+            },
+            None,
+        )
         .expect("project");
 }
 
@@ -539,27 +746,57 @@ async fn perf_launch_idle_thread() {
     std::fs::create_dir_all(&plain).expect("plain");
     std::fs::create_dir_all(&repo).expect("repo");
     let git = |args: &[&str]| {
-        let done = std::process::Command::new("git").args(args).current_dir(&repo).env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").output().expect("git");
+        let done = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .expect("git");
         assert!(done.status.success(), "git {args:?}");
     };
     git(&["init", "-q", "-b", "main"]);
-    git(&["-c", "user.name=perf", "-c", "user.email=perf@example.invalid", "commit", "-q", "--allow-empty", "-m", "init"]);
+    git(&[
+        "-c",
+        "user.name=perf",
+        "-c",
+        "user.email=perf@example.invalid",
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "init",
+    ]);
     project_at(&store, "plain", &plain);
     project_at(&store, "repo", &repo);
     let (o, _effects) = Orchestrator::new(store.clone());
     for project in ["plain", "repo"] {
         let mut times = vec![];
         for i in 0..500 {
-            let mut launch = crate::test_records::launch(&format!("c-{project}-{i}"), &format!("{project}-{i}"), project, "codex", "");
+            let mut launch = crate::test_records::launch(
+                &format!("c-{project}-{i}"),
+                &format!("{project}-{i}"),
+                project,
+                "codex",
+                "",
+            );
             launch.initial_message = None;
             let started = Instant::now();
             let launched = o.launch_thread(launch).await.expect("launch");
             times.push(started.elapsed());
             if project == "repo" && i == 0 {
-                assert_eq!(launched.projection.thread.branch.as_deref(), Some("main"), "the branch was looked up");
+                assert_eq!(
+                    launched.projection.thread.branch.as_deref(),
+                    Some("main"),
+                    "the branch was looked up"
+                );
             }
         }
-        report(&format!("launch.idle.{project}.p50"), median_micros(&times), "us");
+        report(
+            &format!("launch.idle.{project}.p50"),
+            median_micros(&times),
+            "us",
+        );
         println!("perf idle launch, {project:>5}: {}", spread(times));
     }
     let _ = std::fs::remove_dir_all(dir);
@@ -573,19 +810,49 @@ fn perf_shell_first_items_encode() {
     let (store, dir) = temp_store("shell-items");
     project_at(&store, "p1", &dir);
     for t in 0..1000 {
-        test_records::append(&store, &format!("t{t}"), "thread.created", with(test_records::thread(&format!("t{t}"), "p1"), json!({ "title": "Perf" })), &origin()).expect("thread");
+        test_records::append(
+            &store,
+            &format!("t{t}"),
+            "thread.created",
+            with(
+                test_records::thread(&format!("t{t}"), "p1"),
+                json!({ "title": "Perf" }),
+            ),
+            &origin(),
+        )
+        .expect("thread");
     }
     let mut times = vec![];
     let mut bytes = vec![];
     for _ in 0..20 {
         let started = Instant::now();
-        let items = crate::rpc::shell::initial_items(crate::rpc::shell::snapshot_of(&store).expect("snapshot"));
-        bytes = items.iter().map(|i| serde_json::to_string(&serde_json::to_value(i).expect("value")).expect("text").len()).collect();
+        let items = crate::rpc::shell::initial_items(
+            crate::rpc::shell::snapshot_of(&store).expect("snapshot"),
+        );
+        bytes = items
+            .iter()
+            .map(|i| {
+                serde_json::to_string(&serde_json::to_value(i).expect("value"))
+                    .expect("text")
+                    .len()
+            })
+            .collect();
         times.push(started.elapsed());
     }
-    report("shell.first_items_1000_threads.p50", median_micros(&times), "us");
-    report("shell.first_items_1000_threads.bytes", bytes.iter().sum::<usize>() as f64, "bytes");
-    println!("perf shell first items, 1000 threads: {} ; bytes per item {bytes:?}", spread(times));
+    report(
+        "shell.first_items_1000_threads.p50",
+        median_micros(&times),
+        "us",
+    );
+    report(
+        "shell.first_items_1000_threads.bytes",
+        bytes.iter().sum::<usize>() as f64,
+        "bytes",
+    );
+    println!(
+        "perf shell first items, 1000 threads: {} ; bytes per item {bytes:?}",
+        spread(times)
+    );
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -605,10 +872,15 @@ async fn perf_bytes_allocated_by_streamed_deltas() {
     for _ in 1..5000 {
         turn.assistant_delta("live", &mut text, "word");
     }
-    let (bytes, took) = (ALLOCATED.load(Ordering::Relaxed) - before, started.elapsed());
+    let (bytes, took) = (
+        ALLOCATED.load(Ordering::Relaxed) - before,
+        started.elapsed(),
+    );
     println!(
         "perf 20,000-character reply in 5000 deltas: {:.2} MB allocated ({:.0}x the reply), {:.1} ms",
-        bytes as f64 / 1e6, bytes as f64 / text.len() as f64, took.as_secs_f64() * 1e3,
+        bytes as f64 / 1e6,
+        bytes as f64 / text.len() as f64,
+        took.as_secs_f64() * 1e3,
     );
     report("turn.deltas_20k.allocated_bytes", bytes as f64, "bytes");
     report("turn.deltas_20k.time", took.as_secs_f64() * 1e6, "us");
@@ -618,7 +890,11 @@ async fn perf_bytes_allocated_by_streamed_deltas() {
 /// One item of a thread subscription as the socket carries it: the frame's bytes.
 fn thread_frame(item: &impl serde::Serialize) -> String {
     let value = domovoi_rpc::encoded(item).expect("an item is plain data");
-    domovoi_rpc::connection::Outgoing::Chunk { request_id: "1".into(), values: vec![value] }.frame()
+    domovoi_rpc::connection::Outgoing::Chunk {
+        request_id: "1".into(),
+        values: vec![value],
+    }
+    .frame()
 }
 
 /// Opening a thread: what its snapshot costs to read from the database and
@@ -630,10 +906,12 @@ fn perf_thread_snapshot_by_thread_size() {
         let (store, dir) = temp_store("thread-snapshot");
         seed(&store, "t1", n);
         let reps = 5u32;
-        let (mut build, mut encode, mut pack, mut bytes, mut packed) = (Duration::ZERO, Duration::ZERO, Duration::ZERO, 0, 0);
+        let (mut build, mut encode, mut pack, mut bytes, mut packed) =
+            (Duration::ZERO, Duration::ZERO, Duration::ZERO, 0, 0);
         for _ in 0..reps {
             let started = Instant::now();
-            let (_, item) = crate::orchestration::stream::snapshot_item(&store, "t1", false).expect("snapshot");
+            let (_, item) =
+                crate::orchestration::stream::snapshot_item(&store, "t1", false).expect("snapshot");
             build += started.elapsed();
             let started = Instant::now();
             let frame = thread_frame(&item);
@@ -645,13 +923,33 @@ fn perf_thread_snapshot_by_thread_size() {
         }
         println!(
             "perf n={n:>5}: thread snapshot build {}   encode {}   {:.2} MB   pack {}   {:.2} MB",
-            per_call(build, reps), per_call(encode, reps), bytes as f64 / 1e6, per_call(pack, reps), packed as f64 / 1e6,
+            per_call(build, reps),
+            per_call(encode, reps),
+            bytes as f64 / 1e6,
+            per_call(pack, reps),
+            packed as f64 / 1e6,
         );
-        report(&format!("thread.snapshot.build.{n}"), micros(build, reps), "us");
-        report(&format!("thread.snapshot.encode.{n}"), micros(encode, reps), "us");
+        report(
+            &format!("thread.snapshot.build.{n}"),
+            micros(build, reps),
+            "us",
+        );
+        report(
+            &format!("thread.snapshot.encode.{n}"),
+            micros(encode, reps),
+            "us",
+        );
         report(&format!("thread.snapshot.bytes.{n}"), bytes as f64, "bytes");
-        report(&format!("thread.snapshot.pack.{n}"), micros(pack, reps), "us");
-        report(&format!("thread.snapshot.packed_bytes.{n}"), packed as f64, "bytes");
+        report(
+            &format!("thread.snapshot.pack.{n}"),
+            micros(pack, reps),
+            "us",
+        );
+        report(
+            &format!("thread.snapshot.packed_bytes.{n}"),
+            packed as f64,
+            "bytes",
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }
@@ -670,8 +968,16 @@ async fn perf_wire_and_disk_bytes_per_streamed_reply() {
         store
             .db()
             .with(|c| {
-                let events: i64 = c.query_row("SELECT COALESCE(SUM(LENGTH(payload)), 0) FROM events", [], |r| r.get(0))?;
-                let records: i64 = c.query_row("SELECT COALESCE(SUM(LENGTH(record)), 0) FROM thread_entities", [], |r| r.get(0))?;
+                let events: i64 = c.query_row(
+                    "SELECT COALESCE(SUM(LENGTH(payload)), 0) FROM events",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let records: i64 = c.query_row(
+                    "SELECT COALESCE(SUM(LENGTH(record)), 0) FROM thread_entities",
+                    [],
+                    |r| r.get(0),
+                )?;
                 Ok((events, records))
             })
             .expect("bytes")
@@ -683,7 +989,11 @@ async fn perf_wire_and_disk_bytes_per_streamed_reply() {
     let mut drain = |sent: &mut usize, events: &mut u32| {
         while let Ok(event) = live.try_recv() {
             // As a client watching the thread is sent it.
-            if event.thread_event.as_ref().is_some_and(|sent| !sent.body.for_the_server_only()) {
+            if event
+                .thread_event
+                .as_ref()
+                .is_some_and(|sent| !sent.body.for_the_server_only())
+            {
                 *sent += thread_frame(&crate::orchestration::stream::Sent::Live(event)).len();
                 *events += 1;
             }
@@ -701,13 +1011,29 @@ async fn perf_wire_and_disk_bytes_per_streamed_reply() {
     let reply = text.len();
     println!(
         "perf streamed reply of {reply} chars through Turn: {events} events, {:.2} MB sent to one subscriber ({:.0}x the reply); event log at its largest {:.2} MB, left {:.2} MB; records left {:.2} MB",
-        sent as f64 / 1e6, sent as f64 / reply as f64, (peak - before.0) as f64 / 1e6, (after.0 - before.0) as f64 / 1e6, (after.1 - before.1) as f64 / 1e6,
+        sent as f64 / 1e6,
+        sent as f64 / reply as f64,
+        (peak - before.0) as f64 / 1e6,
+        (after.0 - before.0) as f64 / 1e6,
+        (after.1 - before.1) as f64 / 1e6,
     );
     report("turn.reply_20k.wire_bytes", sent as f64, "bytes");
     report("turn.reply_20k.events", f64::from(events), "count");
-    report("turn.reply_20k.event_log_peak_bytes", (peak - before.0) as f64, "bytes");
-    report("turn.reply_20k.event_log_left_bytes", (after.0 - before.0) as f64, "bytes");
-    report("turn.reply_20k.records_left_bytes", (after.1 - before.1) as f64, "bytes");
+    report(
+        "turn.reply_20k.event_log_peak_bytes",
+        (peak - before.0) as f64,
+        "bytes",
+    );
+    report(
+        "turn.reply_20k.event_log_left_bytes",
+        (after.0 - before.0) as f64,
+        "bytes",
+    );
+    report(
+        "turn.reply_20k.records_left_bytes",
+        (after.1 - before.1) as f64,
+        "bytes",
+    );
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -723,32 +1049,51 @@ fn perf_real_home() {
         println!("perf real home: skipped, DOMOVOI_PERF_HOME is not set");
         return;
     };
-    let source = std::path::Path::new(&home).join("userdata").join("domovoi.sqlite");
+    let source = std::path::Path::new(&home)
+        .join("userdata")
+        .join("domovoi.sqlite");
     let dir = std::env::temp_dir().join(format!("domovoi-perf-real-{}", crate::util::new_uuid()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     let path = dir.join("domovoi.sqlite");
-    std::fs::copy(&source, &path).unwrap_or_else(|e| panic!("{} could not be copied: {e}", source.display()));
+    std::fs::copy(&source, &path)
+        .unwrap_or_else(|e| panic!("{} could not be copied: {e}", source.display()));
     // The first open brings the schema up to date, and the records to this
     // build's format as a server's start does: timed, step by step.
     let size_before = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
     {
         let db = Db::open(&path).expect("db");
         let started = Instant::now();
-        let upgraded = crate::data_format::upgrade(&db, &dir.join("backups")).expect("the records are brought to this format");
+        let upgraded = crate::data_format::upgrade(&db, &dir.join("backups"))
+            .expect("the records are brought to this format");
         let took = started.elapsed();
         match upgraded {
             Some(done) => {
-                println!("perf real home: {done} (in all {:.2} s)", took.as_secs_f64());
-                report("migration.backup", done.backup_took.as_secs_f64() * 1e6, "us");
+                println!(
+                    "perf real home: {done} (in all {:.2} s)",
+                    took.as_secs_f64()
+                );
+                report(
+                    "migration.backup",
+                    done.backup_took.as_secs_f64() * 1e6,
+                    "us",
+                );
                 for (to, _, step) in &done.steps {
-                    report(&format!("migration.to_format_{to}"), step.as_secs_f64() * 1e6, "us");
+                    report(
+                        &format!("migration.to_format_{to}"),
+                        step.as_secs_f64() * 1e6,
+                        "us",
+                    );
                 }
                 report("migration.total", took.as_secs_f64() * 1e6, "us");
             }
             None => println!("perf real home: the records are in this build's format already"),
         }
     }
-    report("real.database_bytes_before_upgrade", size_before as f64, "bytes");
+    report(
+        "real.database_bytes_before_upgrade",
+        size_before as f64,
+        "bytes",
+    );
     let started = Instant::now();
     let store = Store::new(Db::open(&path).expect("db"));
     let opened = started.elapsed();
@@ -761,7 +1106,8 @@ fn perf_real_home() {
         .read(|c| c.query_row("SELECT thread_id FROM thread_entities GROUP BY thread_id ORDER BY SUM(LENGTH(record)) DESC LIMIT 1", [], |r| r.get(0)))
         .expect("a thread with records");
     let started = Instant::now();
-    let (_, item) = crate::orchestration::stream::snapshot_item(&store, &largest, false).expect("thread snapshot");
+    let (_, item) = crate::orchestration::stream::snapshot_item(&store, &largest, false)
+        .expect("thread snapshot");
     let build = started.elapsed();
     let started = Instant::now();
     let thread_frame_text = thread_frame(&item);
@@ -771,11 +1117,17 @@ fn perf_real_home() {
     let thread_packed = domovoi_rpc::packed::pack(thread_frame_text);
     let pack = started.elapsed();
     let started = Instant::now();
-    assert_eq!(domovoi_rpc::packed::unpack(&thread_packed).expect("unpacks").len(), thread_bytes);
+    assert_eq!(
+        domovoi_rpc::packed::unpack(&thread_packed)
+            .expect("unpacks")
+            .len(),
+        thread_bytes
+    );
     let unpack = started.elapsed();
     drop(item);
     let started = Instant::now();
-    let again = crate::orchestration::stream::snapshot_item(&store, &largest, false).expect("thread snapshot");
+    let again = crate::orchestration::stream::snapshot_item(&store, &largest, false)
+        .expect("thread snapshot");
     let build_again = started.elapsed();
     drop(again);
 
@@ -784,13 +1136,23 @@ fn perf_real_home() {
     let shell_cold = started.elapsed();
     let threads = snapshot.threads.len() + snapshot.archived_threads.len();
     let started = Instant::now();
-    let items = crate::rpc::shell::initial_items(crate::rpc::shell::snapshot_of(&store).expect("shell snapshot"));
+    let items = crate::rpc::shell::initial_items(
+        crate::rpc::shell::snapshot_of(&store).expect("shell snapshot"),
+    );
     let shell_frames: Vec<String> = items.iter().map(|i| thread_frame(i)).collect();
     let shell_bytes: usize = shell_frames.iter().map(String::len).sum();
     let shell_warm = started.elapsed();
-    let shell_packed: usize = shell_frames.into_iter().map(|frame| domovoi_rpc::packed::pack(frame).len()).sum();
+    let shell_packed: usize = shell_frames
+        .into_iter()
+        .map(|frame| domovoi_rpc::packed::pack(frame).len())
+        .sum();
 
-    let ids: Vec<String> = store.thread_ids().expect("thread ids").into_iter().map(|(id, _)| id).collect();
+    let ids: Vec<String> = store
+        .thread_ids()
+        .expect("thread ids")
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
     let started = Instant::now();
     let mut loaded = 0;
     for id in &ids {
@@ -800,42 +1162,108 @@ fn perf_real_home() {
     // Every thread opened once: what the clients are sent, and what packing saves of it.
     let (mut every_bytes, mut every_packed, mut pack_every) = (0usize, 0usize, Duration::ZERO);
     for id in &ids {
-        let Ok((_, item)) = crate::orchestration::stream::snapshot_item(&store, id, false) else { continue };
+        let Ok((_, item)) = crate::orchestration::stream::snapshot_item(&store, id, false) else {
+            continue;
+        };
         let frame = thread_frame(&item);
         every_bytes += frame.len();
         let started = Instant::now();
         every_packed += domovoi_rpc::packed::pack(frame).len();
         pack_every += started.elapsed();
     }
-    report("real.every_thread.snapshot.bytes", every_bytes as f64, "bytes");
-    report("real.every_thread.snapshot.packed_bytes", every_packed as f64, "bytes");
-    report("real.every_thread.snapshot.pack", pack_every.as_secs_f64() * 1e6, "us");
+    report(
+        "real.every_thread.snapshot.bytes",
+        every_bytes as f64,
+        "bytes",
+    );
+    report(
+        "real.every_thread.snapshot.packed_bytes",
+        every_packed as f64,
+        "bytes",
+    );
+    report(
+        "real.every_thread.snapshot.pack",
+        pack_every.as_secs_f64() * 1e6,
+        "us",
+    );
 
     println!(
         "perf real home ({:.0} MB, {threads} threads): open {:.1} ms; shell snapshot cold {:.1} ms, then with its frames {:.1} ms and {:.2} MB; largest thread snapshot build {:.1} ms (again {:.1} ms), encode {:.1} ms, {:.2} MB; reading all {loaded} threads {:.0} ms",
-        size as f64 / 1e6, opened.as_secs_f64() * 1e3, shell_cold.as_secs_f64() * 1e3, shell_warm.as_secs_f64() * 1e3, shell_bytes as f64 / 1e6,
-        build.as_secs_f64() * 1e3, build_again.as_secs_f64() * 1e3, encode.as_secs_f64() * 1e3, thread_bytes as f64 / 1e6, every.as_secs_f64() * 1e3,
+        size as f64 / 1e6,
+        opened.as_secs_f64() * 1e3,
+        shell_cold.as_secs_f64() * 1e3,
+        shell_warm.as_secs_f64() * 1e3,
+        shell_bytes as f64 / 1e6,
+        build.as_secs_f64() * 1e3,
+        build_again.as_secs_f64() * 1e3,
+        encode.as_secs_f64() * 1e3,
+        thread_bytes as f64 / 1e6,
+        every.as_secs_f64() * 1e3,
     );
-    report("real.largest_thread.snapshot.build_again", build_again.as_secs_f64() * 1e6, "us");
+    report(
+        "real.largest_thread.snapshot.build_again",
+        build_again.as_secs_f64() * 1e6,
+        "us",
+    );
     report("real.database_bytes", size as f64, "bytes");
     report("real.open", opened.as_secs_f64() * 1e6, "us");
-    report("real.shell_snapshot.cold", shell_cold.as_secs_f64() * 1e6, "us");
-    report("real.shell_snapshot.with_frames", shell_warm.as_secs_f64() * 1e6, "us");
+    report(
+        "real.shell_snapshot.cold",
+        shell_cold.as_secs_f64() * 1e6,
+        "us",
+    );
+    report(
+        "real.shell_snapshot.with_frames",
+        shell_warm.as_secs_f64() * 1e6,
+        "us",
+    );
     report("real.shell_snapshot.bytes", shell_bytes as f64, "bytes");
-    report("real.largest_thread.snapshot.build", build.as_secs_f64() * 1e6, "us");
-    report("real.largest_thread.snapshot.encode", encode.as_secs_f64() * 1e6, "us");
-    report("real.largest_thread.snapshot.bytes", thread_bytes as f64, "bytes");
-    report("real.largest_thread.snapshot.packed_bytes", thread_packed.len() as f64, "bytes");
-    report("real.largest_thread.snapshot.pack", pack.as_secs_f64() * 1e6, "us");
-    report("real.largest_thread.snapshot.unpack", unpack.as_secs_f64() * 1e6, "us");
-    report("real.shell_snapshot.packed_bytes", shell_packed as f64, "bytes");
+    report(
+        "real.largest_thread.snapshot.build",
+        build.as_secs_f64() * 1e6,
+        "us",
+    );
+    report(
+        "real.largest_thread.snapshot.encode",
+        encode.as_secs_f64() * 1e6,
+        "us",
+    );
+    report(
+        "real.largest_thread.snapshot.bytes",
+        thread_bytes as f64,
+        "bytes",
+    );
+    report(
+        "real.largest_thread.snapshot.packed_bytes",
+        thread_packed.len() as f64,
+        "bytes",
+    );
+    report(
+        "real.largest_thread.snapshot.pack",
+        pack.as_secs_f64() * 1e6,
+        "us",
+    );
+    report(
+        "real.largest_thread.snapshot.unpack",
+        unpack.as_secs_f64() * 1e6,
+        "us",
+    );
+    report(
+        "real.shell_snapshot.packed_bytes",
+        shell_packed as f64,
+        "bytes",
+    );
     report("real.read_every_thread", every.as_secs_f64() * 1e6, "us");
     drop(store);
     // `DOMOVOI_PERF_KEEP` keeps the upgraded copy, to look at (`doctor --records --home-dir <it>`).
     if std::env::var_os("DOMOVOI_PERF_KEEP").is_some() {
         std::fs::create_dir_all(dir.join("userdata")).expect("userdata");
-        std::fs::rename(&path, dir.join("userdata").join("domovoi.sqlite")).expect("the copy is kept");
-        println!("perf real home: the upgraded copy is the home {}", dir.display());
+        std::fs::rename(&path, dir.join("userdata").join("domovoi.sqlite"))
+            .expect("the copy is kept");
+        println!(
+            "perf real home: the upgraded copy is the home {}",
+            dir.display()
+        );
     } else {
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -853,11 +1281,14 @@ async fn hot_queries_use_an_index() {
     store
         .db()
         .with(|c| {
-            c.trace_v2(rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT, Some(move |e: rusqlite::trace::TraceEvent<'_>| {
-                if let rusqlite::trace::TraceEvent::Stmt(stmt, _) = e {
-                    crate::util::locked(&log).insert(stmt.sql().into_owned());
-                }
-            }))
+            c.trace_v2(
+                rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(move |e: rusqlite::trace::TraceEvent<'_>| {
+                    if let rusqlite::trace::TraceEvent::Stmt(stmt, _) = e {
+                        crate::util::locked(&log).insert(stmt.sql().into_owned());
+                    }
+                }),
+            )
         })
         .expect("trace");
     let (o, _effects) = orchestrator(store.clone());
@@ -867,7 +1298,14 @@ async fn hot_queries_use_an_index() {
     let mut turn = turn_of(&store, "t1");
     turn.assistant("live", "Hel", true, None);
     turn.assistant("live", "Hello", false, None);
-    let send = domovoi_model::typed::command::MessageDispatch::new("s1", "t1", "q1", "more", domovoi_model::typed::Actor::User, domovoi_model::typed::CreationSource::Web);
+    let send = domovoi_model::typed::command::MessageDispatch::new(
+        "s1",
+        "t1",
+        "q1",
+        "more",
+        domovoi_model::typed::Actor::User,
+        domovoi_model::typed::CreationSource::Web,
+    );
     o.dispatch(send.into()).await.expect("send");
     let visit = domovoi_model::typed::command::ThreadVisit {
         command_id: "v1".into(),
@@ -878,7 +1316,9 @@ async fn hot_queries_use_an_index() {
     };
     o.dispatch(visit.into()).await.expect("visit");
     let through = store.latest_sequence().expect("sequence");
-    store.thread_events_after("t1", after, through).expect("resume");
+    store
+        .thread_events_after("t1", after, through)
+        .expect("resume");
     store.events_after(after, through).expect("shell resume");
     store.thread_shell("t1").expect("shell");
     projection::thread_shell(&store, "t2").expect("shell");
@@ -886,16 +1326,29 @@ async fn hot_queries_use_an_index() {
 
     // Read whole on purpose: the sidebar lists every thread and project, the
     // newest sequence is the end of the key, and SQLite's own tables.
-    let whole = ["FROM threads WHERE deleted = 0", "FROM projects WHERE deleted = 0", "MAX(sequence)", "sqlite_", "pragma_"];
+    let whole = [
+        "FROM threads WHERE deleted = 0",
+        "FROM projects WHERE deleted = 0",
+        "MAX(sequence)",
+        "sqlite_",
+        "pragma_",
+    ];
     let mut statements = crate::util::locked(&seen).clone();
-    assert!(statements.len() > 10, "the workload was traced: {statements:?}");
+    assert!(
+        statements.len() > 10,
+        "the workload was traced: {statements:?}"
+    );
     // The check can fail: a statement no index serves must be reported.
     let unindexed = "SELECT sequence FROM events WHERE occurred_at = ?1";
     statements.insert(unindexed.to_owned());
     let mut scans = vec![];
     for sql in &statements {
         let head = sql.trim_start().to_ascii_uppercase();
-        if !["SELECT", "INSERT", "UPDATE", "DELETE"].iter().any(|k| head.starts_with(k)) || whole.iter().any(|w| sql.contains(w)) {
+        if !["SELECT", "INSERT", "UPDATE", "DELETE"]
+            .iter()
+            .any(|k| head.starts_with(k))
+            || whole.iter().any(|w| sql.contains(w))
+        {
             continue;
         }
         let plan: Vec<String> = store
@@ -903,17 +1356,32 @@ async fn hot_queries_use_an_index() {
             .with(|c| {
                 let mut st = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
                 // The plan does not depend on the values bound.
-                let unbound = rusqlite::params_from_iter(std::iter::repeat_n(rusqlite::types::Null, st.parameter_count()));
+                let unbound = rusqlite::params_from_iter(std::iter::repeat_n(
+                    rusqlite::types::Null,
+                    st.parameter_count(),
+                ));
                 st.query_map(unbound, |r| r.get::<_, String>(3))?.collect()
             })
             .unwrap_or_else(|e| panic!("no plan for {sql}: {e}"));
-        if let Some(scan) = plan.iter().find(|line| line.starts_with("SCAN") && !line.contains("USING") && !line.contains("CONSTANT")) {
-            scans.push(format!("{scan}\n    {}", sql.split_whitespace().collect::<Vec<_>>().join(" ")));
+        if let Some(scan) = plan.iter().find(|line| {
+            line.starts_with("SCAN") && !line.contains("USING") && !line.contains("CONSTANT")
+        }) {
+            scans.push(format!(
+                "{scan}\n    {}",
+                sql.split_whitespace().collect::<Vec<_>>().join(" ")
+            ));
         }
     }
-    let control = scans.iter().position(|s| s.contains(unindexed)).expect("the unindexed control statement is reported");
+    let control = scans
+        .iter()
+        .position(|s| s.contains(unindexed))
+        .expect("the unindexed control statement is reported");
     scans.remove(control);
-    assert!(scans.is_empty(), "statements that read a whole table:\n{}", scans.join("\n"));
+    assert!(
+        scans.is_empty(),
+        "statements that read a whole table:\n{}",
+        scans.join("\n")
+    );
 }
 
 /// A reply's flush is its turn item, in one commit; the last is the reply's
@@ -940,11 +1408,31 @@ async fn a_streamed_update_is_one_commit() {
     std::thread::sleep(Duration::from_millis(130));
     turn.assistant("live", "Hello there", true, None);
     assert_eq!(commits.load(Ordering::Relaxed), 2);
-    assert_eq!(written(&mut live), ["turn-item.updated"], "a streaming flush is the turn item alone");
+    assert_eq!(
+        written(&mut live),
+        ["turn-item.updated"],
+        "a streaming flush is the turn item alone"
+    );
     turn.assistant("live", "Hello there.", false, None);
     assert_eq!(commits.load(Ordering::Relaxed), 3);
-    assert_eq!(written(&mut live), ["message.updated", "turn-item.updated"], "the whole reply is written with its message");
-    turn.item("tool-1", Work::Command { input: "ls".into(), output: None, exit_code: None }, TurnItemStatus::Running);
+    assert_eq!(
+        written(&mut live),
+        ["message.updated", "turn-item.updated"],
+        "the whole reply is written with its message"
+    );
+    turn.item(
+        "tool-1",
+        Work::Command {
+            input: "ls".into(),
+            output: None,
+            exit_code: None,
+        },
+        TurnItemStatus::Running,
+    );
     assert_eq!(commits.load(Ordering::Relaxed), 4);
-    assert_eq!(written(&mut live), ["turn-item.updated"], "a tool item is one event");
+    assert_eq!(
+        written(&mut live),
+        ["turn-item.updated"],
+        "a tool item is one event"
+    );
 }

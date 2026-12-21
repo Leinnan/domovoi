@@ -11,8 +11,9 @@ use super::checkpoint::{Checkpoint, CheckpointScope};
 use super::common::Timestamp;
 use super::context::{ContextHandoff, ContextTransfer};
 use super::ids::{
-    CheckpointId, CheckpointScopeId, ContextHandoffId, ContextTransferId, MessageId, NodeId, PlanId, ProviderSessionId,
-    ProviderThreadId, ProviderTurnId, RunAttemptId, RunId, RuntimeRequestId, TurnItemId,
+    CheckpointId, CheckpointScopeId, ContextHandoffId, ContextTransferId, MessageId, NodeId,
+    PlanId, ProviderSessionId, ProviderThreadId, ProviderTurnId, RunAttemptId, RunId,
+    RuntimeRequestId, TurnItemId,
 };
 use super::message::ConversationMessage;
 use super::plan::PlanArtifact;
@@ -75,7 +76,12 @@ impl Record for ConversationMessage {
     }
 
     fn only_text_grew(old: &mut Arc<Self>, new: &mut Self) -> bool {
-        same_apart_from(Arc::make_mut(old), new, |message| &mut message.text, |message| &mut message.updated_at)
+        same_apart_from(
+            Arc::make_mut(old),
+            new,
+            |message| &mut message.text,
+            |message| &mut message.updated_at,
+        )
     }
 }
 
@@ -105,18 +111,32 @@ impl Record for TurnItem {
             return false;
         }
         match (Arc::make_mut(old), new) {
-            (Self::AssistantMessage(old), Self::AssistantMessage(new)) => {
-                same_apart_from(&mut **old, &mut **new, |item| &mut item.text, |item| &mut item.updated_at)
-            }
-            (Self::Reasoning(old), Self::Reasoning(new)) => {
-                same_apart_from(&mut **old, &mut **new, |item| &mut item.text, |item| &mut item.updated_at)
-            }
-            (Self::ProposedPlan(old), Self::ProposedPlan(new)) => {
-                same_apart_from(&mut **old, &mut **new, |item| &mut item.markdown, |item| &mut item.updated_at)
-            }
+            (Self::AssistantMessage(old), Self::AssistantMessage(new)) => same_apart_from(
+                &mut **old,
+                &mut **new,
+                |item| &mut item.text,
+                |item| &mut item.updated_at,
+            ),
+            (Self::Reasoning(old), Self::Reasoning(new)) => same_apart_from(
+                &mut **old,
+                &mut **new,
+                |item| &mut item.text,
+                |item| &mut item.updated_at,
+            ),
+            (Self::ProposedPlan(old), Self::ProposedPlan(new)) => same_apart_from(
+                &mut **old,
+                &mut **new,
+                |item| &mut item.markdown,
+                |item| &mut item.updated_at,
+            ),
             (Self::CommandExecution(old), Self::CommandExecution(new)) => {
                 old.output.is_some() == new.output.is_some()
-                    && same_apart_from(&mut **old, &mut **new, |item| &mut item.output, |item| &mut item.updated_at)
+                    && same_apart_from(
+                        &mut **old,
+                        &mut **new,
+                        |item| &mut item.output,
+                        |item| &mut item.updated_at,
+                    )
             }
             _ => false,
         }
@@ -266,7 +286,9 @@ records_by_id_field! {
 /// ordinals, the order of arrival (every record equal) for one that does not.
 fn order<T: Record>(a: &T, b: &T) -> Ordering {
     match (a.ordinal(), b.ordinal()) {
-        (Some(a_ordinal), Some(b_ordinal)) => a_ordinal.cmp(&b_ordinal).then_with(|| a.id().cmp(b.id())),
+        (Some(a_ordinal), Some(b_ordinal)) => {
+            a_ordinal.cmp(&b_ordinal).then_with(|| a.id().cmp(b.id()))
+        }
         _ => Ordering::Equal,
     }
 }
@@ -290,7 +312,10 @@ pub struct Records<T: Record> {
 
 impl<T: Record> Default for Records<T> {
     fn default() -> Self {
-        Self { records: Vec::new(), index: FxHashMap::default() }
+        Self {
+            records: Vec::new(),
+            index: FxHashMap::default(),
+        }
     }
 }
 
@@ -386,7 +411,10 @@ impl<T: Record> Records<T> {
                 }
             }
         }
-        if !collection.records.is_sorted_by(|a, b| order(&**a, &**b) != Ordering::Greater) {
+        if !collection
+            .records
+            .is_sorted_by(|a, b| order(&**a, &**b) != Ordering::Greater)
+        {
             collection.records.sort_by(|a, b| order(&**a, &**b));
             collection.reindex(0..collection.records.len());
         }
@@ -401,10 +429,15 @@ impl<T: Record> Records<T> {
                 let only_text_grew = T::only_text_grew(held, &mut record);
                 let reordered = held.ordinal() != record.ordinal();
                 *held = Arc::new(record);
-                Put::Replaced { moved: reordered && self.reposition(at), only_text_grew }
+                Put::Replaced {
+                    moved: reordered && self.reposition(at),
+                    only_text_grew,
+                }
             }
             None => {
-                let at = self.records.partition_point(|held| order(&**held, &record) != Ordering::Greater);
+                let at = self
+                    .records
+                    .partition_point(|held| order(&**held, &record) != Ordering::Greater);
                 let at_end = at == self.records.len();
                 self.records.insert(at, Arc::new(record));
                 self.reindex(at..self.records.len());
@@ -439,7 +472,9 @@ impl<T: Record> Records<T> {
     /// that its ordinal changed; whether that is another place.
     fn reposition(&mut self, from: usize) -> bool {
         let record = self.records.remove(from);
-        let to = self.records.partition_point(|held| order(&**held, &*record) != Ordering::Greater);
+        let to = self
+            .records
+            .partition_point(|held| order(&**held, &*record) != Ordering::Greater);
         self.records.insert(to, record);
         self.reindex(from.min(to)..from.max(to) + 1);
         to != from

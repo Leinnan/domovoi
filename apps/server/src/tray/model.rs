@@ -44,7 +44,12 @@ pub struct MenuModel {
 /// `status` is `None` until the server reports in. `busy` while a change the
 /// user asked for is under way; `flash` is a short-lived confirmation
 /// ("Pairing link copied") shown in place of the status line.
-pub fn model(status: Option<&ServerStatus>, busy: bool, flash: Option<&str>, launch_at_login: bool) -> MenuModel {
+pub fn model(
+    status: Option<&ServerStatus>,
+    busy: bool,
+    flash: Option<&str>,
+    launch_at_login: bool,
+) -> MenuModel {
     let Some(status) = status else {
         return MenuModel {
             status_line: "Domovoi Server is starting…".into(),
@@ -76,7 +81,14 @@ pub fn model(status: Option<&ServerStatus>, busy: bool, flash: Option<&str>, lau
             .devices
             .iter()
             .filter(|d| d.remote)
-            .map(|d| DeviceRow { id: d.id.clone(), label: if d.connected { format!("{} (connected)", d.label) } else { d.label.clone() } })
+            .map(|d| DeviceRow {
+                id: d.id.clone(),
+                label: if d.connected {
+                    format!("{} (connected)", d.label)
+                } else {
+                    d.label.clone()
+                },
+            })
             .collect(),
         icon: match &status.phase {
             Phase::Failed(_) => IconKind::Error,
@@ -105,11 +117,25 @@ mod tests {
     use crate::control::Device;
 
     fn device(label: &str, remote: bool, connected: bool) -> Device {
-        Device { id: format!("id-{label}"), label: label.into(), kind: "mobile".into(), remote, connected, last_seen: None }
+        Device {
+            id: format!("id-{label}"),
+            label: label.into(),
+            kind: "mobile".into(),
+            remote,
+            connected,
+            last_seen: None,
+        }
     }
 
     fn status(phase: Phase, devices: Vec<Device>) -> ServerStatus {
-        ServerStatus { enabled: !matches!(phase, Phase::Off), phase, endpoint_id: "abc".into(), devices, push_configured: false, push_devices: 0 }
+        ServerStatus {
+            enabled: !matches!(phase, Phase::Off),
+            phase,
+            endpoint_id: "abc".into(),
+            devices,
+            push_configured: false,
+            push_devices: 0,
+        }
     }
 
     #[test]
@@ -126,42 +152,101 @@ mod tests {
         assert!(!off.remote_checked && off.remote_enabled && !off.pairing_enabled);
         assert_eq!(off.icon, IconKind::Off);
         let starting = model(Some(&status(Phase::Starting, vec![])), false, None, false);
-        assert!(starting.remote_checked, "the switch shows what was asked for");
+        assert!(
+            starting.remote_checked,
+            "the switch shows what was asked for"
+        );
         assert!(!starting.remote_enabled && !starting.pairing_enabled);
     }
 
     #[test]
     fn online_counts_remote_devices_only() {
         let s = status(
-            Phase::Online { relay: Some("https://relay".into()), lan_only: false },
-            vec![device("Browser", false, true), device("iPhone", true, true), device("iPad", true, false)],
+            Phase::Online {
+                relay: Some("https://relay".into()),
+                lan_only: false,
+            },
+            vec![
+                device("Browser", false, true),
+                device("iPhone", true, true),
+                device("iPad", true, false),
+            ],
         );
         let m = model(Some(&s), false, None, true);
         assert_eq!(m.status_line, "Remote access on · 2 devices, 1 connected");
-        assert_eq!(m.tooltip, "Domovoi Server: Remote access on · 2 devices, 1 connected");
+        assert_eq!(
+            m.tooltip,
+            "Domovoi Server: Remote access on · 2 devices, 1 connected"
+        );
         assert_eq!(m.icon, IconKind::Connected);
         assert!(m.pairing_enabled && m.remote_checked && m.remote_enabled && m.launch_at_login);
-        assert_eq!(m.devices, vec![DeviceRow { id: "id-iPhone".into(), label: "iPhone (connected)".into() }, DeviceRow { id: "id-iPad".into(), label: "iPad".into() }]);
+        assert_eq!(
+            m.devices,
+            vec![
+                DeviceRow {
+                    id: "id-iPhone".into(),
+                    label: "iPhone (connected)".into()
+                },
+                DeviceRow {
+                    id: "id-iPad".into(),
+                    label: "iPad".into()
+                }
+            ]
+        );
         // A browser on this machine does not light the icon.
-        let local_only = status(Phase::Online { relay: None, lan_only: true }, vec![device("Browser", false, true)]);
+        let local_only = status(
+            Phase::Online {
+                relay: None,
+                lan_only: true,
+            },
+            vec![device("Browser", false, true)],
+        );
         let m = model(Some(&local_only), false, None, false);
         assert_eq!(m.icon, IconKind::On);
-        assert_eq!(m.status_line, "Remote access on (local network) · no devices paired");
+        assert_eq!(
+            m.status_line,
+            "Remote access on (local network) · no devices paired"
+        );
     }
 
     #[test]
     fn failure_busy_and_flash() {
-        let failed = model(Some(&status(Phase::Failed("binding the iroh endpoint: address in use".into()), vec![])), false, None, false);
+        let failed = model(
+            Some(&status(
+                Phase::Failed("binding the iroh endpoint: address in use".into()),
+                vec![],
+            )),
+            false,
+            None,
+            false,
+        );
         assert_eq!(failed.icon, IconKind::Error);
         assert_eq!(failed.status_line, "Remote access failed to start");
-        assert_eq!(failed.error_line.as_deref(), Some("binding the iroh endpoint: address in use"));
+        assert_eq!(
+            failed.error_line.as_deref(),
+            Some("binding the iroh endpoint: address in use")
+        );
         assert!(failed.remote_enabled, "it can be tried again");
-        let long = model(Some(&status(Phase::Failed("x".repeat(300)), vec![])), false, None, false);
+        let long = model(
+            Some(&status(Phase::Failed("x".repeat(300)), vec![])),
+            false,
+            None,
+            false,
+        );
         assert_eq!(long.error_line.unwrap().chars().count(), 90);
-        let s = status(Phase::Online { relay: None, lan_only: false }, vec![]);
+        let s = status(
+            Phase::Online {
+                relay: None,
+                lan_only: false,
+            },
+            vec![],
+        );
         let busy = model(Some(&s), true, Some("Pairing link copied"), false);
         assert!(!busy.remote_enabled);
         assert_eq!(busy.status_line, "Pairing link copied");
-        assert!(busy.tooltip.contains("no relay yet"), "the tooltip keeps the real status");
+        assert!(
+            busy.tooltip.contains("no relay yet"),
+            "the tooltip keeps the real status"
+        );
     }
 }

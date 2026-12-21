@@ -1,8 +1,12 @@
 package com.crayen.domovoi.ui.tools
 
+import com.crayen.domovoi.app.DiffChangeKind
+import com.crayen.domovoi.app.GitFileDiffView
+import com.crayen.domovoi.app.ChangedFileView
 import androidx.activity.compose.BackHandler
 import com.crayen.domovoi.ui.common.copyText
 import com.crayen.domovoi.ui.common.ImageViewer
+import com.crayen.domovoi.app.FilesMode
 import com.crayen.domovoi.app.ImageView
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.material.icons.outlined.Share
@@ -15,6 +19,7 @@ import android.content.Intent
 import android.content.Context
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -127,7 +132,9 @@ import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -135,9 +142,11 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.compose.SubcomposeAsyncImage
+import com.crayen.domovoi.app.CommitDraftView
 import com.crayen.domovoi.app.Event
 import com.crayen.domovoi.app.FileEntryView
 import com.crayen.domovoi.core.Core
@@ -167,100 +176,104 @@ private val TabRole = Modifier.semantics { role = Role.Tab }
 /** The thread's changes, by source (all, a turn, uncommitted), file by file. */
 @Composable
 fun DiffScreen(core: Core, nav: Navigator, onBack: (() -> Unit)?) {
+    FilesToolScreen(core, nav, onBack, initial = FilesMode.CHANGES)
+}
+
+/** Changes for review, with the editor's notion of a file to quote a line into the thread. */
+@Composable
+private fun DiffBody(core: Core, nav: Navigator?, listState: LazyListState, bottom: Dp) {
     val panel by core.view.panel.watch()
     val threadId by core.view.threadId.watch()
     val diff = panel.diff
-    LaunchedEffect(Unit) { core.update(Event.ShowPanel("diff")) }
-    ToolScaffold("Changes", onBack, actions = { IconButton(onClick = { core.update(Event.ShowPanel("diff")) }) { Icon(Icons.Outlined.Refresh, "Refresh") } }) { padding ->
-        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(top = padding.calculateTopPadding(), bottom = padding.calculateBottomPadding() + Space.xl)) {
-            if (diff.sources.size > 1) item("sources") {
-                Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = Space.l, vertical = Space.s), horizontalArrangement = Arrangement.spacedBy(Space.s)) {
-                    diff.sources.forEach { s -> FilterChip(selected = s.value == diff.selectedSource, onClick = { core.update(Event.SelectDiffSource(s.value)) }, label = { Text(s.label) }) }
-                }
+    LazyColumn(Modifier.fillMaxSize(), state = listState, contentPadding = PaddingValues(bottom = bottom + Space.xl)) {
+        if (diff.sources.size > 1) item("sources") {
+            Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = Space.l, vertical = Space.s), horizontalArrangement = Arrangement.spacedBy(Space.s)) {
+                diff.sources.forEach { s -> FilterChip(selected = s.value == diff.selectedSource, onClick = { core.update(Event.SelectDiffSource(s.value)) }, label = { Text(s.label) }) }
             }
-            when {
-                diff.loading && diff.files.isEmpty() -> item("loading") { Box(Modifier.fillMaxWidth().padding(Space.xxl), contentAlignment = Alignment.Center) { CircularProgressIndicator() } }
-                diff.error != null -> item("error") { EmptyState(Icons.Outlined.Warning, "Couldn't load the changes", diff.error) }
-                diff.files.isEmpty() -> item("none") { EmptyState(Icons.Outlined.CheckCircle, "No changes") }
-            }
-            items(diff.files, key = { it.path }) { file ->
-                var open by rememberSaveable(file.path) { mutableStateOf(diff.files.size <= 3) }
-                Column(Modifier.padding(horizontal = Space.m, vertical = Space.xs)) {
-                    Surface(color = MaterialTheme.colorScheme.surfaceContainerLow, shape = MaterialTheme.shapes.medium) {
-                        Column {
-                            Row(
-                                Modifier.fillMaxWidth().clickable(role = Role.Button, onClickLabel = if (open) "Hide the changes" else "Show the changes") { open = !open }.padding(horizontal = Space.m, vertical = Space.m),
-                                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.s),
-                            ) {
-                                Icon(Icons.Outlined.ChevronRight, null, modifier = Modifier.size(18.dp).rotate(if (open) 90f else 0f))
-                                // The counts in words ("3 added, 1 removed", not "+3 −1").
-                                DiffFileHeader(file, Modifier.weight(1f).clearAndSetSemantics { contentDescription = diffFileSpoken(file) })
-                            }
-                            AnimatedVisibility(open) {
-                                Box(Modifier.padding(start = Space.s, end = Space.s, bottom = Space.s)) {
-                                    DiffFileBody(file, onLine = if (threadId == null) null else { text ->
-                                        // Quoted into the thread's message, which opens again.
-                                        core.update(Event.AppendToDraft(text))
-                                        nav.back()
-                                    })
-                                }
+        }
+        when {
+            diff.loading && diff.files.isEmpty() -> item("loading") { Box(Modifier.fillMaxWidth().padding(Space.xxl), contentAlignment = Alignment.Center) { CircularProgressIndicator() } }
+            diff.error != null -> item("error") { EmptyState(Icons.Outlined.Warning, "Couldn't load the changes", diff.error) }
+            diff.files.isEmpty() -> item("none") { EmptyState(Icons.Outlined.CheckCircle, "No changes") }
+        }
+        items(diff.files, key = { it.path }) { file ->
+            var open by rememberSaveable(file.path) { mutableStateOf(diff.files.size <= 3) }
+            Column(Modifier.padding(horizontal = Space.m, vertical = Space.xs)) {
+                Surface(color = MaterialTheme.colorScheme.surfaceContainerLow, shape = MaterialTheme.shapes.medium) {
+                    Column {
+                        Row(
+                            Modifier.fillMaxWidth().clickable(role = Role.Button, onClickLabel = if (open) "Hide the changes" else "Show the changes") { open = !open }.padding(horizontal = Space.m, vertical = Space.m),
+                            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.s),
+                        ) {
+                            Icon(Icons.Outlined.ChevronRight, null, modifier = Modifier.size(18.dp).rotate(if (open) 90f else 0f))
+                            // The counts in words ("3 added, 1 removed", not "+3 −1").
+                            DiffFileHeader(file, Modifier.weight(1f).clearAndSetSemantics { contentDescription = diffFileSpoken(file) })
+                        }
+                        AnimatedVisibility(open) {
+                            Box(Modifier.padding(start = Space.s, end = Space.s, bottom = Space.s)) {
+                                DiffFileBody(file, onLine = if (threadId == null) null else { text ->
+                                    // Quoted into the thread's message, which opens again.
+                                    core.update(Event.AppendToDraft(text))
+                                    nav?.back()
+                                })
                             }
                         }
                     }
                 }
             }
-            if (diff.truncated) item("truncated") { Text("Some changes are too large to show.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(Space.l)) }
         }
+        if (diff.truncated) item("truncated") { Text("Some changes are too large to show.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(Space.l)) }
     }
 }
 
 // ---- files ----
 
-/** The project's files as a tree, with search and a preview. */
+/** Changes and the file tree are one workspace destination with two views. */
 @Composable
-fun FilesScreen(core: Core, onBack: (() -> Unit)?) {
+private fun FilesToolScreen(core: Core, nav: Navigator?, onBack: (() -> Unit)?, initial: FilesMode) {
     val panel by core.view.panel.watch()
+    val mode = panel.filesMode
     val files = panel.files
     var query by rememberSaveable { mutableStateOf(files.query) }
     var previewing by remember { mutableStateOf<String?>(null) }
+    val diffList = rememberLazyListState()
+    val filesList = rememberLazyListState()
     // A thread is open: a file can be mentioned in its message.
     val threadId by core.view.threadId.watch()
-    val connection by core.view.connection.watch()
     val context = LocalContext.current
     val mention: ((String) -> Unit)? = if (threadId == null) null else { path ->
         core.update(Event.AppendToDraft("@$path "))
         Toast.makeText(context, "Added to your message", Toast.LENGTH_SHORT).show()
     }
-    LaunchedEffect(Unit) { core.update(Event.ShowPanel("files")) }
+    LaunchedEffect(Unit) {
+        core.update(Event.ShowPanel(if (initial == FilesMode.CHANGES) "diff" else "files"))
+    }
     // A file opened elsewhere (the palette's Go to file or a search match): show it.
     LaunchedEffect(files.preview?.path, files.preview?.loading) {
         files.preview?.takeIf { it.loading }?.let { previewing = it.path }
     }
-    ToolScaffold("Files", onBack) { padding ->
+    ToolScaffold("Files", onBack, actions = {
+        IconButton(onClick = {
+            if (mode == FilesMode.CHANGES) core.update(Event.SelectDiffSource(panel.diff.selectedSource))
+            else core.update(Event.ShowPanel("files"))
+        }) { Icon(Icons.Outlined.Refresh, "Refresh") }
+    }) { padding ->
         Column(Modifier.fillMaxSize().padding(top = padding.calculateTopPadding())) {
-            OutlinedTextField(
-                value = query, onValueChange = { query = it; core.update(Event.SetFileQuery(it)) },
-                placeholder = { Text("Find a file") }, leadingIcon = { Icon(Icons.Outlined.Search, null) }, singleLine = true,
-                modifier = Modifier.fillMaxWidth().padding(horizontal = Space.l, vertical = Space.s),
-            )
-            val list = if (query.isNotEmpty()) files.results else files.entries
-            if (files.loading && list.isEmpty()) LinearProgressIndicator(Modifier.fillMaxWidth())
-            // Nothing to list: say whether the folder is empty, the search found nothing, or the server is away.
-            if (list.isEmpty() && !files.loading) {
-                if (query.isEmpty()) EmptyState(Icons.Outlined.Folder, "No files", if (connection.state == "connected") "This folder is empty." else "Not connected to the server.")
-                else EmptyState(Icons.Outlined.Search, "No results", "Nothing matches “$query”.")
+            Row(Modifier.padding(horizontal = Space.l, vertical = Space.s), horizontalArrangement = Arrangement.spacedBy(Space.s)) {
+                FilterChip(
+                    selected = mode == FilesMode.CHANGES,
+                    onClick = { core.update(Event.SelectFilesMode(FilesMode.CHANGES)) },
+                    label = { Text("Changes") },
+                )
+                FilterChip(
+                    selected = mode == FilesMode.ALLFILES,
+                    onClick = { core.update(Event.SelectFilesMode(FilesMode.ALLFILES)) },
+                    label = { Text("All files") },
+                )
             }
-            LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = padding.calculateBottomPadding() + Space.xl)) {
-                items(list, key = { it.path }) { entry -> FileRow(entry, flat = query.isNotEmpty(), mention = mention) {
-                    if (entry.directory) core.update(Event.ToggleDirectory(entry.path)) else { previewing = entry.path; core.update(Event.OpenFile(entry.path)) }
-                } }
-                // More coming into a tree already shown (a folder opening).
-                if (files.loading && list.isNotEmpty()) item("loading") {
-                    Row(Modifier.fillMaxWidth().padding(horizontal = Space.l, vertical = Space.s), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.s)) {
-                        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
-                        Text("Loading…", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                }
+            when (mode) {
+                FilesMode.CHANGES -> DiffBody(core, nav, diffList, padding.calculateBottomPadding())
+                FilesMode.ALLFILES -> FilesBody(core, query, { query = it }, filesList, mention, padding.calculateBottomPadding()) { previewing = it }
             }
         }
     }
@@ -272,6 +285,55 @@ fun FilesScreen(core: Core, onBack: (() -> Unit)?) {
             ask = mention?.let { add -> { add(preview.path); previewing = null } },
         ) { previewing = null }
     }
+}
+
+@Composable
+private fun FilesBody(
+    core: Core,
+    query: String,
+    onQuery: (String) -> Unit,
+    listState: LazyListState,
+    mention: ((String) -> Unit)?,
+    bottom: Dp,
+    onPreview: (String) -> Unit,
+) {
+    val panel by core.view.panel.watch()
+    val files = panel.files
+    val connection by core.view.connection.watch()
+    Column(Modifier.fillMaxSize()) {
+        OutlinedTextField(
+            value = query, onValueChange = { onQuery(it); core.update(Event.SetFileQuery(it)) },
+            placeholder = { Text("Find a file") }, leadingIcon = { Icon(Icons.Outlined.Search, null) }, singleLine = true,
+            modifier = Modifier.fillMaxWidth().padding(horizontal = Space.l, vertical = Space.s),
+        )
+        val list = if (query.isNotEmpty()) files.results else files.entries
+        if (files.loading && list.isEmpty()) LinearProgressIndicator(Modifier.fillMaxWidth())
+        // Nothing to list: say whether the folder is empty, the search found nothing, or the server is away.
+        if (list.isEmpty() && !files.loading) {
+            if (query.isEmpty()) EmptyState(Icons.Outlined.Folder, "No files", if (connection.state == "connected") "This folder is empty." else "Not connected to the server.")
+            else EmptyState(Icons.Outlined.Search, "No results", "Nothing matches “$query”.")
+        }
+        LazyColumn(Modifier.fillMaxSize(), state = listState, contentPadding = PaddingValues(bottom = bottom + Space.xl)) {
+            items(list, key = { it.path }) { entry -> FileRow(entry, flat = query.isNotEmpty(), mention = mention) {
+                if (entry.directory) core.update(Event.ToggleDirectory(entry.path)) else { onPreview(entry.path); core.update(Event.OpenFile(entry.path)) }
+            } }
+            // More coming into a tree already shown (a folder opening).
+            if (files.loading && list.isNotEmpty()) item("loading") {
+                Row(Modifier.fillMaxWidth().padding(horizontal = Space.l, vertical = Space.s), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.s)) {
+                    CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                    Text("Loading…", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
+    }
+}
+
+// ---- files ----
+
+/** The project's files as a tree, with search and a preview. */
+@Composable
+fun FilesScreen(core: Core, nav: Navigator? = null, onBack: (() -> Unit)?) {
+    FilesToolScreen(core, nav, onBack, initial = FilesMode.ALLFILES)
 }
 
 /**
@@ -478,6 +540,47 @@ private fun FileRow(entry: FileEntryView, flat: Boolean, mention: ((String) -> U
 
 // ---- git ----
 
+/**
+ * What the next commit says, and the button that has the server's commit message model write it
+ * (`CommitDraftFields`). The core keeps the text for each workspace; the fields load it again when it replaced theirs.
+ */
+@Composable
+internal fun CommitDraftFields(commit: CommitDraftView, send: (Event) -> Unit) {
+    var subject by remember(commit.commitWorkspace, commit.commitRevision) { mutableStateOf(commit.commitSubject) }
+    var description by remember(commit.commitWorkspace, commit.commitRevision) { mutableStateOf(commit.commitDescription) }
+    OutlinedTextField(
+        subject, { subject = it.replace('\n', ' '); send(Event.SetCommitSubject(subject)) },
+        label = { Text("Subject") }, singleLine = true, enabled = !commit.commitLocked, modifier = Modifier.fillMaxWidth(),
+        keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
+    )
+    OutlinedTextField(
+        description, { description = it; send(Event.SetCommitDescription(it)) },
+        label = { Text("Description (optional)") }, minLines = 3, maxLines = 10, enabled = !commit.commitLocked, modifier = Modifier.fillMaxWidth(),
+        keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
+    )
+    val writing = commit.commitGenerating
+    if (writing != null) {
+        Row(
+            Modifier.semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite },
+            horizontalArrangement = Arrangement.spacedBy(Space.s), verticalAlignment = Alignment.CenterVertically,
+        ) {
+            CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+            Text("Generating with $writing…", color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    } else if (commit.commitGenerateOffered) {
+        OutlinedButton(onClick = { send(Event.GenerateCommitMessage) }, enabled = commit.canGenerateCommit) { Text("Generate") }
+        commit.commitGenerateHint?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+    }
+    commit.commitError?.let { Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
+    if (commit.commitConfirming) AlertDialog(
+        onDismissRequest = { send(Event.ConfirmCommitGeneration(false)) },
+        title = { Text("Replace the commit message?") },
+        text = { Text("The generated subject and description take the place of what is written here.") },
+        confirmButton = { TextButton(onClick = { send(Event.ConfirmCommitGeneration(true)) }) { Text("Replace") } },
+        dismissButton = { TextButton(onClick = { send(Event.ConfirmCommitGeneration(false)) }) { Text("Cancel") } },
+    )
+}
+
 /** Branch, changes, commit, push, pull and pull requests (`GitScreen`). */
 @Composable
 fun GitScreen(
@@ -489,28 +592,17 @@ fun GitScreen(
     val panel by core.view.panel.watch()
     val git = panel.git
     val uri = LocalUriHandler.current
-    var message by rememberSaveable { mutableStateOf("") }
     var branchMenu by remember { mutableStateOf(false) }
     var newBranch by remember { mutableStateOf(false) }
     var confirming by remember { mutableStateOf<String?>(null) }
     var removing by remember { mutableStateOf<Pair<WorktreeView, Boolean>?>(null) }
     var newWorktree by remember { mutableStateOf(false) }
     val hasChanges = git.changedFiles.isNotEmpty()
-    val hasMessage = message.isNotBlank()
+    val commit = git.commit
     val canPush = git.hasRemote && (git.ahead > 0u || !git.hasUpstream)
     val tints = LocalTints.current
     var switchingTo by remember { mutableStateOf<String?>(null) }
-    // The message stays until the commit has worked (`GitScreen.committing`).
-    var committing by remember { mutableStateOf(false) }
-    fun run(action: String) {
-        core.update(Event.GitAction(action, message))
-        if (action.startsWith("commit")) committing = true
-    }
-    LaunchedEffect(git.busy) {
-        if (git.busy || !committing) return@LaunchedEffect
-        committing = false
-        if (git.error == null) message = ""
-    }
+    fun run(action: String) = core.update(Event.GitAction(action))
     switchingTo?.let { branch ->
         val n = git.changedFiles.size
         AlertDialog(
@@ -591,25 +683,18 @@ fun GitScreen(
                         )
                         if (!hasChanges) Text("Working tree clean", color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = Space.l, vertical = Space.s))
                         git.changedFiles.forEach { file ->
-                            Row(
-                                // One element a file, its counts in words.
-                                Modifier.fillMaxWidth().clearAndSetSemantics { contentDescription = "${file.path}, ${file.insertions} added, ${file.deletions} removed" }.padding(horizontal = Space.l, vertical = Space.xs),
-                                horizontalArrangement = Arrangement.spacedBy(Space.s),
-                            ) {
-                                Text(file.path, fontFamily = Mono, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.StartEllipsis, modifier = Modifier.weight(1f))
-                                Text("+${file.insertions}", color = tints.success, style = MaterialTheme.typography.labelMedium)
-                                Text("−${file.deletions}", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelMedium)
-                            }
+                            GitChangedFile(file, git.fileDiffs.firstOrNull { it.path == file.path }, core::update)
                         }
-                        if (hasChanges) {
+                        // Also with a clean tree while there is something to say about the last commit.
+                        if (hasChanges || commit.commitGenerating != null || commit.commitError != null) {
                             SectionHeader("Commit", Modifier.sectionHeading())
                             Column(Modifier.padding(horizontal = Space.l), verticalArrangement = Arrangement.spacedBy(Space.s)) {
-                                OutlinedTextField(message, { message = it }, label = { Text("Commit message") }, minLines = 1, maxLines = 5, modifier = Modifier.fillMaxWidth(), supportingText = { if (!hasMessage) Text("Commits need a message.") })
+                                CommitDraftFields(commit) { core.update(it) }
                                 Row(horizontalArrangement = Arrangement.spacedBy(Space.s)) {
-                                    Button(onClick = { run("commit") }, enabled = !git.busy && hasMessage) { Text("Commit") }
-                                    if (git.hasRemote) FilledTonalButton(onClick = { confirming = "commit_push" }, enabled = !git.busy && hasMessage) { Text("Commit & push") }
+                                    Button(onClick = { run("commit") }, enabled = commit.canCommit) { Text("Commit") }
+                                    if (git.hasRemote) FilledTonalButton(onClick = { confirming = "commit_push" }, enabled = commit.canCommit) { Text("Commit & push") }
                                 }
-                                if (git.hasRemote && git.pullRequest == null) OutlinedButton(onClick = { confirming = "commit_push_pr" }, enabled = !git.busy && hasMessage) { Text("Commit, push & open PR") }
+                                if (git.hasRemote && git.pullRequest == null) OutlinedButton(onClick = { confirming = "commit_push_pr" }, enabled = commit.canCommit) { Text("Commit, push & open PR") }
                             }
                         }
                         if (git.hasRemote) {
@@ -718,6 +803,76 @@ fun GitScreen(
             core.update(Event.CreateBranch(it))
         }
     }
+}
+
+/**
+ * A changed file of the Git screen, with its change opened underneath. The
+ * core owns whether it is open, and loads its lines only then
+ * (`GitChangedFileRow`).
+ */
+@Composable
+internal fun GitChangedFile(file: ChangedFileView, diff: GitFileDiffView?, send: (Event) -> Unit) {
+    val tints = LocalTints.current
+    val open = diff?.expanded == true
+    Column {
+        Row(
+            Modifier.fillMaxWidth()
+                .clickable(role = Role.Button, onClickLabel = if (open) "Hide the change" else "Show the change") { send(Event.SetGitFileExpanded(file.path, !open)) }
+                // One element a file, its counts in words.
+                .semantics { stateDescription = if (open) "Expanded" else "Collapsed" }
+                .heightIn(min = 48.dp).padding(horizontal = Space.l, vertical = Space.xs),
+            horizontalArrangement = Arrangement.spacedBy(Space.s),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(Icons.Outlined.ChevronRight, null, modifier = Modifier.size(18.dp).rotate(if (open) 90f else 0f))
+            Row(
+                Modifier.weight(1f).clearAndSetSemantics { contentDescription = "${file.path}, ${file.insertions} added, ${file.deletions} removed" },
+                horizontalArrangement = Arrangement.spacedBy(Space.s),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(file.path, fontFamily = Mono, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.StartEllipsis, modifier = Modifier.weight(1f))
+                Text("+${file.insertions}", color = tints.success, style = MaterialTheme.typography.labelMedium)
+                Text("−${file.deletions}", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelMedium)
+            }
+        }
+        if (open) Column(Modifier.padding(start = Space.l, end = Space.l, bottom = Space.s), verticalArrangement = Arrangement.spacedBy(Space.xs)) {
+            GitFileChange(diff) { send(Event.ReloadGitFileDiff(file.path)) }
+        }
+    }
+}
+
+@Composable
+private fun GitFileChange(diff: GitFileDiffView, retry: () -> Unit) {
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant
+    val small = MaterialTheme.typography.bodySmall
+    val shown = diff.file
+    val error = diff.error
+    if (diff.loading) Row(horizontalArrangement = Arrangement.spacedBy(Space.s), verticalAlignment = Alignment.CenterVertically) {
+        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+        Text(if (shown == null) "Loading change…" else "Refreshing…", style = small, color = muted)
+    }
+    when {
+        error != null -> Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(error, style = small, color = MaterialTheme.colorScheme.error, modifier = Modifier.weight(1f))
+            TextButton(onClick = retry) { Text("Retry") }
+        }
+        shown != null && shown.hunks.isNotEmpty() -> DiffFileBody(shown)
+        shown != null && !diff.truncated -> Text(
+            when (shown.change) {
+                DiffChangeKind.BINARY -> "Binary file: its contents have no text diff."
+                DiffChangeKind.RENAMED -> "Renamed without changes to its contents."
+                DiffChangeKind.ADDED -> "The added file is empty."
+                DiffChangeKind.DELETED -> "The deleted file was empty."
+                else -> "No line changes to show."
+            },
+            style = small, color = muted,
+        )
+        shown == null && !diff.loading && !diff.truncated -> Text("No change to show.", style = small, color = muted)
+    }
+    if (diff.truncated) Text(
+        if (shown?.hunks?.isNotEmpty() == true) "Only part of this file's change fits; the rest is not shown." else "This change is too large to show.",
+        style = small, color = LocalTints.current.caution,
+    )
 }
 
 /** A script's icon by its kind. */

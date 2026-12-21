@@ -11,13 +11,19 @@
 //! A turn a limit stopped fails as `usage_limit` with the time the limit
 //! resets, which the thread's limit recovery (`usage_recovery`) waits for.
 
-#![expect(clippy::disallowed_types, reason = "the providers' rate limit messages, read as each sends them")]
+#![expect(
+    clippy::disallowed_types,
+    reason = "the providers' rate limit messages, read as each sends them"
+)]
 
+use domovoi_model::typed::{
+    ForwardList, ServerProviderUsageLimits, ServerProviderUsageWindow,
+    ServerProviderUsageWindowKind, Timestamp,
+};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{OnceLock, RwLock};
-use domovoi_model::typed::{ForwardList, ServerProviderUsageLimits, ServerProviderUsageWindow, ServerProviderUsageWindowKind, Timestamp};
 
 static LIMITS: RwLock<Option<HashMap<String, ServerProviderUsageLimits>>> = RwLock::new(None);
 static FILE: OnceLock<PathBuf> = OnceLock::new();
@@ -29,7 +35,10 @@ const MONTH_MINS: u64 = 30 * 24 * 60;
 /// Loads the limits remembered in `dir` and remembers new ones there.
 pub fn init(dir: &std::path::Path) {
     let file = dir.join("provider-usage-limits.json");
-    if let Some(saved) = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str::<HashMap<String, ServerProviderUsageLimits>>(&t).ok()) {
+    if let Some(saved) = std::fs::read_to_string(&file)
+        .ok()
+        .and_then(|t| serde_json::from_str::<HashMap<String, ServerProviderUsageLimits>>(&t).ok())
+    {
         let mut all = LIMITS.write().unwrap_or_else(|e| e.into_inner());
         let all = all.get_or_insert_with(HashMap::new);
         for (instance, limits) in saved {
@@ -42,7 +51,12 @@ pub fn init(dir: &std::path::Path) {
 /// Writes the limits to the file and tells clients (something changed).
 fn changed() {
     if let Some(file) = FILE.get() {
-        let text = LIMITS.read().unwrap_or_else(|e| e.into_inner()).as_ref().map(|all| serde_json::to_string(all).unwrap_or_default()).unwrap_or_else(|| "{}".into());
+        let text = LIMITS
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|all| serde_json::to_string(all).unwrap_or_default())
+            .unwrap_or_else(|| "{}".into());
         let tmp = file.with_extension("json.tmp");
         if std::fs::write(&tmp, text).is_ok() {
             let _ = std::fs::rename(&tmp, file);
@@ -53,11 +67,24 @@ fn changed() {
 
 /// Whether the instance's limits were checked more than `age` ago (or never).
 pub fn stale(instance: &str, age: std::time::Duration) -> bool {
-    let Some(limits) = get(instance) else { return true };
-    crate::time_fmt::millis_from_iso(limits.checked_at.as_str()).is_none_or(|checked| crate::time_fmt::now_millis() - checked > age.as_millis() as i64)
+    let Some(limits) = get(instance) else {
+        return true;
+    };
+    if limits.windows.is_empty()
+        && limits
+            .unavailable
+            .as_ref()
+            .and_then(|u| u.message.as_deref())
+            .is_some_and(|m| m == crate::antigravity::limits::NO_AGENT)
+    {
+        return true;
+    }
+    crate::time_fmt::millis_from_iso(limits.checked_at.as_str())
+        .is_none_or(|checked| crate::time_fmt::now_millis() - checked > age.as_millis() as i64)
 }
 
-static ATTEMPTS: std::sync::Mutex<Option<HashMap<String, std::time::Instant>>> = std::sync::Mutex::new(None);
+static ATTEMPTS: std::sync::Mutex<Option<HashMap<String, std::time::Instant>>> =
+    std::sync::Mutex::new(None);
 
 /// Whether the instance's limits may be asked for now by the periodic
 /// refresh: not if they were asked for less than `age` ago, whatever came of
@@ -71,7 +98,10 @@ pub fn claim_attempt(instance: &str, age: std::time::Duration) -> bool {
 fn claim_attempt_at(instance: &str, age: std::time::Duration, now: std::time::Instant) -> bool {
     let mut attempts = crate::util::locked(&ATTEMPTS);
     let attempts = attempts.get_or_insert_with(HashMap::new);
-    if attempts.get(instance).is_some_and(|last| now.saturating_duration_since(*last) < age) {
+    if attempts
+        .get(instance)
+        .is_some_and(|last| now.saturating_duration_since(*last) < age)
+    {
         return false;
     }
     attempts.insert(instance.to_owned(), now);
@@ -80,7 +110,12 @@ fn claim_attempt_at(instance: &str, age: std::time::Duration, now: std::time::In
 
 /// The instance's limits as last reported.
 pub fn get(instance: &str) -> Option<ServerProviderUsageLimits> {
-    LIMITS.read().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(instance).cloned()
+    LIMITS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()?
+        .get(instance)
+        .cloned()
 }
 
 /// Replaces the windows `windows` names; the provider list is sent again when anything changed.
@@ -103,14 +138,16 @@ fn merge_with(instance: &str, windows: Vec<ServerProviderUsageWindow>, limits_th
         let mut all = LIMITS.write().unwrap_or_else(|e| e.into_inner());
         let all = all.get_or_insert_with(HashMap::new);
         let checked_at = Timestamp::from(crate::time_fmt::iso_now());
-        let entry = all.entry(instance.to_owned()).or_insert_with(|| ServerProviderUsageLimits {
-            checked_at: checked_at.clone(),
-            windows: ForwardList::default(),
-            credential_fingerprint: None,
-            reset_credits: None,
-            external_usage: None,
-            unavailable: None,
-        });
+        let entry = all
+            .entry(instance.to_owned())
+            .or_insert_with(|| ServerProviderUsageLimits {
+                checked_at: checked_at.clone(),
+                windows: ForwardList::default(),
+                credential_fingerprint: None,
+                reset_credits: None,
+                external_usage: None,
+                unavailable: None,
+            });
         let mut list: Vec<ServerProviderUsageWindow> = entry.windows.iter().cloned().collect();
         let before = list.clone();
         for w in windows {
@@ -137,7 +174,12 @@ fn merge_with(instance: &str, windows: Vec<ServerProviderUsageWindow>, limits_th
 /// Forgets the instance's limits (its account signed out: another may sign in).
 pub fn clear(instance: &str) {
     crate::failover::global().clear(instance);
-    let removed = LIMITS.write().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|all| all.remove(instance)).is_some();
+    let removed = LIMITS
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        .and_then(|all| all.remove(instance))
+        .is_some();
     if removed {
         changed();
     }
@@ -151,7 +193,11 @@ pub fn set(instance: &str, limits: ServerProviderUsageLimits) {
     let changed = {
         let mut all = LIMITS.write().unwrap_or_else(|e| e.into_inner());
         let all = all.get_or_insert_with(HashMap::new);
-        let same = all.get(instance).is_some_and(|old| old.windows == limits.windows && old.unavailable == limits.unavailable && old.credential_fingerprint == limits.credential_fingerprint);
+        let same = all.get(instance).is_some_and(|old| {
+            old.windows == limits.windows
+                && old.unavailable == limits.unavailable
+                && old.credential_fingerprint == limits.credential_fingerprint
+        });
         all.insert(instance.to_owned(), limits);
         !same
     };
@@ -165,20 +211,43 @@ fn iso_from_epoch_seconds(v: &Value) -> Option<Timestamp> {
 }
 
 fn iso_from_seconds(secs: f64) -> Option<Timestamp> {
-    (secs.is_finite() && secs > 0.0).then(|| Timestamp::from(crate::time_fmt::iso_from_millis((secs * 1000.0) as i64)))
+    (secs.is_finite() && secs > 0.0)
+        .then(|| Timestamp::from(crate::time_fmt::iso_from_millis((secs * 1000.0) as i64)))
 }
 
 fn percent(v: f64) -> serde_json::Number {
     serde_json::Number::from_f64(v.clamp(0.0, 100.0)).unwrap_or_else(|| serde_json::Number::from(0))
 }
 
-fn window(id: &str, kind: ServerProviderUsageWindowKind, label: &str, used: f64, resets_at: Option<Timestamp>, mins: u64) -> ServerProviderUsageWindow {
-    ServerProviderUsageWindow { id: id.to_owned(), kind, label: label.to_owned(), model_ids: None, provider_ids: None, used_percent: percent(used), resets_at, window_duration_mins: Some(mins) }
+fn window(
+    id: &str,
+    kind: ServerProviderUsageWindowKind,
+    label: &str,
+    used: f64,
+    resets_at: Option<Timestamp>,
+    mins: u64,
+) -> ServerProviderUsageWindow {
+    ServerProviderUsageWindow {
+        id: id.to_owned(),
+        kind,
+        label: label.to_owned(),
+        model_ids: None,
+        provider_ids: None,
+        used_percent: percent(used),
+        resets_at,
+        window_duration_mins: Some(mins),
+    }
 }
 
-fn claude_period(rate_limit_type: &str) -> Option<(ServerProviderUsageWindowKind, &'static str, u64)> {
+fn claude_period(
+    rate_limit_type: &str,
+) -> Option<(ServerProviderUsageWindowKind, &'static str, u64)> {
     match rate_limit_type {
-        "five_hour" => Some((ServerProviderUsageWindowKind::Session, "Session", SESSION_MINS)),
+        "five_hour" => Some((
+            ServerProviderUsageWindowKind::Session,
+            "Session",
+            SESSION_MINS,
+        )),
         "seven_day" => Some((ServerProviderUsageWindowKind::Weekly, "Weekly", WEEK_MINS)),
         _ => None,
     }
@@ -191,103 +260,44 @@ fn claude_period(rate_limit_type: &str) -> Option<(ServerProviderUsageWindowKind
 pub fn claude_windows(info: &Value) -> Vec<ServerProviderUsageWindow> {
     let mut out: Vec<ServerProviderUsageWindow> = vec![];
     for (id, w) in info["unifiedWindows"].as_object().into_iter().flatten() {
-        let (Some((kind, label, mins)), Some(used)) = (claude_period(id), w["utilization"].as_f64()) else { continue };
-        out.push(window(id, kind, label, used * 100.0, iso_from_epoch_seconds(&w["resetsAt"]), mins));
+        let (Some((kind, label, mins)), Some(used)) =
+            (claude_period(id), w["utilization"].as_f64())
+        else {
+            continue;
+        };
+        out.push(window(
+            id,
+            kind,
+            label,
+            used * 100.0,
+            iso_from_epoch_seconds(&w["resetsAt"]),
+            mins,
+        ));
     }
     if let (Some(id), Some(used)) = (info["rateLimitType"].as_str(), info["utilization"].as_f64())
         && let Some((kind, label, mins)) = claude_period(id)
         && !out.iter().any(|w| w.id == id)
     {
-        out.push(window(id, kind, label, used * 100.0, iso_from_epoch_seconds(&info["resetsAt"]), mins));
+        out.push(window(
+            id,
+            kind,
+            label,
+            used * 100.0,
+            iso_from_epoch_seconds(&info["resetsAt"]),
+            mins,
+        ));
     }
     out
-}
-
-fn iso_from_text(v: &Value) -> Option<Timestamp> {
-    let millis = crate::time_fmt::millis_from_iso(v.as_str()?)?;
-    Some(Timestamp::from(crate::time_fmt::iso_from_millis(millis)))
-}
-
-fn slug(name: &str) -> String {
-    let mut out = String::new();
-    for c in name.to_lowercase().chars() {
-        if c.is_ascii_alphanumeric() {
-            out.push(c);
-        } else if !out.ends_with('_') {
-            out.push('_');
-        }
-    }
-    out.trim_matches('_').to_owned()
-}
-
-/// Percent of `used` in `limit`, when both are amounts.
-fn share(used: &Value, limit: &Value) -> Option<f64> {
-    let (used, limit) = (used.as_f64()?, limit.as_f64()?);
-    (used >= 0.0 && limit > 0.0).then(|| used / limit * 100.0)
-}
-
-/// A Claude account's limits as `get_usage` reads them (t3code
-/// `claudeUsageResponseToLimits`; percentages already 0-100): five-hour and
-/// weekly, each model's own weekly limit, and the monthly spend of extra
-/// usage when it is on. An account with no subscription limits (an API key)
-/// says so.
-pub fn claude_usage_limits(response: &Value) -> ServerProviderUsageLimits {
-    use domovoi_model::typed::{ServerProviderUsageUnavailable, ServerProviderUsageUnavailableReason as Reason};
-    let checked_at = Timestamp::from(crate::time_fmt::iso_now());
-    let limits = &response["rate_limits"];
-    let unavailable = |reason| ServerProviderUsageLimits {
-        checked_at: checked_at.clone(),
-        windows: ForwardList::default(),
-        credential_fingerprint: None,
-        reset_credits: None,
-        external_usage: None,
-        unavailable: Some(ServerProviderUsageUnavailable { reason, message: None }),
-    };
-    if response["rate_limits_available"] != true {
-        return unavailable(Reason::Unsupported);
-    }
-    if !limits.is_object() {
-        return unavailable(Reason::ProbeFailed);
-    }
-    let mut windows: Vec<ServerProviderUsageWindow> = vec![];
-    for id in ["five_hour", "seven_day"] {
-        let (Some((kind, label, mins)), Some(used)) = (claude_period(id), limits[id]["utilization"].as_f64()) else { continue };
-        windows.push(window(id, kind, label, used, iso_from_text(&limits[id]["resets_at"]), mins));
-    }
-    // A model's own weekly limit: `model_scoped` in some releases, a scoped
-    // entry of `limits` in others.
-    let scoped = limits["model_scoped"].as_array().into_iter().flatten().filter_map(|e| Some((e["display_name"].as_str()?, e["utilization"].as_f64()?, &e["resets_at"])));
-    let listed = limits["limits"].as_array().into_iter().flatten().filter(|e| e["group"] == "weekly" && e["kind"].as_str().is_some_and(|k| k.ends_with("_scoped"))).filter_map(|e| {
-        Some((e["scope"]["model"]["display_name"].as_str()?, e["percent"].as_f64()?, &e["resets_at"]))
-    });
-    for (name, used, resets) in scoped.chain(listed) {
-        let id = format!("seven_day_{}", slug(name));
-        if name.trim().is_empty() || windows.iter().any(|w| w.id == id) {
-            continue;
-        }
-        windows.push(window(&id, ServerProviderUsageWindowKind::Weekly, &format!("Weekly \u{b7} {}", name.trim()), used, iso_from_text(resets), WEEK_MINS));
-    }
-    let spend = &limits["spend"];
-    let same_money = spend["used"]["currency"] == spend["limit"]["currency"] && spend["used"]["exponent"] == spend["limit"]["exponent"];
-    let spent = if spend["enabled"] == true && same_money {
-        share(&spend["used"]["amount_minor"], &spend["limit"]["amount_minor"])
-    } else if limits["extra_usage"]["is_enabled"] == true {
-        share(&limits["extra_usage"]["used_credits"], &limits["extra_usage"]["monthly_limit"]).or_else(|| limits["extra_usage"]["utilization"].as_f64())
-    } else {
-        None
-    };
-    if let Some(used) = spent.filter(|p| p.is_finite()) {
-        let mut w = window("monthly_spend", ServerProviderUsageWindowKind::Monthly, "Monthly spend", used, None, MONTH_MINS);
-        w.window_duration_mins = None;
-        windows.push(w);
-    }
-    ServerProviderUsageLimits { checked_at, windows: windows.into(), credential_fingerprint: None, reset_credits: None, external_usage: None, unavailable: None }
 }
 
 /// Whether a Claude `rate_limit_info` says the turn is blocked: rejected,
 /// with no overage to carry on in.
 pub fn claude_blocked(info: &Value) -> bool {
-    let overage = matches!(info["overageStatus"].as_str(), Some("allowed" | "allowed_warning")) || info["isUsingOverage"] == true || info["overageInUse"] == true;
+    let overage = matches!(
+        info["overageStatus"].as_str(),
+        Some("allowed" | "allowed_warning")
+    ) || info["isUsingOverage"] == true
+        || info["overageInUse"] == true;
     info["status"] == "rejected" && !overage
 }
 
@@ -304,15 +314,41 @@ pub fn codex_windows(snapshot: &Value) -> Vec<ServerProviderUsageWindow> {
     }
     let monthly_plan = matches!(snapshot["planType"].as_str(), Some("free" | "go"));
     let mut out = vec![];
-    for (id, fallback) in [("primary", if monthly_plan { MONTH_MINS } else { SESSION_MINS }), ("secondary", WEEK_MINS)] {
+    for (id, fallback) in [
+        (
+            "primary",
+            if monthly_plan {
+                MONTH_MINS
+            } else {
+                SESSION_MINS
+            },
+        ),
+        ("secondary", WEEK_MINS),
+    ] {
         let w = &snapshot[id];
-        let Some(used) = w["usedPercent"].as_f64() else { continue };
+        let Some(used) = w["usedPercent"].as_f64() else {
+            continue;
+        };
         let mins = w["windowDurationMins"].as_u64().unwrap_or(fallback);
         let (kind, label) = codex_period(mins);
-        out.push(window(id, kind, label, used, iso_from_epoch_seconds(&w["resetsAt"]), mins));
+        out.push(window(
+            id,
+            kind,
+            label,
+            used,
+            iso_from_epoch_seconds(&w["resetsAt"]),
+            mins,
+        ));
     }
     if let Some(remaining) = snapshot["individualLimit"]["remainingPercent"].as_f64() {
-        let mut w = window("individual", ServerProviderUsageWindowKind::Monthly, "Monthly credit limit", 100.0 - remaining, iso_from_epoch_seconds(&snapshot["individualLimit"]["resetsAt"]), MONTH_MINS);
+        let mut w = window(
+            "individual",
+            ServerProviderUsageWindowKind::Monthly,
+            "Monthly credit limit",
+            100.0 - remaining,
+            iso_from_epoch_seconds(&snapshot["individualLimit"]["resetsAt"]),
+            MONTH_MINS,
+        );
         w.window_duration_mins = None;
         out.push(w);
     }
@@ -341,23 +377,73 @@ pub const PI_LIMITS_STATUS: &str = "domovoi-limits";
 /// the `codex.rate_limits` event a ChatGPT plan sends over a WebSocket.
 /// Each window is named for its account, so two accounts show side by side.
 pub fn pi_windows(status: &Value) -> Vec<ServerProviderUsageWindow> {
-    let Some(provider) = status["provider"].as_str().map(str::trim).filter(|p| !p.is_empty()) else { return vec![] };
-    let number = |v: &Value| v.as_f64().or_else(|| v.as_str()?.trim().parse().ok()).filter(|n: &f64| n.is_finite());
+    let Some(provider) = status["provider"]
+        .as_str()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    else {
+        return vec![];
+    };
+    let number = |v: &Value| {
+        v.as_f64()
+            .or_else(|| v.as_str()?.trim().parse().ok())
+            .filter(|n: &f64| n.is_finite())
+    };
     let headers = &status["headers"];
     let mut out = vec![];
     for (short, id) in [("5h", "five_hour"), ("7d", "seven_day")] {
-        let header = |name: &str| number(&headers[format!("anthropic-ratelimit-unified-{short}-{name}")]);
-        let (Some((kind, label, mins)), Some(used)) = (claude_period(id), header("utilization")) else { continue };
-        out.push(window(id, kind, label, used * 100.0, header("reset").and_then(iso_from_seconds), mins));
+        let header =
+            |name: &str| number(&headers[format!("anthropic-ratelimit-unified-{short}-{name}")]);
+        let (Some((kind, label, mins)), Some(used)) = (claude_period(id), header("utilization"))
+        else {
+            continue;
+        };
+        out.push(window(
+            id,
+            kind,
+            label,
+            used * 100.0,
+            header("reset").and_then(iso_from_seconds),
+            mins,
+        ));
     }
     let event = &status["event"];
-    let monthly_plan = matches!(headers["x-codex-plan-type"].as_str().or(event["plan_type"].as_str()), Some("free" | "go"));
-    for (id, fallback) in [("primary", if monthly_plan { MONTH_MINS } else { SESSION_MINS }), ("secondary", WEEK_MINS)] {
-        let field = |header: &str, key: &str| number(&headers[format!("x-codex-{id}-{header}")]).or_else(|| number(&event["rate_limits"][id][key]));
-        let Some(used) = field("used-percent", "used_percent") else { continue };
-        let mins = field("window-minutes", "window_minutes").filter(|m| *m >= 1.0).map_or(fallback, |m| m as u64);
+    let monthly_plan = matches!(
+        headers["x-codex-plan-type"]
+            .as_str()
+            .or(event["plan_type"].as_str()),
+        Some("free" | "go")
+    );
+    for (id, fallback) in [
+        (
+            "primary",
+            if monthly_plan {
+                MONTH_MINS
+            } else {
+                SESSION_MINS
+            },
+        ),
+        ("secondary", WEEK_MINS),
+    ] {
+        let field = |header: &str, key: &str| {
+            number(&headers[format!("x-codex-{id}-{header}")])
+                .or_else(|| number(&event["rate_limits"][id][key]))
+        };
+        let Some(used) = field("used-percent", "used_percent") else {
+            continue;
+        };
+        let mins = field("window-minutes", "window_minutes")
+            .filter(|m| *m >= 1.0)
+            .map_or(fallback, |m| m as u64);
         let (kind, label) = codex_period(mins);
-        out.push(window(id, kind, label, used, field("reset-at", "reset_at").and_then(iso_from_seconds), mins));
+        out.push(window(
+            id,
+            kind,
+            label,
+            used,
+            field("reset-at", "reset_at").and_then(iso_from_seconds),
+            mins,
+        ));
     }
     let account = match provider {
         "anthropic" => "Claude",
@@ -393,7 +479,10 @@ pub fn exhausted_reset_at(instance: &str) -> Option<Timestamp> {
         .filter(|w| w.used_percent.as_f64().is_some_and(|p| p >= 100.0))
         .filter_map(|w| w.resets_at.clone())
         // A window already past its reset is open again.
-        .filter(|r| crate::time_fmt::millis_from_iso(r.as_str()).is_some_and(|at| at > crate::time_fmt::now_millis()))
+        .filter(|r| {
+            crate::time_fmt::millis_from_iso(r.as_str())
+                .is_some_and(|at| at > crate::time_fmt::now_millis())
+        })
         .max_by(|a, b| a.as_str().cmp(b.as_str()))
 }
 
@@ -410,11 +499,17 @@ mod tests {
         // Nothing was merged in between: the read failed, or named no window.
         assert!(claim_attempt_at("codex-test-attempts", five, at(0)));
         for tick in [60, 120, 180, 240] {
-            assert!(!claim_attempt_at("codex-test-attempts", five, at(tick)), "a tick {tick} s after an attempt asks nothing");
+            assert!(
+                !claim_attempt_at("codex-test-attempts", five, at(tick)),
+                "a tick {tick} s after an attempt asks nothing"
+            );
         }
         assert!(claim_attempt_at("codex-test-attempts", five, at(300)));
         assert!(!claim_attempt_at("codex-test-attempts", five, at(360)));
-        assert!(claim_attempt_at("another-instance", five, at(360)), "each instance by its own clock");
+        assert!(
+            claim_attempt_at("another-instance", five, at(360)),
+            "each instance by its own clock"
+        );
     }
 
     #[test]
@@ -423,12 +518,28 @@ mod tests {
         let info = json!({ "status": "allowed_warning", "resetsAt": 1795186800, "rateLimitType": "seven_day", "utilization": 0.95, "overageStatus": "rejected", "isUsingOverage": false,
             "surpassedThreshold": 0.75, "unifiedWindows": { "seven_day": { "utilization": 0.95, "resetsAt": 1795186800, "status": "allowed_warning" } } });
         let w = claude_windows(&info);
-        assert_eq!(w.iter().map(|w| (w.id.as_str(), w.label.as_str(), w.used_percent.as_f64())).collect::<Vec<_>>(), [("seven_day", "Weekly", Some(95.0))]);
-        assert_eq!(w[0].resets_at.as_ref().unwrap().as_str(), "2026-11-20T15:00:00.000Z");
+        assert_eq!(
+            w.iter()
+                .map(|w| (w.id.as_str(), w.label.as_str(), w.used_percent.as_f64()))
+                .collect::<Vec<_>>(),
+            [("seven_day", "Weekly", Some(95.0))]
+        );
+        assert_eq!(
+            w[0].resets_at.as_ref().unwrap().as_str(),
+            "2026-11-20T15:00:00.000Z"
+        );
         assert!(!claude_blocked(&info));
-        assert!(claude_blocked(&json!({ "status": "rejected", "overageStatus": "rejected" })));
-        assert!(!claude_blocked(&json!({ "status": "rejected", "overageStatus": "allowed" })), "overage carries on");
-        assert!(claude_windows(&json!({ "rateLimitType": "seven_day_opus", "utilization": 0.5 })).is_empty());
+        assert!(claude_blocked(
+            &json!({ "status": "rejected", "overageStatus": "rejected" })
+        ));
+        assert!(
+            !claude_blocked(&json!({ "status": "rejected", "overageStatus": "allowed" })),
+            "overage carries on"
+        );
+        assert!(
+            claude_windows(&json!({ "rateLimitType": "seven_day_opus", "utilization": 0.5 }))
+                .is_empty()
+        );
     }
 
     #[test]
@@ -438,52 +549,73 @@ mod tests {
             "unifiedWindows": { "seven_day": { "utilization": 0.02, "resetsAt": 1795791600, "status": "allowed" }, "five_hour": { "utilization": 0.4, "resetsAt": 1795320000, "status": "allowed" } } });
         let mut w = claude_windows(&info);
         w.sort_by(|a, b| a.id.cmp(&b.id));
-        assert_eq!(w.iter().map(|w| (w.id.as_str(), w.label.as_str(), w.used_percent.as_f64())).collect::<Vec<_>>(), [("five_hour", "Session", Some(40.0)), ("seven_day", "Weekly", Some(2.0))]);
-    }
-
-    #[test]
-    fn claude_get_usage_reads_every_limit() {
-        // As Claude Code 2.1.319 answers `get_usage` (trimmed).
-        let answer = json!({ "subscription_type": "max", "rate_limits_available": true, "rate_limits": {
-            "five_hour": { "utilization": 12, "resets_at": "2026-11-22T05:00:00.130108+00:00" },
-            "seven_day": { "utilization": 21, "resets_at": "2026-11-27T15:00:00.130108+00:00" },
-            "seven_day_opus": null,
-            "extra_usage": { "is_enabled": true, "monthly_limit": 6500, "used_credits": 650, "utilization": 0, "currency": "EUR" },
-            "limits": [
-                { "kind": "weekly_all", "group": "weekly", "percent": 21, "resets_at": "2026-11-27T15:00:00.130108+00:00", "scope": null },
-                { "kind": "weekly_scoped", "group": "weekly", "percent": 3, "resets_at": "2026-11-27T15:00:00+00:00", "scope": { "model": { "id": null, "display_name": "Fable" } } },
-            ],
-            "spend": { "enabled": false, "used": { "amount_minor": 0, "currency": "EUR", "exponent": 2 }, "limit": { "amount_minor": 6500, "currency": "EUR", "exponent": 2 } },
-        } });
-        let limits = claude_usage_limits(&answer);
-        assert!(limits.unavailable.is_none());
-        let got: Vec<_> = limits.windows.iter().map(|w| (w.id.as_str(), w.label.as_str(), w.used_percent.as_f64().map(f64::round))).collect();
-        assert_eq!(got, [("five_hour", "Session", Some(12.0)), ("seven_day", "Weekly", Some(21.0)), ("seven_day_fable", "Weekly \u{b7} Fable", Some(3.0)), ("monthly_spend", "Monthly spend", Some(10.0))]);
-        assert_eq!(limits.windows.iter().next().unwrap().resets_at.as_ref().unwrap().as_str(), "2026-11-22T05:00:00.130Z");
-        // An account with no subscription limits (an API key), and a five-hour window not in force.
-        let api = claude_usage_limits(&json!({ "rate_limits_available": false }));
-        assert!(api.windows.is_empty() && api.unavailable.is_some_and(|u| u.reason == domovoi_model::typed::ServerProviderUsageUnavailableReason::Unsupported));
-        let weekly_only = claude_usage_limits(&json!({ "rate_limits_available": true, "rate_limits": { "five_hour": null, "seven_day": { "utilization": 21, "resets_at": null } } }));
-        assert_eq!(weekly_only.windows.iter().map(|w| w.id.as_str()).collect::<Vec<_>>(), ["seven_day"]);
+        assert_eq!(
+            w.iter()
+                .map(|w| (w.id.as_str(), w.label.as_str(), w.used_percent.as_f64()))
+                .collect::<Vec<_>>(),
+            [
+                ("five_hour", "Session", Some(40.0)),
+                ("seven_day", "Weekly", Some(2.0))
+            ]
+        );
     }
 
     #[test]
     fn what_pi_passes_on_becomes_windows_named_for_their_account() {
-        let shown = |status: &Value| pi_windows(status).iter().map(|w| (w.id.clone(), w.label.clone(), w.used_percent.as_f64().map(f64::round), w.resets_at.as_ref().map(|t| t.as_str().to_owned()))).collect::<Vec<_>>();
+        let shown = |status: &Value| {
+            pi_windows(status)
+                .iter()
+                .map(|w| {
+                    (
+                        w.id.clone(),
+                        w.label.clone(),
+                        w.used_percent.as_f64().map(f64::round),
+                        w.resets_at.as_ref().map(|t| t.as_str().to_owned()),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
         // A Claude subscription, as Anthropic answered pi 1.7.0 on 2026-12-03 (no five-hour window in force).
         let claude = json!({ "provider": "anthropic", "headers": {
             "anthropic-ratelimit-unified-7d-reset": "1796396400", "anthropic-ratelimit-unified-7d-status": "allowed", "anthropic-ratelimit-unified-7d-utilization": "0.63",
             "anthropic-ratelimit-unified-representative-claim": "seven_day", "anthropic-ratelimit-unified-reset": "1796396400", "anthropic-ratelimit-unified-status": "allowed" } });
-        assert_eq!(shown(&claude), [("anthropic:seven_day".to_owned(), "Claude \u{b7} Weekly".to_owned(), Some(63.0), Some("2026-12-04T15:00:00.000Z".to_owned()))]);
+        assert_eq!(
+            shown(&claude),
+            [(
+                "anthropic:seven_day".to_owned(),
+                "Claude \u{b7} Weekly".to_owned(),
+                Some(63.0),
+                Some("2026-12-04T15:00:00.000Z".to_owned())
+            )]
+        );
         let both = json!({ "provider": "anthropic", "headers": { "anthropic-ratelimit-unified-5h-utilization": "0.4", "anthropic-ratelimit-unified-5h-reset": "1796330000", "anthropic-ratelimit-unified-7d-utilization": "1.2" } });
-        assert_eq!(pi_windows(&both).iter().map(|w| (w.label.as_str(), w.used_percent.as_f64())).collect::<Vec<_>>(), [("Claude \u{b7} Session", Some(40.0)), ("Claude \u{b7} Weekly", Some(100.0))]);
+        assert_eq!(
+            pi_windows(&both)
+                .iter()
+                .map(|w| (w.label.as_str(), w.used_percent.as_f64()))
+                .collect::<Vec<_>>(),
+            [
+                ("Claude \u{b7} Session", Some(40.0)),
+                ("Claude \u{b7} Weekly", Some(100.0))
+            ]
+        );
         // A ChatGPT plan over HTTP (`transport: sse`): response headers.
         let sse = json!({ "provider": "openai-codex", "headers": { "x-codex-plan-type": "plus",
             "x-codex-primary-used-percent": "0", "x-codex-primary-window-minutes": "300", "x-codex-primary-reset-at": "1796323534",
             "x-codex-secondary-used-percent": "10", "x-codex-secondary-window-minutes": "10080", "x-codex-secondary-reset-at": "1796891317" } });
         let expected = [
-            ("openai-codex:primary".to_owned(), "ChatGPT \u{b7} Session".to_owned(), Some(0.0), Some("2026-12-03T18:45:34.000Z".to_owned())),
-            ("openai-codex:secondary".to_owned(), "ChatGPT \u{b7} Weekly".to_owned(), Some(10.0), Some("2026-12-10T08:28:37.000Z".to_owned())),
+            (
+                "openai-codex:primary".to_owned(),
+                "ChatGPT \u{b7} Session".to_owned(),
+                Some(0.0),
+                Some("2026-12-03T18:45:34.000Z".to_owned()),
+            ),
+            (
+                "openai-codex:secondary".to_owned(),
+                "ChatGPT \u{b7} Weekly".to_owned(),
+                Some(10.0),
+                Some("2026-12-10T08:28:37.000Z".to_owned()),
+            ),
         ];
         assert_eq!(shown(&sse), expected);
         // The same plan over pi's default WebSocket: the `codex.rate_limits` stream event.
@@ -491,11 +623,29 @@ mod tests {
             "primary": { "used_percent": 0, "window_minutes": 300, "reset_at": 1796323534 }, "secondary": { "used_percent": 10, "window_minutes": 10080, "reset_at": 1796891317 } } } });
         assert_eq!(shown(&websocket), expected);
         let w = &pi_windows(&websocket)[0];
-        assert_eq!((w.provider_ids.as_deref(), w.window_duration_mins, &w.kind), (Some(&["openai-codex".to_owned()][..]), Some(300), &ServerProviderUsageWindowKind::Session));
+        assert_eq!(
+            (w.provider_ids.as_deref(), w.window_duration_mins, &w.kind),
+            (
+                Some(&["openai-codex".to_owned()][..]),
+                Some(300),
+                &ServerProviderUsageWindowKind::Session
+            )
+        );
         // A free plan's one window is the month; nothing to read is no window.
         let free = json!({ "provider": "openai-codex", "event": { "plan_type": "free", "rate_limits": { "primary": { "used_percent": 7 } } } });
-        assert_eq!(pi_windows(&free).iter().map(|w| w.label.as_str()).collect::<Vec<_>>(), ["ChatGPT \u{b7} Monthly"]);
-        for nothing in [json!({ "provider": "zai", "headers": { "x-ratelimit-remaining": "9" } }), json!({ "headers": { "x-codex-primary-used-percent": "5" } }), json!("anthropic"), json!({ "provider": "anthropic", "headers": { "anthropic-ratelimit-unified-7d-utilization": "soon" } })] {
+        assert_eq!(
+            pi_windows(&free)
+                .iter()
+                .map(|w| w.label.as_str())
+                .collect::<Vec<_>>(),
+            ["ChatGPT \u{b7} Monthly"]
+        );
+        for nothing in [
+            json!({ "provider": "zai", "headers": { "x-ratelimit-remaining": "9" } }),
+            json!({ "headers": { "x-codex-primary-used-percent": "5" } }),
+            json!("anthropic"),
+            json!({ "provider": "anthropic", "headers": { "anthropic-ratelimit-unified-7d-utilization": "soon" } }),
+        ] {
             assert!(pi_windows(&nothing).is_empty(), "{nothing}");
         }
     }
@@ -505,13 +655,42 @@ mod tests {
         let soon = crate::time_fmt::now_millis() / 1000 + 3600;
         let full = json!({ "provider": "openai-codex", "event": { "rate_limits": { "primary": { "used_percent": 100, "window_minutes": 300, "reset_at": soon } } } });
         merge_shown("pi-test-shown", pi_windows(&full));
-        assert_eq!(get("pi-test-shown").unwrap().windows.iter().map(|w| w.id.as_str()).collect::<Vec<_>>(), ["openai-codex:primary"]);
+        assert_eq!(
+            get("pi-test-shown")
+                .unwrap()
+                .windows
+                .iter()
+                .map(|w| w.id.as_str())
+                .collect::<Vec<_>>(),
+            ["openai-codex:primary"]
+        );
         assert!(!crate::failover::global().is_limited("pi-test-shown"));
         // The other account's windows join them; a later report replaces its own.
-        merge_shown("pi-test-shown", pi_windows(&json!({ "provider": "anthropic", "headers": { "anthropic-ratelimit-unified-7d-utilization": "0.5" } })));
-        merge_shown("pi-test-shown", pi_windows(&json!({ "provider": "openai-codex", "event": { "rate_limits": { "primary": { "used_percent": 3, "window_minutes": 300, "reset_at": soon } } } })));
-        let got: Vec<_> = get("pi-test-shown").unwrap().windows.iter().map(|w| (w.id.clone(), w.used_percent.as_f64())).collect();
-        assert_eq!(got, [("openai-codex:primary".to_owned(), Some(3.0)), ("anthropic:seven_day".to_owned(), Some(50.0))]);
+        merge_shown(
+            "pi-test-shown",
+            pi_windows(
+                &json!({ "provider": "anthropic", "headers": { "anthropic-ratelimit-unified-7d-utilization": "0.5" } }),
+            ),
+        );
+        merge_shown(
+            "pi-test-shown",
+            pi_windows(
+                &json!({ "provider": "openai-codex", "event": { "rate_limits": { "primary": { "used_percent": 3, "window_minutes": 300, "reset_at": soon } } } }),
+            ),
+        );
+        let got: Vec<_> = get("pi-test-shown")
+            .unwrap()
+            .windows
+            .iter()
+            .map(|w| (w.id.clone(), w.used_percent.as_f64()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("openai-codex:primary".to_owned(), Some(3.0)),
+                ("anthropic:seven_day".to_owned(), Some(50.0))
+            ]
+        );
     }
 
     #[test]
@@ -521,16 +700,53 @@ mod tests {
         let snapshot = json!({ "limitId": "codex", "primary": { "usedPercent": 100, "windowDurationMins": 300, "resetsAt": soon },
             "secondary": { "usedPercent": 4, "windowDurationMins": 10080, "resetsAt": soon + 86_400 }, "planType": "plus", "individualLimit": null });
         let w = codex_windows(&snapshot);
-        assert_eq!(w.iter().map(|w| (w.id.as_str(), w.label.as_str())).collect::<Vec<_>>(), [("primary", "Session"), ("secondary", "Weekly")]);
-        assert!(codex_windows(&json!({ "limitId": "gpt-6-sol", "primary": { "usedPercent": 1 } })).is_empty(), "model limits are not the account's");
+        assert_eq!(
+            w.iter()
+                .map(|w| (w.id.as_str(), w.label.as_str()))
+                .collect::<Vec<_>>(),
+            [("primary", "Session"), ("secondary", "Weekly")]
+        );
+        assert!(
+            codex_windows(&json!({ "limitId": "gpt-6-sol", "primary": { "usedPercent": 1 } }))
+                .is_empty(),
+            "model limits are not the account's"
+        );
         merge("codex-test", w);
-        assert_eq!(exhausted_reset_at("codex-test"), codex_windows(&snapshot)[0].resets_at);
+        assert_eq!(
+            exhausted_reset_at("codex-test"),
+            codex_windows(&snapshot)[0].resets_at
+        );
         // A used-up window already past its reset is open again.
         let past = json!({ "limitId": "codex", "primary": { "usedPercent": 100, "windowDurationMins": 300, "resetsAt": 1794601906 } });
         merge("codex-past", codex_windows(&past));
         assert_eq!(exhausted_reset_at("codex-past"), None);
         assert!(codex_usage_error(&json!("usageLimitExceeded")));
-        assert!(codex_usage_error(&json!({ "responseTooManyFailedAttempts": { "httpStatusCode": 429 } })));
-        assert!(!codex_usage_error(&json!({ "httpConnectionFailed": { "httpStatusCode": 502 } })));
+        assert!(codex_usage_error(
+            &json!({ "responseTooManyFailedAttempts": { "httpStatusCode": 429 } })
+        ));
+        assert!(!codex_usage_error(
+            &json!({ "httpConnectionFailed": { "httpStatusCode": 502 } })
+        ));
+    }
+
+    #[test]
+    fn legacy_no_agent_entry_stays_stale() {
+        let id = "ag-legacy-no-agent";
+        set(
+            id,
+            ServerProviderUsageLimits {
+                checked_at: Timestamp::from(crate::time_fmt::iso_now()),
+                windows: ForwardList::default(),
+                credential_fingerprint: None,
+                reset_credits: None,
+                external_usage: None,
+                unavailable: Some(domovoi_model::typed::ServerProviderUsageUnavailable {
+                    reason: domovoi_model::typed::ServerProviderUsageUnavailableReason::ProbeFailed,
+                    message: Some(crate::antigravity::limits::NO_AGENT.to_owned()),
+                }),
+            },
+        );
+        assert!(stale(id, std::time::Duration::from_secs(3600)));
+        clear(id);
     }
 }

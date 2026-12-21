@@ -2,15 +2,6 @@ mkdir -p home/userdata state
 cat > home/userdata/claude-slash-commands.json <<'E'
 [{"name":"review"},{"name":"compact"},{"name":"deep-research"}]
 E
-cat > bin/claude <<'E'
-#!/bin/sh
-state="$(dirname "$0")/../state"
-case "$*" in
-  *--version*) cat "$state/claude-version" 2>/dev/null || exit 1;;
-  *"auth status"*) cat "$state/claude-auth" 2>/dev/null || exit 1;;
-  *) exit 1;;
-esac
-E
 cat > bin/codex <<'E'
 #!/bin/sh
 state="$(dirname "$0")/../state"
@@ -96,9 +87,7 @@ class H(http.server.BaseHTTPRequestHandler):
         self.wfile.write(data)
 http.server.ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
 E
-chmod +x bin/claude bin/codex bin/opencode bin/pi
-echo "2.1.319 (Claude Code)" > state/claude-version
-echo '{"loggedIn": true, "authMethod": "claude.ai", "subscriptionType": "max"}' > state/claude-auth
+chmod +x bin/codex bin/opencode bin/pi
 echo "codex-cli 0.166.0" > state/codex-version
 echo "Logged in using ChatGPT" > state/codex-auth
 echo "1.9.4" > state/opencode-version

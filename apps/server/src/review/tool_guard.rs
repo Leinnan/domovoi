@@ -4,18 +4,27 @@
 //! to enforce fail-closed read-only access strictly rooted inside the frozen snapshot
 //! directory, without requiring Docker.
 
-#![expect(clippy::disallowed_types, clippy::disallowed_macros, reason = "Claude PreToolUse hook JSON protocol on stdin/stdout")]
+#![expect(
+    clippy::disallowed_types,
+    clippy::disallowed_macros,
+    reason = "Claude PreToolUse hook JSON protocol on stdin/stdout"
+)]
 
 use serde_json::{Value, json};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-const DENIED: &str = "Frozen reviews allow only read-only inspection inside the snapshot directory.";
+const DENIED: &str =
+    "Frozen reviews allow only read-only inspection inside the snapshot directory.";
 
 /// Generates Claude `--settings` JSON wiring `PreToolUse` to this binary's `review-tool-guard`.
 pub fn claude_guard_settings_json(snapshot_root: &Path) -> Option<String> {
     let exe = std::env::current_exe().ok()?;
-    let cmd = format!("'{}' review-tool-guard --root '{}'", shell_escape(&exe.to_string_lossy()), shell_escape(&snapshot_root.to_string_lossy()));
+    let cmd = format!(
+        "'{}' review-tool-guard --root '{}'",
+        shell_escape(&exe.to_string_lossy()),
+        shell_escape(&snapshot_root.to_string_lossy())
+    );
     Some(
         json!({
             "hooks": {
@@ -39,7 +48,11 @@ fn shell_escape(s: &str) -> String {
 /// Returns exit code `0` to allow the tool call or `2` (blocking error) to deny it.
 pub fn run_cli_guard(root: &Path) -> i32 {
     let mut raw = String::new();
-    if std::io::stdin().take(256 * 1024).read_to_string(&mut raw).is_err() {
+    if std::io::stdin()
+        .take(256 * 1024)
+        .read_to_string(&mut raw)
+        .is_err()
+    {
         eprintln!("{DENIED}");
         return 2;
     }
@@ -78,7 +91,11 @@ pub fn validate_tool_call(tool_name: &str, input: &Value, root: &Path) -> Result
 }
 
 fn ensure_under_root(candidate: &Path, canonical_root: &Path) -> Result<(), String> {
-    let joined: PathBuf = if candidate.is_absolute() { candidate.to_path_buf() } else { canonical_root.join(candidate) };
+    let joined: PathBuf = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        canonical_root.join(candidate)
+    };
     let resolved = std::fs::canonicalize(&joined).map_err(|_| DENIED.to_owned())?;
     if !resolved.starts_with(canonical_root) {
         return Err(format!("{DENIED} Path escapes snapshot root."));
@@ -89,12 +106,23 @@ fn ensure_under_root(candidate: &Path, canonical_root: &Path) -> Result<(), Stri
 fn validate_bash_input(input: &Value, canonical_root: &Path) -> Result<(), String> {
     let obj = input.as_object().ok_or(DENIED)?;
     for key in obj.keys() {
-        if !matches!(key.as_str(), "command" | "description" | "timeout" | "run_in_background" | "dangerouslyDisableSandbox") {
+        if !matches!(
+            key.as_str(),
+            "command"
+                | "description"
+                | "timeout"
+                | "run_in_background"
+                | "dangerouslyDisableSandbox"
+        ) {
             return Err(DENIED.into());
         }
     }
-    if obj.get("run_in_background").is_some_and(|v| v.as_bool() == Some(true))
-        || obj.get("dangerouslyDisableSandbox").is_some_and(|v| v.as_bool() == Some(true))
+    if obj
+        .get("run_in_background")
+        .is_some_and(|v| v.as_bool() == Some(true))
+        || obj
+            .get("dangerouslyDisableSandbox")
+            .is_some_and(|v| v.as_bool() == Some(true))
     {
         return Err(DENIED.into());
     }
@@ -118,9 +146,15 @@ pub fn validate_bash_command(command: &str, canonical_root: &Path) -> Result<(),
         }
     }
 
-    if let Some(args) = command.strip_prefix("sed -n ").or_else(|| command.strip_prefix("/usr/bin/sed -n ")) {
+    if let Some(args) = command
+        .strip_prefix("sed -n ")
+        .or_else(|| command.strip_prefix("/usr/bin/sed -n "))
+    {
         let (range, rest) = take_single_quoted(args)?;
-        let (start_s, end_s) = range.strip_suffix('p').and_then(|r| r.split_once(',')).ok_or(DENIED)?;
+        let (start_s, end_s) = range
+            .strip_suffix('p')
+            .and_then(|r| r.split_once(','))
+            .ok_or(DENIED)?;
         let start: u32 = start_s.parse().map_err(|_| DENIED)?;
         let end: u32 = end_s.parse().map_err(|_| DENIED)?;
         if start == 0 || end < start || end - start > 200 || end > 1_000_000 {
@@ -134,7 +168,10 @@ pub fn validate_bash_command(command: &str, canonical_root: &Path) -> Result<(),
         return ensure_under_root(Path::new(&path), canonical_root);
     }
 
-    if let Some(args) = command.strip_prefix("grep -r -n -F -- ").or_else(|| command.strip_prefix("/usr/bin/grep -r -n -F -- ")) {
+    if let Some(args) = command
+        .strip_prefix("grep -r -n -F -- ")
+        .or_else(|| command.strip_prefix("/usr/bin/grep -r -n -F -- "))
+    {
         let (query, rest) = take_single_quoted(args)?;
         if query.is_empty() || query.len() > 256 {
             return Err(DENIED.into());
@@ -152,7 +189,10 @@ pub fn validate_bash_command(command: &str, canonical_root: &Path) -> Result<(),
         return ensure_under_root(Path::new(&path), canonical_root);
     }
 
-    if let Some(args) = command.strip_prefix("ls -1A -- ").or_else(|| command.strip_prefix("/usr/bin/ls -1A -- ")) {
+    if let Some(args) = command
+        .strip_prefix("ls -1A -- ")
+        .or_else(|| command.strip_prefix("/usr/bin/ls -1A -- "))
+    {
         let (path, tail) = take_single_quoted(args)?;
         if !tail.is_empty() {
             return Err(DENIED.into());

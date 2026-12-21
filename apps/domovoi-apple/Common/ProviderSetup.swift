@@ -15,7 +15,7 @@ struct ProviderEditing: Identifiable {
         return ProviderEditing(
             id: p.instanceId,
             edit: ProviderInstanceEdit(instanceId: p.instanceId, driver: p.driver, displayName: c.displayName, enabled: p.enabled, authMethod: c.authMethod,
-                                       apiKey: "", gcpProject: c.gcpProject, gcpLocation: c.gcpLocation, binaryPath: c.binaryPath),
+                                       apiKey: "", gcpProject: c.gcpProject, gcpLocation: c.gcpLocation, binaryPath: c.binaryPath, configDir: c.configDir),
             methods: c.authMethods, builtIn: c.builtIn, hasKey: c.hasApiKey)
     }
 
@@ -24,9 +24,25 @@ struct ProviderEditing: Identifiable {
         ProviderEditing(
             id: "new",
             edit: ProviderInstanceEdit(instanceId: "", driver: "antigravity", displayName: "", enabled: true, authMethod: "gemini-api-key",
-                                       apiKey: "", gcpProject: "", gcpLocation: "", binaryPath: ""),
+                                       apiKey: "", gcpProject: "", gcpLocation: "", binaryPath: "", configDir: ""),
             methods: [ChoiceView(value: "gemini-api-key", label: "Gemini API key"), ChoiceView(value: "agent-platform", label: "Agent Platform (Vertex AI)")],
             builtIn: false, hasKey: false)
+    }
+
+    /// Another Claude account, in a folder of its own on the server's machine.
+    static func newClaude() -> ProviderEditing {
+        ProviderEditing(
+            id: "new-claude",
+            edit: ProviderInstanceEdit(instanceId: "", driver: "claudeAgent", displayName: "", enabled: true, authMethod: "",
+                                       apiKey: "", gcpProject: "", gcpLocation: "", binaryPath: "", configDir: ""),
+            methods: [], builtIn: false, hasKey: false)
+    }
+
+    var isClaude: Bool { edit.driver == "claudeAgent" }
+
+    var title: String {
+        if edit.instanceId.isEmpty { return isClaude ? "New Claude Account" : "New Antigravity Account" }
+        return "Edit \(edit.displayName.isEmpty ? edit.instanceId : edit.displayName)"
     }
 }
 
@@ -36,7 +52,11 @@ struct ProviderSetupRows: View {
     let provider: ProviderView
     let update: (Event) -> Void
     let edit: (ProviderEditing) -> Void
+    /// Shows the Terminals workspace, once the core has the sign-in's terminal open there.
+    let openTerminal: () -> Void
     @State private var redirect = ""
+    @State private var signingOut = false
+    @State private var confirmRemoveRuntime = false
 
     var body: some View {
         let s = provider.signIn
@@ -65,14 +85,34 @@ struct ProviderSetupRows: View {
                     .disabled(redirect.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
                 Button("Cancel Sign-In", role: .cancel) { update(.cancelProviderSignIn(instanceId: provider.instanceId)) }
+            } else if !provider.signInMethods.isEmpty {
+                ForEach(provider.signInMethods, id: \.value) { method in
+                    Button("Sign In: \(method.label)") {
+                        update(.startProviderSignIn(instanceId: provider.instanceId, method: method.value))
+                    }
+                }
             } else {
                 Button(provider.config.authMethod.hasPrefix("oauth") ? "Sign In with Google" : "Connect") {
-                    update(.startProviderSignIn(instanceId: provider.instanceId))
+                    update(.startProviderSignIn(instanceId: provider.instanceId, method: ""))
                 }
             }
         }
         if !s.message.isEmpty && s.phase != "idle" {
             Text(s.message).font(TypeRole.meta).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+        if !s.terminalId.isEmpty {
+            Button("Open Terminal") {
+                update(.openProviderSignInTerminal(instanceId: provider.instanceId))
+                openTerminal()
+            }
+        }
+        if !provider.signOut.isEmpty {
+            Button("Sign Out…", role: .destructive) { signingOut = true }
+                .confirmationDialog("Sign out?", isPresented: $signingOut) {
+                    Button("Sign Out", role: .destructive) { update(.signOutProvider(instanceId: provider.instanceId)) }
+                } message: {
+                    Text(provider.signOut)
+                }
         }
         if provider.canInstall { runtime }
         if provider.config.editable {
@@ -101,7 +141,13 @@ struct ProviderSetupRows: View {
                 }
             }
             if i.canRemove {
-                Button("Remove Runtime", role: .destructive) { update(.removeProviderInstall(instanceId: provider.instanceId)) }
+                Button("Remove Runtime", role: .destructive) { confirmRemoveRuntime = true }
+                    .confirmationDialog("Remove Antigravity runtime?", isPresented: $confirmRemoveRuntime, titleVisibility: .visible) {
+                        Button("Remove Runtime", role: .destructive) { update(.removeProviderInstall(instanceId: provider.instanceId)) }
+                        Button("Cancel", role: .cancel) {}
+                    } message: {
+                        Text("Removes the downloaded runtime. Your Google sign-in and thread history are kept.")
+                    }
             }
             if !i.message.isEmpty && i.phase != "idle" && i.phase != "succeeded" {
                 Text(i.message).font(TypeRole.meta).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -155,7 +201,8 @@ struct ProviderSwitchRows: View {
     }
 }
 
-/// An Antigravity instance's settings: its sign-in method and credentials.
+/// An instance's settings: an Antigravity one's sign-in method and
+/// credentials, or a Claude account's folder.
 struct ProviderInstanceEditor: View {
     @State var editing: ProviderEditing
     let update: (Event) -> Void
@@ -169,10 +216,22 @@ struct ProviderInstanceEditor: View {
     var body: some View {
         Form {
             if !editing.builtIn {
-                TextField("Name", text: $editing.edit.displayName, prompt: Text("Antigravity (work)"))
+                TextField("Name", text: $editing.edit.displayName, prompt: Text(editing.isClaude ? "Claude (work)" : "Antigravity (work)"))
             }
-            Picker("Sign-in method", selection: $editing.edit.authMethod) {
-                ForEach(editing.methods, id: \.value) { Text($0.label).tag($0.value) }
+            if editing.isClaude {
+                Section {
+                    TextField("Folder", text: $editing.edit.configDir, prompt: Text("Automatic"))
+                        .autocorrectionDisabled()
+                        #if os(iOS)
+                        .textInputAutocapitalization(.never)
+                        #endif
+                } footer: {
+                    Text("Where this account keeps its sign-in, settings, skills and sessions on the server's machine (CLAUDE_CONFIG_DIR).")
+                }
+            } else {
+                Picker("Sign-in method", selection: $editing.edit.authMethod) {
+                    ForEach(editing.methods, id: \.value) { Text($0.label).tag($0.value) }
+                }
             }
             if usesKey {
                 SecureField("API key", text: $editing.edit.apiKey, prompt: Text(editing.hasKey ? "Saved (type to replace)" : (method == "agent-platform" ? "Optional" : "Required")))
@@ -181,7 +240,9 @@ struct ProviderInstanceEditor: View {
                 TextField("GCP project", text: $editing.edit.gcpProject, prompt: Text("my-project-id"))
                 TextField("GCP location", text: $editing.edit.gcpLocation, prompt: Text("us-central1"))
             }
-            TextField("Binary path", text: $editing.edit.binaryPath, prompt: Text("Automatic"))
+            if !editing.isClaude {
+                TextField("Binary path", text: $editing.edit.binaryPath, prompt: Text("Automatic"))
+            }
             Toggle("Enabled", isOn: $editing.edit.enabled)
             if !isNew && !editing.builtIn {
                 Button("Remove This Instance", role: .destructive) {
@@ -198,7 +259,11 @@ struct ProviderInstanceEditor: View {
                     update(.saveProviderInstance(edit: editing.edit))
                     done()
                 }
-                .disabled(isNew && method == "gemini-api-key" && editing.edit.apiKey.isEmpty)
+                .disabled(
+                    (isNew && method == "gemini-api-key" && editing.edit.apiKey.isEmpty)
+                        || (method == "oauth-business" && (editing.edit.gcpProject.trimmingCharacters(in: .whitespaces).isEmpty || editing.edit.gcpLocation.trimmingCharacters(in: .whitespaces).isEmpty))
+                        || (method == "agent-platform" && !editing.hasKey && editing.edit.apiKey.trimmingCharacters(in: .whitespaces).isEmpty && (editing.edit.gcpProject.trimmingCharacters(in: .whitespaces).isEmpty || editing.edit.gcpLocation.trimmingCharacters(in: .whitespaces).isEmpty))
+                )
             }
         }
     }

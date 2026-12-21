@@ -1,7 +1,11 @@
 //! What every Codex process Domovoi starts has in common (who Domovoi says it
 //! is, what it must not inherit, how it is ended), and Codex's current model
 //! catalog, queried without creating a thread.
-#![expect(clippy::disallowed_types, clippy::disallowed_macros, reason = "Codex model/list JSON-RPC responses")]
+#![expect(
+    clippy::disallowed_types,
+    clippy::disallowed_macros,
+    reason = "Codex model/list JSON-RPC responses"
+)]
 
 use super::{choice, select};
 use crate::jsonrpc::{Incoming, RpcClient, RpcError, SpawnOptions};
@@ -23,7 +27,11 @@ pub const CLIENT_NAME: &str = "domovoi";
 /// shell, a terminal of another app that runs Codex) inherits them, and a
 /// Codex given them would count as that session's, or as that app's. No Codex
 /// process Domovoi starts sees them. (The names `codex` 0.170 reads.)
-pub const REMOVED_ENV: [&str; 3] = ["CODEX_INTERNAL_ORIGINATOR_OVERRIDE", "CODEX_THREAD_ID", "CODEX_TOOL_CALL_ID"];
+pub const REMOVED_ENV: [&str; 3] = [
+    "CODEX_INTERNAL_ORIGINATOR_OVERRIDE",
+    "CODEX_THREAD_ID",
+    "CODEX_TOOL_CALL_ID",
+];
 
 /// How long a Codex process gets to end by itself once its input closes: it
 /// may be renewing its sign-in, which a kill would lose.
@@ -40,9 +48,34 @@ pub fn scrub(cmd: &mut tokio::process::Command) {
 pub(crate) fn spawn(
     exe: &Path,
     log: impl Fn(&str, &Value) + Send + Sync + 'static,
-) -> Result<(Arc<RpcClient>, tokio::sync::mpsc::UnboundedReceiver<Incoming>), RpcError> {
-    let options = SpawnOptions { remove_env: REMOVED_ENV.iter().map(|n| (*n).to_owned()).collect(), ..SpawnOptions::default() };
-    RpcClient::spawn_opts(&exe.to_string_lossy(), &["app-server"], None, options, log)
+    launch: &Launch,
+) -> Result<
+    (
+        Arc<RpcClient>,
+        tokio::sync::mpsc::UnboundedReceiver<Incoming>,
+    ),
+    RpcError,
+> {
+    let options = SpawnOptions {
+        env: launch.env.clone(),
+        remove_env: REMOVED_ENV.iter().map(|n| (*n).to_owned()).collect(),
+        ..SpawnOptions::default()
+    };
+    let mut args: Vec<&str> = launch.args.iter().map(String::as_str).collect();
+    args.push("app-server");
+    RpcClient::spawn_opts(&exe.to_string_lossy(), &args, None, options, log)
+}
+
+/// Process configuration for a Codex worker. Empty means the user's own
+/// Codex service and configuration. A custom service sets its provider and
+/// model id mapping for this process only; nothing is written to the user's
+/// Codex configuration.
+#[derive(Clone, Default)]
+pub struct Launch {
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+    /// A configured model service rather than the user's own Codex.
+    pub custom: bool,
 }
 
 /// The handshake of every app-server Domovoi starts. `experimental` asks for
@@ -53,18 +86,25 @@ pub(crate) async fn initialize(rpc: &RpcClient, experimental: bool) -> Result<()
     if experimental {
         params["capabilities"] = json!({ "experimentalApi": true });
     }
-    rpc.request("initialize", params).await.map_err(|e| e.to_string())?;
-    rpc.notify("initialized", None).await.map_err(|e| e.to_string())
+    rpc.request("initialize", params)
+        .await
+        .map_err(|e| e.to_string())?;
+    rpc.notify("initialized", None)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// A short-lived app-server uses the same executable and account as turns.
 /// Bound the entire exchange, and end the child on success, error or timeout.
 pub(super) async fn discover(exe: &Path) -> Result<Vec<ServerProviderModel>, String> {
-    let (rpc, mut events) = spawn(exe, |_, _| {}).map_err(|e| e.to_string())?;
+    let (rpc, mut events) = spawn(exe, |_, _| {}, &Launch::default()).map_err(|e| e.to_string())?;
     let drain = tokio::spawn(async move { while events.recv().await.is_some() {} });
-    let result = match tokio::time::timeout(Duration::from_secs(10), initialize(&rpc, false)).await {
+    let result = match tokio::time::timeout(Duration::from_secs(10), initialize(&rpc, false)).await
+    {
         Ok(Ok(())) => {
-            let models = tokio::time::timeout(Duration::from_secs(10), list_models(&rpc)).await.unwrap_or_else(|_| Err("Codex model discovery timed out".to_owned()));
+            let models = tokio::time::timeout(Duration::from_secs(10), list_models(&rpc))
+                .await
+                .unwrap_or_else(|_| Err("Codex model discovery timed out".to_owned()));
             // The same app-server says who is signed in and reads the account's limits.
             let _ = tokio::time::timeout(Duration::from_secs(5), async {
                 crate::codex_account::read(&rpc).await;
@@ -84,7 +124,10 @@ pub(super) async fn discover(exe: &Path) -> Result<Vec<ServerProviderModel>, Str
 /// The account's limits (`account/rateLimits/read`), kept as the provider's.
 pub(crate) async fn read_limits(rpc: &RpcClient) {
     if let Ok(answer) = rpc.request("account/rateLimits/read", Value::Null).await {
-        crate::usage_limits::merge(crate::providers::CODEX, crate::usage_limits::codex_windows(&answer["rateLimits"]));
+        crate::usage_limits::merge(
+            crate::providers::CODEX,
+            crate::usage_limits::codex_windows(&answer["rateLimits"]),
+        );
     }
 }
 
@@ -95,20 +138,31 @@ async fn list_models(rpc: &RpcClient) -> Result<Vec<ServerProviderModel>, String
     let mut cursors = HashSet::new();
     let mut seen = HashSet::new();
     loop {
-        let page = rpc.request("model/list", json!({ "limit": 100, "includeHidden": false, "cursor": cursor })).await.map_err(|e| e.to_string())?;
-        let data = page["data"].as_array().ok_or("Codex model/list has no data array")?;
+        let page = rpc
+            .request(
+                "model/list",
+                json!({ "limit": 100, "includeHidden": false, "cursor": cursor }),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        let data = page["data"]
+            .as_array()
+            .ok_or("Codex model/list has no data array")?;
         for model in data {
             if model["hidden"] == true {
                 continue;
             }
-            let model = parse_model(model).ok_or("Codex model/list returned a model without an identity")?;
+            let model = parse_model(model)
+                .ok_or("Codex model/list returned a model without an identity")?;
             if seen.insert(model.slug.clone()) {
                 models.push(model);
             }
         }
         match page.get("nextCursor") {
             None | Some(Value::Null) => break,
-            Some(Value::String(next)) if !next.is_empty() && cursors.insert(next.clone()) => cursor = Some(next.clone()),
+            Some(Value::String(next)) if !next.is_empty() && cursors.insert(next.clone()) => {
+                cursor = Some(next.clone())
+            }
             _ => return Err("Codex model/list returned an invalid or repeated cursor".into()),
         }
     }
@@ -122,37 +176,87 @@ fn parse_model(model: &Value) -> Option<ServerProviderModel> {
     // `model` is the identifier accepted by thread/start, which can differ from `id`.
     let slug = model["model"].as_str().filter(|s| !s.trim().is_empty())?;
     let default_effort = model["defaultReasoningEffort"].as_str();
-    let efforts: Vec<_> = model["supportedReasoningEfforts"].as_array().into_iter().flatten().filter_map(|e| {
-        let id = e["reasoningEffort"].as_str()?;
-        let label = match id {
-            "low" => "Low", "medium" => "Medium", "high" => "High", "xhigh" => "Extra High", "max" => "Max", "ultra" => "Ultra", _ => id,
-        };
-        Some(choice(id, label, e["description"].as_str(), Some(id) == default_effort))
-    }).collect();
+    let efforts: Vec<_> = model["supportedReasoningEfforts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| {
+            let id = e["reasoningEffort"].as_str()?;
+            let label = match id {
+                "low" => "Low",
+                "medium" => "Medium",
+                "high" => "High",
+                "xhigh" => "Extra High",
+                "max" => "Max",
+                "ultra" => "Ultra",
+                _ => id,
+            };
+            Some(choice(
+                id,
+                label,
+                e["description"].as_str(),
+                Some(id) == default_effort,
+            ))
+        })
+        .collect();
     let mut descriptors = vec![];
     if !efforts.is_empty() {
-        descriptors.push(select("reasoningEffort", "Reasoning", efforts, default_effort.map(str::to_owned)));
+        descriptors.push(select(
+            "reasoningEffort",
+            "Reasoning",
+            efforts,
+            default_effort.map(str::to_owned),
+        ));
     }
     let default_tier = model["defaultServiceTier"].as_str().unwrap_or("default");
-    let mut tiers = vec![choice("default", "Standard", None, default_tier == "default")];
+    let mut tiers = vec![choice(
+        "default",
+        "Standard",
+        None,
+        default_tier == "default",
+    )];
     for tier in model["serviceTiers"].as_array().into_iter().flatten() {
         if let Some(id) = tier["id"].as_str().filter(|id| *id != "default") {
-            tiers.push(choice(id, tier["name"].as_str().unwrap_or(id), tier["description"].as_str(), id == default_tier));
+            tiers.push(choice(
+                id,
+                tier["name"].as_str().unwrap_or(id),
+                tier["description"].as_str(),
+                id == default_tier,
+            ));
         }
     }
     if tiers.len() > 1 {
-        descriptors.push(select("serviceTier", "Service Tier", tiers, Some(default_tier.to_owned())));
+        descriptors.push(select(
+            "serviceTier",
+            "Service Tier",
+            tiers,
+            Some(default_tier.to_owned()),
+        ));
     }
-    let cyber: Vec<_> = model["availableAccessPrograms"]["cyber"].as_array().into_iter().flatten().filter_map(|p| {
-        let id = p.as_str()?;
-        Some(choice(id, if id == "standard" { "Standard" } else { id }, None, id == "standard"))
-    }).collect();
+    let cyber: Vec<_> = model["availableAccessPrograms"]["cyber"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| {
+            let id = p.as_str()?;
+            Some(choice(
+                id,
+                if id == "standard" { "Standard" } else { id },
+                None,
+                id == "standard",
+            ))
+        })
+        .collect();
     if !cyber.is_empty() {
         descriptors.push(select("cyberAccessProgram", "Cyber Access", cyber, None));
     }
     Some(ServerProviderModel {
         slug: slug.into(),
-        name: model["displayName"].as_str().filter(|n| !n.trim().is_empty()).unwrap_or(slug).into(),
+        name: model["displayName"]
+            .as_str()
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or(slug)
+            .into(),
         short_name: None,
         sub_provider: None,
         aliases: None,
@@ -161,7 +265,10 @@ fn parse_model(model: &Value) -> Option<ServerProviderModel> {
         is_default: model["isDefault"].as_bool(),
         is_legacy: None,
         supports_text_generation: None,
-        capabilities: Some(ModelCapabilities { option_descriptors: Some(descriptors) }),
+        capabilities: Some(ModelCapabilities {
+            option_descriptors: Some(descriptors),
+        }),
+        model_service: None,
     })
 }
 
@@ -206,7 +313,18 @@ for line in sys.stdin:
 "#;
 
     async fn fake_catalog(scenario: &str) -> Result<Vec<ServerProviderModel>, String> {
-        let (rpc, _events) = RpcClient::spawn(if cfg!(windows) { "python" } else { "python3" }, &["-c", FAKE, scenario, crate::wire::environment::SERVER_VERSION], None, |_, _| {}).unwrap();
+        let (rpc, _events) = RpcClient::spawn(
+            if cfg!(windows) { "python" } else { "python3" },
+            &[
+                "-c",
+                FAKE,
+                scenario,
+                crate::wire::environment::SERVER_VERSION,
+            ],
+            None,
+            |_, _| {},
+        )
+        .unwrap();
         let result = tokio::time::timeout(Duration::from_secs(5), async {
             initialize(&rpc, false).await?;
             list_models(&rpc).await
@@ -220,7 +338,10 @@ for line in sys.stdin:
     #[tokio::test]
     async fn discovers_new_models_across_pages_with_live_capabilities() {
         let models = fake_catalog("pages").await.unwrap();
-        assert_eq!(models.iter().map(|m| m.slug.as_str()).collect::<Vec<_>>(), ["gpt-6.2-sol", "gpt-6.2-astra"]);
+        assert_eq!(
+            models.iter().map(|m| m.slug.as_str()).collect::<Vec<_>>(),
+            ["gpt-6.2-sol", "gpt-6.2-astra"]
+        );
         assert_eq!(models[0].name, "GPT-6.2-Sol");
         assert_eq!(models[0].is_default, Some(true));
         let options = json!(models[0].capabilities)["optionDescriptors"].clone();
@@ -242,7 +363,10 @@ for line in sys.stdin:
     async fn installed_codex_catalog() {
         let exe = crate::providers::executable(crate::providers::CODEX_TOOL).unwrap();
         let models = discover(&exe).await.unwrap();
-        println!("Codex models: {:?}", models.iter().map(|m| &m.slug).collect::<Vec<_>>());
+        println!(
+            "Codex models: {:?}",
+            models.iter().map(|m| &m.slug).collect::<Vec<_>>()
+        );
         assert!(models.iter().any(|m| m.is_default == Some(true)));
     }
 }

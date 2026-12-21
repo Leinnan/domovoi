@@ -286,7 +286,7 @@ fun ArtifactPane(
             return@Column
         }
         if (active == null) {
-            if (artifacts.items.isEmpty()) {
+            if (artifacts.items.isEmpty() && !artifacts.loading && !artifacts.canLoadEarlier && artifacts.error == null) {
                 Box(Modifier.fillMaxSize().padding(Space.xl), contentAlignment = Alignment.Center) {
                     EmptyState(
                         Icons.Outlined.AutoAwesome,
@@ -315,6 +315,30 @@ fun ArtifactPane(
                             },
                         )
                     }
+                    if (artifacts.loading) {
+                        item { CircularProgressIndicator(Modifier.size(18.dp)) }
+                    }
+                    if (artifacts.hasMore) {
+                        item {
+                            TextButton(onClick = { core.update(Event.LoadMoreArtifacts) }, enabled = !artifacts.loading && !artifacts.loadingMore) {
+                                if (artifacts.loadingMore) CircularProgressIndicator(Modifier.size(18.dp)) else Text("Load More")
+                            }
+                        }
+                    } else if (artifacts.error != null) {
+                        item {
+                            TextButton(onClick = { core.update(Event.LoadArtifactGallery) }) { Text("Retry loading artifacts") }
+                        }
+                    }
+                    if (!artifacts.hasMore && artifacts.canLoadEarlier) {
+                        // An older server has no gallery: the loaded rows are
+                        // the gallery, and Load Earlier brings more of them.
+                        item {
+                            TextButton(onClick = { core.update(Event.LoadEarlier) }, enabled = !artifacts.loading) {
+                                if (artifacts.loading) CircularProgressIndicator(Modifier.size(18.dp)) else Text("Load Earlier")
+                            }
+                        }
+                    }
+                    artifacts.error?.let { error -> item { Text(error, style = MaterialTheme.typography.bodySmall) } }
                 }
             }
             return@Column
@@ -445,7 +469,13 @@ fun ArtifactPane(
                     if (jumpToMessage != null && active.itemId.isNotEmpty()) {
                         DropdownMenuItem(
                             text = { Text("Jump to message") },
-                            onClick = { actionMenu = false; jumpToMessage(active.itemId.substringBefore(':')) },
+                            onClick = {
+                                actionMenu = false
+                                val row = active.itemId
+                                // The row may be beyond the loaded window.
+                                threadId?.let { core.update(Event.RevealItem(row)) }
+                                jumpToMessage(row)
+                            },
                         )
                     }
                     HorizontalDivider()
@@ -904,6 +934,7 @@ fun ArtifactGallery(core: Core, thread: ThreadPageView, close: () -> Unit, jump:
     ) {
         Surface(Modifier.fillMaxSize()) {
             Column(Modifier.safeDrawingPadding()) {
+                LaunchedEffect(thread.id) { core.update(Event.LoadArtifactGallery) }
                 Row(
                     Modifier.fillMaxWidth().padding(horizontal = Space.m, vertical = Space.xs),
                     verticalAlignment = Alignment.CenterVertically,

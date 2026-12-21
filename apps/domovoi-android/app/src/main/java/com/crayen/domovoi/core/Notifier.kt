@@ -43,11 +43,16 @@ class Notifier(private val context: Context) {
         val system = context.getSystemService(NotificationManager::class.java)
         system.createNotificationChannels(
             listOf(
-                NotificationChannel(APPROVALS, "Approvals", NotificationManager.IMPORTANCE_HIGH).apply {
-                    description = "An agent waits for your approval or answer"
+                // One per level; the app's settings say which news is how loud. The
+                // first two keep the ids (and the user's settings) they had before that.
+                NotificationChannel(URGENT, "Urgent", NotificationManager.IMPORTANCE_HIGH).apply {
+                    description = "News you marked urgent: at first, an agent that waits for you"
                 },
-                NotificationChannel(TURNS, "Finished turns", NotificationManager.IMPORTANCE_DEFAULT).apply {
-                    description = "An agent finished or failed"
+                NotificationChannel(STANDARD, "Standard", NotificationManager.IMPORTANCE_DEFAULT).apply {
+                    description = "Everything else, such as a finished or failed turn"
+                },
+                NotificationChannel(QUIET, "Quiet", NotificationManager.IMPORTANCE_LOW).apply {
+                    description = "News shown without a sound"
                 },
             ),
         )
@@ -89,8 +94,9 @@ class Notifier(private val context: Context) {
             MainActivity.threadIntent(context, note.threadId, note.environmentId),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        val approval = note.body == "Needs your approval"
-        val builder = NotificationCompat.Builder(context, if (approval) APPROVALS else TURNS)
+        // An approval, a question or a secret: the agent waits.
+        val approval = note.body.startsWith("Needs ")
+        val builder = NotificationCompat.Builder(context, channel(note.level))
             .setSmallIcon(R.drawable.ic_stat_domovoi)
             .setContentTitle(note.title)
             .setContentText(note.body)
@@ -119,7 +125,28 @@ class Notifier(private val context: Context) {
         manager.notify(id, builder.build())
     }
 
-    /** "Answer": typed in the notification, sent as `AnswerFromNotification`. */
+    /** An answer given in a notification did not get through: says why, and opens the thread. */
+    fun answerFailed(thread: String, environment: String, why: String) {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return
+        val id = "$thread:answer".hashCode()
+        val open = PendingIntent.getActivity(
+            context, id, MainActivity.threadIntent(context, thread, environment),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        manager.notify(
+            id,
+            NotificationCompat.Builder(context, URGENT)
+                .setSmallIcon(R.drawable.ic_stat_domovoi)
+                .setContentTitle("Your answer was not confirmed")
+                .setContentText(why)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(why))
+                .setContentIntent(open)
+                .setAutoCancel(true)
+                .build(),
+        )
+    }
+
+    /** "Answer": typed in the notification, sent as `BackgroundAction`. */
     private fun answerAction(note: NotifyOperation, request: String, question: QuestionView, id: Int): NotificationCompat.Action {
         val intent = Intent(context, ApprovalReceiver::class.java)
             .putExtra(EXTRA_THREAD, note.threadId)
@@ -191,8 +218,16 @@ class Notifier(private val context: Context) {
             return request.id to question
         }
 
-        const val APPROVALS = "approvals"
-        const val TURNS = "turns"
+        const val URGENT = "approvals"
+        const val STANDARD = "turns"
+        const val QUIET = "quiet"
+
+        /** The channel of a notice's level. */
+        fun channel(level: String): String = when (level) {
+            "time-sensitive" -> URGENT
+            "passive" -> QUIET
+            else -> STANDARD
+        }
         const val EXTRA_THREAD = "threadId"
         const val EXTRA_ENVIRONMENT = "environmentId"
         const val EXTRA_REQUEST = "requestId"
@@ -218,7 +253,10 @@ class ApprovalReceiver : BroadcastReceiver() {
         val decision = intent.getStringExtra(Notifier.EXTRA_DECISION)
         val answer = RemoteInput.getResultsFromIntent(intent)?.getCharSequence(Notifier.KEY_ANSWER)?.toString()?.trim()
         val pending = goAsync()
-        val done = { pending.finish() }
+        val done = { failure: String? ->
+            if (failure != null) Notifier(context).answerFailed(thread, environment, failure)
+            pending.finish()
+        }
         when {
             request != null && question != null && !answer.isNullOrEmpty() -> core.answerFromNotification(environment, thread, request, question, answer, done)
             decision != null && intent.getBooleanExtra(Notifier.EXTRA_WHOLE_THREAD, false) -> core.respondToThread(environment, thread, decision, done)

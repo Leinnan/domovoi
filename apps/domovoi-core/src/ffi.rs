@@ -32,7 +32,10 @@ impl Default for CoreFfi {
 impl CoreFfi {
     #[must_use]
     pub fn new() -> Self {
-        Self { core: Mutex::new(fresh()), reset: AtomicBool::new(false) }
+        Self {
+            core: Mutex::new(fresh()),
+            reset: AtomicBool::new(false),
+        }
     }
 
     /// Sends a bincode-serialized `Event`; returns serialized effect requests.
@@ -58,6 +61,17 @@ impl CoreFfi {
                 Err(e) => Err(e),
             }
         })
+    }
+
+    /// Resolves a `SocketEvent::Message { text }` directly from raw UTF-8 bytes
+    /// without Swift bincode-serializing the frame into a temporary byte array.
+    #[must_use]
+    pub fn resolve_socket_message(&self, id: u32, utf8: &[u8]) -> Vec<u8> {
+        let mut data = Vec::with_capacity(12 + utf8.len());
+        data.extend_from_slice(&1u32.to_le_bytes());
+        data.extend_from_slice(&(utf8.len() as u64).to_le_bytes());
+        data.extend_from_slice(utf8);
+        self.resolve(id, &data)
     }
 
     /// The serialized `ViewDelta`: what changed since the last call (the
@@ -96,13 +110,22 @@ impl CoreFfi {
     }
 
     /// Runs `body` on the core, or, when it fails, gives `fallback`.
-    fn guarded(&self, what: &str, fallback: fn() -> Vec<u8>, body: impl FnOnce(&Bridge<FfiApp>) -> Result<Vec<u8>, BridgeError>) -> Vec<u8> {
+    fn guarded(
+        &self,
+        what: &str,
+        fallback: fn() -> Vec<u8>,
+        body: impl FnOnce(&Bridge<FfiApp>) -> Result<Vec<u8>, BridgeError>,
+    ) -> Vec<u8> {
         self.call(what, body).unwrap_or_else(fallback)
     }
 
     /// Runs `body` on the core. A bridge error is logged and answered with
     /// nothing; a panic also replaces the core.
-    fn call(&self, what: &str, body: impl FnOnce(&Bridge<FfiApp>) -> Result<Vec<u8>, BridgeError>) -> Option<Vec<u8>> {
+    fn call(
+        &self,
+        what: &str,
+        body: impl FnOnce(&Bridge<FfiApp>) -> Result<Vec<u8>, BridgeError>,
+    ) -> Option<Vec<u8>> {
         let mut core = self.lock();
         match catch_unwind(AssertUnwindSafe(|| body(&core))) {
             Ok(Ok(out)) => Some(out),
@@ -157,7 +180,10 @@ mod tests {
         let effects = core.resolve(4242, &event);
         // What the shells decode as a list of no requests.
         let requests: Vec<u64> = BincodeFfiFormat::deserialize(&effects).unwrap();
-        assert!(requests.is_empty() && !effects.is_empty(), "an encoded empty list, not no bytes at all");
+        assert!(
+            requests.is_empty() && !effects.is_empty(),
+            "an encoded empty list, not no bytes at all"
+        );
     }
 
     #[test]
@@ -170,12 +196,55 @@ mod tests {
         let effects = core.update(&event);
         let requests: Vec<u64> = BincodeFfiFormat::deserialize(&effects).unwrap();
         assert!(requests.is_empty(), "a failed event asks for nothing");
-        assert!(core.take_reset(), "the shell is told to start the core again");
+        assert!(
+            core.take_reset(),
+            "the shell is told to start the core again"
+        );
         assert!(!core.take_reset(), "and told once");
         // The new core works: it takes events and gives its whole view.
         let _ = core.update(&event);
         assert!(!core.view().is_empty());
         assert!(!core.take_reset());
+    }
+
+    #[test]
+    fn a_view_without_a_notice_card_round_trips() {
+        use crate::delta::{ThreadChange, ThreadPatch, ViewDelta};
+        use crate::view::ItemView;
+        use std::sync::Arc;
+
+        let delta = ViewDelta {
+            thread: Some(ThreadChange::Page(Box::new(ThreadPatch {
+                rows: vec![Arc::new(ItemView::default())],
+                ..ThreadPatch::default()
+            }))),
+            ..ViewDelta::default()
+        };
+        let mut bytes = Vec::new();
+        BincodeFfiFormat::serialize(&mut bytes, &delta).expect("a view serializes");
+        let decoded: ViewDelta =
+            BincodeFfiFormat::deserialize(&bytes).expect("a view deserializes");
+        assert_eq!(decoded, delta);
+    }
+
+    #[test]
+    fn resolve_socket_message_matches_bincode_encoding() {
+        let text = r#"{"_tag":"Push","data":"hello 🌍"}"#;
+        let utf8 = text.as_bytes();
+        let mut fast = Vec::with_capacity(12 + utf8.len());
+        fast.extend_from_slice(&1u32.to_le_bytes());
+        fast.extend_from_slice(&(utf8.len() as u64).to_le_bytes());
+        fast.extend_from_slice(utf8);
+
+        let mut encoded = Vec::new();
+        BincodeFfiFormat::serialize(
+            &mut encoded,
+            &SocketEvent::Message {
+                text: text.to_owned(),
+            },
+        )
+        .unwrap();
+        assert_eq!(fast, encoded);
     }
 
     #[test]

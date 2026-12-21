@@ -4,7 +4,7 @@
 Every user-facing `Event` the core takes (`apps/domovoi-core/src/app.rs`, the
 variants before the first `#[serde(skip)]`) and every field of the view model
 (`apps/domovoi-core/src/view.rs`) should be used by each client: macOS, iOS,
-Android, the Iced desktop app and the WinUI app for Windows. A name a client
+Android, and the Raven desktop app. A name a client
 never mentions is a feature it lacks. Differences that are on purpose are listed, with the reason, in
 `tools/parity-allowlist.toml`. The check fails on any other gap, and on an
 allowlist entry that no longer holds, so the list stays true.
@@ -33,8 +33,8 @@ CLIENTS = {
     "macos": ("swift", [APPLE / "Common", APPLE / "macOS"]),
     "ios": ("swift", [APPLE / "Common", APPLE / "iOS", APPLE / "Activity", APPLE / "Widgets", APPLE / "ShareExtension"]),
     "android": ("kotlin", [APPS / "domovoi-android" / "app" / "src" / "main"]),
-    "desktop": ("rust", [APPS / "domovoi-iced" / "src"]),
-    "windows": ("rust", [APPS / "domovoi-windows" / "src"]),
+    # Its host sends some events itself: the network, sleep, notification taps.
+    "desktop": ("rust", [APPS / "domovoi-raven" / "src", ROOT / "crates" / "domovoi-desktop-host" / "src"]),
 }
 # Clients still being built: in `--matrix` and counted, but their gaps don't
 # fail the check yet. Drop one from here once it reaches the others, and the
@@ -42,7 +42,7 @@ CLIENTS = {
 WIP_CLIENTS = set()
 EXTENSIONS = {"swift": ".swift", "kotlin": ".kt", "rust": ".rs"}
 # Fixtures: they build views and send events to draw a screen, not as a feature.
-SKIP_FILES = {"Snapshots.swift", "IOSSnapshots.swift", "ui_tests.rs"}
+SKIP_FILES = {"Snapshots.swift", "IOSSnapshots.swift", "fixture.rs"}
 SKIP_DIRS = {"generated", "build", "test", "tests"}
 
 

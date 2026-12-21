@@ -15,7 +15,9 @@ pub fn extract_symbols(path: &str, language: &str, content: &str) -> Vec<Indexed
     let lines: Vec<&str> = content.lines().collect();
     let parsed = match language {
         "rust" => extract_brace(&lines, parse_rust, "//"),
-        "typescript" | "typescriptreact" | "javascript" | "javascriptreact" => extract_brace(&lines, parse_ts_js, "//"),
+        "typescript" | "typescriptreact" | "javascript" | "javascriptreact" => {
+            extract_brace(&lines, parse_ts_js, "//")
+        }
         "go" => extract_brace(&lines, parse_go, "//"),
         "swift" => extract_brace(&lines, parse_swift, "//"),
         "kotlin" => extract_brace(&lines, parse_kotlin, "//"),
@@ -37,12 +39,18 @@ pub fn extract_symbols(path: &str, language: &str, content: &str) -> Vec<Indexed
         .collect()
 }
 
-fn extract_brace(lines: &[&str], parse: fn(&str) -> Option<(String, &'static str, bool)>, comment_prefix: &str) -> Vec<ParsedSymbol> {
+fn extract_brace(
+    lines: &[&str],
+    parse: fn(&str) -> Option<(String, &'static str, bool)>,
+    comment_prefix: &str,
+) -> Vec<ParsedSymbol> {
     let mut out = Vec::new();
     let mut depth: i64 = 0;
     for (idx, raw) in lines.iter().enumerate() {
         let line = raw.trim();
-        if depth == 0 && !line.is_empty() && !line.starts_with(comment_prefix)
+        if depth == 0
+            && !line.is_empty()
+            && !line.starts_with(comment_prefix)
             && let Some((name, kind, is_exported)) = parse(line)
         {
             let start_line = idx as i64 + 1;
@@ -89,7 +97,11 @@ fn find_brace_end(lines: &[&str], start_idx: usize, start_line: i64) -> i64 {
 }
 
 fn ident_head(rest: &str) -> Option<String> {
-    let name: String = rest.trim_start().chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$').collect();
+    let name: String = rest
+        .trim_start()
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$')
+        .collect();
     (!name.is_empty()).then_some(name)
 }
 
@@ -106,7 +118,14 @@ fn parse_rust(line: &str) -> Option<(String, &'static str, bool)> {
     let rest = rest.strip_prefix("async ").unwrap_or(rest);
     let rest = rest.strip_prefix("unsafe ").unwrap_or(rest);
     let rest = rest.strip_prefix("const ").unwrap_or(rest);
-    for (kw, kind) in [("fn ", "function"), ("struct ", "struct"), ("enum ", "enum"), ("trait ", "trait"), ("type ", "type"), ("mod ", "module")] {
+    for (kw, kind) in [
+        ("fn ", "function"),
+        ("struct ", "struct"),
+        ("enum ", "enum"),
+        ("trait ", "trait"),
+        ("type ", "type"),
+        ("mod ", "module"),
+    ] {
         if let Some(tail) = rest.strip_prefix(kw) {
             return Some((ident_head(tail)?, kind, exported));
         }
@@ -141,7 +160,11 @@ fn parse_ts_js(line: &str) -> Option<(String, &'static str, bool)> {
 
 fn parse_go(line: &str) -> Option<(String, &'static str, bool)> {
     if let Some(rest) = line.strip_prefix("func ") {
-        let rest = if rest.starts_with('(') { rest.split_once(')')?.1.trim_start() } else { rest };
+        let rest = if rest.starts_with('(') {
+            rest.split_once(')')?.1.trim_start()
+        } else {
+            rest
+        };
         let name = ident_head(rest)?;
         let exported = name.chars().next().is_some_and(char::is_uppercase);
         return Some((name, "function", exported));
@@ -158,7 +181,10 @@ fn parse_swift(line: &str) -> Option<(String, &'static str, bool)> {
     let mut rest = line;
     let mut exported = false;
     loop {
-        if let Some(r) = rest.strip_prefix("public ").or_else(|| rest.strip_prefix("open ")) {
+        if let Some(r) = rest
+            .strip_prefix("public ")
+            .or_else(|| rest.strip_prefix("open "))
+        {
             exported = true;
             rest = r;
         } else if let Some(r) = rest
@@ -174,7 +200,14 @@ fn parse_swift(line: &str) -> Option<(String, &'static str, bool)> {
             break;
         }
     }
-    for (kw, kind) in [("func ", "function"), ("struct ", "struct"), ("class ", "class"), ("enum ", "enum"), ("protocol ", "protocol"), ("actor ", "actor")] {
+    for (kw, kind) in [
+        ("func ", "function"),
+        ("struct ", "struct"),
+        ("class ", "class"),
+        ("enum ", "enum"),
+        ("protocol ", "protocol"),
+        ("actor ", "actor"),
+    ] {
         if let Some(tail) = rest.strip_prefix(kw) {
             return Some((ident_head(tail)?, kind, exported));
         }
@@ -186,12 +219,16 @@ fn parse_kotlin(line: &str) -> Option<(String, &'static str, bool)> {
     let mut rest = line;
     let mut exported = true;
     loop {
-        if let Some(r) = rest.strip_prefix("private ").or_else(|| rest.strip_prefix("internal ")).or_else(|| rest.strip_prefix("protected ")) {
+        if let Some(r) = rest
+            .strip_prefix("private ")
+            .or_else(|| rest.strip_prefix("internal "))
+            .or_else(|| rest.strip_prefix("protected "))
+        {
             exported = false;
             rest = r;
         } else if let Some(r) = rest
             .strip_prefix("public ")
-            .or_else(|| rest.strip_prefix("suspend ") )
+            .or_else(|| rest.strip_prefix("suspend "))
             .or_else(|| rest.strip_prefix("inline "))
             .or_else(|| rest.strip_prefix("data "))
             .or_else(|| rest.strip_prefix("sealed "))
@@ -204,7 +241,13 @@ fn parse_kotlin(line: &str) -> Option<(String, &'static str, bool)> {
             break;
         }
     }
-    for (kw, kind) in [("fun ", "function"), ("class ", "class"), ("interface ", "interface"), ("object ", "object"), ("enum class ", "enum")] {
+    for (kw, kind) in [
+        ("fun ", "function"),
+        ("class ", "class"),
+        ("interface ", "interface"),
+        ("object ", "object"),
+        ("enum class ", "enum"),
+    ] {
         if let Some(tail) = rest.strip_prefix(kw) {
             return Some((ident_head(tail)?, kind, exported));
         }
@@ -227,7 +270,8 @@ fn extract_python(lines: &[&str]) -> Vec<ParsedSymbol> {
                 let start_line = idx as i64 + 1;
                 let mut end_line = start_line;
                 for (off, next) in lines[idx + 1..].iter().enumerate() {
-                    if !next.trim().is_empty() && !next.starts_with(' ') && !next.starts_with('\t') {
+                    if !next.trim().is_empty() && !next.starts_with(' ') && !next.starts_with('\t')
+                    {
                         break;
                     }
                     if !next.trim().is_empty() {
@@ -235,7 +279,14 @@ fn extract_python(lines: &[&str]) -> Vec<ParsedSymbol> {
                     }
                 }
                 let is_exported = !name.starts_with('_');
-                out.push(ParsedSymbol { name, kind, start_line, end_line, signature: Some(line.chars().take(240).collect()), is_exported });
+                out.push(ParsedSymbol {
+                    name,
+                    kind,
+                    start_line,
+                    end_line,
+                    signature: Some(line.chars().take(240).collect()),
+                    is_exported,
+                });
             }
         }
     }
@@ -246,12 +297,23 @@ fn extract_ruby(lines: &[&str]) -> Vec<ParsedSymbol> {
     let mut out = Vec::new();
     for (idx, raw) in lines.iter().enumerate() {
         let line = raw.trim();
-        for (kw, kind) in [("def ", "function"), ("class ", "class"), ("module ", "module")] {
+        for (kw, kind) in [
+            ("def ", "function"),
+            ("class ", "class"),
+            ("module ", "module"),
+        ] {
             if let Some(tail) = line.strip_prefix(kw)
                 && let Some(name) = ident_head(tail)
             {
                 let start_line = idx as i64 + 1;
-                out.push(ParsedSymbol { name, kind, start_line, end_line: start_line, signature: Some(line.chars().take(240).collect()), is_exported: true });
+                out.push(ParsedSymbol {
+                    name,
+                    kind,
+                    start_line,
+                    end_line: start_line,
+                    signature: Some(line.chars().take(240).collect()),
+                    is_exported: true,
+                });
             }
         }
     }

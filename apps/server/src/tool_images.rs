@@ -29,7 +29,10 @@ struct Claims {
 /// The `index`th image in a tool call's result: its type and bytes, read
 /// from the image store (`crate::blobs`) when the item was written with the
 /// image moved there, else decoded from the item.
-#[expect(clippy::disallowed_types, reason = "a tool's result is whatever shape the tool defines (MCP `CallToolResult` here)")]
+#[expect(
+    clippy::disallowed_types,
+    reason = "a tool's result is whatever shape the tool defines (MCP `CallToolResult` here)"
+)]
 fn image_of(userdata: &Path, item: &TurnItem, index: usize) -> Option<(&'static str, Vec<u8>)> {
     let part = item.image_parts().nth(index)?;
     if let Some(sha) = part.get("blob").and_then(serde_json::Value::as_str) {
@@ -41,24 +44,39 @@ fn image_of(userdata: &Path, item: &TurnItem, index: usize) -> Option<(&'static 
     if data.len() / 4 * 3 > MAX_BYTES {
         return None;
     }
-    let bytes = base64::engine::general_purpose::STANDARD.decode(data).ok()?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .ok()?;
     (bytes.len() <= MAX_BYTES).then_some((mime, bytes))
 }
 
 /// The `index`th image of a tool call's result as a blob: where the item
 /// names one, that; for an item written before images were moved out, its
 /// bytes stored now.
-#[expect(clippy::disallowed_types, reason = "a tool's result is whatever shape the tool defines (MCP `CallToolResult` here)")]
+#[expect(
+    clippy::disallowed_types,
+    reason = "a tool's result is whatever shape the tool defines (MCP `CallToolResult` here)"
+)]
 fn blob_of(userdata: &Path, item: &TurnItem, index: usize) -> Option<blobs::Blob> {
     let part = item.image_parts().nth(index)?;
-    if let Some(blob) = part.get("blob").and_then(serde_json::Value::as_str).and_then(|sha| blobs::get(userdata, sha)) {
+    if let Some(blob) = part
+        .get("blob")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|sha| blobs::get(userdata, sha))
+    {
         return Some(blob);
     }
     let (mime, bytes) = image_of(userdata, item, index)?;
     blobs::put(userdata, &bytes, mime).ok()
 }
 
-fn load(userdata: &Path, store: &Store, thread_id: &str, item_id: &str, index: usize) -> Option<(&'static str, Vec<u8>)> {
+fn load(
+    userdata: &Path,
+    store: &Store,
+    thread_id: &str,
+    item_id: &str,
+    index: usize,
+) -> Option<(&'static str, Vec<u8>)> {
     let item = store.record::<TurnItem>(thread_id, item_id).ok()??;
     image_of(userdata, &item, index)
 }
@@ -67,10 +85,23 @@ fn load(userdata: &Path, store: &Store, thread_id: &str, item_id: &str, index: u
 /// none: the image store's (`crate::blobs`), with a thumbnail and the
 /// image's size. Reads the database and may decode and write the image: run
 /// it off the async threads.
-pub fn issue(userdata: &Path, store: &Store, thread_id: &str, item_id: &str, index: usize) -> Result<AssetCreateUrlResult, attachments::Failure> {
-    let err = |message: &str| attachments::Failure::AssetUrl { message: message.to_owned() };
-    let item = store.record::<TurnItem>(thread_id, item_id).ok().flatten().ok_or_else(|| err("Tool output image was not found."))?;
-    let blob = blob_of(userdata, &item, index).ok_or_else(|| err("Tool output image was not found."))?;
+pub fn issue(
+    userdata: &Path,
+    store: &Store,
+    thread_id: &str,
+    item_id: &str,
+    index: usize,
+) -> Result<AssetCreateUrlResult, attachments::Failure> {
+    let err = |message: &str| attachments::Failure::AssetUrl {
+        message: message.to_owned(),
+    };
+    let item = store
+        .record::<TurnItem>(thread_id, item_id)
+        .ok()
+        .flatten()
+        .ok_or_else(|| err("Tool output image was not found."))?;
+    let blob =
+        blob_of(userdata, &item, index).ok_or_else(|| err("Tool output image was not found."))?;
     blobs::asset(userdata, &blob, None, None).map_err(|_| err("Could not sign the URL."))
 }
 
@@ -80,7 +111,13 @@ pub fn read(userdata: &Path, store: &Store, token: &str) -> Option<(&'static str
     if claims.kind != KIND || claims.expires_at <= crate::time_fmt::now_millis() {
         return None;
     }
-    let (mime, bytes) = load(userdata, store, &claims.thread_id, &claims.item_id, claims.index)?;
+    let (mime, bytes) = load(
+        userdata,
+        store,
+        &claims.thread_id,
+        &claims.item_id,
+        claims.index,
+    )?;
     (sha256_hex(&bytes) == claims.digest).then_some((mime, bytes))
 }
 

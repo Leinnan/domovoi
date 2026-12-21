@@ -176,7 +176,8 @@ fn hex_option<S: serde::Serializer>(b: &Option<[u8; 8]>, s: S) -> Result<S::Ok, 
 }
 
 fn unix_nanos(t: SystemTime) -> u128 {
-    t.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos())
+    t.duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos())
 }
 
 /// Random ids without a system call per span: SplitMix64, seeded once per thread.
@@ -222,7 +223,9 @@ impl Visit for Open {
             "otel.name" => self.name = value.to_owned(),
             "otel.status_code" => self.failed = value.eq_ignore_ascii_case("error"),
             "otel.status_message" => self.failure = Some(cut(value.to_owned())),
-            name => self.attributes.set(name, AttrValue::Str(cut(value.to_owned()))),
+            name => self
+                .attributes
+                .set(name, AttrValue::Str(cut(value.to_owned()))),
         }
     }
     fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
@@ -255,7 +258,9 @@ impl Visit for EventFields {
     fn record_str(&mut self, field: &Field, value: &str) {
         match field.name() {
             "message" => self.message = Some(cut(value.to_owned())),
-            name => self.attributes.set(name, AttrValue::Str(cut(value.to_owned()))),
+            name => self
+                .attributes
+                .set(name, AttrValue::Str(cut(value.to_owned()))),
         }
     }
     fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
@@ -315,7 +320,11 @@ where
 {
     fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, ctx: Context<'_, S>) {
         let Some(span) = ctx.span(id) else { return };
-        let parent = span.parent().and_then(|p| p.extensions().get::<Open>().map(|o| (o.trace_id, o.span_id)));
+        let parent = span.parent().and_then(|p| {
+            p.extensions()
+                .get::<Open>()
+                .map(|o| (o.trace_id, o.span_id))
+        });
         let (trace_id, parent_span_id) = match parent {
             Some((t, s)) => (t, Some(s)),
             None => {
@@ -351,27 +360,52 @@ where
     }
 
     fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
-        let Some(span) = ctx.event_span(event) else { return };
+        let Some(span) = ctx.event_span(event) else {
+            return;
+        };
         let mut ext = span.extensions_mut();
-        let Some(open) = ext.get_mut::<Open>() else { return };
+        let Some(open) = ext.get_mut::<Open>() else {
+            return;
+        };
         if open.events.len() >= MAX_EVENTS {
             return;
         }
-        let mut fields = EventFields { message: None, attributes: Attrs::default() };
+        let mut fields = EventFields {
+            message: None,
+            attributes: Attrs::default(),
+        };
         event.record(&mut fields);
-        fields.attributes.0.insert(0, ("effect.logLevel", AttrValue::Str(level_label(event.metadata().level()).to_owned())));
-        open.events.push(TraceEvent { name: fields.message.unwrap_or_else(|| event.metadata().name().to_owned()), time_unix_nano: unix_nanos(SystemTime::now()), attributes: fields.attributes });
+        fields.attributes.0.insert(
+            0,
+            (
+                "effect.logLevel",
+                AttrValue::Str(level_label(event.metadata().level()).to_owned()),
+            ),
+        );
+        open.events.push(TraceEvent {
+            name: fields
+                .message
+                .unwrap_or_else(|| event.metadata().name().to_owned()),
+            time_unix_nano: unix_nanos(SystemTime::now()),
+            attributes: fields.attributes,
+        });
     }
 
     fn on_close(&self, id: Id, ctx: Context<'_, S>) {
         let Some(span) = ctx.span(&id) else { return };
-        let Some(open) = span.extensions_mut().remove::<Open>() else { return };
+        let Some(open) = span.extensions_mut().remove::<Open>() else {
+            return;
+        };
         let elapsed = open.started.elapsed();
         let start = unix_nanos(open.start);
         let exit = if open.interrupted {
-            Exit::Interrupted { cause: open.failure.unwrap_or_else(|| "Interrupted".into()) }
+            Exit::Interrupted {
+                cause: open.failure.unwrap_or_else(|| "Interrupted".into()),
+            }
         } else if open.failed {
-            Exit::Failure { cause: open.failure.unwrap_or_else(|| "Failure".into()) }
+            Exit::Failure {
+                cause: open.failure.unwrap_or_else(|| "Failure".into()),
+            }
         } else {
             Exit::Success
         };
@@ -413,8 +447,17 @@ pub fn layer(logs: &Path) -> Option<TraceLayer> {
     std::fs::create_dir_all(logs).ok()?;
     let path = logs.join(TRACE_FILE);
     let (tx, rx) = std::sync::mpsc::sync_channel(QUEUE);
-    std::thread::Builder::new().name("trace-writer".into()).spawn(move || write_loop(&path, &rx, MAX_BYTES, MAX_FILES, BATCH_WINDOW)).ok()?;
-    let sinks = Arc::new(Sinks { file: tx, dropped: AtomicU64::new(0), otlp: OnceLock::new(), exporting: AtomicBool::new(false), otlp_url: Mutex::new(None) });
+    std::thread::Builder::new()
+        .name("trace-writer".into())
+        .spawn(move || write_loop(&path, &rx, MAX_BYTES, MAX_FILES, BATCH_WINDOW))
+        .ok()?;
+    let sinks = Arc::new(Sinks {
+        file: tx,
+        dropped: AtomicU64::new(0),
+        otlp: OnceLock::new(),
+        exporting: AtomicBool::new(false),
+        otlp_url: Mutex::new(None),
+    });
     let _ = SINKS.set(sinks.clone());
     Some(TraceLayer { sinks })
 }
@@ -472,7 +515,10 @@ fn write_loop(path: &Path, rx: &Receiver<Msg>, max_bytes: u64, max_files: usize,
             Err(RecvTimeoutError::Timeout) => false,
             Err(RecvTimeoutError::Disconnected) => true,
         };
-        let due = closed || !acks.is_empty() || buffer.len() >= FLUSH_RECORDS || deadline.is_some_and(|d| Instant::now() >= d);
+        let due = closed
+            || !acks.is_empty()
+            || buffer.len() >= FLUSH_RECORDS
+            || deadline.is_some_and(|d| Instant::now() >= d);
         if !due {
             continue;
         }
@@ -488,7 +534,11 @@ fn write_loop(path: &Path, rx: &Receiver<Msg>, max_bytes: u64, max_files: usize,
                 rotate(path, max_files);
                 *size = 0;
             }
-            let wrote = std::fs::OpenOptions::new().create(true).append(true).open(path).and_then(|mut f| f.write_all(chunk));
+            let wrote = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .and_then(|mut f| f.write_all(chunk));
             match wrote {
                 Ok(()) => {
                     *size += chunk.len() as u64;
@@ -497,7 +547,10 @@ fn write_loop(path: &Path, rx: &Receiver<Msg>, max_bytes: u64, max_files: usize,
                 // Dropped rather than kept, so a full disk does not grow a backlog.
                 Err(e) if !failing => {
                     failing = true;
-                    eprintln!("trace file {}: {e}; dropping records until it can be written", path.display());
+                    eprintln!(
+                        "trace file {}: {e}; dropping records until it can be written",
+                        path.display()
+                    );
                 }
                 Err(_) => {}
             }
@@ -528,7 +581,11 @@ pub fn set_otlp_traces_url(url: Option<String>) {
     if url.is_some() && s.otlp.get().is_none() {
         let (tx, rx) = std::sync::mpsc::sync_channel(OTLP_QUEUE);
         let sinks = s.clone();
-        if std::thread::Builder::new().name("otlp-traces".into()).spawn(move || export_loop(&sinks, &rx)).is_ok() {
+        if std::thread::Builder::new()
+            .name("otlp-traces".into())
+            .spawn(move || export_loop(&sinks, &rx))
+            .is_ok()
+        {
             let _ = s.otlp.set(tx);
         }
     }
@@ -538,7 +595,9 @@ pub fn set_otlp_traces_url(url: Option<String>) {
 
 /// The OTLP endpoint spans go to, when there is one.
 pub fn otlp_traces_url() -> Option<String> {
-    SINKS.get().and_then(|s| crate::util::locked(&s.otlp_url).clone())
+    SINKS
+        .get()
+        .and_then(|s| crate::util::locked(&s.otlp_url).clone())
 }
 
 #[derive(serde::Serialize)]
@@ -650,11 +709,28 @@ fn otlp_body(records: &[Arc<TraceRecord>]) -> Vec<u8> {
             start_time_unix_nano: r.start_time_unix_nano.to_string(),
             end_time_unix_nano: r.end_time_unix_nano.to_string(),
             attributes: otlp_attributes(&r.attributes),
-            events: r.events.iter().map(|e| OtlpEvent { time_unix_nano: e.time_unix_nano.to_string(), name: &e.name, attributes: otlp_attributes(&e.attributes) }).collect(),
+            events: r
+                .events
+                .iter()
+                .map(|e| OtlpEvent {
+                    time_unix_nano: e.time_unix_nano.to_string(),
+                    name: &e.name,
+                    attributes: otlp_attributes(&e.attributes),
+                })
+                .collect(),
             status: match &r.exit {
-                Exit::Failure { cause } => OtlpStatus { code: 2, message: Some(cause) },
-                Exit::Interrupted { cause } => OtlpStatus { code: 2, message: Some(cause) },
-                Exit::Success => OtlpStatus { code: 0, message: None },
+                Exit::Failure { cause } => OtlpStatus {
+                    code: 2,
+                    message: Some(cause),
+                },
+                Exit::Interrupted { cause } => OtlpStatus {
+                    code: 2,
+                    message: Some(cause),
+                },
+                Exit::Success => OtlpStatus {
+                    code: 0,
+                    message: None,
+                },
             },
         })
         .collect();
@@ -662,22 +738,41 @@ fn otlp_body(records: &[Arc<TraceRecord>]) -> Vec<u8> {
         resource_spans: vec![OtlpResourceSpans {
             resource: OtlpResource {
                 attributes: vec![
-                    OtlpKeyValue { key: "service.name", value: OtlpAnyValue::StringValue("domovoi-server") },
-                    OtlpKeyValue { key: "service.version", value: OtlpAnyValue::StringValue(env!("CARGO_PKG_VERSION")) },
+                    OtlpKeyValue {
+                        key: "service.name",
+                        value: OtlpAnyValue::StringValue("domovoi-server"),
+                    },
+                    OtlpKeyValue {
+                        key: "service.version",
+                        value: OtlpAnyValue::StringValue(env!("CARGO_PKG_VERSION")),
+                    },
                 ],
             },
-            scope_spans: vec![OtlpScopeSpans { scope: OtlpScope { name: "domovoi-server", version: env!("CARGO_PKG_VERSION") }, spans }],
+            scope_spans: vec![OtlpScopeSpans {
+                scope: OtlpScope {
+                    name: "domovoi-server",
+                    version: env!("CARGO_PKG_VERSION"),
+                },
+                spans,
+            }],
         }],
     };
     serde_json::to_vec(&export).unwrap_or_default()
 }
 
 fn export_loop(sinks: &Sinks, rx: &Receiver<Arc<TraceRecord>>) {
-    let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return;
+    };
     // The client's connector needs a runtime around it.
     let _inside = runtime.enter();
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let Ok(client) = reqwest::Client::builder().timeout(OTLP_TIMEOUT).build() else { return };
+    let Ok(client) = reqwest::Client::builder().timeout(OTLP_TIMEOUT).build() else {
+        return;
+    };
     let mut batch: VecDeque<Arc<TraceRecord>> = VecDeque::new();
     let mut due = Instant::now() + OTLP_INTERVAL;
     let mut failing = false;
@@ -704,14 +799,23 @@ fn export_loop(sinks: &Sinks, rx: &Receiver<Arc<TraceRecord>>) {
         while !batch.is_empty() {
             let take: Vec<Arc<TraceRecord>> = batch.drain(..batch.len().min(OTLP_BATCH)).collect();
             let body = otlp_body(&take);
-            let sent = runtime.block_on(client.post(&url).header(reqwest::header::CONTENT_TYPE, "application/json").body(body).send());
+            let sent = runtime.block_on(
+                client
+                    .post(&url)
+                    .header(reqwest::header::CONTENT_TYPE, "application/json")
+                    .body(body)
+                    .send(),
+            );
             match sent {
                 Ok(r) if r.status().is_success() => failing = false,
                 outcome => {
                     if !failing {
                         failing = true;
-                        let why = outcome.map_or_else(|e| e.to_string(), |r| format!("status {}", r.status()));
-                        eprintln!("OTLP trace export to {url} failed ({why}); dropping spans until it succeeds");
+                        let why = outcome
+                            .map_or_else(|e| e.to_string(), |r| format!("status {}", r.status()));
+                        eprintln!(
+                            "OTLP trace export to {url} failed ({why}); dropping spans until it succeeds"
+                        );
                     }
                     batch.clear();
                 }
@@ -737,7 +841,10 @@ mod tests {
             start_time_unix_nano: 1_700_000_000_000_000_000,
             end_time_unix_nano: 1_700_000_000_500_000_000,
             duration_ms: 500.0,
-            attributes: Attrs(vec![("rpc.method", AttrValue::Str("x".into())), ("n", AttrValue::I64(-3))]),
+            attributes: Attrs(vec![
+                ("rpc.method", AttrValue::Str("x".into())),
+                ("n", AttrValue::I64(-3)),
+            ]),
             events: vec![],
             links: [],
             exit,
@@ -747,10 +854,22 @@ mod tests {
     #[test]
     fn records_spans_with_their_events_and_exits() {
         let (tx, rx) = std::sync::mpsc::sync_channel(64);
-        let sinks = Arc::new(Sinks { file: tx, dropped: AtomicU64::new(0), otlp: OnceLock::new(), exporting: AtomicBool::new(false), otlp_url: Mutex::new(None) });
+        let sinks = Arc::new(Sinks {
+            file: tx,
+            dropped: AtomicU64::new(0),
+            otlp: OnceLock::new(),
+            exporting: AtomicBool::new(false),
+            otlp_url: Mutex::new(None),
+        });
         let subscriber = tracing_subscriber::registry().with(TraceLayer { sinks });
         tracing::subscriber::with_default(subscriber, || {
-            let outer = tracing::info_span!("ws.rpc", "otel.name" = "ws.rpc.server.getConfig", "rpc.method" = "server.getConfig", "otel.status_code" = tracing::field::Empty, "otel.status_message" = tracing::field::Empty);
+            let outer = tracing::info_span!(
+                "ws.rpc",
+                "otel.name" = "ws.rpc.server.getConfig",
+                "rpc.method" = "server.getConfig",
+                "otel.status_code" = tracing::field::Empty,
+                "otel.status_message" = tracing::field::Empty
+            );
             outer.in_scope(|| {
                 tracing::warn!(attempt = 2, "slow disk");
                 let inner = tracing::info_span!("inner", n = 5u64);
@@ -759,24 +878,53 @@ mod tests {
             outer.record("otel.status_code", "ERROR");
             outer.record("otel.status_message", "ServerError: no");
         });
-        let got: Vec<Arc<TraceRecord>> = rx.try_iter().filter_map(|m| if let Msg::Record(r) = m { Some(r) } else { None }).collect();
+        let got: Vec<Arc<TraceRecord>> = rx
+            .try_iter()
+            .filter_map(|m| {
+                if let Msg::Record(r) = m {
+                    Some(r)
+                } else {
+                    None
+                }
+            })
+            .collect();
         assert_eq!(got.len(), 2);
         let (inner, outer) = (&got[0], &got[1]);
-        assert_eq!((inner.name.as_str(), inner.parent_span_id, inner.trace_id), ("inner", Some(outer.span_id), outer.trace_id));
+        assert_eq!(
+            (inner.name.as_str(), inner.parent_span_id, inner.trace_id),
+            ("inner", Some(outer.span_id), outer.trace_id)
+        );
         assert_eq!(inner.exit, Exit::Success);
         assert_eq!(outer.name, "ws.rpc.server.getConfig");
-        assert_eq!(outer.exit, Exit::Failure { cause: "ServerError: no".into() });
-        assert_eq!(outer.attributes.0, vec![("rpc.method", AttrValue::Str("server.getConfig".into()))]);
+        assert_eq!(
+            outer.exit,
+            Exit::Failure {
+                cause: "ServerError: no".into()
+            }
+        );
+        assert_eq!(
+            outer.attributes.0,
+            vec![("rpc.method", AttrValue::Str("server.getConfig".into()))]
+        );
         assert_eq!(outer.events.len(), 1);
         assert_eq!(outer.events[0].name, "slow disk");
-        assert_eq!(outer.events[0].attributes.0, vec![("effect.logLevel", AttrValue::Str("Warn".into())), ("attempt", AttrValue::I64(2))]);
+        assert_eq!(
+            outer.events[0].attributes.0,
+            vec![
+                ("effect.logLevel", AttrValue::Str("Warn".into())),
+                ("attempt", AttrValue::I64(2))
+            ]
+        );
         assert!(outer.end_time_unix_nano >= outer.start_time_unix_nano && outer.duration_ms >= 0.0);
         let line = serde_json::to_value(&**outer).unwrap();
         assert_eq!(line["type"], "effect-span");
         assert_eq!(line["traceId"].as_str().map(str::len), Some(32));
         assert_eq!(line["spanId"].as_str().map(str::len), Some(16));
         assert!(line["startTimeUnixNano"].is_string() && line.get("parentSpanId").is_none());
-        assert_eq!(line["exit"], serde_json::json!({ "_tag": "Failure", "cause": "ServerError: no" }));
+        assert_eq!(
+            line["exit"],
+            serde_json::json!({ "_tag": "Failure", "cause": "ServerError: no" })
+        );
         assert_eq!(line["links"], serde_json::json!([]));
     }
 
@@ -787,17 +935,32 @@ mod tests {
         let path = dir.join(TRACE_FILE);
         let (tx, rx) = std::sync::mpsc::sync_channel(1024);
         for i in 0..40 {
-            tx.send(Msg::Record(record(&format!("span-{i:02}"), Exit::Success))).unwrap();
+            tx.send(Msg::Record(record(&format!("span-{i:02}"), Exit::Success)))
+                .unwrap();
         }
         drop(tx);
-        let one = serde_json::to_vec(&*record("span-00", Exit::Success)).unwrap().len() as u64 + 1;
+        let one = serde_json::to_vec(&*record("span-00", Exit::Success))
+            .unwrap()
+            .len() as u64
+            + 1;
         write_loop(&path, &rx, one * 10, 3, Duration::from_millis(10));
-        let lines = |p: PathBuf| std::fs::read_to_string(p).map(|t| t.lines().count()).unwrap_or(0);
+        let lines = |p: PathBuf| {
+            std::fs::read_to_string(p)
+                .map(|t| t.lines().count())
+                .unwrap_or(0)
+        };
         assert_eq!(lines(path.clone()), 10);
         for i in 1..=3 {
-            assert_eq!(lines(PathBuf::from(format!("{}.{i}", path.display()))), 10, ".{i}");
+            assert_eq!(
+                lines(PathBuf::from(format!("{}.{i}", path.display()))),
+                10,
+                ".{i}"
+            );
         }
-        assert!(!PathBuf::from(format!("{}.4", path.display())).exists(), "only 3 rotated files are kept");
+        assert!(
+            !PathBuf::from(format!("{}.4", path.display())).exists(),
+            "only 3 rotated files are kept"
+        );
         let newest = std::fs::read_to_string(&path).unwrap();
         assert!(newest.lines().last().unwrap().contains("span-39"));
         let _ = std::fs::remove_dir_all(dir);
@@ -805,14 +968,32 @@ mod tests {
 
     #[test]
     fn exports_as_otlp_json() {
-        let body: serde_json::Value = serde_json::from_slice(&otlp_body(&[record("a", Exit::Success), record("b", Exit::Failure { cause: "Boom".into() })])).unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&otlp_body(&[
+            record("a", Exit::Success),
+            record(
+                "b",
+                Exit::Failure {
+                    cause: "Boom".into(),
+                },
+            ),
+        ]))
+        .unwrap();
         let spans = &body["resourceSpans"][0]["scopeSpans"][0]["spans"];
-        assert_eq!(body["resourceSpans"][0]["resource"]["attributes"][0], serde_json::json!({ "key": "service.name", "value": { "stringValue": "domovoi-server" } }));
+        assert_eq!(
+            body["resourceSpans"][0]["resource"]["attributes"][0],
+            serde_json::json!({ "key": "service.name", "value": { "stringValue": "domovoi-server" } })
+        );
         assert_eq!(spans[0]["traceId"], "01010101010101010101010101010101");
         assert_eq!(spans[0]["startTimeUnixNano"], "1700000000000000000");
-        assert_eq!(spans[0]["attributes"][1], serde_json::json!({ "key": "n", "value": { "intValue": "-3" } }));
+        assert_eq!(
+            spans[0]["attributes"][1],
+            serde_json::json!({ "key": "n", "value": { "intValue": "-3" } })
+        );
         assert_eq!(spans[0]["status"], serde_json::json!({ "code": 0 }));
-        assert_eq!(spans[1]["status"], serde_json::json!({ "code": 2, "message": "Boom" }));
+        assert_eq!(
+            spans[1]["status"],
+            serde_json::json!({ "code": 2, "message": "Boom" })
+        );
     }
 
     #[test]
@@ -822,7 +1003,8 @@ mod tests {
         let url = format!("http://{}/v1/traces", listener.local_addr().unwrap());
         let server = std::thread::spawn(move || {
             let (sock, _) = listener.accept().unwrap();
-            sock.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(20)))
+                .unwrap();
             let mut reader = BufReader::new(sock.try_clone().unwrap());
             let mut len = 0;
             let mut line = String::new();
@@ -834,18 +1016,33 @@ mod tests {
             }
             let mut body = vec![0; len];
             reader.read_exact(&mut body).unwrap();
-            std::io::Write::write_all(&mut &sock, b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}").unwrap();
+            std::io::Write::write_all(
+                &mut &sock,
+                b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}",
+            )
+            .unwrap();
             body
         });
         let (tx, rx) = std::sync::mpsc::sync_channel(OTLP_QUEUE);
         let (file, _keep) = std::sync::mpsc::sync_channel(1);
-        let sinks = Arc::new(Sinks { file, dropped: AtomicU64::new(0), otlp: OnceLock::new(), exporting: AtomicBool::new(true), otlp_url: Mutex::new(Some(url)) });
+        let sinks = Arc::new(Sinks {
+            file,
+            dropped: AtomicU64::new(0),
+            otlp: OnceLock::new(),
+            exporting: AtomicBool::new(true),
+            otlp_url: Mutex::new(Some(url)),
+        });
         for i in 0..OTLP_BATCH {
             tx.send(record(&format!("s{i}"), Exit::Success)).unwrap();
         }
         let exporter = std::thread::spawn(move || export_loop(&sinks, &rx));
         let body: serde_json::Value = serde_json::from_slice(&server.join().unwrap()).unwrap();
-        assert_eq!(body["resourceSpans"][0]["scopeSpans"][0]["spans"].as_array().map(Vec::len), Some(OTLP_BATCH));
+        assert_eq!(
+            body["resourceSpans"][0]["scopeSpans"][0]["spans"]
+                .as_array()
+                .map(Vec::len),
+            Some(OTLP_BATCH)
+        );
         drop(tx);
         exporter.join().unwrap();
     }
@@ -874,15 +1071,36 @@ mod bench {
     #[test]
     #[ignore]
     fn span_overhead() {
-        let dir = std::env::temp_dir().join(format!("domovoi-trace-bench-{}", crate::util::new_uuid()));
+        let dir =
+            std::env::temp_dir().join(format!("domovoi-trace-bench-{}", crate::util::new_uuid()));
         std::fs::create_dir_all(&dir).unwrap();
         let (tx, rx) = std::sync::mpsc::sync_channel(QUEUE);
         let path = dir.join(TRACE_FILE);
-        let writer = std::thread::spawn(move || write_loop(&path, &rx, MAX_BYTES, MAX_FILES, BATCH_WINDOW));
-        let sinks = Arc::new(Sinks { file: tx, dropped: AtomicU64::new(0), otlp: OnceLock::new(), exporting: AtomicBool::new(false), otlp_url: Mutex::new(None) });
-        let traced = tracing_subscriber::registry().with(TraceLayer { sinks: sinks.clone() }.with_filter(tracing_subscriber::filter::Targets::new().with_target("domovoi_server", tracing::Level::INFO)));
+        let writer =
+            std::thread::spawn(move || write_loop(&path, &rx, MAX_BYTES, MAX_FILES, BATCH_WINDOW));
+        let sinks = Arc::new(Sinks {
+            file: tx,
+            dropped: AtomicU64::new(0),
+            otlp: OnceLock::new(),
+            exporting: AtomicBool::new(false),
+            otlp_url: Mutex::new(None),
+        });
+        let traced = tracing_subscriber::registry().with(
+            TraceLayer {
+                sinks: sinks.clone(),
+            }
+            .with_filter(
+                tracing_subscriber::filter::Targets::new()
+                    .with_target("domovoi_server", tracing::Level::INFO),
+            ),
+        );
         let traced = tracing::Dispatch::new(traced);
-        let plain = tracing::Dispatch::new(tracing_subscriber::registry().with(tracing_subscriber::filter::Targets::new().with_target("domovoi_server", tracing::Level::WARN)));
+        let plain = tracing::Dispatch::new(
+            tracing_subscriber::registry().with(
+                tracing_subscriber::filter::Targets::new()
+                    .with_target("domovoi_server", tracing::Level::WARN),
+            ),
+        );
         const N: u32 = 100_000;
         let round = |d: &tracing::Dispatch| {
             tracing::dispatcher::with_default(d, || {
@@ -894,8 +1112,18 @@ mod bench {
             })
         };
         for pass in 0..6 {
-            let (off, on) = if pass % 2 == 0 { let off = round(&plain); (off, round(&traced)) } else { let on = round(&traced); (round(&plain), on) };
-            println!("pass {pass}: no trace layer {off:>7.1} ns/call   trace file {on:>7.1} ns/call   (+{:.1} ns; dropped {})", on - off, sinks.dropped.load(Ordering::Relaxed));
+            let (off, on) = if pass % 2 == 0 {
+                let off = round(&plain);
+                (off, round(&traced))
+            } else {
+                let on = round(&traced);
+                (round(&plain), on)
+            };
+            println!(
+                "pass {pass}: no trace layer {off:>7.1} ns/call   trace file {on:>7.1} ns/call   (+{:.1} ns; dropped {})",
+                on - off,
+                sinks.dropped.load(Ordering::Relaxed)
+            );
             // Let the writer catch up between rounds.
             std::thread::sleep(Duration::from_millis(1500));
         }

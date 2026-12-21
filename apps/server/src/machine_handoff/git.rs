@@ -31,9 +31,18 @@ const CONFIG: &[&str] = &[
     "fetch.fsckObjects=true",
 ];
 
-async fn run(cwd: &Path, args: &[&str], index: Option<&Path>, filters: &[String]) -> Result<std::process::Output, String> {
+async fn run(
+    cwd: &Path,
+    args: &[&str],
+    index: Option<&Path>,
+    filters: &[String],
+) -> Result<std::process::Output, String> {
     let mut command = crate::process::git(cwd);
-    command.args(CONFIG).args(filters).args(args).env("GIT_LFS_SKIP_SMUDGE", "1");
+    command
+        .args(CONFIG)
+        .args(filters)
+        .args(args)
+        .env("GIT_LFS_SKIP_SMUDGE", "1");
     if let Some(index) = index {
         command.env("GIT_INDEX_FILE", index);
     }
@@ -45,9 +54,13 @@ async fn run(cwd: &Path, args: &[&str], index: Option<&Path>, filters: &[String]
 async fn git(cwd: &Path, args: &[&str], index: Option<&Path>) -> Result<String, String> {
     let output = run(cwd, args, index, &[]).await?;
     if !output.status.success() {
-        return Err(format!("Git {} failed.", args.first().copied().unwrap_or("operation")));
+        return Err(format!(
+            "Git {} failed.",
+            args.first().copied().unwrap_or("operation")
+        ));
     }
-    String::from_utf8(output.stdout).map_err(|_| "Git returned a non-UTF-8 path or object name.".into())
+    String::from_utf8(output.stdout)
+        .map_err(|_| "Git returned a non-UTF-8 path or object name.".into())
 }
 
 fn line(s: &str) -> &str {
@@ -55,7 +68,10 @@ fn line(s: &str) -> &str {
 }
 
 pub(super) fn oid(value: &str) -> bool {
-    matches!(value.len(), 40 | 64) && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    matches!(value.len(), 40 | 64)
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 async fn check_tree(cwd: &Path, tree: &str) -> Result<(), String> {
@@ -63,12 +79,23 @@ async fn check_tree(cwd: &Path, tree: &str) -> Result<(), String> {
     if !listing.status.success() {
         return Err("The Git tree could not be read.".into());
     }
-    if listing.stdout.split(|b| *b == 0).any(|entry| entry.starts_with(b"160000 ")) {
+    if listing
+        .stdout
+        .split(|b| *b == 0)
+        .any(|entry| entry.starts_with(b"160000 "))
+    {
         return Err("This workspace contains a submodule or nested Git repository.".into());
     }
     let lfs = run(
         cwd,
-        &["grep", "-q", "-e", "^version https://git-lfs.github.com/spec/v1$", tree, "--"],
+        &[
+            "grep",
+            "-q",
+            "-e",
+            "^version https://git-lfs.github.com/spec/v1$",
+            tree,
+            "--",
+        ],
         None,
         &[],
     )
@@ -82,7 +109,9 @@ async fn check_tree(cwd: &Path, tree: &str) -> Result<(), String> {
 
 async fn commit(cwd: &Path, tree: &str, tip: &str, message: &str) -> Result<String, String> {
     let mut command = crate::process::git(cwd);
-    command.args(CONFIG).args(["commit-tree", tree, "-p", tip, "-m", message]);
+    command
+        .args(CONFIG)
+        .args(["commit-tree", tree, "-p", tip, "-m", message]);
     for role in ["AUTHOR", "COMMITTER"] {
         command
             .env(format!("GIT_{role}_NAME"), "Domovoi")
@@ -111,8 +140,18 @@ async fn remove_refs(cwd: &Path, refs: &(String, String)) {
     }
 }
 
-async fn trees(cwd: &Path, stage: &Path, work: &Path, tip: &str) -> Result<(String, String), String> {
-    let index = git(cwd, &["rev-parse", "--path-format=absolute", "--git-path", "index"], None).await?;
+async fn trees(
+    cwd: &Path,
+    stage: &Path,
+    work: &Path,
+    tip: &str,
+) -> Result<(String, String), String> {
+    let index = git(
+        cwd,
+        &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+        None,
+    )
+    .await?;
     match tokio::fs::copy(line(&index), stage).await {
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -131,14 +170,25 @@ pub(super) async fn checkout_root(cwd: &Path) -> Result<(), String> {
     let top = git(cwd, &["rev-parse", "--show-toplevel"], None)
         .await
         .map_err(|_| "Handoff requires a Git checkout.".to_owned())?;
-    let root = tokio::fs::canonicalize(line(&top)).await.map_err(|e| e.to_string())?;
-    if tokio::fs::canonicalize(cwd).await.map_err(|e| e.to_string())? != root {
+    let root = tokio::fs::canonicalize(line(&top))
+        .await
+        .map_err(|e| e.to_string())?;
+    if tokio::fs::canonicalize(cwd)
+        .await
+        .map_err(|e| e.to_string())?
+        != root
+    {
         return Err("Handoff requires the thread to use the root of its Git checkout.".into());
     }
     Ok(())
 }
 
-pub(super) async fn pack(cwd: &Path, spool: &Path, id: &str, remote: &str) -> Result<Snapshot, String> {
+pub(super) async fn pack(
+    cwd: &Path,
+    spool: &Path,
+    id: &str,
+    remote: &str,
+) -> Result<Snapshot, String> {
     checkout_root(cwd).await?;
     let tip = git(cwd, &["rev-parse", "--verify", "HEAD^{commit}"], None)
         .await
@@ -158,11 +208,16 @@ pub(super) async fn pack(cwd: &Path, spool: &Path, id: &str, remote: &str) -> Re
     let working = commit(cwd, &first.1, tip, "Domovoi handoff working tree").await?;
     let second = trees(cwd, &stage, &work, tip).await?;
     if first != second || tip != line(&git(cwd, &["rev-parse", "--verify", "HEAD"], None).await?) {
-        return Err("The source checkout changed while it was being packaged. Try again when it is idle.".into());
+        return Err(
+            "The source checkout changed while it was being packaged. Try again when it is idle."
+                .into(),
+        );
     }
     let names = refs(id);
     let bundle = spool.join("work.bundle");
-    let bundle_path = bundle.to_str().ok_or("The handoff storage path is not UTF-8.")?;
+    let bundle_path = bundle
+        .to_str()
+        .ok_or("The handoff storage path is not UTF-8.")?;
     let result = async {
         git(cwd, &["update-ref", &names.0, &staged], None).await?;
         git(cwd, &["update-ref", &names.1, &working], None).await?;
@@ -185,9 +240,14 @@ pub(super) async fn pack(cwd: &Path, spool: &Path, id: &str, remote: &str) -> Re
             args.push(&exclusion);
         }
         git(cwd, &args, None).await?;
-        let size = tokio::fs::metadata(&bundle).await.map_err(|e| e.to_string())?.len();
+        let size = tokio::fs::metadata(&bundle)
+            .await
+            .map_err(|e| e.to_string())?
+            .len();
         if size > MAX_BUNDLE as u64 {
-            return Err("The Git bundle exceeds 50 MiB. Push the branch, then try again.".to_owned());
+            return Err(
+                "The Git bundle exceeds 50 MiB. Push the branch, then try again.".to_owned(),
+            );
         }
         Ok(Snapshot {
             tip: tip.to_owned(),
@@ -204,11 +264,24 @@ pub(super) async fn pack(cwd: &Path, spool: &Path, id: &str, remote: &str) -> Re
 }
 
 async fn checkout_filters(cwd: &Path) -> Result<Vec<String>, String> {
-    let keys = run(cwd, &["config", "--null", "--name-only", "--get-regexp", "^filter\\."], None, &[]).await?;
+    let keys = run(
+        cwd,
+        &[
+            "config",
+            "--null",
+            "--name-only",
+            "--get-regexp",
+            "^filter\\.",
+        ],
+        None,
+        &[],
+    )
+    .await?;
     if !matches!(keys.status.code(), Some(0 | 1)) {
         return Err("Git could not inspect the destination's checkout filters.".into());
     }
-    let keys = String::from_utf8(keys.stdout).map_err(|_| "Git filter configuration is not UTF-8.")?;
+    let keys =
+        String::from_utf8(keys.stdout).map_err(|_| "Git filter configuration is not UTF-8.")?;
     let names: std::collections::BTreeSet<_> = keys
         .split('\0')
         .filter_map(|key| key.rsplit_once('.').map(|(name, _)| name))
@@ -231,7 +304,16 @@ pub(super) async fn clean(cwd: &Path, worktree: &Path, worktree_id: &str) {
     if let Some(path) = worktree.to_str() {
         let _ = git(cwd, &["worktree", "remove", "--force", path], None).await;
     }
-    let _ = git(cwd, &["update-ref", "-d", &format!("refs/heads/{}", branch(worktree_id))], None).await;
+    let _ = git(
+        cwd,
+        &[
+            "update-ref",
+            "-d",
+            &format!("refs/heads/{}", branch(worktree_id)),
+        ],
+        None,
+    )
+    .await;
     remove_refs(cwd, &refs(worktree_id)).await;
 }
 
@@ -246,9 +328,16 @@ pub(super) async fn restore(
 ) -> Result<(), String> {
     checkout_root(cwd).await?;
     let names = refs(id);
-    let bundle = bundle.to_str().ok_or("The received bundle path is not UTF-8.")?;
-    let path = worktree.to_str().ok_or("The destination worktree path is not UTF-8.")?;
-    if ![&snapshot.tip, &snapshot.staged, &snapshot.working].into_iter().all(|v| oid(v)) {
+    let bundle = bundle
+        .to_str()
+        .ok_or("The received bundle path is not UTF-8.")?;
+    let path = worktree
+        .to_str()
+        .ok_or("The destination worktree path is not UTF-8.")?;
+    if ![&snapshot.tip, &snapshot.staged, &snapshot.working]
+        .into_iter()
+        .all(|v| oid(v))
+    {
         return Err("The handoff has invalid Git object IDs.".into());
     }
     if git(cwd, &["bundle", "verify", bundle], None).await.is_err() {
@@ -287,18 +376,33 @@ pub(super) async fn restore(
     )
     .await?;
     for commit in [&snapshot.staged, &snapshot.working] {
-        let parents = git(cwd, &["rev-list", "--parents", "--max-count=1", commit], None).await?;
+        let parents = git(
+            cwd,
+            &["rev-list", "--parents", "--max-count=1", commit],
+            None,
+        )
+        .await?;
         if line(&parents) != format!("{commit} {}", snapshot.tip) {
             return Err("The Git snapshot does not match the source tip.".into());
         }
     }
     if let Some(branch) = &snapshot.branch {
         let branch = format!("refs/heads/{branch}");
-        let verified = run(cwd, &["show-ref", "--verify", "--quiet", &branch], None, &[]).await?;
+        let verified = run(
+            cwd,
+            &["show-ref", "--verify", "--quiet", &branch],
+            None,
+            &[],
+        )
+        .await?;
         if verified.status.success()
-            && git(cwd, &["merge-base", "--is-ancestor", &branch, &snapshot.tip], None)
-                .await
-                .is_err()
+            && git(
+                cwd,
+                &["merge-base", "--is-ancestor", &branch, &snapshot.tip],
+                None,
+            )
+            .await
+            .is_err()
         {
             return Err("The destination branch has commits absent from the source.".into());
         }
@@ -323,7 +427,13 @@ pub(super) async fn restore(
     .await?;
     let filters = checkout_filters(worktree).await?;
     git(worktree, &["read-tree", &snapshot.working], None).await?;
-    let checked = run(worktree, &["checkout-index", "--all", "--force"], None, &filters).await?;
+    let checked = run(
+        worktree,
+        &["checkout-index", "--all", "--force"],
+        None,
+        &filters,
+    )
+    .await?;
     if !checked.status.success() {
         return Err("Git could not write the handoff files in the destination worktree.".into());
     }
@@ -334,13 +444,26 @@ pub(super) async fn restore(
 
 pub(super) async fn clone_checkout(parent: &Path, path: &Path, remote: &str) -> Result<(), String> {
     let path_name = path.to_str().ok_or("The clone destination is not UTF-8.")?;
-    git(parent, &["clone", "--no-checkout", "--", remote, path_name], None)
-        .await
-        .map_err(|_| "The destination could not clone the repository. Check its source-control credentials.".to_owned())?;
+    git(
+        parent,
+        &["clone", "--no-checkout", "--", remote, path_name],
+        None,
+    )
+    .await
+    .map_err(|_| {
+        "The destination could not clone the repository. Check its source-control credentials."
+            .to_owned()
+    })?;
     check_tree(path, "HEAD").await?;
     let filters = checkout_filters(path).await?;
     git(path, &["read-tree", "HEAD"], None).await?;
-    let checkout = run(path, &["checkout-index", "--all", "--force"], None, &filters).await?;
+    let checkout = run(
+        path,
+        &["checkout-index", "--all", "--force"],
+        None,
+        &filters,
+    )
+    .await?;
     if !checkout.status.success() {
         return Err("The destination could not check out the cloned repository.".into());
     }
@@ -357,12 +480,15 @@ mod tests {
     use std::fs;
 
     async fn yes(cwd: &Path, args: &[&str]) -> String {
-        git(cwd, args, None).await.unwrap_or_else(|e| panic!("{args:?}: {e}"))
+        git(cwd, args, None)
+            .await
+            .unwrap_or_else(|e| panic!("{args:?}: {e}"))
     }
 
     #[tokio::test]
     async fn handoff_preserves_index_worktree_commits_and_ignores() {
-        let root = std::env::temp_dir().join(format!("domovoi-handoff-test-{}", crate::util::new_uuid()));
+        let root =
+            std::env::temp_dir().join(format!("domovoi-handoff-test-{}", crate::util::new_uuid()));
         let source = root.join("source");
         let target = root.join("target");
         let moved = root.join("moved");
@@ -386,7 +512,9 @@ mod tests {
             ],
         )
         .await;
-        clone_checkout(&root, &target, source.to_str().unwrap()).await.unwrap();
+        clone_checkout(&root, &target, source.to_str().unwrap())
+            .await
+            .unwrap();
         fs::write(source.join("committed.txt"), "unpublished commit\n").unwrap();
         yes(&source, &["add", "--", "committed.txt"]).await;
         yes(
@@ -410,16 +538,33 @@ mod tests {
         let status = yes(&source, &["status", "--porcelain=v1"]).await;
         let id = crate::util::new_uuid();
         let snapshot = pack(&source, &spool, &id, "origin").await.unwrap();
-        restore(&target, &moved, &bundle_path(&spool), "worktree-id", &id, &snapshot, "origin")
-            .await
-            .unwrap();
+        restore(
+            &target,
+            &moved,
+            &bundle_path(&spool),
+            "worktree-id",
+            &id,
+            &snapshot,
+            "origin",
+        )
+        .await
+        .unwrap();
         assert_eq!(yes(&source, &["status", "--porcelain=v1"]).await, status);
         assert_eq!(yes(&moved, &["status", "--porcelain=v1"]).await, status);
-        assert_eq!(yes(&moved, &["rev-parse", "HEAD"]).await.trim(), snapshot.tip);
-        assert_eq!(yes(&moved, &["show", ":message.txt"]).await, "staged change\n");
+        assert_eq!(
+            yes(&moved, &["rev-parse", "HEAD"]).await.trim(),
+            snapshot.tip
+        );
+        assert_eq!(
+            yes(&moved, &["show", ":message.txt"]).await,
+            "staged change\n"
+        );
         assert_eq!(fs::read(moved.join("new.bin")).unwrap(), [0, 0xFF, 0x0A]);
         assert!(!moved.join("test.secret").exists());
-        assert_eq!(yes(&target, &["branch", "--show-current"]).await.trim(), "main");
+        assert_eq!(
+            yes(&target, &["branch", "--show-current"]).await.trim(),
+            "main"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }

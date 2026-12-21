@@ -34,9 +34,9 @@ pub const SLOW_TIMEOUT: Duration = Duration::from_secs(60);
 const VIEWER_TTL: Duration = Duration::from_secs(600);
 
 /// t3code's GitLab `UNAVAILABLE_REQUIREMENT`.
-pub const REQUIREMENT_MISSING: &str =
-    "GitLab CLI (`glab`) is required to browse change requests on this host. Install it from https://gitlab.com/gitlab-org/cli and reload.";
-pub const REQUIREMENT_UNAUTHENTICATED: &str = "GitLab CLI is not authenticated. Run `glab auth login` and retry.";
+pub const REQUIREMENT_MISSING: &str = "GitLab CLI (`glab`) is required to browse change requests on this host. Install it from https://gitlab.com/gitlab-org/cli and reload.";
+pub const REQUIREMENT_UNAUTHENTICATED: &str =
+    "GitLab CLI is not authenticated. Run `glab auth login` and retry.";
 
 /// `GitLabCliUnavailableError.detail` and its kin.
 const MISSING_DETAIL: &str = "GitLab CLI (`glab`) is required but not available on PATH.";
@@ -51,9 +51,16 @@ fn binary() -> String {
 /// with the process runner's rate limit and 401 readings).
 pub fn classify(stderr: &str) -> GhError {
     let lower = stderr.to_lowercase();
-    let reason = if lower.contains("glab auth login") || lower.contains("invalid_grant") || lower.contains("401") || lower.contains("unauthorized") {
+    let reason = if lower.contains("glab auth login")
+        || lower.contains("invalid_grant")
+        || lower.contains("401")
+        || lower.contains("unauthorized")
+    {
         GhReason::Unauthenticated
-    } else if lower.contains("rate limit") || lower.contains("429") || lower.contains("too many requests") {
+    } else if lower.contains("rate limit")
+        || lower.contains("429")
+        || lower.contains("too many requests")
+    {
         GhReason::RateLimited
     } else if lower.contains("not found") || lower.contains("404") {
         GhReason::NotFound
@@ -69,14 +76,26 @@ pub fn classify(stderr: &str) -> GhError {
             .lines()
             .map(str::trim)
             .find(|l| !l.is_empty())
-            .map(|l| l.trim_start_matches("glab: ").trim_start_matches("ERROR: ").chars().take(500).collect::<String>())
+            .map(|l| {
+                l.trim_start_matches("glab: ")
+                    .trim_start_matches("ERROR: ")
+                    .chars()
+                    .take(500)
+                    .collect::<String>()
+            })
             .unwrap_or_else(|| FAILED_DETAIL.into()),
     };
     GhError { reason, detail }
 }
 
 /// Runs `glab` against `host`; returns stdout.
-pub async fn run(cwd: Option<&str>, host: &str, args: &[&str], stdin: Option<&str>, timeout: Duration) -> Result<String, GhError> {
+pub async fn run(
+    cwd: Option<&str>,
+    host: &str,
+    args: &[&str],
+    stdin: Option<&str>,
+    timeout: Duration,
+) -> Result<String, GhError> {
     let mut cmd = crate::process::command(binary());
     cmd.args(args)
         .env("GITLAB_HOST", host)
@@ -84,7 +103,11 @@ pub async fn run(cwd: Option<&str>, host: &str, args: &[&str], stdin: Option<&st
         .env("GLAB_CHECK_UPDATE", "false")
         .env("GLAB_SEND_TELEMETRY", "false")
         .env("NO_COLOR", "1")
-        .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -92,7 +115,10 @@ pub async fn run(cwd: Option<&str>, host: &str, args: &[&str], stdin: Option<&st
         cmd.current_dir(cwd);
     }
     let mut child = cmd.spawn().map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => GhError { reason: GhReason::MissingTool, detail: MISSING_DETAIL.into() },
+        std::io::ErrorKind::NotFound => GhError {
+            reason: GhReason::MissingTool,
+            detail: MISSING_DETAIL.into(),
+        },
         _ => GhError::failed(format!("The GitLab CLI could not be started: {e}")),
     })?;
     let _tree = crate::process::Tree::of(child.id());
@@ -123,18 +149,32 @@ pub struct Api<'a> {
 
 impl<'a> Api<'a> {
     pub fn get(path: &'a str) -> Self {
-        Api { path, method: None, body: None, headers: vec![], timeout: TIMEOUT }
+        Api {
+            path,
+            method: None,
+            body: None,
+            headers: vec![],
+            timeout: TIMEOUT,
+        }
     }
 
     /// A write with no body (an approval, an award by query parameter, a delete).
     pub fn call(method: &'a str, path: &'a str) -> Self {
-        Api { method: Some(method), ..Api::get(path) }
+        Api {
+            method: Some(method),
+            ..Api::get(path)
+        }
     }
 
     /// A write with a JSON body.
     pub fn send<B: Serialize>(method: &'a str, path: &'a str, body: &B) -> Result<Self, GhError> {
-        let body = serde_json::to_string(body).map_err(|e| GhError::failed(format!("The request could not be written: {e}")))?;
-        Ok(Api { method: Some(method), body: Some(body), ..Api::get(path) })
+        let body = serde_json::to_string(body)
+            .map_err(|e| GhError::failed(format!("The request could not be written: {e}")))?;
+        Ok(Api {
+            method: Some(method),
+            body: Some(body),
+            ..Api::get(path)
+        })
     }
 
     pub fn slow(mut self) -> Self {
@@ -160,14 +200,19 @@ pub async fn api(cwd: Option<&str>, host: &str, request: &Api<'_>) -> Result<Str
 }
 
 /// `glab api` read as a `T`: the caller's description of the answer.
-pub async fn api_json<T: DeserializeOwned>(cwd: Option<&str>, host: &str, request: &Api<'_>) -> Result<T, GhError> {
+pub async fn api_json<T: DeserializeOwned>(
+    cwd: Option<&str>,
+    host: &str,
+    request: &Api<'_>,
+) -> Result<T, GhError> {
     let out = api(cwd, host, request).await?;
     read_json(&out)
 }
 
 /// GitLab's JSON as a `T`, or the failure upstream calls unreadable.
 pub fn read_json<T: DeserializeOwned>(out: &str) -> Result<T, GhError> {
-    serde_json::from_str(out.trim()).map_err(|_| GhError::failed("GitLab CLI returned an unreadable response."))
+    serde_json::from_str(out.trim())
+        .map_err(|_| GhError::failed("GitLab CLI returned an unreadable response."))
 }
 
 #[derive(Serialize)]
@@ -185,7 +230,10 @@ struct GraphqlAnswer<T> {
 
 impl<T: Default> Default for GraphqlAnswer<T> {
     fn default() -> Self {
-        GraphqlAnswer { errors: Loose(None), data: Fields(T::default()) }
+        GraphqlAnswer {
+            errors: Loose(None),
+            data: Fields(T::default()),
+        }
     }
 }
 
@@ -197,12 +245,20 @@ struct GraphqlError {
 
 /// `POST /api/graphql` with its variables; the answer's `data` is read as a `T`.
 /// An answer with errors is the first error's failure.
-pub async fn graphql<T: DeserializeOwned + Default, V: Serialize>(cwd: Option<&str>, host: &str, query: &str, variables: V) -> Result<T, GhError> {
+pub async fn graphql<T: DeserializeOwned + Default, V: Serialize>(
+    cwd: Option<&str>,
+    host: &str,
+    query: &str,
+    variables: V,
+) -> Result<T, GhError> {
     let request = Api::send("POST", "graphql", &GraphqlRequest { query, variables })?;
     let answer: Fields<GraphqlAnswer<T>> = api_json(cwd, host, &request).await?;
     let GraphqlAnswer { errors, data } = answer.0;
     if let Some(err) = errors.0.and_then(|errors| errors.into_iter().next()) {
-        let message = err.message.as_deref().unwrap_or("GitLab refused the request.");
+        let message = err
+            .message
+            .as_deref()
+            .unwrap_or("GitLab refused the request.");
         let mut e = classify(message);
         if e.reason == GhReason::Failed {
             e.detail = format!("GitLab refused it: {message}");
@@ -240,7 +296,11 @@ pub fn encode(value: &str) -> String {
 
 /// A query string of `key=value` pairs, each value encoded.
 pub fn query(params: &[(&str, &str)]) -> String {
-    params.iter().map(|(k, v)| format!("{k}={}", encode(v))).collect::<Vec<_>>().join("&")
+    params
+        .iter()
+        .map(|(k, v)| format!("{k}={}", encode(v)))
+        .collect::<Vec<_>>()
+        .join("&")
 }
 
 /// `GET /user`, as far as it is read.
@@ -256,30 +316,50 @@ static VIEWERS: Mutex<ViewerCache> = Mutex::new(None);
 
 /// `(accountId, username)` of the signed-in account (cached per host).
 pub async fn identity(cwd: Option<&str>, host: &str) -> Result<(String, String), GhError> {
-    if let Some((at, id, login)) = VIEWERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert_with(HashMap::new).get(host).cloned() {
+    if let Some((at, id, login)) = VIEWERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get_or_insert_with(HashMap::new)
+        .get(host)
+        .cloned()
+    {
         if at.elapsed() < VIEWER_TTL {
             return Ok((id, login));
         }
     }
     let (id, login) = read_identity(cwd, host).await?;
-    VIEWERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert_with(HashMap::new).insert(host.to_owned(), (Instant::now(), id.clone(), login.clone()));
+    VIEWERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get_or_insert_with(HashMap::new)
+        .insert(host.to_owned(), (Instant::now(), id.clone(), login.clone()));
     Ok((id, login))
 }
 
 /// `GET /user` as it is now, never cached (the issue tracker's `getViewer`).
 pub async fn read_identity(cwd: Option<&str>, host: &str) -> Result<(String, String), GhError> {
     let user: Fields<User> = api_json(cwd, host, &Api::get("user")).await?;
-    let login = user.username.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+    let login = user
+        .username
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     match (user.id.0.map(|id| id.to_string()), login) {
         (Some(id), Some(login)) => Ok((id, login)),
         // `GitLabViewerUnavailableError`.
-        _ => Err(GhError { reason: GhReason::Unauthenticated, detail: "GitLab CLI returned no username for the authenticated account.".into() }),
+        _ => Err(GhError {
+            reason: GhReason::Unauthenticated,
+            detail: "GitLab CLI returned no username for the authenticated account.".into(),
+        }),
     }
 }
 
 /// Forgets cached viewers (`pullRequests.invalidate` without a reference).
 pub fn forget_identities() {
-    *VIEWERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    *VIEWERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 }
 
 /// Whether a remote's host is GitLab's by its name (the `recognizeRemote` of
@@ -297,12 +377,24 @@ mod tests {
 
     #[test]
     fn classifies_glab_failures() {
-        assert_eq!(classify("glab: To get started with GitLab CLI, please run: glab auth login").reason, GhReason::Unauthenticated);
-        assert_eq!(classify("oauth2: \"invalid_grant\"").reason, GhReason::Unauthenticated);
-        assert_eq!(classify("ERROR: 401 Unauthorized").detail, REQUIREMENT_UNAUTHENTICATED);
+        assert_eq!(
+            classify("glab: To get started with GitLab CLI, please run: glab auth login").reason,
+            GhReason::Unauthenticated
+        );
+        assert_eq!(
+            classify("oauth2: \"invalid_grant\"").reason,
+            GhReason::Unauthenticated
+        );
+        assert_eq!(
+            classify("ERROR: 401 Unauthorized").detail,
+            REQUIREMENT_UNAUTHENTICATED
+        );
         assert_eq!(classify("glab: 404 Not Found").reason, GhReason::NotFound);
         assert_eq!(classify("glab: 404 Not Found").detail, "404 Not Found");
-        assert_eq!(classify("429 Too Many Requests").reason, GhReason::RateLimited);
+        assert_eq!(
+            classify("429 Too Many Requests").reason,
+            GhReason::RateLimited
+        );
         assert_eq!(classify("403 Forbidden").reason, GhReason::Forbidden);
         assert_eq!(classify("").detail, FAILED_DETAIL);
     }
@@ -310,7 +402,10 @@ mod tests {
     #[test]
     fn paths_and_queries_are_encoded_like_encode_uri_component() {
         assert_eq!(project_path(" group/sub/repo "), "group%2Fsub%2Frepo");
-        assert_eq!(query(&[("labels", "a b,c"), ("approved_by_ids[]", "None")]), "labels=a%20b%2Cc&approved_by_ids[]=None");
+        assert_eq!(
+            query(&[("labels", "a b,c"), ("approved_by_ids[]", "None")]),
+            "labels=a%20b%2Cc&approved_by_ids[]=None"
+        );
         assert_eq!(encode("ü"), "%C3%BC");
     }
 

@@ -1,6 +1,7 @@
 package com.crayen.domovoi.system
 
 import com.crayen.domovoi.app.ThreadPageView
+import com.crayen.domovoi.app.TranscriptRowKind
 import com.crayen.domovoi.app.ThreadRowView
 
 /**
@@ -165,8 +166,8 @@ data class TurnDetail(
                 taskCurrent = tasks?.current.orEmpty().oneLine(120),
                 outcome = when {
                     !over -> ""
-                    last?.kind == "error" -> last.title.ifEmpty { last.text }
-                    else -> page.items.lastOrNull { it.kind == "assistant" }?.blocks?.joinToString("\n") { it.text }.orEmpty()
+                    last?.kind == TranscriptRowKind.ERROR -> last.title.ifEmpty { last.text }
+                    else -> page.items.lastOrNull { it.kind == TranscriptRowKind.ASSISTANT }?.blocks?.joinToString("\n") { it.text }.orEmpty()
                 }.trim().take(400),
                 durationMs = if (over) last?.runDurationMs ?: 0 else 0,
             )

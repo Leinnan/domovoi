@@ -45,15 +45,23 @@ fn deflated(frame: &str, worth: impl Fn(usize) -> usize) -> Option<Vec<u8>> {
     if frame.len() < PACK_FROM {
         return None;
     }
-    let mut deflater = flate2::write::DeflateEncoder::new(Vec::with_capacity(frame.len() / 4), flate2::Compression::new(LEVEL));
-    let deflated = deflater.write_all(frame.as_bytes()).and_then(|()| deflater.finish()).ok()?;
+    let mut deflater = flate2::write::DeflateEncoder::new(
+        Vec::with_capacity(frame.len() / 4),
+        flate2::Compression::new(LEVEL),
+    );
+    let deflated = deflater
+        .write_all(frame.as_bytes())
+        .and_then(|()| deflater.finish())
+        .ok()?;
     (worth(deflated.len()) < frame.len()).then_some(deflated)
 }
 
 /// `frame` as it is sent to a client that asked for packed frames: packed if
 /// it is large and packing makes it smaller, as it is otherwise.
 pub fn pack(frame: String) -> String {
-    let Some(deflated) = deflated(&frame, |deflated| deflated / 3 * 4 + 8) else { return frame };
+    let Some(deflated) = deflated(&frame, |deflated| deflated / 3 * 4 + 8) else {
+        return frame;
+    };
     let mut packed = String::with_capacity(deflated.len() / 3 * 4 + 8);
     packed.push(PACKED);
     base64::engine::general_purpose::STANDARD_NO_PAD.encode_string(&deflated, &mut packed);
@@ -86,7 +94,9 @@ pub fn unpack_bytes(frame: Vec<u8>) -> Result<String, Unreadable> {
 fn inflate(deflated: &[u8]) -> Result<String, Unreadable> {
     let mut frame = String::with_capacity(deflated.len() * 4);
     let mut inflater = flate2::read::DeflateDecoder::new(deflated).take(UNPACKED_LIMIT + 1);
-    inflater.read_to_string(&mut frame).map_err(|_| Unreadable::Malformed)?;
+    inflater
+        .read_to_string(&mut frame)
+        .map_err(|_| Unreadable::Malformed)?;
     if frame.len() as u64 > UNPACKED_LIMIT {
         return Err(Unreadable::TooLarge);
     }
@@ -104,8 +114,12 @@ pub enum Unreadable {
 
 /// The frame `text` carries: itself, or what it packs.
 pub fn unpack(text: &str) -> Result<Cow<'_, str>, Unreadable> {
-    let Some(packed) = text.strip_prefix(PACKED) else { return Ok(Cow::Borrowed(text)) };
-    let deflated = base64::engine::general_purpose::STANDARD_NO_PAD.decode(packed).map_err(|_| Unreadable::Malformed)?;
+    let Some(packed) = text.strip_prefix(PACKED) else {
+        return Ok(Cow::Borrowed(text));
+    };
+    let deflated = base64::engine::general_purpose::STANDARD_NO_PAD
+        .decode(packed)
+        .map_err(|_| Unreadable::Malformed)?;
     inflate(&deflated).map(Cow::Owned)
 }
 
@@ -119,15 +133,27 @@ mod tests {
         assert_eq!(pack(small.clone()), small);
         assert_eq!(unpack(&small).unwrap(), small);
 
-        let large = format!(r#"{{"_tag":"Chunk","requestId":"1","values":["{}"]}}"#, "wörds and more wörds, ".repeat(2000));
+        let large = format!(
+            r#"{{"_tag":"Chunk","requestId":"1","values":["{}"]}}"#,
+            "wörds and more wörds, ".repeat(2000)
+        );
         let packed = pack(large.clone());
-        assert!(packed.starts_with(PACKED) && packed.len() * 10 < large.len(), "{} -> {}", large.len(), packed.len());
+        assert!(
+            packed.starts_with(PACKED) && packed.len() * 10 < large.len(),
+            "{} -> {}",
+            large.len(),
+            packed.len()
+        );
         assert_eq!(unpack(&packed).unwrap(), large);
         assert!(matches!(unpack(&packed).unwrap(), Cow::Owned(_)));
 
         // What does not get smaller is not packed: random-looking text of the same length.
-        let noise: String = (0..PACK_FROM * 2).map(|i| char::from(b'!' + ((i * 7919 + i / 3 * 104_729) % 90) as u8)).collect();
-        assert!(!pack(noise.clone()).starts_with(PACKED) || pack(noise.clone()).len() < noise.len());
+        let noise: String = (0..PACK_FROM * 2)
+            .map(|i| char::from(b'!' + ((i * 7919 + i / 3 * 104_729) % 90) as u8))
+            .collect();
+        assert!(
+            !pack(noise.clone()).starts_with(PACKED) || pack(noise.clone()).len() < noise.len()
+        );
     }
 
     #[test]
@@ -136,18 +162,37 @@ mod tests {
         assert_eq!(pack_bytes(small.clone()), small.as_bytes());
         assert_eq!(unpack_bytes(small.clone().into_bytes()).unwrap(), small);
 
-        let large = format!(r#"{{"_tag":"Chunk","requestId":"1","values":["{}"]}}"#, "wörds and more wörds, ".repeat(2000));
+        let large = format!(
+            r#"{{"_tag":"Chunk","requestId":"1","values":["{}"]}}"#,
+            "wörds and more wörds, ".repeat(2000)
+        );
         let (packed, as_text) = (pack_bytes(large.clone()), pack(large.clone()));
         assert_eq!(packed[0], PACKED as u8);
-        assert!(packed.len() * 4 <= as_text.len() * 3 + 8, "{} against {} as text", packed.len(), as_text.len());
+        assert!(
+            packed.len() * 4 <= as_text.len() * 3 + 8,
+            "{} against {} as text",
+            packed.len(),
+            as_text.len()
+        );
         assert_eq!(unpack_bytes(packed).unwrap(), large);
-        assert_eq!(unpack_bytes(vec![PACKED as u8, 0xff, 0xff]), Err(Unreadable::Malformed));
-        assert_eq!(unpack_bytes(vec![0xff, 0xfe]), Err(Unreadable::Malformed), "not text");
+        assert_eq!(
+            unpack_bytes(vec![PACKED as u8, 0xff, 0xff]),
+            Err(Unreadable::Malformed)
+        );
+        assert_eq!(
+            unpack_bytes(vec![0xff, 0xfe]),
+            Err(Unreadable::Malformed),
+            "not text"
+        );
     }
 
     #[test]
     fn a_frame_that_is_not_what_it_says_is_refused() {
         assert_eq!(unpack("\u{1f}not base64!"), Err(Unreadable::Malformed));
-        assert_eq!(unpack("\u{1f}AAAA"), Err(Unreadable::Malformed), "base64, but not deflated text");
+        assert_eq!(
+            unpack("\u{1f}AAAA"),
+            Err(Unreadable::Malformed),
+            "base64, but not deflated text"
+        );
     }
 }

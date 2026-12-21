@@ -132,8 +132,23 @@ enum PreparedMarkdownSegment: Identifiable, @unchecked Sendable {
         }
     }
 
-    static func build(from blocks: [MarkdownBlock], itemId: String, version: UInt64) -> [PreparedMarkdownSegment] {
+    static func build(
+        from blocks: [MarkdownBlock],
+        itemId: String,
+        version: UInt64,
+        reusing previous: [PreparedMarkdownSegment] = []
+    ) -> [PreparedMarkdownSegment] {
         guard !blocks.isEmpty else { return [] }
+        // Fast prefix index for reusing unchanged blocks during streaming replies.
+        var prevBlocks: [Int: PreparedMarkdownBlock] = [:]
+        if !previous.isEmpty {
+            prevBlocks.reserveCapacity(previous.count)
+            for seg in previous {
+                if case .block(let idx, let prepared) = seg {
+                    prevBlocks[idx] = prepared
+                }
+            }
+        }
         var out: [PreparedMarkdownSegment] = []
         out.reserveCapacity(blocks.count)
         var i = 0
@@ -164,14 +179,63 @@ enum PreparedMarkdownSegment: Identifiable, @unchecked Sendable {
                 }
                 out.append(.table(start, rows, columns: columns))
             } else {
-                let prepared = PreparedMarkdownBlock(block: block, cacheKey: "\(itemId)#\(i)#\(version)")
-                out.append(.block(i, prepared))
+                // Reuse unchanged blocks (and keep their stable cacheKey) so streaming
+                // only re-prepares the modified tail blocks and preserves CodeHighlight hits.
+                if let existing = prevBlocks[i], existing.block == block {
+                    out.append(.block(i, existing))
+                } else {
+                    let prepared = PreparedMarkdownBlock(block: block, cacheKey: "\(itemId)#\(i)#\(version)")
+                    out.append(.block(i, prepared))
+                }
                 i += 1
             }
         }
         return out
     }
 }
+
+#if os(macOS)
+/// Per-item cache for AppKit TextKit 1 attributed strings and measured heights,
+/// avoiding redundant builds and triple layout passes across `heightOfRow`, `configure`, and `layout()`.
+final class MacTextMeasureCache: @unchecked Sendable {
+    private let lock = NSLock()
+    private var attributedByScale: [Int: NSAttributedString] = [:]
+    private var heightByKey: [Int64: CGFloat] = [:]
+
+    private static func scaleKey(_ scale: CGFloat) -> Int {
+        Int((scale * 1000).rounded())
+    }
+
+    func attributed(scale: CGFloat, make: () -> NSAttributedString) -> NSAttributedString {
+        let key = Self.scaleKey(scale)
+        lock.lock()
+        if let hit = attributedByScale[key] {
+            lock.unlock()
+            return hit
+        }
+        lock.unlock()
+        let built = make()
+        lock.lock()
+        attributedByScale[key] = built
+        lock.unlock()
+        return built
+    }
+
+    func height(widthBucket: Int, scale: CGFloat) -> CGFloat? {
+        let key = (Int64(widthBucket) << 20) | Int64(Self.scaleKey(scale) & 0xFFFFF)
+        lock.lock()
+        defer { lock.unlock() }
+        return heightByKey[key]
+    }
+
+    func storeHeight(_ height: CGFloat, widthBucket: Int, scale: CGFloat) {
+        let key = (Int64(widthBucket) << 20) | Int64(Self.scaleKey(scale) & 0xFFFFF)
+        lock.lock()
+        heightByKey[key] = height
+        lock.unlock()
+    }
+}
+#endif
 
 /// A transcript item together with its precomputed render artifacts and O(1) version token.
 struct PreparedItem: Identifiable, @unchecked Sendable {
@@ -183,13 +247,21 @@ struct PreparedItem: Identifiable, @unchecked Sendable {
     /// True when an assistant message consists solely of simple prose/heading/list/quote blocks
     /// (no code blocks, tables, diagrams, or artifacts), eligible for fast AppKit text rendering.
     let isPureProseAssistant: Bool
+    #if os(macOS)
+    let macTextCache = MacTextMeasureCache()
+    #endif
 
     var id: String { item.id }
 
-    init(item: ItemView, renderVersion: UInt64) {
+    init(item: ItemView, renderVersion: UInt64, previous: PreparedItem? = nil) {
         self.item = item
         self.renderVersion = renderVersion
-        let segments = PreparedMarkdownSegment.build(from: item.blocks, itemId: item.id, version: renderVersion)
+        let segments = PreparedMarkdownSegment.build(
+            from: item.blocks,
+            itemId: item.id,
+            version: renderVersion,
+            reusing: previous?.segments ?? []
+        )
         self.segments = segments
         if let last = item.blocks.last {
             self.caretInline = !["code", "html_document", "html_source", "table_row", "rule"].contains(last.kind)

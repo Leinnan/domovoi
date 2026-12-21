@@ -11,13 +11,19 @@
 //! Limits: a `secretRef` is spent only by `schedule_task` (a webhook's
 //! `signature.secretRef`); a pasted `value` is written to a file at once.
 
-#![expect(clippy::disallowed_types, clippy::disallowed_macros, reason = "the MCP wire: tool schemas, tool arguments and tool results")]
+#![expect(
+    clippy::disallowed_types,
+    clippy::disallowed_macros,
+    reason = "the MCP wire: tool schemas, tool arguments and tool results"
+)]
 
 use super::{Call, n, one_of, s, tool};
 use crate::orchestration::events::enc;
 use crate::state::AppState;
 use domovoi_model::typed::command::SecretRequestRecord;
-use domovoi_model::typed::{Command, NodeId, Run, RunId, SecretDelivery, SecretRequestStatus, TurnItem, TurnItemId};
+use domovoi_model::typed::{
+    Command, NodeId, Run, RunId, SecretDelivery, SecretRequestStatus, TurnItem, TurnItemId,
+};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,9 +35,15 @@ const POLL: Duration = Duration::from_millis(500);
 /// What the agent reads when its card ends without a secret.
 fn unsaved_note(status: &str) -> &'static str {
     match status {
-        "declined" => "The user declined. Don't ask for it in chat or another way; say what's blocked and go on without it.",
-        "cancelled" => "The card closed with the run. Ask again with a new clientRequestId only if the secret is still needed.",
-        _ => "No answer in time. Don't ask in chat; ask again with a new clientRequestId only if it is still needed.",
+        "declined" => {
+            "The user declined. Don't ask for it in chat or another way; say what's blocked and go on without it."
+        }
+        "cancelled" => {
+            "The card closed with the run. Ask again with a new clientRequestId only if the secret is still needed."
+        }
+        _ => {
+            "No answer in time. Don't ask in chat; ask again with a new clientRequestId only if it is still needed."
+        }
     }
 }
 
@@ -63,8 +75,14 @@ pub async fn call(c: &Call<'_>, name: &str) -> Option<Result<Value, String>> {
 
 /// `secretRequestPageUrl`: an http(s) URL with a host.
 fn page_url(url: &str) -> bool {
-    let Some((scheme, rest)) = url.split_once("://") else { return false };
-    matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https") && rest.split(['/', '?', '#']).next().is_some_and(|host| !host.is_empty())
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return false;
+    };
+    matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https")
+        && rest
+            .split(['/', '?', '#'])
+            .next()
+            .is_some_and(|host| !host.is_empty())
 }
 
 /// The fields of the card, as `secret_request.record` writes them.
@@ -84,7 +102,13 @@ struct Card {
 impl Card {
     fn record(&self, status: SecretRequestStatus) -> Command {
         Command::SecretRequestRecord(Box::new(SecretRequestRecord {
-            command_id: format!("mcp-secret-{}:{}:{}", status.as_str(), self.thread_id, self.key).into(),
+            command_id: format!(
+                "mcp-secret-{}:{}:{}",
+                status.as_str(),
+                self.thread_id,
+                self.key
+            )
+            .into(),
             thread_id: self.thread_id.as_str().into(),
             run_id: self.run_id.clone(),
             node_id: self.node_id.clone(),
@@ -99,14 +123,23 @@ impl Card {
     }
 
     async fn close(&self, state: &AppState) {
-        if let Err(e) = state.orchestrator.dispatch(self.record(SecretRequestStatus::Cancelled)).await {
+        if let Err(e) = state
+            .orchestrator
+            .dispatch(self.record(SecretRequestStatus::Cancelled))
+            .await
+        {
             tracing::warn!(thread_id = %self.thread_id, "could not close a secret request card: {e}");
         }
     }
 
     /// The card's status as the thread holds it.
     fn status(&self, state: &AppState) -> Option<SecretRequestStatus> {
-        match state.store.record::<TurnItem>(&self.thread_id, self.turn_item_id.as_str()).ok().flatten() {
+        match state
+            .store
+            .record::<TurnItem>(&self.thread_id, self.turn_item_id.as_str())
+            .ok()
+            .flatten()
+        {
             Some(TurnItem::SecretRequest(card)) => Some(card.secret_status),
             _ => None,
         }
@@ -130,7 +163,8 @@ impl Drop for OpenCard {
 }
 
 fn is_over(run: &Run) -> bool {
-    !(run.status == domovoi_model::typed::RunStatus::Queued || crate::orchestration::commands::ACTIVE_RUN.contains(&run.status.as_str()))
+    !(run.status == domovoi_model::typed::RunStatus::Queued
+        || crate::orchestration::commands::ACTIVE_RUN.contains(&run.status.as_str()))
 }
 
 async fn request(c: &Call<'_>) -> Result<Value, String> {
@@ -146,23 +180,39 @@ async fn request(c: &Call<'_>) -> Result<Value, String> {
         Some(other) => return Err(format!("invalid_request: unknown delivery {other}.")),
     };
     let thread_id = c.caller.thread_id.clone();
-    let runs = c.store().records::<Run>(&thread_id).map_err(|e| e.to_string())?;
-    let run = super::active_run(&runs).filter(|run| run.root_node_id.is_some() && run.provider_instance_id == c.caller.thread.provider_instance_id);
+    let runs = c
+        .store()
+        .records::<Run>(&thread_id)
+        .map_err(|e| e.to_string())?;
+    let run = super::active_run(&runs).filter(|run| {
+        run.root_node_id.is_some()
+            && run.provider_instance_id == c.caller.thread.provider_instance_id
+    });
     let Some(run) = run.cloned() else {
         return Err("parent_not_active: Asking for a secret requires an active run owned by this MCP provider session.".into());
     };
-    let request_key = c.str("clientRequestId").unwrap_or_else(crate::util::new_uuid);
+    let request_key = c
+        .str("clientRequestId")
+        .unwrap_or_else(crate::util::new_uuid);
     let userdata = c.state.paths.userdata.clone();
     // A secret the user already pasted needs no card: it goes straight to a file.
     if let Some(value) = c.args["value"].as_str().filter(|v| !v.is_empty()) {
         if c.str("delivery").as_deref() == Some("secretRef") {
             return Err("invalid_request: A pasted `value` is saved as a file. Leave out `delivery: \"secretRef\"`.".into());
         }
-        let path = crate::secrets::requests::save_pasted(&userdata, &thread_id, &format!("{}:{request_key}", run.id.as_str()), value).map_err(|r| r.message().to_owned())?;
+        let path = crate::secrets::requests::save_pasted(
+            &userdata,
+            &thread_id,
+            &format!("{}:{request_key}", run.id.as_str()),
+            value,
+        )
+        .map_err(|r| r.message().to_owned())?;
         return Ok(json!({ "status": "saved", "file": path.to_string_lossy() }));
     }
     let key = format!("{}:{request_key}", run.id.as_str());
-    let Some(node_id) = run.root_node_id.clone() else { return Err("parent_not_active: the run has no root.".into()) };
+    let Some(node_id) = run.root_node_id.clone() else {
+        return Err("parent_not_active: the run has no root.".into());
+    };
     let card = Card {
         turn_item_id: format!("turn-item:secret-request:{}:{}", enc(&thread_id), enc(&key)).into(),
         thread_id: thread_id.clone(),
@@ -175,36 +225,71 @@ async fn request(c: &Call<'_>) -> Result<Value, String> {
         delivery: file.then_some(SecretDelivery::File),
         key,
     };
-    c.orch().dispatch(card.record(SecretRequestStatus::Pending)).await.map_err(|e| format!("orchestration_error: Could not record the secret request: {e}"))?;
-    let timeout = c.args["timeoutMs"].as_u64().map_or(DEFAULT_TIMEOUT, Duration::from_millis).clamp(Duration::from_secs(1), MAX_TIMEOUT);
+    c.orch()
+        .dispatch(card.record(SecretRequestStatus::Pending))
+        .await
+        .map_err(|e| format!("orchestration_error: Could not record the secret request: {e}"))?;
+    let timeout = c.args["timeoutMs"]
+        .as_u64()
+        .map_or(DEFAULT_TIMEOUT, Duration::from_millis)
+        .clamp(Duration::from_secs(1), MAX_TIMEOUT);
     let deadline = tokio::time::Instant::now() + timeout;
-    let mut open = OpenCard { state: c.state.clone(), card: Some(card) };
+    let mut open = OpenCard {
+        state: c.state.clone(),
+        card: Some(card),
+    };
     let status = loop {
-        let Some(card) = open.card.as_ref() else { break SecretRequestStatus::Cancelled };
-        if let Some(status) = card.status(c.state).filter(|s| *s != SecretRequestStatus::Pending) {
+        let Some(card) = open.card.as_ref() else {
+            break SecretRequestStatus::Cancelled;
+        };
+        if let Some(status) = card
+            .status(c.state)
+            .filter(|s| *s != SecretRequestStatus::Pending)
+        {
             break status;
         }
-        let runs = c.store().records::<Run>(&thread_id).map_err(|e| e.to_string())?;
+        let runs = c
+            .store()
+            .records::<Run>(&thread_id)
+            .map_err(|e| e.to_string())?;
         // A steering restart gave the run a new root: the card belonged to the attempt before.
         let current = runs.iter().find(|r| r.id == card.run_id);
         if current.is_none_or(|r| is_over(r) || r.root_node_id.as_ref() != Some(&card.node_id)) {
             card.close(c.state).await;
-            break card.status(c.state).unwrap_or(SecretRequestStatus::Cancelled);
+            break card
+                .status(c.state)
+                .unwrap_or(SecretRequestStatus::Cancelled);
         }
         if tokio::time::Instant::now() >= deadline {
             card.close(c.state).await;
             // Answered just as the wait ran out: that answer stands.
-            break card.status(c.state).filter(|s| matches!(s, SecretRequestStatus::Saved | SecretRequestStatus::Declined)).unwrap_or(SecretRequestStatus::Other("timed_out".into()));
+            break card
+                .status(c.state)
+                .filter(|s| {
+                    matches!(
+                        s,
+                        SecretRequestStatus::Saved | SecretRequestStatus::Declined
+                    )
+                })
+                .unwrap_or(SecretRequestStatus::Other("timed_out".into()));
         }
         tokio::time::sleep(POLL).await;
     };
-    let Some(card) = open.card.take() else { return Err("orchestration_error: the secret request was lost.".into()) };
+    let Some(card) = open.card.take() else {
+        return Err("orchestration_error: the secret request was lost.".into());
+    };
     if status != SecretRequestStatus::Saved {
         let status = status.as_str().to_owned();
         return Ok(json!({ "status": status, "note": unsaved_note(&status) }));
     }
     if file {
-        let path = crate::secrets::requests::save_to_file(&userdata, &thread_id, card.turn_item_id.as_str(), &c.caller.project_id).map_err(|r| format!("orchestration_error: {}", r.message()))?;
+        let path = crate::secrets::requests::save_to_file(
+            &userdata,
+            &thread_id,
+            card.turn_item_id.as_str(),
+            &c.caller.project_id,
+        )
+        .map_err(|r| format!("orchestration_error: {}", r.message()))?;
         return Ok(json!({ "status": "saved", "file": path.to_string_lossy() }));
     }
     match crate::secrets::requests::saved_ref(&userdata, &thread_id, card.turn_item_id.as_str()) {

@@ -16,10 +16,10 @@
 //! whose streams carry the socket's frames as they are ([`frames`],
 //! [`Bridge::rpc`]).
 
-use iroh::endpoint::{Connection, QuicTransportConfig, presets};
-use iroh::{Endpoint, RelayMode};
 #[cfg(feature = "server")]
 use iroh::Watcher;
+use iroh::endpoint::{Connection, QuicTransportConfig, presets};
+use iroh::{Endpoint, RelayMode};
 use serde::Serialize;
 use std::time::Duration;
 
@@ -89,11 +89,19 @@ pub enum PathKind {
     Relay,
 }
 
-pub(crate) async fn bind(secret: SecretKey, network: &Network, alpns: Vec<Vec<u8>>) -> Result<Endpoint, Error> {
-    let transport = QuicTransportConfig::builder().keep_alive_interval(KEEP_ALIVE).build();
+pub(crate) async fn bind(
+    secret: SecretKey,
+    network: &Network,
+    alpns: Vec<Vec<u8>>,
+) -> Result<Endpoint, Error> {
+    let transport = QuicTransportConfig::builder()
+        .keep_alive_interval(KEEP_ALIVE)
+        .build();
     let builder = match network {
         Network::Internet { relays } if relays.is_empty() => Endpoint::builder(presets::N0),
-        Network::Internet { relays } => Endpoint::builder(presets::N0).relay_mode(RelayMode::custom(relays.clone())),
+        Network::Internet { relays } => {
+            Endpoint::builder(presets::N0).relay_mode(RelayMode::custom(relays.clone()))
+        }
         Network::RelayOnly => Endpoint::builder(presets::N0).clear_ip_transports(),
         Network::Direct { port } => Endpoint::builder(presets::Minimal)
             .relay_mode(RelayMode::Disabled)
@@ -113,14 +121,23 @@ pub(crate) async fn bind(secret: SecretKey, network: &Network, alpns: Vec<Vec<u8
 pub(crate) fn current_path(conn: &Connection) -> Option<(PathKind, Duration)> {
     let paths = conn.paths();
     let path = paths.iter().find(|p| p.is_selected())?;
-    let kind = if path.is_relay() { PathKind::Relay } else { PathKind::Direct };
+    let kind = if path.is_relay() {
+        PathKind::Relay
+    } else {
+        PathKind::Direct
+    };
     Some((kind, path.rtt()))
 }
 
 /// The relay this endpoint is registered with, when connected to one.
 #[cfg(feature = "server")]
 pub(crate) fn home_relay(endpoint: &Endpoint) -> Option<String> {
-    endpoint.home_relay_status().get().into_iter().find(|s| s.is_connected()).map(|s| s.url().to_string())
+    endpoint
+        .home_relay_status()
+        .get()
+        .into_iter()
+        .find(|s| s.is_connected())
+        .map(|s| s.url().to_string())
 }
 
 /// A ticket naming only the endpoint's loopback sockets (tests, same machine).
@@ -143,6 +160,8 @@ pub fn parse_ticket(s: &str) -> Result<EndpointTicket, Error> {
     if let Ok(t) = s.parse::<EndpointTicket>() {
         return Ok(t);
     }
-    let id: EndpointId = s.parse().map_err(|e| Error::msg("not an iroh ticket or endpoint id", e))?;
+    let id: EndpointId = s
+        .parse()
+        .map_err(|e| Error::msg("not an iroh ticket or endpoint id", e))?;
     Ok(EndpointTicket::new(EndpointAddr::from_parts(id, [])))
 }

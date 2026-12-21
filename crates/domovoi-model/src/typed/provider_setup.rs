@@ -26,6 +26,9 @@ pub struct ProviderAuthState {
     pub interaction: Option<ProviderAuthInteraction>,
     #[serde(default)]
     pub credential_owner: Option<String>,
+    /// The host terminal the sign-in goes on in.
+    #[serde(default)]
+    pub terminal_id: Option<String>,
 }
 
 impl ProviderAuthState {
@@ -81,7 +84,10 @@ pub struct ProviderInstallState {
 impl ProviderInstallState {
     /// An installation is under way.
     pub fn busy(&self) -> bool {
-        matches!(self.phase.as_str(), "downloading" | "extracting" | "verifying")
+        matches!(
+            self.phase.as_str(),
+            "downloading" | "extracting" | "verifying"
+        )
     }
 }
 
@@ -92,7 +98,9 @@ mod tests {
     #[test]
     fn the_servers_states_are_read() {
         let auth: ProviderAuthState = serde_json::from_str(r#"{"instanceId":"antigravity","phase":"waiting","flowId":"f","authorizationUrl":"https://accounts.google.com/x","expiresAt":"t","message":"m","interaction":{"type":"browser","id":"f","url":"https://accounts.google.com/x","requiresConsent":false,"acceptsCallback":true},"credentialOwner":"provider"}"#).unwrap();
-        assert!(auth.busy() && auth.interaction.as_ref().and_then(|i| i.accepts_callback) == Some(true));
+        assert!(
+            auth.busy() && auth.interaction.as_ref().and_then(|i| i.accepts_callback) == Some(true)
+        );
         let idle: ProviderAuthState = serde_json::from_str(r#"{"instanceId":"a","phase":"idle","flowId":null,"authorizationUrl":null,"expiresAt":null,"message":null}"#).unwrap();
         assert!(!idle.busy());
         let install: ProviderInstallState = serde_json::from_str(r#"{"driver":"antigravity","operationId":"o","phase":"downloading","downloadedBytes":10,"totalBytes":100,"version":"1.5.14","installedVersion":null,"executablePath":null,"source":null,"canRemove":true,"message":"Downloading"}"#).unwrap();

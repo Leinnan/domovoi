@@ -1,13 +1,19 @@
 import AppIntents
 import Foundation
 
-// A Live Activity's buttons. Each is a `LiveActivityIntent`: it runs in the
-// app's process, where the core answers; the widget, which this file is
-// compiled into too, only shows the buttons. An answer names the request it
-// was shown for, so a late tap never answers a newer one.
+// Live Activity & widget interactive buttons. Each conforms to `LiveActivityIntent`
+// (also an `AppIntent`) and truly awaits server confirmation before returning
+// `.result()`, preventing iOS from suspending the process mid-request.
 
-/// Allow on an approval. The device must be unlocked first, as for the
-/// notification's Allow: a locked phone lets nobody approve a command.
+/// Confirmed outcome of a Live Activity, notification, or widget action.
+enum ActivityActionOutcome: Sendable, Equatable {
+    case succeeded(String)
+    case alreadyResolved
+    case needsApp(String)
+    case failed(String)
+}
+
+/// Allow on an approval. Requires device unlock first.
 struct AllowApprovalIntent: LiveActivityIntent {
     static let title: LocalizedStringResource = "Allow an Approval"
     static let isDiscoverable = false
@@ -16,7 +22,6 @@ struct AllowApprovalIntent: LiveActivityIntent {
     @Parameter(title: "Thread") var threadId: String
     @Parameter(title: "Server") var serverId: String
     @Parameter(title: "Request") var requestId: String
-    /// Allow this kind of request for the rest of the session.
     @Parameter(title: "For the Session") var forSession: Bool
 
     init() {}
@@ -29,12 +34,19 @@ struct AllowApprovalIntent: LiveActivityIntent {
     }
 
     func perform() async throws -> some IntentResult {
-        await ActivityAnswers.send(ActivityAnswer(thread: threadId, server: serverId, request: requestId, kind: .decision(forSession ? "acceptForSession" : "accept")))
+        _ = await ActivityAnswers.performAndAwait(
+            ActivityAnswer(
+                thread: threadId,
+                server: serverId,
+                request: requestId,
+                kind: .decision(forSession ? "acceptForSession" : "accept")
+            )
+        )
         return .result()
     }
 }
 
-/// Decline on an approval: allowed on a locked phone (it permits nothing).
+/// Decline on an approval: allowed on a locked phone (permits nothing).
 struct DeclineApprovalIntent: LiveActivityIntent {
     static let title: LocalizedStringResource = "Decline an Approval"
     static let isDiscoverable = false
@@ -52,12 +64,14 @@ struct DeclineApprovalIntent: LiveActivityIntent {
     }
 
     func perform() async throws -> some IntentResult {
-        await ActivityAnswers.send(ActivityAnswer(thread: threadId, server: serverId, request: requestId, kind: .decision("decline")))
+        _ = await ActivityAnswers.performAndAwait(
+            ActivityAnswer(thread: threadId, server: serverId, request: requestId, kind: .decision("decline"))
+        )
         return .result()
     }
 }
 
-/// One of the answers a question offers.
+/// One of the short answers a question offers.
 struct AnswerQuestionIntent: LiveActivityIntent {
     static let title: LocalizedStringResource = "Answer a Question"
     static let isDiscoverable = false
@@ -80,7 +94,14 @@ struct AnswerQuestionIntent: LiveActivityIntent {
     }
 
     func perform() async throws -> some IntentResult {
-        await ActivityAnswers.send(ActivityAnswer(thread: threadId, server: serverId, request: requestId, kind: .answer(question: questionId, text: answer)))
+        _ = await ActivityAnswers.performAndAwait(
+            ActivityAnswer(
+                thread: threadId,
+                server: serverId,
+                request: requestId,
+                kind: .answer(question: questionId, text: answer)
+            )
+        )
         return .result()
     }
 }
@@ -102,12 +123,53 @@ struct StopTurnIntent: LiveActivityIntent {
     }
 
     func perform() async throws -> some IntentResult {
-        await ActivityAnswers.send(ActivityAnswer(thread: threadId, server: serverId, request: "", kind: .stop))
+        _ = await ActivityAnswers.performAndAwait(
+            ActivityAnswer(thread: threadId, server: serverId, request: "", kind: .stop)
+        )
         return .result()
     }
 }
 
-/// What a Live Activity's button said.
+/// iOS Focus Filter: lets users tie Domovoi alerts & Live Activities to Focus Modes.
+struct DomovoiFocusFilter: SetFocusFilterIntent {
+    static let title: LocalizedStringResource = "Set Domovoi Focus"
+    static let description: IntentDescription? = IntentDescription("Silence alerts or hide Live Activities while this Focus is active.")
+
+    @Parameter(title: "Pause All Alerts", default: false)
+    var pauseAll: Bool
+
+    @Parameter(title: "Hide Live Activities", default: false)
+    var disableLiveActivities: Bool
+
+    @Parameter(title: "Only Server ID (optional)")
+    var onlyServerId: String?
+
+    var displayRepresentation: DisplayRepresentation {
+        let subtitle: String
+        if pauseAll && disableLiveActivities {
+            subtitle = "Alerts paused, Live Activities hidden"
+        } else if pauseAll {
+            subtitle = "Alerts paused"
+        } else if disableLiveActivities {
+            subtitle = "Live Activities hidden"
+        } else {
+            subtitle = "Normal notifications"
+        }
+        return DisplayRepresentation(title: "Domovoi", subtitle: "\(subtitle)")
+    }
+
+    func perform() async throws -> some IntentResult {
+        var prefs = DeviceNotificationPrefs.load()
+        prefs.focusPauseAll = pauseAll ? true : nil
+        prefs.focusDisableLiveActivities = disableLiveActivities ? true : nil
+        prefs.focusServerId = onlyServerId?.isEmpty == false ? onlyServerId : nil
+        prefs.save()
+        NotificationCenter.default.post(name: DeviceNotificationPrefs.didChangeNotification, object: nil)
+        return .result()
+    }
+}
+
+/// What a Live Activity or widget button asked for.
 struct ActivityAnswer: Sendable {
     enum Kind: Sendable {
         /// `accept`, `acceptForSession` or `decline`.
@@ -116,8 +178,9 @@ struct ActivityAnswer: Sendable {
         case stop
     }
 
+    var id: String = UUID().uuidString
     var thread: String
-    /// The server's own id (empty: not known).
+    /// The server's own id (empty: active server).
     var server: String
     /// The request answered (empty: whichever the thread waits on).
     var request: String
@@ -125,23 +188,46 @@ struct ActivityAnswer: Sendable {
     var at = Date()
 }
 
-/// Where a button's answer goes: the app sets `deliver` once its core is
-/// there (the system may start the app for an answer); until then answers
-/// wait, but not for long.
+/// Coordinates awaited intent execution with the app's Core runtime.
 @MainActor
 enum ActivityAnswers {
-    static var deliver: ((ActivityAnswer) -> Void)? {
+    /// Set by `AppDelegate` so a cold-launched intent boots the Core immediately.
+    static var bootstrapBackgroundCore: (() -> Void)?
+
+    /// Installed by `AppDelegate.attach(_:)`: performs the action and returns
+    /// confirmed status from `/api/domovoi/push/action` (or WS fallback).
+    static var performHandler: ((ActivityAnswer) async -> ActivityActionOutcome)? {
         didSet {
-            guard let deliver else { return }
-            // One that waited longer may no longer answer what is asked.
-            for answer in waiting where Date().timeIntervalSince(answer.at) < patience { deliver(answer) }
+            guard let performHandler else { return }
+            let queued = waiting
             waiting.removeAll()
+            for (answer, cont) in queued {
+                if Date().timeIntervalSince(answer.at) >= patience {
+                    cont.resume(returning: .failed("Timed out waiting for app"))
+                } else {
+                    Task { cont.resume(returning: await performHandler(answer)) }
+                }
+            }
         }
     }
-    private static var waiting: [ActivityAnswer] = []
-    private static let patience: TimeInterval = 60
 
-    static func send(_ answer: ActivityAnswer) {
-        if let deliver { deliver(answer) } else { waiting.append(answer) }
+    private static var waiting: [(ActivityAnswer, CheckedContinuation<ActivityActionOutcome, Never>)] = []
+    private static let patience: TimeInterval = 15
+
+    static func performAndAwait(_ answer: ActivityAnswer, timeout: Duration = .seconds(12)) async -> ActivityActionOutcome {
+        if let performHandler {
+            return await performHandler(answer)
+        }
+        bootstrapBackgroundCore?()
+        return await withCheckedContinuation { cont in
+            waiting.append((answer, cont))
+            Task { @MainActor in
+                try? await Task.sleep(for: timeout)
+                if let idx = waiting.firstIndex(where: { $0.0.id == answer.id }) {
+                    let (_, expired) = waiting.remove(at: idx)
+                    expired.resume(returning: .failed("Timed out"))
+                }
+            }
+        }
     }
 }

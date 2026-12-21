@@ -41,11 +41,21 @@ pub enum WorkflowScriptReason {
 #[serde(tag = "_tag")]
 pub enum Failure {
     #[error("{message}")]
+    #[serde(
+        rename = "OrchestrationV2PromptSuggestionError",
+        rename_all = "camelCase"
+    )]
+    PromptSuggestion { thread_id: String, message: String },
+
+    #[error("{message}")]
     #[serde(rename = "OrchestrationV2GetShellSnapshotError")]
     ShellSnapshot { message: String },
 
     #[error("{message}")]
-    #[serde(rename = "OrchestrationV2GetThreadProjectionError", rename_all = "camelCase")]
+    #[serde(
+        rename = "OrchestrationV2GetThreadProjectionError",
+        rename_all = "camelCase"
+    )]
     ThreadProjection { thread_id: String, message: String },
 
     #[error("{cause}")]
@@ -57,16 +67,32 @@ pub enum Failure {
     SearchThreads { message: String },
 
     #[error("thread {thread_id} was not force-stopped")]
-    #[serde(rename = "OrchestrationV2ForceStopThreadError", rename_all = "camelCase")]
-    ForceStopThread { thread_id: String, reason: Option<ForceStopReason> },
+    #[serde(
+        rename = "OrchestrationV2ForceStopThreadError",
+        rename_all = "camelCase"
+    )]
+    ForceStopThread {
+        thread_id: String,
+        reason: Option<ForceStopReason>,
+    },
 
     #[error("workflow {subagent_id} of thread {thread_id} was not stopped")]
     #[serde(rename = "OrchestrationV2StopWorkflowError", rename_all = "camelCase")]
-    StopWorkflow { thread_id: String, subagent_id: String, reason: StopWorkflowReason },
+    StopWorkflow {
+        thread_id: String,
+        subagent_id: String,
+        reason: StopWorkflowReason,
+    },
 
     #[error("the workflow script {script_path} was not read")]
-    #[serde(rename = "OrchestrationGetWorkflowScriptError", rename_all = "camelCase")]
-    WorkflowScript { reason: WorkflowScriptReason, script_path: String },
+    #[serde(
+        rename = "OrchestrationGetWorkflowScriptError",
+        rename_all = "camelCase"
+    )]
+    WorkflowScript {
+        reason: WorkflowScriptReason,
+        script_path: String,
+    },
 
     #[error("{message}")]
     #[serde(rename = "OrchestrationV2CommandOutputError", rename_all = "camelCase")]
@@ -76,12 +102,17 @@ pub enum Failure {
 impl Failure {
     /// The shell snapshot, or what the server is asked for with it, could not be read.
     pub fn shell(cause: impl std::fmt::Display) -> Self {
-        Failure::ShellSnapshot { message: cause.to_string() }
+        Failure::ShellSnapshot {
+            message: cause.to_string(),
+        }
     }
 
     /// The thread's projection could not be read.
     pub fn projection(thread_id: &str, cause: impl std::fmt::Display) -> Self {
-        Failure::ThreadProjection { thread_id: thread_id.to_owned(), message: cause.to_string() }
+        Failure::ThreadProjection {
+            thread_id: thread_id.to_owned(),
+            message: cause.to_string(),
+        }
     }
 }
 
@@ -92,38 +123,71 @@ mod tests {
 
     #[test]
     fn failures_are_written_as_tagged_errors() {
-        assert_eq!(json!(Failure::shell("no disk")), json!({ "_tag": "OrchestrationV2GetShellSnapshotError", "message": "no disk" }));
+        assert_eq!(
+            json!(Failure::shell("no disk")),
+            json!({ "_tag": "OrchestrationV2GetShellSnapshotError", "message": "no disk" })
+        );
         assert_eq!(
             json!(Failure::projection("t1", "Unknown thread t1")),
             json!({ "_tag": "OrchestrationV2GetThreadProjectionError", "threadId": "t1", "message": "Unknown thread t1" })
         );
-        assert_eq!(json!(Failure::SearchThread { cause: "gone".into() }), json!({ "_tag": "OrchestrationV2SearchThreadError", "cause": "gone" }));
-        assert_eq!(json!(Failure::SearchThreads { message: "gone".into() }), json!({ "_tag": "OrchestrationSearchThreadsError", "message": "gone" }));
         assert_eq!(
-            json!(Failure::ForceStopThread { thread_id: "t1".into(), reason: None }),
+            json!(Failure::SearchThread {
+                cause: "gone".into()
+            }),
+            json!({ "_tag": "OrchestrationV2SearchThreadError", "cause": "gone" })
+        );
+        assert_eq!(
+            json!(Failure::SearchThreads {
+                message: "gone".into()
+            }),
+            json!({ "_tag": "OrchestrationSearchThreadsError", "message": "gone" })
+        );
+        assert_eq!(
+            json!(Failure::ForceStopThread {
+                thread_id: "t1".into(),
+                reason: None
+            }),
             json!({ "_tag": "OrchestrationV2ForceStopThreadError", "threadId": "t1", "reason": null })
         );
         assert_eq!(
-            json!(Failure::ForceStopThread { thread_id: "t1".into(), reason: Some(ForceStopReason::Superseded) }),
+            json!(Failure::ForceStopThread {
+                thread_id: "t1".into(),
+                reason: Some(ForceStopReason::Superseded)
+            }),
             json!({ "_tag": "OrchestrationV2ForceStopThreadError", "threadId": "t1", "reason": "superseded" })
         );
         assert_eq!(
-            json!(Failure::StopWorkflow { thread_id: "t1".into(), subagent_id: "s1".into(), reason: StopWorkflowReason::NotRunning }),
+            json!(Failure::StopWorkflow {
+                thread_id: "t1".into(),
+                subagent_id: "s1".into(),
+                reason: StopWorkflowReason::NotRunning
+            }),
             json!({ "_tag": "OrchestrationV2StopWorkflowError", "threadId": "t1", "subagentId": "s1", "reason": "not-running" })
         );
         let reasons = [
-            (WorkflowScriptReason::InvalidPath, "invalid-path"), (WorkflowScriptReason::RootUnavailable, "root-unavailable"),
-            (WorkflowScriptReason::NotFound, "not-found"), (WorkflowScriptReason::OutsideRoot, "outside-root"), (WorkflowScriptReason::NotJs, "not-js"),
-            (WorkflowScriptReason::ReadFailed, "read-failed"), (WorkflowScriptReason::NotRegularFile, "not-regular-file"),
+            (WorkflowScriptReason::InvalidPath, "invalid-path"),
+            (WorkflowScriptReason::RootUnavailable, "root-unavailable"),
+            (WorkflowScriptReason::NotFound, "not-found"),
+            (WorkflowScriptReason::OutsideRoot, "outside-root"),
+            (WorkflowScriptReason::NotJs, "not-js"),
+            (WorkflowScriptReason::ReadFailed, "read-failed"),
+            (WorkflowScriptReason::NotRegularFile, "not-regular-file"),
         ];
         for (reason, spelled) in reasons {
             assert_eq!(
-                json!(Failure::WorkflowScript { reason, script_path: "/a.js".into() }),
+                json!(Failure::WorkflowScript {
+                    reason,
+                    script_path: "/a.js".into()
+                }),
                 json!({ "_tag": "OrchestrationGetWorkflowScriptError", "reason": spelled, "scriptPath": "/a.js" })
             );
         }
         assert_eq!(
-            json!(Failure::CommandOutput { thread_id: "t1".into(), message: "No such command.".into() }),
+            json!(Failure::CommandOutput {
+                thread_id: "t1".into(),
+                message: "No such command.".into()
+            }),
             json!({ "_tag": "OrchestrationV2CommandOutputError", "threadId": "t1", "message": "No such command." })
         );
     }

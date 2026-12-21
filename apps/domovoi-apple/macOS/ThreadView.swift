@@ -43,12 +43,27 @@ struct ThreadView: View {
                     .modifier(TranscriptTextScaleModifier())
             }
             VStack(spacing: 0) {
-                ForEach(header?.waitingChildren ?? [], id: \.threadId) { child in
-                    WaitingChildBanner(child: child) { core.update(.selectThread(threadId: $0)) }
-                        .padding(.horizontal, Space.gutter)
-                        .padding(.top, Space.xs)
-                        .frame(maxWidth: Space.column)
-                        .frame(maxWidth: .infinity)
+                ForEach(header?.bubbledRequests ?? [], id: \.threadId) { req in
+                    BubbledRequestCard(
+                        request: req,
+                        respond: { tid, rid, decision in
+                            core.update(.respondChildRequest(threadId: tid, requestId: rid, decision: decision))
+                        },
+                        open: { core.update(.selectThread(threadId: $0)) }
+                    )
+                    .padding(.horizontal, Space.gutter)
+                    .padding(.top, Space.xs)
+                    .frame(maxWidth: Space.column)
+                    .frame(maxWidth: .infinity)
+                }
+                if header?.bubbledRequests.isEmpty != false {
+                    ForEach(header?.waitingChildren ?? [], id: \.threadId) { child in
+                        WaitingChildBanner(child: child) { core.update(.selectThread(threadId: $0)) }
+                            .padding(.horizontal, Space.gutter)
+                            .padding(.top, Space.xs)
+                            .frame(maxWidth: Space.column)
+                            .frame(maxWidth: .infinity)
+                    }
                 }
                 if let header, header.plan != nil || header.tasks != nil {
                     WorkProgressStrip(plan: header.plan, tasks: header.tasks) { progress = true }
@@ -65,115 +80,40 @@ struct ThreadView: View {
             if let move = header?.machineHandoff {
                 MachineHandoffCard(move: move, send: { core.update($0) }).padding(.horizontal, Space.gutter)
             }
-            if header?.machineHandoff?.locked != true {
+            if let page = core.view.thread, page.isReadOnlySubagent {
+                ProviderSubagentBar(
+                    thread: page,
+                    loadNativeWork: { core.update(.loadNativeChildWork) },
+                    openParent: { core.update(.selectThread(threadId: $0)) }
+                )
+                .padding(.horizontal, Space.gutter)
+                .padding(.vertical, Space.s)
+                .frame(maxWidth: Space.column)
+                .frame(maxWidth: .infinity)
+            } else if header?.machineHandoff?.locked != true {
                 ComposerPane(core: core)
             }
         }
+        .modifier(ThreadMenuSheets(move: header?.threadMove, tools: header?.tools, send: { core.update($0) }))
         .navigationTitle(header.map { $0.title.isEmpty ? "New Thread" : $0.title } ?? "Thread")
         .navigationSubtitle(header?.subtitle ?? "")
         .toolbar {
             if let thread = header {
-                ToolbarItem { PlanBadge(core: core) }
-                ToolbarItem { ScriptsToolbarButton(core: core) }
-                ToolbarItem {
-                    Button {
-                        core.update(.showPanel(tab: "artifacts"))
-                    } label: {
-                        HStack(spacing: Space.xxs) {
-                            Image(systemName: "sparkles.rectangle.stack")
-                            if thread.artifactCount > 0 {
-                                Text("\(thread.artifactCount)")
-                                    .font(.caption2.monospacedDigit().weight(.semibold))
-                            }
-                        }
-                    }
-                    .help("Artifacts (⌘⇧A)")
-                    .accessibilityLabel(thread.artifactCount > 0 ? "Artifacts (\(thread.artifactCount))" : "Artifacts")
-                }
-                if let usage = thread.usage {
-                    ToolbarItem {
-                        UsageMeter(usage: usage, showsLabel: true, compact: { core.update(.compact) },
-                                   inspectContext: { core.update(.inspectOpenCodeContext) }, closeContext: { core.update(.closeOpenCodeContext) },
-                                   showAll: { core.update(.showRoute(route: "usage")) })
-                            .padding(.horizontal, Space.xs)
-                    }
-                }
                 ToolbarItemGroup {
-                    Menu {
-                        Button("Fork Thread") { core.update(.forkThread(threadId: thread.id)) }
-                            .disabled(!thread.canFork)
-                            .help("A new thread that starts from this conversation")
-                        if thread.canAskSideChat {
-                            Button("New Side Chat") { core.update(.askInSideChat(itemId: nil, quote: "", question: nil)) }
-                                .help("Ask about this thread beside it, without interrupting it")
-                        }
-                        if !thread.sideChats.isEmpty {
-                            Menu("Side Chats") {
-                                ForEach(thread.sideChats, id: \.threadId) { side in
-                                    Button(side.title) { core.update(.openSideChat(threadId: side.threadId)) }
-                                }
-                            }
-                        }
-                        if thread.canMergeBack, let parent = thread.parentTitle {
-                            Button("Merge Back into “\(parent)”") { core.update(.mergeBack) }
-                        }
-                        Button("Regenerate Title") { core.update(.regenerateTitle(threadId: thread.id)) }
-                            .disabled(!thread.hasItems)
-                        Divider()
-                        if thread.machineHandoff?.canOpen == true, thread.machineHandoff?.locked == false {
-                            Button("Continue on Another Machine…") { core.update(.threadHandoff(action: "open", value: "")) }
-                        }
-                        Button(thread.pinned ? "Unpin" : "Pin") { core.update(.pinThread(threadId: thread.id, pinned: !thread.pinned)) }
-                        Button(thread.settled ? "Unsettle" : "Settle") { core.update(.settleThread(threadId: thread.id, settled: !thread.settled)) }
-                        Button(thread.archived ? "Unarchive" : "Archive") { core.update(.archiveThread(threadId: thread.id, archived: !thread.archived)) }
-                        if thread.worktreePath != nil, thread.projectTitle == "No project" {
-                            Button("Make This Folder a Project") { core.update(.promoteScratchThread(threadId: thread.id)) }
-                        }
-                        Divider()
-                        if core.view.threadChrome?.pullRequestStatus != nil {
-                            Button("Inspect Pull Request") {
-                                core.update(.inspectPullRequest(key: core.view.threadChrome?.pullRequestStatus?.prStatusKey ?? ""))
-                            }
-                        } else if core.view.threadChrome?.canCreatePullRequest == true {
-                            Button("Create Pull Request…") { core.update(.preparePullRequest) }
-                        }
-                        if core.view.connection.isOnThisMac {
-                            Button("Reveal Working Folder") { NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: thread.cwd) }
-                        }
-                        Button("Copy Thread ID") { Platform.copy(thread.id) }
-                        let boundTasks = thread.scheduledTasks.filter(\.isBound)
-                        if !boundTasks.isEmpty {
-                            ForEach(boundTasks, id: \.id) { task in
-                                Button(task.enabled ? "Schedule: \(task.name)" : "Schedule: \(task.name) (Paused)") {
-                                    core.update(.loadSettings(section: "scheduled"))
-                                    core.update(.loadScheduledRuns(id: task.id))
-                                    inspectingTaskId = task.id
-                                }
-                            }
-                            Button("Add Another Schedule…") {
-                                guard let page = core.view.thread, page.id == thread.id else { return }
-                                core.update(.loadSettings(section: "scheduled"))
-                                scheduling = ScheduledTaskEditor.new(thread: page)
-                            }
-                            .disabled(thread.archived)
-                        } else {
-                            Button("Schedule This Thread…") {
-                                guard let page = core.view.thread, page.id == thread.id else { return }
-                                core.update(.loadSettings(section: "scheduled"))
-                                scheduling = ScheduledTaskEditor.new(thread: page)
-                            }
-                            .disabled(thread.archived)
-                        }
-                        Button("Forget Allowed Tools") { core.update(.forgetThreadPermissions(threadId: thread.id)) }
-                            .help("The tools “Allow for Thread” allowed here are asked about again from the agent’s next start")
-                        Divider()
-                        Button("Delete Thread…", role: .destructive) {
+                    ThreadToolbarItems(
+                        core: core,
+                        thread: thread,
+                        onSchedule: {
+                            guard let page = core.view.thread, page.id == thread.id else { return }
+                            core.update(.loadSettings(section: "scheduled"))
+                            scheduling = ScheduledTaskEditor.new(thread: page)
+                        },
+                        onInspectTask: { inspectingTaskId = $0 },
+                        onDelete: {
                             deletingId = thread.id
                             confirmDelete = true
                         }
-                    } label: {
-                        Label("Thread", systemImage: "ellipsis.circle")
-                    }
+                    )
                 }
             }
         }
@@ -387,6 +327,150 @@ private struct ApprovalArea: View {
 
 /// "Plan mode" in the toolbar while it's on. A view of its own, so the
 /// thread doesn't redraw as the draft changes.
+private struct ThreadToolbarItems: View {
+    @ObservedObject var core: Core
+    let thread: ThreadHeader
+    let onSchedule: () -> Void
+    let onInspectTask: (String) -> Void
+    let onDelete: () -> Void
+
+    var body: some View {
+        PlanBadge(core: core)
+        ScriptsToolbarButton(core: core)
+        if core.view.thread?.artifactPresence == .present {
+            ThreadArtifactsButton(core: core, thread: thread)
+        }
+        if let usage = thread.usage {
+            ThreadUsageMeter(core: core, usage: usage)
+        }
+        ThreadActionsMenu(core: core, thread: thread, onSchedule: onSchedule,
+                          onInspectTask: onInspectTask, onDelete: onDelete)
+    }
+}
+
+private struct ThreadArtifactsButton: View {
+    @ObservedObject var core: Core
+    let thread: ThreadHeader
+
+    var body: some View {
+        Button {
+            core.update(.showPanel(tab: "artifacts"))
+        } label: {
+            HStack(spacing: Space.xxs) {
+                Image(systemName: "sparkles.rectangle.stack")
+                if thread.artifactCount > 0 {
+                    Text("\(thread.artifactCount)")
+                        .font(.caption2.monospacedDigit().weight(.semibold))
+                }
+            }
+        }
+        .help("Artifacts (⌘⇧A)")
+        .accessibilityLabel(thread.artifactCount > 0 ? "Artifacts (\(thread.artifactCount))" : "Artifacts")
+    }
+}
+
+private struct ThreadUsageMeter: View {
+    let core: Core
+    let usage: SessionUsageView
+
+    var body: some View {
+        UsageMeter(usage: usage, showsLabel: true, compact: { core.update(.compact) },
+                   inspectContext: { core.update(.inspectOpenCodeContext) }, closeContext: { core.update(.closeOpenCodeContext) },
+                   showAll: { core.update(.showRoute(route: "usage")) })
+            .padding(.horizontal, Space.xs)
+    }
+}
+
+/// The thread menu: split from the toolbar so SwiftUI type-checks it on its own.
+private struct ThreadActionsMenu: View {
+    @ObservedObject var core: Core
+    let thread: ThreadHeader
+    let onSchedule: () -> Void
+    let onInspectTask: (String) -> Void
+    let onDelete: () -> Void
+
+    var body: some View {
+        Menu {
+            Button("Fork Thread") { core.update(.forkThread(threadId: thread.id)) }
+                .disabled(!thread.canFork)
+                .help("A new thread that starts from this conversation")
+            if thread.canContinueInClaudeCode {
+                Button("Continue in Claude Code") { core.update(.continueInClaudeCode) }
+                    .help("Go on with this conversation in Claude Code itself, in a terminal of this thread")
+            }
+            if thread.canAskSideChat {
+                Button("New Side Chat") { core.update(.askInSideChat(itemId: nil, quote: "", question: nil)) }
+                    .help("Ask about this thread beside it, without interrupting it")
+            }
+            if !thread.sideChats.isEmpty {
+                Menu("Side Chats") {
+                    ForEach(thread.sideChats, id: \.threadId) { side in
+                        Button(side.title) { core.update(.openSideChat(threadId: side.threadId)) }
+                    }
+                }
+            }
+            if thread.canMergeBack, let parent = thread.parentTitle {
+                Button("Merge Back into “\(parent)”") { core.update(.mergeBack) }
+            }
+            Button("Regenerate Title") { core.update(.regenerateTitle(threadId: thread.id)) }
+                .disabled(!thread.hasItems)
+            Divider()
+            if thread.tools != nil {
+                Button("Tools…") { core.update(.threadTools(action: "open", name: "", value: "")) }
+            }
+            if thread.threadMove != nil {
+                Button("Move to Project…") { core.update(.threadMove(action: "open", value: "")) }
+            }
+            if thread.machineHandoff?.canOpen == true, thread.machineHandoff?.locked == false {
+                Button("Continue on Another Machine…") { core.update(.threadHandoff(action: "open", value: "")) }
+            }
+            Button(thread.pinned ? "Unpin" : "Pin") { core.update(.pinThread(threadId: thread.id, pinned: !thread.pinned)) }
+            Button(thread.settled ? "Unsettle" : "Settle") { core.update(.settleThread(threadId: thread.id, settled: !thread.settled)) }
+            Button(thread.archived ? "Unarchive" : "Archive") { core.update(.archiveThread(threadId: thread.id, archived: !thread.archived)) }
+            if thread.worktreePath != nil, thread.projectTitle == "No project" {
+                Button("Make This Folder a Project") { core.update(.promoteScratchThread(threadId: thread.id)) }
+            }
+            Divider()
+            if core.view.threadChrome?.pullRequestStatus != nil {
+                Button("Inspect Pull Request") {
+                    core.update(.inspectPullRequest(key: core.view.threadChrome?.pullRequestStatus?.prStatusKey ?? ""))
+                }
+            } else if core.view.threadChrome?.canCreatePullRequest == true {
+                Button("Create Pull Request…") { core.update(.preparePullRequest) }
+            }
+            if core.view.connection.isOnThisMac {
+                Button("Reveal Working Folder") { NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: thread.cwd) }
+            }
+            Button("Copy Thread ID") { Platform.copy(thread.id) }
+            scheduleItems
+            Button("Forget Allowed Tools") { core.update(.forgetThreadPermissions(threadId: thread.id)) }
+                .help("The tools “Allow for Thread” allowed here are asked about again from the agent’s next start")
+            Divider()
+            Button("Delete Thread…", role: .destructive, action: onDelete)
+        } label: {
+            Label("Thread", systemImage: "ellipsis.circle")
+        }
+    }
+
+    @ViewBuilder private var scheduleItems: some View {
+        let boundTasks = thread.scheduledTasks.filter(\.isBound)
+        if !boundTasks.isEmpty {
+            ForEach(boundTasks, id: \.id) { task in
+                Button(task.enabled ? "Schedule: \(task.name)" : "Schedule: \(task.name) (Paused)") {
+                    core.update(.loadSettings(section: "scheduled"))
+                    core.update(.loadScheduledRuns(id: task.id))
+                    onInspectTask(task.id)
+                }
+            }
+            Button("Add Another Schedule…", action: onSchedule)
+                .disabled(thread.archived)
+        } else {
+            Button("Schedule This Thread…", action: onSchedule)
+                .disabled(thread.archived)
+        }
+    }
+}
+
 private struct PlanBadge: View {
     @ObservedObject var core: Core
 
@@ -416,10 +500,13 @@ struct StatusStrip: View {
         VStack(spacing: Space.s) {
             ConnectionBanner(core: core)
                 .padding(.horizontal, Space.gutter - Space.m)
+            MachineWarningBanner(core: core)
+                .padding(.horizontal, Space.gutter - Space.m)
         }
         .frame(maxWidth: Space.column)
         .frame(maxWidth: .infinity)
-        .padding(.top, ConnectionBanner.showing(core) ? Space.s : 0)
+        .padding(.top, ConnectionBanner.showing(core) || MachineWarningBanner.showing(core) ? Space.s : 0)
+        .animation(.snappy, value: core.view.connection.machineWarning)
         .animation(.snappy, value: core.view.connection.state)
         .animation(.snappy, value: core.view.connection.offline)
     }
@@ -455,7 +542,7 @@ struct NewThreadView: View {
                     Button("Import from Claude Code…") { showImport = true }
                         .glassButton(prominent: true)
                 } else {
-                    Text("Ask, or turn on Plan to agree on a plan first. Type @ to mention a file.")
+                    Text("Ask, or turn on Plan to agree on a plan first. Type @ to mention a file, a thread or a model.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)

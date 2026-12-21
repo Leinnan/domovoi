@@ -30,7 +30,12 @@ pub fn derive(seed: &str) -> CompanionLook {
     CompanionLook {
         body: PROJECT_COLORS[(hash % PROJECT_COLORS.len() as u64) as usize].into(),
         eye_shape: EYES[((hash >> 24) % EYES.len() as u64) as usize].into(),
-        pupil: if hash >> 63 == 0 { "ink" } else { PROJECT_COLORS[((hash >> 32) % PROJECT_COLORS.len() as u64) as usize] }.into(),
+        pupil: if hash >> 63 == 0 {
+            "ink"
+        } else {
+            PROJECT_COLORS[((hash >> 32) % PROJECT_COLORS.len() as u64) as usize]
+        }
+        .into(),
         pupil_size: "medium".into(),
         antenna: true,
         ears: "none".into(),
@@ -56,19 +61,34 @@ impl CompanionLook {
 pub(crate) fn resolve(environment: Option<&Environment>) -> CompanionLookView {
     if let Some(env) = environment {
         if let Some(look) = env.companion.as_ref().filter(|look| look.valid()) {
-            return CompanionLookView { look: look.clone(), custom: true };
+            return CompanionLookView {
+                look: look.clone(),
+                custom: true,
+            };
         }
-        let seed = if env.is_remote() { endpoint_key(&env.ticket) } else { env.url.clone() };
-        return CompanionLookView { look: derive(&seed), custom: false };
+        let seed = if env.is_remote() {
+            endpoint_key(&env.ticket)
+        } else {
+            env.url.clone()
+        };
+        return CompanionLookView {
+            look: derive(&seed),
+            custom: false,
+        };
     }
-    CompanionLookView { look: derive(""), custom: false }
+    CompanionLookView {
+        look: derive(""),
+        custom: false,
+    }
 }
 
 pub(crate) fn save(model: &mut Model, id: &str, look: Option<CompanionLook>) -> Cmd {
     if look.as_ref().is_some_and(|look| !look.valid()) {
         return Command::done();
     }
-    let Some(env) = model.environments.iter_mut().find(|env| env.id == id) else { return Command::done() };
+    let Some(env) = model.environments.iter_mut().find(|env| env.id == id) else {
+        return Command::done();
+    };
     if env.companion == look {
         return Command::done();
     }

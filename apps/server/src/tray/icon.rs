@@ -8,7 +8,9 @@
 //! system tints) while there is no mark to colour.
 
 use super::model::IconKind;
-use tiny_skia::{BlendMode, Color, FillRule, LineCap, Paint, PathBuilder, Pixmap, Stroke, Transform};
+use tiny_skia::{
+    BlendMode, Color, FillRule, LineCap, Paint, PathBuilder, Pixmap, Stroke, Transform,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Style {
@@ -30,7 +32,11 @@ pub fn render(kind: IconKind, style: Style, size: u32) -> Vec<u8> {
     let mut pixmap = Pixmap::new(size, size).expect("a non-empty icon");
     // Drawn on a 44-unit grid (22×22pt @2x on macOS, scaled for 64px elsewhere).
     let scale = Transform::from_scale(size as f32 / 44.0, size as f32 / 44.0);
-    let (r, g, b) = if style == Style::OnDark { (255, 255, 255) } else { (0, 0, 0) };
+    let (r, g, b) = if style == Style::OnDark {
+        (255, 255, 255)
+    } else {
+        (0, 0, 0)
+    };
     // Off: the same glyph, faded.
     let glyph_alpha = if kind == IconKind::Off { 115 } else { 255 };
     let mut glyph = Paint::default();
@@ -66,7 +72,12 @@ pub fn render(kind: IconKind, style: Style, size: u32) -> Vec<u8> {
     let mut ring = PathBuilder::new();
     for radius in [68.0_f32, 30.0] {
         let (cx, cy) = map((512.0, 182.0));
-        if let Some(oval) = tiny_skia::Rect::from_xywh(cx - radius * S, cy - radius * S, 2.0 * radius * S, 2.0 * radius * S) {
+        if let Some(oval) = tiny_skia::Rect::from_xywh(
+            cx - radius * S,
+            cy - radius * S,
+            2.0 * radius * S,
+            2.0 * radius * S,
+        ) {
             ring.push_oval(oval);
         }
     }
@@ -76,51 +87,63 @@ pub fn render(kind: IconKind, style: Style, size: u32) -> Vec<u8> {
 
     // 2. Tapered lantern body with arched window cut out by the even-odd rule.
     let mut frame = PathBuilder::new();
-    trace(&mut frame, (452.79, 252.29), &[
-        Op::Cubic((485.49, 238.88), (538.51, 238.88), (571.21, 252.29)),
-        Op::Line((801.80, 346.89)),
-        Op::Cubic((814.06, 351.92), (814.62, 361.25), (803.06, 367.73)),
-        Op::Line((786.22, 377.16)),
-        Op::Cubic((779.47, 380.94), (773.36, 390.24), (772.57, 397.93)),
-        Op::Line((737.43, 740.07)),
-        Op::Cubic((736.64, 747.76), (741.44, 757.11), (748.16, 760.95)),
-        Op::Line((760.64, 768.08)),
-        Op::Cubic((770.23, 773.56), (778.00, 786.95), (778.00, 798.00)),
-        Op::Line((778.00, 812.00)),
-        Op::Cubic((778.00, 828.57), (764.57, 842.00), (748.00, 842.00)),
-        Op::Line((276.00, 842.00)),
-        Op::Cubic((259.43, 842.00), (246.00, 828.57), (246.00, 812.00)),
-        Op::Line((246.00, 798.00)),
-        Op::Cubic((246.00, 786.95), (253.77, 773.56), (263.36, 768.08)),
-        Op::Line((275.84, 760.95)),
-        Op::Cubic((282.56, 757.11), (287.36, 747.76), (286.57, 740.07)),
-        Op::Line((251.43, 397.93)),
-        Op::Cubic((250.64, 390.24), (244.53, 380.94), (237.78, 377.16)),
-        Op::Line((220.94, 367.73)),
-        Op::Cubic((209.38, 361.25), (209.94, 351.92), (222.20, 346.89)),
-    ]);
+    trace(
+        &mut frame,
+        (452.79, 252.29),
+        &[
+            Op::Cubic((485.49, 238.88), (538.51, 238.88), (571.21, 252.29)),
+            Op::Line((801.80, 346.89)),
+            Op::Cubic((814.06, 351.92), (814.62, 361.25), (803.06, 367.73)),
+            Op::Line((786.22, 377.16)),
+            Op::Cubic((779.47, 380.94), (773.36, 390.24), (772.57, 397.93)),
+            Op::Line((737.43, 740.07)),
+            Op::Cubic((736.64, 747.76), (741.44, 757.11), (748.16, 760.95)),
+            Op::Line((760.64, 768.08)),
+            Op::Cubic((770.23, 773.56), (778.00, 786.95), (778.00, 798.00)),
+            Op::Line((778.00, 812.00)),
+            Op::Cubic((778.00, 828.57), (764.57, 842.00), (748.00, 842.00)),
+            Op::Line((276.00, 842.00)),
+            Op::Cubic((259.43, 842.00), (246.00, 828.57), (246.00, 812.00)),
+            Op::Line((246.00, 798.00)),
+            Op::Cubic((246.00, 786.95), (253.77, 773.56), (263.36, 768.08)),
+            Op::Line((275.84, 760.95)),
+            Op::Cubic((282.56, 757.11), (287.36, 747.76), (286.57, 740.07)),
+            Op::Line((251.43, 397.93)),
+            Op::Cubic((250.64, 390.24), (244.53, 380.94), (237.78, 377.16)),
+            Op::Line((220.94, 367.73)),
+            Op::Cubic((209.38, 361.25), (209.94, 351.92), (222.20, 346.89)),
+        ],
+    );
     // Arched window cutout.
-    trace(&mut frame, (512.0, 404.0), &[
-        Op::Cubic((601.47, 404.0), (698.0, 476.53), (698.0, 566.0)),
-        Op::Line((672.0, 716.0)),
-        Op::Cubic((672.0, 730.36), (660.36, 742.0), (646.0, 742.0)),
-        Op::Line((378.0, 742.0)),
-        Op::Cubic((363.64, 742.0), (352.0, 730.36), (352.0, 716.0)),
-        Op::Line((326.0, 566.0)),
-        Op::Cubic((326.0, 476.53), (422.53, 404.0), (512.0, 404.0)),
-    ]);
+    trace(
+        &mut frame,
+        (512.0, 404.0),
+        &[
+            Op::Cubic((601.47, 404.0), (698.0, 476.53), (698.0, 566.0)),
+            Op::Line((672.0, 716.0)),
+            Op::Cubic((672.0, 730.36), (660.36, 742.0), (646.0, 742.0)),
+            Op::Line((378.0, 742.0)),
+            Op::Cubic((363.64, 742.0), (352.0, 730.36), (352.0, 716.0)),
+            Op::Line((326.0, 566.0)),
+            Op::Cubic((326.0, 476.53), (422.53, 404.0), (512.0, 404.0)),
+        ],
+    );
     if let Some(path) = frame.finish() {
         pixmap.fill_path(&path, &glyph, FillRule::EvenOdd, scale, None);
     }
 
     // 3. Solid hearth flame inside the lantern window.
     let mut flame = PathBuilder::new();
-    trace(&mut flame, (512.0, 480.0), &[
-        Op::Cubic((531.68, 526.0), (594.0, 572.0), (594.0, 624.9)),
-        Op::Cubic((594.0, 698.5), (556.28, 710.0), (512.0, 710.0)),
-        Op::Cubic((467.72, 710.0), (430.0, 698.5), (430.0, 624.9)),
-        Op::Cubic((430.0, 572.0), (492.32, 526.0), (512.0, 480.0)),
-    ]);
+    trace(
+        &mut flame,
+        (512.0, 480.0),
+        &[
+            Op::Cubic((531.68, 526.0), (594.0, 572.0), (594.0, 624.9)),
+            Op::Cubic((594.0, 698.5), (556.28, 710.0), (512.0, 710.0)),
+            Op::Cubic((467.72, 710.0), (430.0, 698.5), (430.0, 624.9)),
+            Op::Cubic((430.0, 572.0), (492.32, 526.0), (512.0, 480.0)),
+        ],
+    );
     if let Some(path) = flame.finish() {
         pixmap.fill_path(&path, &glyph, FillRule::Winding, scale, None);
     }
@@ -138,7 +161,11 @@ pub fn render(kind: IconKind, style: Style, size: u32) -> Vec<u8> {
                 pixmap.fill_path(&halo, &clear, FillRule::Winding, scale, None);
             }
             // A filled dot: green where colour is allowed.
-            mark.set_color(if style == Style::Template { Color::BLACK } else { Color::from_rgba8(52, 199, 89, 255) });
+            mark.set_color(if style == Style::Template {
+                Color::BLACK
+            } else {
+                Color::from_rgba8(52, 199, 89, 255)
+            });
             if let Some(dot) = PathBuilder::from_circle(35.0, 35.0, 5.5) {
                 pixmap.fill_path(&dot, &mark, FillRule::Winding, scale, None);
             }
@@ -150,7 +177,11 @@ pub fn render(kind: IconKind, style: Style, size: u32) -> Vec<u8> {
             }
             // A circular badge: red with a crisp white exclamation mark where
             // colour is allowed, or black with a punched-out mark as a template.
-            mark.set_color(if style == Style::Template { Color::BLACK } else { Color::from_rgba8(255, 69, 58, 255) });
+            mark.set_color(if style == Style::Template {
+                Color::BLACK
+            } else {
+                Color::from_rgba8(255, 69, 58, 255)
+            });
             if let Some(badge) = PathBuilder::from_circle(35.0, 35.0, 7.2) {
                 pixmap.fill_path(&badge, &mark, FillRule::Winding, scale, None);
             }
@@ -165,7 +196,17 @@ pub fn render(kind: IconKind, style: Style, size: u32) -> Vec<u8> {
             bang.move_to(35.0, 31.4);
             bang.line_to(35.0, 35.4);
             if let Some(path) = bang.finish() {
-                pixmap.stroke_path(&path, &bang_paint, &Stroke { width: 2.4, line_cap: LineCap::Round, ..Default::default() }, scale, None);
+                pixmap.stroke_path(
+                    &path,
+                    &bang_paint,
+                    &Stroke {
+                        width: 2.4,
+                        line_cap: LineCap::Round,
+                        ..Default::default()
+                    },
+                    scale,
+                    None,
+                );
             }
             if let Some(dot) = PathBuilder::from_circle(35.0, 38.8, 1.35) {
                 pixmap.fill_path(&dot, &bang_paint, FillRule::Winding, scale, None);
@@ -174,10 +215,14 @@ pub fn render(kind: IconKind, style: Style, size: u32) -> Vec<u8> {
         IconKind::On | IconKind::Off => {}
     }
     // tiny-skia keeps premultiplied pixels; icons want straight alpha.
-    pixmap.pixels().iter().flat_map(|p| {
-        let c = p.demultiply();
-        [c.red(), c.green(), c.blue(), c.alpha()]
-    }).collect()
+    pixmap
+        .pixels()
+        .iter()
+        .flat_map(|p| {
+            let c = p.demultiply();
+            [c.red(), c.green(), c.blue(), c.alpha()]
+        })
+        .collect()
 }
 
 /// A QR code as a PNG: black modules on white, with a quiet zone.
@@ -195,7 +240,12 @@ pub fn qr_png(text: &str) -> Option<Vec<u8>> {
     for (i, colour) in code.to_colors().into_iter().enumerate() {
         if colour == qrcode::Color::Dark {
             let (x, y) = (i as u32 % width, i as u32 / width);
-            let rect = tiny_skia::Rect::from_xywh(((x + QUIET) * MODULE) as f32, ((y + QUIET) * MODULE) as f32, MODULE as f32, MODULE as f32)?;
+            let rect = tiny_skia::Rect::from_xywh(
+                ((x + QUIET) * MODULE) as f32,
+                ((y + QUIET) * MODULE) as f32,
+                MODULE as f32,
+                MODULE as f32,
+            )?;
             pixmap.fill_rect(rect, &black, Transform::identity(), None);
         }
     }
@@ -212,12 +262,24 @@ mod tests {
 
     #[test]
     fn each_state_draws_something_different() {
-        let kinds = [IconKind::Off, IconKind::On, IconKind::Connected, IconKind::Error];
-        let icons: Vec<Vec<u8>> = kinds.iter().map(|k| render(*k, Style::Template, 44)).collect();
+        let kinds = [
+            IconKind::Off,
+            IconKind::On,
+            IconKind::Connected,
+            IconKind::Error,
+        ];
+        let icons: Vec<Vec<u8>> = kinds
+            .iter()
+            .map(|k| render(*k, Style::Template, 44))
+            .collect();
         assert!(icons.iter().all(|i| i.len() == 44 * 44 * 4));
         for a in 0..icons.len() {
             for b in a + 1..icons.len() {
-                assert_ne!(icons[a], icons[b], "{:?} and {:?} look the same", kinds[a], kinds[b]);
+                assert_ne!(
+                    icons[a], icons[b],
+                    "{:?} and {:?} look the same",
+                    kinds[a], kinds[b]
+                );
             }
         }
         // Off is the faded glyph: nothing fully opaque; On has solid strokes.
@@ -253,28 +315,64 @@ mod tests {
         let canvas_mid = (SIZE - 1) as f32 / 2.0;
         let cx = (min_x + max_x) as f32 / 2.0;
         let cy = (min_y + max_y) as f32 / 2.0;
-        assert!((cx - canvas_mid).abs() <= 0.5, "lantern horizontal centre {cx} drifted from {canvas_mid} (x={min_x}..={max_x})");
-        assert!((cy - canvas_mid).abs() <= 1.0, "lantern vertical centre {cy} drifted from {canvas_mid} (y={min_y}..={max_y})");
-        assert!(min_y >= 3 && max_y <= SIZE - 4, "lantern needs breathing room (y={min_y}..={max_y})");
+        assert!(
+            (cx - canvas_mid).abs() <= 0.5,
+            "lantern horizontal centre {cx} drifted from {canvas_mid} (x={min_x}..={max_x})"
+        );
+        assert!(
+            (cy - canvas_mid).abs() <= 1.0,
+            "lantern vertical centre {cy} drifted from {canvas_mid} (y={min_y}..={max_y})"
+        );
+        assert!(
+            min_y >= 3 && max_y <= SIZE - 4,
+            "lantern needs breathing room (y={min_y}..={max_y})"
+        );
 
         // Top half stays byte-for-byte identical when badges appear at bottom-right.
         let half = (SIZE * (SIZE / 2) * 4) as usize;
-        assert_eq!(&on[..half], &connected[..half], "connected badge must not shift the lantern");
-        assert_eq!(&on[..half], &error[..half], "error badge must not shift the lantern");
+        assert_eq!(
+            &on[..half],
+            &connected[..half],
+            "connected badge must not shift the lantern"
+        );
+        assert_eq!(
+            &on[..half],
+            &error[..half],
+            "error badge must not shift the lantern"
+        );
 
         // The knockout halo clears the plinth corner between the badge and lantern.
-        assert!(alpha(&on, 28, 37) > 200, "expected solid plinth at (28, 37)");
-        assert!(alpha(&connected, 28, 37) < 30, "expected transparent halo cutout at (28, 37)");
+        assert!(
+            alpha(&on, 28, 37) > 200,
+            "expected solid plinth at (28, 37)"
+        );
+        assert!(
+            alpha(&connected, 28, 37) < 30,
+            "expected transparent halo cutout at (28, 37)"
+        );
     }
 
     #[test]
     fn themes_and_sizes() {
         let dark = render(IconKind::Connected, Style::OnDark, 64);
         assert_eq!(dark.len(), 64 * 64 * 4);
-        assert!(dark.chunks(4).any(|p| p[3] > 200 && p[0] > 240 && p[1] > 240 && p[2] > 240), "a white glyph");
-        assert!(dark.chunks(4).any(|p| p[3] > 200 && p[1] > 150 && p[0] < 120), "a green dot");
+        assert!(
+            dark.chunks(4)
+                .any(|p| p[3] > 200 && p[0] > 240 && p[1] > 240 && p[2] > 240),
+            "a white glyph"
+        );
+        assert!(
+            dark.chunks(4)
+                .any(|p| p[3] > 200 && p[1] > 150 && p[0] < 120),
+            "a green dot"
+        );
         let light = render(IconKind::Error, Style::OnLight, 32);
-        assert!(light.chunks(4).any(|p| p[3] > 200 && p[0] > 200 && p[1] < 120), "a red mark");
+        assert!(
+            light
+                .chunks(4)
+                .any(|p| p[3] > 200 && p[0] > 200 && p[1] < 120),
+            "a red mark"
+        );
     }
 
     #[test]

@@ -9,8 +9,8 @@ use std::sync::OnceLock;
 pub static HOME: OnceLock<PathBuf> = OnceLock::new();
 
 const ICON_BACKGROUNDS: [&str; 15] = [
-    "#dc2626", "#ea580c", "#d97706", "#16a34a", "#059669", "#0d9488", "#0891b2", "#0284c7", "#2563eb", "#4f46e5",
-    "#7c3aed", "#9333ea", "#c026d3", "#db2777", "#e11d48",
+    "#dc2626", "#ea580c", "#d97706", "#16a34a", "#059669", "#0d9488", "#0891b2", "#0284c7",
+    "#2563eb", "#4f46e5", "#7c3aed", "#9333ea", "#c026d3", "#db2777", "#e11d48",
 ];
 const MAX_NAMED_FOLDER_ATTEMPTS: usize = 100;
 
@@ -26,7 +26,9 @@ pub fn scratch_root() -> Option<PathBuf> {
     SCRATCH_ROOT
         .get_or_init(|| {
             let inside_repo = crate::process::output_blocking(
-                crate::process::blocking_command("git").args(["rev-parse", "--show-toplevel"]).current_dir(home),
+                crate::process::blocking_command("git")
+                    .args(["rev-parse", "--show-toplevel"])
+                    .current_dir(home),
                 crate::process::QUICK,
             )
             .is_ok_and(|o| o.status.success());
@@ -52,8 +54,12 @@ pub fn is_scratch_root(workspace_root: &str) -> bool {
 
 /// Whether `folder` is a thread folder directly inside the scratch root.
 pub fn is_scratch_thread_folder(folder: &str) -> bool {
-    let Some(root) = scratch_root() else { return false };
-    Path::new(folder).parent().is_some_and(|p| same_dir(p, &root))
+    let Some(root) = scratch_root() else {
+        return false;
+    };
+    Path::new(folder)
+        .parent()
+        .is_some_and(|p| same_dir(p, &root))
 }
 
 /// `claimFreeFolder`: the first candidate this call creates.
@@ -70,29 +76,64 @@ fn claim(candidates: impl Iterator<Item = PathBuf>) -> std::io::Result<Option<Pa
 
 /// `folderWords`: up to five lowercase ASCII words, at most 48 characters.
 pub fn folder_words(text: &str) -> String {
-    let joined = text.to_lowercase().split(|c: char| !c.is_ascii_lowercase() && !c.is_ascii_digit()).filter(|w| !w.is_empty()).take(5).collect::<Vec<_>>().join("-");
-    joined.chars().take(48).collect::<String>().trim_end_matches('-').to_owned()
+    let joined = text
+        .to_lowercase()
+        .split(|c: char| !c.is_ascii_lowercase() && !c.is_ascii_digit())
+        .filter(|w| !w.is_empty())
+        .take(5)
+        .collect::<Vec<_>>()
+        .join("-");
+    joined
+        .chars()
+        .take(48)
+        .collect::<String>()
+        .trim_end_matches('-')
+        .to_owned()
 }
 
 /// `folderForThread`: `<scratch>/<date>-<words>-<id tail>` for a thread in the scratch project.
-pub fn folder_for_thread(project_root: &str, thread_id: &str, text: &str) -> std::io::Result<Option<String>> {
-    let Some(root) = scratch_root().filter(|r| same_dir(Path::new(project_root), r)) else { return Ok(None) };
+pub fn folder_for_thread(
+    project_root: &str,
+    thread_id: &str,
+    text: &str,
+) -> std::io::Result<Option<String>> {
+    let Some(root) = scratch_root().filter(|r| same_dir(Path::new(project_root), r)) else {
+        return Ok(None);
+    };
     std::fs::create_dir_all(&root)?;
     let date = &crate::time_fmt::iso_now()[..10];
     let words = folder_words(text);
-    let id: String = thread_id.to_lowercase().chars().filter(|c| c.is_ascii_alphanumeric()).collect();
-    let folder_for = |id_part: &str| root.join([date, &words, id_part].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join("-"));
+    let id: String = thread_id
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    let folder_for = |id_part: &str| {
+        root.join(
+            [date, &words, id_part]
+                .iter()
+                .filter(|s| !s.is_empty())
+                .copied()
+                .collect::<Vec<_>>()
+                .join("-"),
+        )
+    };
     let tail = &id[id.len().saturating_sub(8)..];
-    let candidates = [folder_for(tail), folder_for(&id)]
-        .into_iter()
-        .chain(std::iter::repeat_with(|| folder_for(&format!("{id}-{}", &crate::util::new_uuid()[..8]))).take(10));
+    let candidates = [folder_for(tail), folder_for(&id)].into_iter().chain(
+        std::iter::repeat_with(|| folder_for(&format!("{id}-{}", &crate::util::new_uuid()[..8])))
+            .take(10),
+    );
     Ok(claim(candidates)?.map(|p| p.to_string_lossy().into_owned()))
 }
 
 /// `newProjectFolderName`: an ASCII slug of at most 64 characters.
 pub fn project_folder_name(name: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
-    let ascii: String = name.nfkd().filter(|c| !('\u{300}'..='\u{36f}').contains(c)).collect::<String>().to_lowercase();
+    let ascii: String = name
+        .nfkd()
+        .filter(|c| !('\u{300}'..='\u{36f}').contains(c))
+        .collect::<String>()
+        .to_lowercase();
     let mut slug = String::new();
     for c in ascii.chars() {
         if c.is_ascii_lowercase() || c.is_ascii_digit() {
@@ -101,25 +142,54 @@ pub fn project_folder_name(name: &str) -> String {
             slug.push('-');
         }
     }
-    let slug: String = slug.trim_start_matches('-').chars().take(64).collect::<String>().trim_end_matches('-').to_owned();
+    let slug: String = slug
+        .trim_start_matches('-')
+        .chars()
+        .take(64)
+        .collect::<String>()
+        .trim_end_matches('-')
+        .to_owned();
     if slug.is_empty() {
         return "project".into();
     }
     let reserved = ["con", "prn", "aux", "nul"].contains(&slug.as_str())
-        || ((slug.starts_with("com") || slug.starts_with("lpt")) && slug.len() == 4 && slug.as_bytes()[3].is_ascii_digit() && slug.as_bytes()[3] != b'0');
-    if reserved { format!("{slug}-project") } else { slug }
+        || ((slug.starts_with("com") || slug.starts_with("lpt"))
+            && slug.len() == 4
+            && slug.as_bytes()[3].is_ascii_digit()
+            && slug.as_bytes()[3] != b'0');
+    if reserved {
+        format!("{slug}-project")
+    } else {
+        slug
+    }
 }
 
 fn escape_xml(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
 }
 
 /// `namedProjectIconSvg`: initials on a color picked by the name's hash.
 pub fn icon_svg(name: &str) -> String {
-    let words: Vec<&str> = name.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
-    let mut initials: String = words.iter().take(2).filter_map(|w| w.chars().next()).collect::<String>().to_uppercase();
+    let words: Vec<&str> = name
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let mut initials: String = words
+        .iter()
+        .take(2)
+        .filter_map(|w| w.chars().next())
+        .collect::<String>()
+        .to_uppercase();
     if initials.is_empty() {
-        initials = name.trim().chars().next().map(String::from).unwrap_or_else(|| "?".into());
+        initials = name
+            .trim()
+            .chars()
+            .next()
+            .map(String::from)
+            .unwrap_or_else(|| "?".into());
     }
     let mut hash: u32 = 0;
     for c in name.chars() {
@@ -141,15 +211,29 @@ pub fn icon_svg(name: &str) -> String {
 }
 
 fn readme(name: &str) -> String {
-    format!("<img src=\"assets/icon.svg\" width=\"64\" height=\"64\" alt=\"\">\n\n# {name}\n\nCreated in Domovoi.\n")
+    format!(
+        "<img src=\"assets/icon.svg\" width=\"64\" height=\"64\" alt=\"\">\n\n# {name}\n\nCreated in Domovoi.\n"
+    )
 }
 
 fn describe_commit_failure(stderr: &str) -> String {
     let lower = stderr.to_lowercase();
-    if ["identity unknown", "tell me who you are", "no name was given", "no email was given"].iter().any(|p| lower.contains(p)) {
+    if [
+        "identity unknown",
+        "tell me who you are",
+        "no name was given",
+        "no email was given",
+    ]
+    .iter()
+    .any(|p| lower.contains(p))
+    {
         return "Git has no name or email on this machine. Set user.name and user.email, then commit.".into();
     }
-    let line = stderr.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("git commit failed.");
+    let line = stderr
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("git commit failed.");
     line.to_owned()
 }
 
@@ -159,9 +243,24 @@ pub fn scaffold_named_project(name: &str) -> Result<(String, Option<String>), St
     let root = named_projects_root().ok_or("The server home is not set.")?;
     std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
     let slug = project_folder_name(name);
-    let candidates = (1..=MAX_NAMED_FOLDER_ATTEMPTS).map(|n| root.join(if n == 1 { slug.clone() } else { format!("{slug}-{n}") }));
-    let folder = claim(candidates).map_err(|e| e.to_string())?.ok_or_else(|| format!("Every folder name for \"{slug}\" is taken."))?;
-    let git = |args: &[&str]| crate::process::output_blocking(crate::process::blocking_command("git").args(args).current_dir(&folder), crate::process::QUICK);
+    let candidates = (1..=MAX_NAMED_FOLDER_ATTEMPTS).map(|n| {
+        root.join(if n == 1 {
+            slug.clone()
+        } else {
+            format!("{slug}-{n}")
+        })
+    });
+    let folder = claim(candidates)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("Every folder name for \"{slug}\" is taken."))?;
+    let git = |args: &[&str]| {
+        crate::process::output_blocking(
+            crate::process::blocking_command("git")
+                .args(args)
+                .current_dir(&folder),
+            crate::process::QUICK,
+        )
+    };
     let scaffold = || -> Result<Option<String>, String> {
         let branch = git(&["config", "--get", "init.defaultBranch"])
             .ok()
@@ -169,14 +268,25 @@ pub fn scaffold_named_project(name: &str) -> Result<(String, Option<String>), St
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
             .filter(|b| !b.is_empty())
             .unwrap_or_else(|| "main".into());
-        let init = git(&["init", &format!("--initial-branch={branch}")]).map_err(|e| e.to_string())?;
+        let init =
+            git(&["init", &format!("--initial-branch={branch}")]).map_err(|e| e.to_string())?;
         if !init.status.success() {
             return Err(String::from_utf8_lossy(&init.stderr).trim().to_owned());
         }
         std::fs::write(folder.join("README.md"), readme(name)).map_err(|e| e.to_string())?;
         std::fs::create_dir_all(folder.join("assets")).map_err(|e| e.to_string())?;
-        std::fs::write(folder.join("assets/icon.svg"), icon_svg(name)).map_err(|e| e.to_string())?;
-        git(&["-c", "core.safecrlf=false", "add", "--force", "--", "README.md", "assets/icon.svg"]).map_err(|e| e.to_string())?;
+        std::fs::write(folder.join("assets/icon.svg"), icon_svg(name))
+            .map_err(|e| e.to_string())?;
+        git(&[
+            "-c",
+            "core.safecrlf=false",
+            "add",
+            "--force",
+            "--",
+            "README.md",
+            "assets/icon.svg",
+        ])
+        .map_err(|e| e.to_string())?;
         Ok(match git(&["commit", "--message", "Initial commit"]) {
             Ok(o) if o.status.success() => None,
             Ok(o) => Some(describe_commit_failure(&String::from_utf8_lossy(&o.stderr))),
@@ -198,7 +308,10 @@ mod tests {
 
     #[test]
     fn names_are_derived() {
-        assert_eq!(folder_words("Fix the Login bug, please now and later!"), "fix-the-login-bug-please");
+        assert_eq!(
+            folder_words("Fix the Login bug, please now and later!"),
+            "fix-the-login-bug-please"
+        );
         assert_eq!(project_folder_name("  Café Été  "), "cafe-ete");
         assert_eq!(project_folder_name("!!!"), "project");
         assert_eq!(project_folder_name("con"), "con-project");

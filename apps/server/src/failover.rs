@@ -6,7 +6,8 @@
 //! (same driver first, then fallback drivers when allowed).
 
 use domovoi_model::typed::{
-    FailoverStatusResult, InstanceAvailability, ModelSelection, ProviderInstanceId, ServerProvider, ServerProviderUsageWindow, ServerSettings,
+    FailoverStatusResult, InstanceAvailability, ModelSelection, ProviderInstanceId, ServerProvider,
+    ServerProviderUsageWindow, ServerSettings,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::{OnceLock, RwLock};
@@ -34,6 +35,7 @@ impl FailoverCandidate {
             instance_id: ProviderInstanceId::from(self.instance_id.as_str()),
             model: self.model.clone(),
             options: None,
+            model_service: None,
         }
     }
 }
@@ -67,11 +69,19 @@ impl FailoverCoordinator {
     pub fn acquire_job(&self, instance_id: &str) -> ActiveJobGuard<'_> {
         let mut map = self.states.write().unwrap_or_else(|e| e.into_inner());
         map.entry(instance_id.to_owned()).or_default().active_jobs += 1;
-        ActiveJobGuard { coord: self, instance_id: instance_id.to_owned() }
+        ActiveJobGuard {
+            coord: self,
+            instance_id: instance_id.to_owned(),
+        }
     }
 
     /// Marks `instance_id` rate-limited until `reset_at_iso` (or `now + 60m` if absent/past).
-    pub fn mark_limited(&self, instance_id: &str, reset_at_iso: Option<&str>, detail: impl Into<String>) {
+    pub fn mark_limited(
+        &self,
+        instance_id: &str,
+        reset_at_iso: Option<&str>,
+        detail: impl Into<String>,
+    ) {
         let now = crate::time_fmt::now_millis();
         let until = reset_at_iso
             .and_then(crate::time_fmt::millis_from_iso)
@@ -98,7 +108,11 @@ impl FailoverCoordinator {
         let exhausted_until = windows
             .iter()
             .filter(|w| w.used_percent.as_f64().is_some_and(|p| p >= 99.5))
-            .filter_map(|w| w.resets_at.as_ref().and_then(|t| crate::time_fmt::millis_from_iso(t.as_str())))
+            .filter_map(|w| {
+                w.resets_at
+                    .as_ref()
+                    .and_then(|t| crate::time_fmt::millis_from_iso(t.as_str()))
+            })
             .filter(|ms| *ms > now)
             .max();
         if let Some(until) = exhausted_until {
@@ -126,7 +140,9 @@ impl FailoverCoordinator {
     pub fn is_limited(&self, instance_id: &str) -> bool {
         let now = crate::time_fmt::now_millis();
         let map = self.states.read().unwrap_or_else(|e| e.into_inner());
-        map.get(instance_id).and_then(|s| s.limited_until_ms).is_some_and(|ms| ms > now)
+        map.get(instance_id)
+            .and_then(|s| s.limited_until_ms)
+            .is_some_and(|ms| ms > now)
     }
 
     /// Orders healthy failover candidates for `(primary_instance, primary_model)`.
@@ -141,27 +157,35 @@ impl FailoverCoordinator {
         let pools = settings.failover_pools.as_deref().unwrap_or(&[]);
         let matching_pool = pools
             .iter()
-            .find(|pool| pool.instance_ids.iter().any(|id| id.as_str() == primary_instance))
+            .find(|pool| {
+                pool.instance_ids
+                    .iter()
+                    .any(|id| id.as_str() == primary_instance)
+            })
             .or_else(|| pools.first());
 
-        let (ordered_ids, same_driver_first, allow_cross_provider): (Vec<String>, bool, bool) = match matching_pool {
-            Some(pool) => (
-                pool.instance_ids.iter().map(|id| id.as_str().to_owned()).collect(),
-                pool.same_driver_first,
-                pool.allow_cross_provider,
-            ),
-            None => {
-                // Implicit pool: primary first, then other enabled ready instances.
-                let mut ids = vec![primary_instance.to_owned()];
-                for p in providers {
-                    let id = p.instance_id.as_str();
-                    if id != primary_instance && p.enabled && p.installed {
-                        ids.push(id.to_owned());
+        let (ordered_ids, same_driver_first, allow_cross_provider): (Vec<String>, bool, bool) =
+            match matching_pool {
+                Some(pool) => (
+                    pool.instance_ids
+                        .iter()
+                        .map(|id| id.as_str().to_owned())
+                        .collect(),
+                    pool.same_driver_first,
+                    pool.allow_cross_provider,
+                ),
+                None => {
+                    // Implicit pool: primary first, then other enabled ready instances.
+                    let mut ids = vec![primary_instance.to_owned()];
+                    for p in providers {
+                        let id = p.instance_id.as_str();
+                        if id != primary_instance && p.enabled && p.installed {
+                            ids.push(id.to_owned());
+                        }
                     }
+                    (ids, true, false)
                 }
-                (ids, true, false)
-            }
-        };
+            };
 
         let driver_of = |id: &str| -> String {
             providers
@@ -219,7 +243,11 @@ impl FailoverCoordinator {
             } else {
                 continue;
             };
-            let cand = FailoverCandidate { instance_id: id, driver: drv, model };
+            let cand = FailoverCandidate {
+                instance_id: id,
+                driver: drv,
+                model,
+            };
             if same {
                 same_driver.push(cand);
             } else {
@@ -239,7 +267,11 @@ impl FailoverCoordinator {
     }
 
     /// Builds live failover status for `providers.failoverStatus`.
-    pub fn status(&self, settings: &ServerSettings, providers: &[ServerProvider]) -> FailoverStatusResult {
+    pub fn status(
+        &self,
+        settings: &ServerSettings,
+        providers: &[ServerProvider],
+    ) -> FailoverStatusResult {
         self.sweep_expired();
         let now = crate::time_fmt::now_millis();
         let map = self.states.read().unwrap_or_else(|e| e.into_inner());
@@ -249,7 +281,10 @@ impl FailoverCoordinator {
             .map(|p| {
                 let id = p.instance_id.as_str();
                 let st = map.get(id);
-                let limited_until = st.and_then(|s| s.limited_until_ms).filter(|ms| *ms > now).map(crate::time_fmt::iso_from_millis);
+                let limited_until = st
+                    .and_then(|s| s.limited_until_ms)
+                    .filter(|ms| *ms > now)
+                    .map(crate::time_fmt::iso_from_millis);
                 InstanceAvailability {
                     instance_id: id.to_owned(),
                     driver: p.driver.as_str().to_owned(),
@@ -286,8 +321,14 @@ pub fn classify_usage_limit_error(detail: &str) -> Option<Option<String>> {
     // Extract an ISO-8601 timestamp if present in the message.
     let reset = detail
         .split_whitespace()
-        .map(|tok| tok.trim_matches(|c: char| matches!(c, '.' | ',' | ';' | ')' | '(' | '"' | '\'')))
-        .find(|tok| tok.contains('T') && tok.ends_with('Z') && crate::time_fmt::millis_from_iso(tok).is_some())
+        .map(|tok| {
+            tok.trim_matches(|c: char| matches!(c, '.' | ',' | ';' | ')' | '(' | '"' | '\''))
+        })
+        .find(|tok| {
+            tok.contains('T')
+                && tok.ends_with('Z')
+                && crate::time_fmt::millis_from_iso(tok).is_some()
+        })
         .map(str::to_owned);
     Some(reset)
 }
@@ -379,6 +420,9 @@ mod tests {
             classify_usage_limit_error("You hit your limit; resets at 2026-11-27T00:00:00.000Z."),
             Some(Some("2026-11-27T00:00:00.000Z".into()))
         );
-        assert_eq!(classify_usage_limit_error("HTTP 429 Too Many Requests"), Some(None));
+        assert_eq!(
+            classify_usage_limit_error("HTTP 429 Too Many Requests"),
+            Some(None)
+        );
     }
 }

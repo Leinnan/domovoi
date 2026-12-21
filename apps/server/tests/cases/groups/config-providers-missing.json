@@ -1,6 +1,6 @@
 {
  "env": {
-  "DOMOVOI_CLAUDE_BINARY": "",
+  "DOMOVOI_CLAUDE_ACP_BINARY": "",
   "DOMOVOI_CODEX_BINARY": "$DIR/nowhere/codex"
  },
  "cases": [

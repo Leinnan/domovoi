@@ -104,7 +104,13 @@ fn digest_snapshot(digest: &mut Digest, item: Result<&Value, &Value>) {
         let path = format!("snapshot.projection.{key}");
         match value {
             Value::Array(records) => {
-                let id_of = |record: &Value| record["id"].as_str().or(record["sourceItemId"].as_str()).unwrap_or("?").to_owned();
+                let id_of = |record: &Value| {
+                    record["id"]
+                        .as_str()
+                        .or(record["sourceItemId"].as_str())
+                        .unwrap_or("?")
+                        .to_owned()
+                };
                 let order: Vec<String> = records.iter().map(id_of).collect();
                 digest.insert(format!("{path}.(order)"), hash_text(&order.join("\n")));
                 for record in records {
@@ -147,8 +153,16 @@ fn stored_thread_ids(store: &Store) -> Vec<String> {
 }
 
 fn open_home() -> Store {
-    let home = std::env::var("DOMOVOI_SERVER_HOME").expect("DOMOVOI_SERVER_HOME names a copy of a server home");
-    Store::new(Db::open(&std::path::Path::new(&home).join("userdata").join("domovoi.sqlite")).expect("the home's database opens"))
+    let home = std::env::var("DOMOVOI_SERVER_HOME")
+        .expect("DOMOVOI_SERVER_HOME names a copy of a server home");
+    Store::new(
+        Db::open(
+            &std::path::Path::new(&home)
+                .join("userdata")
+                .join("domovoi.sqlite"),
+        )
+        .expect("the home's database opens"),
+    )
 }
 
 /// The digests of everything `store` sends for its threads.
@@ -157,13 +171,26 @@ fn digests(store: &Store) -> BTreeMap<String, Digest> {
     let snapshot = crate::rpc::shell::snapshot_of(store).expect("shell snapshot");
     let mut whole = Digest::new();
     whole.insert("schemaVersion".into(), snapshot.schema_version.to_string());
-    whole.insert("snapshotSequence".into(), snapshot.snapshot_sequence.to_string());
-    whole.insert("projects".into(), hash_of(&serde_json::to_value(&snapshot.projects).expect("projects")));
-    for (location, shells) in [("active", &snapshot.threads), ("archive", &snapshot.archived_threads)] {
+    whole.insert(
+        "snapshotSequence".into(),
+        snapshot.snapshot_sequence.to_string(),
+    );
+    whole.insert(
+        "projects".into(),
+        hash_of(&serde_json::to_value(&snapshot.projects).expect("projects")),
+    );
+    for (location, shells) in [
+        ("active", &snapshot.threads),
+        ("archive", &snapshot.archived_threads),
+    ] {
         let order: Vec<&str> = shells.iter().map(|shell| shell.id.as_str()).collect();
         whole.insert(format!("{location}.(order)"), hash_text(&order.join("\n")));
         for shell in shells {
-            digest_shell(all.entry(shell.id.as_str().to_owned()).or_default(), location, &sent(shell));
+            digest_shell(
+                all.entry(shell.id.as_str().to_owned()).or_default(),
+                location,
+                &sent(shell),
+            );
         }
     }
     all.insert("(shell snapshot)".into(), whole);
@@ -171,10 +198,16 @@ fn digests(store: &Store) -> BTreeMap<String, Digest> {
     let through = store.latest_sequence().expect("sequence");
     for id in stored_thread_ids(store) {
         let digest = all.entry(id.clone()).or_default();
-        let item = crate::orchestration::stream::snapshot_item(store, &id, false).map(|(_, item)| sent(&Sent::Item(item))).map_err(|failure| sent(&failure));
+        let item = crate::orchestration::stream::snapshot_item(store, &id, false)
+            .map(|(_, item)| sent(&Sent::Item(item)))
+            .map_err(|failure| sent(&failure));
         digest_snapshot(digest, item.as_ref());
-        let replayed = crate::orchestration::stream::replay(store, &id, 0, through, false).expect("events");
-        let items: Vec<Value> = replayed.into_iter().map(|item| sent(&Sent::Item(item))).collect();
+        let replayed =
+            crate::orchestration::stream::replay(store, &id, 0, through, false).expect("events");
+        let items: Vec<Value> = replayed
+            .into_iter()
+            .map(|item| sent(&Sent::Item(item)))
+            .collect();
         digest_resume(digest, &items);
     }
     all
@@ -196,22 +229,41 @@ fn sent<T: serde::Serialize>(item: &T) -> Value {
 #[ignore = "needs a copy of a server home and its digests; run with DOMOVOI_SERVER_HOME and DOMOVOI_SERVER_DIGESTS"]
 fn stored_threads_are_sent_as_before() {
     let store = open_home();
-    let path = std::env::var("DOMOVOI_SERVER_DIGESTS").expect("DOMOVOI_SERVER_DIGESTS names the digests taken before");
-    let before: BTreeMap<String, Digest> = serde_json::from_str(&std::fs::read_to_string(&path).expect("the digests are read")).expect("digests");
+    let path = std::env::var("DOMOVOI_SERVER_DIGESTS")
+        .expect("DOMOVOI_SERVER_DIGESTS names the digests taken before");
+    let before: BTreeMap<String, Digest> =
+        serde_json::from_str(&std::fs::read_to_string(&path).expect("the digests are read"))
+            .expect("digests");
     let now = digests(&store);
 
     let byte_for_byte = |part: &str| {
         let key = format!("{part}.(bytes)");
-        now.iter().filter(|(id, digest)| before.get(*id).is_some_and(|b| b.contains_key(&key) && b.get(&key) == digest.get(&key))).count()
+        now.iter()
+            .filter(|(id, digest)| {
+                before
+                    .get(*id)
+                    .is_some_and(|b| b.contains_key(&key) && b.get(&key) == digest.get(&key))
+            })
+            .count()
     };
     let (mut matched, mut differed, mut shown) = (0usize, 0usize, 0usize);
     let threads: std::collections::BTreeSet<&String> = before.keys().chain(now.keys()).collect();
     for id in &threads {
         let empty = Digest::new();
-        let (was, is) = (before.get(*id).unwrap_or(&empty), now.get(*id).unwrap_or(&empty));
+        let (was, is) = (
+            before.get(*id).unwrap_or(&empty),
+            now.get(*id).unwrap_or(&empty),
+        );
         // Key order is not compared: the byte-for-byte hashes are counted apart.
-        let paths: std::collections::BTreeSet<&String> = was.keys().chain(is.keys()).filter(|path| !path.ends_with(".(bytes)")).collect();
-        let differing: Vec<&String> = paths.into_iter().filter(|path| was.get(*path) != is.get(*path)).collect();
+        let paths: std::collections::BTreeSet<&String> = was
+            .keys()
+            .chain(is.keys())
+            .filter(|path| !path.ends_with(".(bytes)"))
+            .collect();
+        let differing: Vec<&String> = paths
+            .into_iter()
+            .filter(|path| was.get(*path) != is.get(*path))
+            .collect();
         if differing.is_empty() {
             matched += 1;
             continue;
@@ -220,18 +272,34 @@ fn stored_threads_are_sent_as_before() {
         for path in differing.iter().take(8) {
             if shown < 60 {
                 shown += 1;
-                let side = |digest: &Digest| digest.get(*path).map_or("(not sent)", String::as_str).to_owned();
-                println!("thread {id}: {path} differs: was {}, is {}", side(was), side(is));
+                let side = |digest: &Digest| {
+                    digest
+                        .get(*path)
+                        .map_or("(not sent)", String::as_str)
+                        .to_owned()
+                };
+                println!(
+                    "thread {id}: {path} differs: was {}, is {}",
+                    side(was),
+                    side(is)
+                );
             }
         }
         if differing.len() > 8 {
             println!("thread {id}: and {} more paths", differing.len() - 8);
         }
     }
-    println!("{} compared ({} threads, and what the shell snapshot says besides them): {matched} matched, {differed} differed", threads.len(), threads.len() - 1);
+    println!(
+        "{} compared ({} threads, and what the shell snapshot says besides them): {matched} matched, {differed} differed",
+        threads.len(),
+        threads.len() - 1
+    );
     println!(
         "sent byte for byte as before (key order included): {} shells, {} thread snapshots, {} resumes, of {} threads",
-        byte_for_byte("shell"), byte_for_byte("snapshot"), byte_for_byte("resume"), now.len() - 1,
+        byte_for_byte("shell"),
+        byte_for_byte("snapshot"),
+        byte_for_byte("resume"),
+        now.len() - 1,
     );
     assert_eq!(differed, 0, "{differed} threads are sent differently");
 }

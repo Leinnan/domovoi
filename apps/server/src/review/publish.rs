@@ -11,10 +11,10 @@
 
 use crate::db::Db;
 use crate::gh::GhReason;
+use crate::gh::lenient::{Fields, Loose, Scalar};
 use crate::review::published_text::sanitize_markdown;
 use crate::review::scope::{self, ReviewScope};
 use crate::review::store;
-use crate::gh::lenient::{Fields, Loose, Scalar};
 use crate::rpc::source_control::github;
 use crate::rpc::source_control::gitlab;
 use crate::rpc::source_control::pull_request_failure::Provider;
@@ -31,10 +31,23 @@ pub fn review_marker(repository: &str, number: u64, run_id: &str, head_sha: &str
 }
 
 /// Renders the structured summary Markdown posted with the review.
-pub fn render_summary_body(run: &PrReviewRun, findings: &[PrReviewFinding], marker: &str) -> String {
-    let selected_findings: Vec<&PrReviewFinding> = findings.iter().filter(|f| f.kind == "finding" && f.selected).collect();
-    let suggestions: Vec<&PrReviewFinding> = findings.iter().filter(|f| f.kind == "suggestion" && f.selected).collect();
-    let questions: Vec<&PrReviewFinding> = findings.iter().filter(|f| f.kind == "question" && f.selected).collect();
+pub fn render_summary_body(
+    run: &PrReviewRun,
+    findings: &[PrReviewFinding],
+    marker: &str,
+) -> String {
+    let selected_findings: Vec<&PrReviewFinding> = findings
+        .iter()
+        .filter(|f| f.kind == "finding" && f.selected)
+        .collect();
+    let suggestions: Vec<&PrReviewFinding> = findings
+        .iter()
+        .filter(|f| f.kind == "suggestion" && f.selected)
+        .collect();
+    let questions: Vec<&PrReviewFinding> = findings
+        .iter()
+        .filter(|f| f.kind == "question" && f.selected)
+        .collect();
 
     let mut out = String::new();
     out.push_str(marker);
@@ -58,15 +71,23 @@ pub fn render_summary_body(run: &PrReviewRun, findings: &[PrReviewFinding], mark
     if !run.risk_drivers.is_empty() {
         out.push_str("\n<details>\n<summary>Risk breakdown</summary>\n\n");
         for d in &run.risk_drivers {
-            out.push_str(&format!("- **{}** (+{}): {}\n", d.label, d.points, d.detail));
+            out.push_str(&format!(
+                "- **{}** (+{}): {}\n",
+                d.label, d.points, d.detail
+            ));
         }
         out.push_str("\n</details>\n");
     }
     if !suggestions.is_empty() {
         out.push_str("\n<details>\n<summary>Suggestions</summary>\n\n");
         for s in suggestions {
-            let loc = s.path.as_deref().map_or(String::new(), |p| format!(" (`{p}:{}`)", s.line.unwrap_or(1)));
-            out.push_str(&format!("- **{}**{loc}: {} — {}\n", s.title, s.detail, s.action));
+            let loc = s.path.as_deref().map_or(String::new(), |p| {
+                format!(" (`{p}:{}`)", s.line.unwrap_or(1))
+            });
+            out.push_str(&format!(
+                "- **{}**{loc}: {} — {}\n",
+                s.title, s.detail, s.action
+            ));
         }
         out.push_str("\n</details>\n");
     }
@@ -91,7 +112,10 @@ fn format_inline_comment(f: &PrReviewFinding) -> String {
         body.push_str(&format!("\n\n**Suggested action:** {}", f.action));
     }
     if let Some(ev) = f.evidence.first() {
-        body.push_str(&format!("\n\n> Evidence (`{}:{}`): `{}`", ev.path, ev.line, ev.quote));
+        body.push_str(&format!(
+            "\n\n> Evidence (`{}:{}`): `{}`",
+            ev.path, ev.line, ev.quote
+        ));
     }
     body
 }
@@ -133,8 +157,12 @@ fn to_drafts(findings: &[PrReviewFinding]) -> Vec<ReviewCommentDraft> {
 /// Checks whether the live PR is still open and matches the reviewed head & scope.
 async fn verify_live_scope(project: &Supported, run: &PrReviewRun) -> Result<(), String> {
     let live_head = match project.provider {
-        Provider::GitHub => github::head_sha(project, run.number).await.map_err(|e| e.detail)?,
-        Provider::GitLab => gitlab::head_sha(project, run.number).await.map_err(|e| e.detail)?,
+        Provider::GitHub => github::head_sha(project, run.number)
+            .await
+            .map_err(|e| e.detail)?,
+        Provider::GitLab => gitlab::head_sha(project, run.number)
+            .await
+            .map_err(|e| e.detail)?,
     };
     let Some(live_head) = live_head else {
         return Err("Could not read live pull request head SHA before publishing.".into());
@@ -158,33 +186,59 @@ async fn verify_live_scope(project: &Supported, run: &PrReviewRun) -> Result<(),
         base_sha: run.base_sha.clone(),
     };
     if !scope::equivalent(repo_path, &expected, &current) {
-        return Err("Pull request base/diff scope changed; run a fresh review before publishing.".into());
+        return Err(
+            "Pull request base/diff scope changed; run a fresh review before publishing.".into(),
+        );
     }
     Ok(())
 }
 
 /// Checks if our HTML marker was already posted to the PR (idempotent reconciliation).
-async fn marker_already_posted(project: &Supported, number: u64, marker: &str) -> Result<bool, String> {
+async fn marker_already_posted(
+    project: &Supported,
+    number: u64,
+    marker: &str,
+) -> Result<bool, String> {
     let activity = match project.provider {
-        Provider::GitHub => github::activity(project, number).await.map_err(|e| e.detail)?,
-        Provider::GitLab => gitlab::activity(project, number).await.map_err(|e| e.detail)?,
+        Provider::GitHub => github::activity(project, number)
+            .await
+            .map_err(|e| e.detail)?,
+        Provider::GitLab => gitlab::activity(project, number)
+            .await
+            .map_err(|e| e.detail)?,
     };
-    let Some(activity) = activity else { return Ok(false) };
+    let Some(activity) = activity else {
+        return Ok(false);
+    };
     let found = activity.comments.iter().any(|c| c.body.contains(marker))
-        || activity.review_threads.iter().any(|t| t.comments.iter().any(|c| c.body.contains(marker)));
+        || activity
+            .review_threads
+            .iter()
+            .any(|t| t.comments.iter().any(|c| c.body.contains(marker)));
     Ok(found)
 }
 
-async fn submit_batch_with_retry(project: &Supported, number: u64, body: &str, comments: &[ReviewCommentDraft]) -> Result<(), String> {
+async fn submit_batch_with_retry(
+    project: &Supported,
+    number: u64,
+    body: &str,
+    comments: &[ReviewCommentDraft],
+) -> Result<(), String> {
     let mut attempt = 0usize;
     loop {
         let res = match project.provider {
-            Provider::GitHub => github::submit_review(project, number, "comment", body, comments).await,
-            Provider::GitLab => gitlab::submit_review(project, number, "comment", body, comments).await,
+            Provider::GitHub => {
+                github::submit_review(project, number, "comment", body, comments).await
+            }
+            Provider::GitLab => {
+                gitlab::submit_review(project, number, "comment", body, comments).await
+            }
         };
         match res {
             Ok(()) => return Ok(()),
-            Err(err) if err.reason == GhReason::RateLimited && attempt < RATE_LIMIT_WAITS_SECS.len() => {
+            Err(err)
+                if err.reason == GhReason::RateLimited && attempt < RATE_LIMIT_WAITS_SECS.len() =>
+            {
                 tokio::time::sleep(Duration::from_secs(RATE_LIMIT_WAITS_SECS[attempt])).await;
                 attempt += 1;
             }
@@ -194,14 +248,23 @@ async fn submit_batch_with_retry(project: &Supported, number: u64, body: &str, c
 }
 
 /// Publishes the selected validated findings of `run_id` as a non-blocking review.
-pub async fn publish_run(db: &Db, project: &Supported, run_id: &str) -> Result<PrReviewRun, String> {
+pub async fn publish_run(
+    db: &Db,
+    project: &Supported,
+    run_id: &str,
+) -> Result<PrReviewRun, String> {
     let result = store::get_run(db, run_id).ok_or_else(|| "Review run not found.".to_owned())?;
-    let run = result.run.ok_or_else(|| "Review run not found.".to_owned())?;
+    let run = result
+        .run
+        .ok_or_else(|| "Review run not found.".to_owned())?;
     if run.status == "published" {
         return Ok(run);
     }
     if run.status != "validated" {
-        return Err(format!("Only validated reviews can be published (current status: {}).", run.status));
+        return Err(format!(
+            "Only validated reviews can be published (current status: {}).",
+            run.status
+        ));
     }
 
     verify_live_scope(project, &run).await?;
@@ -248,12 +311,16 @@ pub async fn publish_run(db: &Db, project: &Supported, run_id: &str) -> Result<P
             if let Err(stale) = verify_live_scope(project, &run).await {
                 let _ = store::mark_superseded(db, run_id, &stale);
             }
-            store::get_run(db, run_id).and_then(|r| r.run).ok_or_else(|| "Published run disappeared.".into())
+            store::get_run(db, run_id)
+                .and_then(|r| r.run)
+                .ok_or_else(|| "Published run disappeared.".into())
         }
         Err(post_err) => match marker_already_posted(project, run.number, &marker).await {
             Ok(true) => {
                 store::mark_published(db, run_id, Some(&marker))?;
-                store::get_run(db, run_id).and_then(|r| r.run).ok_or_else(|| "Published run disappeared.".into())
+                store::get_run(db, run_id)
+                    .and_then(|r| r.run)
+                    .ok_or_else(|| "Published run disappeared.".into())
             }
             Ok(false) => {
                 let _ = store::release_publish_lock(db, run_id);
@@ -270,7 +337,10 @@ pub async fn publish_run(db: &Db, project: &Supported, run_id: &str) -> Result<P
 pub fn log_dangling_locks(db: &Db) {
     let locked = store::dangling_publish_locks(db);
     if !locked.is_empty() {
-        tracing::warn!(count = locked.len(), "found PR review runs with dangling publish locks from a prior run");
+        tracing::warn!(
+            count = locked.len(),
+            "found PR review runs with dangling publish locks from a prior run"
+        );
     }
 }
 
@@ -288,7 +358,11 @@ mod tests {
             head_sha: "abcdef1234567890".into(),
             scope_mode: "incremental".into(),
             risk_score: 55,
-            risk_drivers: vec![PrReviewRiskDriver { points: 20, label: "Blast radius".into(), detail: "3 packages".into() }],
+            risk_drivers: vec![PrReviewRiskDriver {
+                points: 20,
+                label: "Blast radius".into(),
+                detail: "3 packages".into(),
+            }],
             summary_markdown: Some("Looks solid except one panic.".into()),
             ..Default::default()
         };
@@ -304,7 +378,11 @@ mod tests {
                 path: Some("src/lib.rs".into()),
                 line: Some(12),
                 side: Some("new".into()),
-                evidence: vec![PrReviewEvidenceRef { path: "src/lib.rs".into(), line: 12, quote: "x.unwrap()".into() }],
+                evidence: vec![PrReviewEvidenceRef {
+                    path: "src/lib.rs".into(),
+                    line: 12,
+                    quote: "x.unwrap()".into(),
+                }],
                 counter_evidence: vec![],
                 selected: true,
                 source_stage: "primary".into(),

@@ -9,6 +9,9 @@ struct ThreadScreen: View {
     @State private var artifacts = false
     @State private var inspectingPr = false
     @State private var progress = false
+    @State private var showAgents = false
+    @State private var progressSheetActive = false
+    @State private var pendingArtifacts = false
     @State private var artifactJump: String?
     @State private var renaming = false
     @State private var newTitle = ""
@@ -38,10 +41,6 @@ struct ThreadScreen: View {
         core.view.sidebar.projects.first { $0.id == thread.projectId }?.isScratch ?? false
     }
 
-    private var artifactSheetTrigger: String {
-        "\(core.view.panel.open)|\(core.view.panel.tab)|\(core.view.panel.artifacts.active?.id ?? "")|\(core.view.panel.files.artifactPreview?.path ?? "")"
-    }
-
     @ToolbarContentBuilder
     private var toolbarContent: some ToolbarContent {
         if let usage = thread?.usage {
@@ -51,19 +50,19 @@ struct ThreadScreen: View {
                            showAll: { open(.usage) })
             }
         }
-        if let thread, thread.artifactCount > 0 {
+        if let thread, thread.artifactPresence == .present {
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
-                    artifactJump = nil
                     core.update(.showPanel(tab: "artifacts"))
-                    artifacts = true
                 } label: {
                     HStack(spacing: 3) {
                         Image(systemName: "sparkles.rectangle.stack")
-                        Text("\(thread.artifactCount)").font(.caption2.monospacedDigit().weight(.semibold))
+                        if thread.artifactCount > 0 {
+                            Text("\(thread.artifactCount)").font(.caption2.monospacedDigit().weight(.semibold))
+                        }
                     }
                 }
-                .accessibilityLabel("Artifacts (\(thread.artifactCount))")
+                .accessibilityLabel(thread.artifactCount > 0 ? "Artifacts (\(thread.artifactCount))" : "Artifacts")
             }
         }
         if thread != nil {
@@ -71,10 +70,10 @@ struct ThreadScreen: View {
         }
         ToolbarItem(placement: .topBarTrailing) {
             Menu {
-                Button("Artifacts", systemImage: "sparkles.rectangle.stack") {
-                    artifactJump = nil
-                    core.update(.showPanel(tab: "artifacts"))
-                    artifacts = true
+                if let thread, thread.artifactPresence == .present {
+                    Button("Artifacts", systemImage: "sparkles.rectangle.stack") {
+                        core.update(.showPanel(tab: "artifacts"))
+                    }
                 }
                 Section {
                     Button { open(.diff) } label: { Label("Changes", systemImage: "plus.forwardslash.minus") }
@@ -98,10 +97,31 @@ struct ThreadScreen: View {
                             newTitle = thread.title
                             renaming = true
                         } label: { Label("Rename", systemImage: "pencil") }
+                        if thread.tools != nil {
+                            Button("Tools…") { core.update(.threadTools(action: "open", name: "", value: "")) }
+                        }
+                        if thread.threadMove != nil {
+                            Button("Move to Project…") { core.update(.threadMove(action: "open", value: "")) }
+                        }
                         if thread.machineHandoff?.canOpen == true, thread.machineHandoff?.locked == false {
                             Button("Continue on Another Machine…") { core.update(.threadHandoff(action: "open", value: "")) }
                         }
                         Button(thread.pinned ? "Unpin" : "Pin") { core.update(.pinThread(threadId: thread.id, pinned: !thread.pinned)) }
+                        let laPinned = PinnedThreadsStore.isPinned(thread.id)
+                        Button {
+                            SystemSurfaces.shared.togglePin(threadId: thread.id, core: core)
+                        } label: {
+                            Label(laPinned ? "Unpin from Live Activity" : "Pin to Live Activity", systemImage: laPinned ? "rectangle.badge.minus" : "rectangle.badge.plus")
+                        }
+                        let isMuted = DeviceNotificationPrefs.load().isMuted(threadId: thread.id, projectId: thread.projectId)
+                        Button {
+                            var prefs = DeviceNotificationPrefs.load()
+                            prefs.toggleMute(threadId: thread.id)
+                            prefs.save()
+                            SystemSurfaces.shared.syncPreferences(core)
+                        } label: {
+                            Label(isMuted ? "Unmute Notifications" : "Mute Notifications", systemImage: isMuted ? "bell" : "bell.slash")
+                        }
                         Button(thread.settled ? "Unsettle" : "Settle") { core.update(.settleThread(threadId: thread.id, settled: !thread.settled)) }
                         Button(thread.archived ? "Unarchive" : "Archive") {
                             core.update(.archiveThread(threadId: thread.id, archived: !thread.archived))
@@ -141,6 +161,12 @@ struct ThreadScreen: View {
                             core.update(.forkThread(threadId: thread.id))
                         } label: { Label("Fork Thread", systemImage: "arrow.branch") }
                         .disabled(!thread.canFork)
+                        if thread.canContinueInClaudeCode {
+                            Button {
+                                core.update(.continueInClaudeCode)
+                                open(.terminal)
+                            } label: { Label("Continue in Claude Code", systemImage: "terminal") }
+                        }
                         if thread.canAskSideChat {
                             Button { core.update(.askInSideChat(itemId: nil, quote: "", question: nil)) } label: {
                                 Label("New Side Chat", systemImage: "text.bubble")
@@ -222,6 +248,7 @@ struct ThreadScreen: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .modifier(ThreadMenuSheets(move: thread?.threadMove, tools: thread?.tools, send: { core.update($0) }))
         // The transcript scrolls on under the approval card and the composer.
         .safeAreaBar(edge: .bottom, spacing: 0) {
             VStack(spacing: 0) {
@@ -235,15 +262,37 @@ struct ThreadScreen: View {
                         .frame(maxWidth: Space.column)
                         .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
                 }
-                ForEach(thread?.waitingChildren ?? [], id: \.threadId) { child in
-                    WaitingChildBanner(child: child) { open(.thread($0)) }
-                        // The composer panel's own inset: their edges line up.
-                        .padding(.horizontal, Space.s)
-                        .padding(.top, Space.xs)
-                        .frame(maxWidth: Space.column)
+                ForEach(thread?.bubbledRequests ?? [], id: \.threadId) { req in
+                    BubbledRequestCard(
+                        request: req,
+                        respond: { tid, rid, decision in
+                            core.update(.respondChildRequest(threadId: tid, requestId: rid, decision: decision))
+                        },
+                        open: { open(.thread($0)) }
+                    )
+                    .padding(.horizontal, Space.s)
+                    .padding(.top, Space.xs)
+                    .frame(maxWidth: Space.column)
                 }
-                if let thread, thread.plan != nil || thread.tasks != nil {
-                    WorkProgressStrip(plan: thread.plan, tasks: thread.tasks) { progress = true }
+                if thread?.bubbledRequests.isEmpty != false {
+                    ForEach(thread?.waitingChildren ?? [], id: \.threadId) { child in
+                        WaitingChildBanner(child: child) { open(.thread($0)) }
+                            // The composer panel's own inset: their edges line up.
+                            .padding(.horizontal, Space.s)
+                            .padding(.top, Space.xs)
+                            .frame(maxWidth: Space.column)
+                    }
+                }
+                if let thread, thread.plan != nil || thread.tasks != nil || thread.agents != nil {
+                    HStack(spacing: Space.s) {
+                        if thread.plan != nil || thread.tasks != nil {
+                            WorkProgressStrip(plan: thread.plan, tasks: thread.tasks) { progress = true }
+                        }
+                        Spacer(minLength: 0)
+                        if let agents = thread.agents {
+                            AgentsPillButton(agents: agents) { showAgents = true }
+                        }
+                    }
                     .padding(.horizontal, Space.s)
                     .padding(.top, Space.xs)
                     // With the composer's own top inset, an 8 pt gap to the panel.
@@ -253,7 +302,16 @@ struct ThreadScreen: View {
                 if let move = thread?.machineHandoff {
                     MachineHandoffCard(move: move, send: { core.update($0) }).padding(.horizontal, Space.gutter)
                 }
-                if thread?.machineHandoff?.locked != true {
+                if let thread, thread.isReadOnlySubagent {
+                    ProviderSubagentBar(
+                        thread: thread,
+                        loadNativeWork: { core.update(.loadNativeChildWork) },
+                        openParent: { open(.thread($0)) }
+                    )
+                    .padding(.horizontal, Space.s)
+                    .padding(.vertical, Space.s)
+                    .frame(maxWidth: Space.column)
+                } else if thread?.machineHandoff?.locked != true {
                     MobileComposer(core: core).frame(maxWidth: Space.column)
                 }
             }
@@ -262,7 +320,28 @@ struct ThreadScreen: View {
             .animation(.snappy, value: thread?.tasks == nil && thread?.plan == nil)
             .animation(.snappy, value: thread?.waitingChildren.map(\.threadId))
         }
+        .sheet(isPresented: $showAgents) {
+            NavigationStack {
+                Group {
+                    if let thread {
+                        AgentsRosterView(core: core, thread: thread) { id in
+                            showAgents = false
+                            open(.thread(id))
+                        }
+                    }
+                }
+                .navigationTitle("Agents")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Done") { showAgents = false }
+                    }
+                }
+            }
+            .presentationDetents([.medium, .large])
+        }
         .task(id: threadId) {
+            SystemSurfaces.shared.markThreadViewed(threadId, core: core)
             slow = false
             try? await Task.sleep(for: .seconds(15))
             if thread == nil || thread?.loading == true && thread?.items.isEmpty == true { slow = true }
@@ -296,6 +375,8 @@ struct ThreadScreen: View {
             .presentationDetents([.large])
         }
         .sheet(isPresented: $artifacts, onDismiss: {
+            guard core.view.threadId == threadId else { return }
+            if core.view.panel.tab == .artifacts { core.update(.closePanel) }
             core.update(.closeArtifact)
             core.update(.closeArtifactFile)
         }) {
@@ -308,14 +389,25 @@ struct ThreadScreen: View {
                 .presentationDetents([.large])
             }
         }
-        .onChange(of: artifactSheetTrigger) { _, _ in
-            let p = core.view.panel
-            if p.tab == "artifacts", (p.open || p.artifacts.active != nil), !artifacts {
+        .onReceive(core.openedArtifact) { targetThreadId in
+            guard targetThreadId == threadId else { return }
+            artifactJump = nil
+            if progress || progressSheetActive {
+                pendingArtifacts = true
+                progress = false
+            } else {
                 artifacts = true
             }
         }
-        .sheet(isPresented: $progress) {
+        .sheet(isPresented: $progress, onDismiss: {
+            progressSheetActive = false
+            if pendingArtifacts {
+                pendingArtifacts = false
+                artifacts = true
+            }
+        }) {
             WorkProgressPanel(core: core, threadID: threadId) { progress = false }
+                .onAppear { progressSheetActive = true }
         }
         // A side chat sits over the thread, which stays in view (and keeps going) above it.
         .sheet(isPresented: Binding(
@@ -328,7 +420,13 @@ struct ThreadScreen: View {
                     .presentationBackgroundInteraction(.enabled(upThrough: .medium))
             }
         }
-        .onChange(of: threadId) { progress = false }
+        .onChange(of: threadId) {
+            progress = false
+            progressSheetActive = false
+            pendingArtifacts = false
+            artifacts = false
+            artifactJump = nil
+        }
         .navigationTitle(title)
         // Where it works: project and branch, under the title.
         .navigationSubtitle(thread.map { [$0.projectTitle, $0.branch ?? ""].filter { !$0.isEmpty }.joined(separator: " · ") } ?? "")

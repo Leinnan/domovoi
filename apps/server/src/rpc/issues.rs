@@ -29,11 +29,14 @@ pub(crate) mod trackers;
 
 use crate::state::{AppState, ConnCtx};
 use domovoi_model::typed::{
-    IssueCandidates, IssueCapabilities, IssueCommentInput, IssueCommentsPage, IssueCommentsPageInput, IssueCreateInput, IssueCreateResult, IssueDetail,
-    IssueInvolvement, IssueLinkedThread, IssueLinkedThreadsResult, IssueListEntry, IssueListInput, IssueListProjectError, IssueListResult, IssueListSort,
-    IssueListState, IssueReactionInput, IssueRef, IssueScopeRef, IssueSetStateInput, IssueState, IssueSummary, IssueTemplateList, IssueTrackerProjectBinding,
-    IssueTrackerSummary, IssueUpdateInput, IssueViewerPermissions, RepositoryIdentity, SettledOverride, ThreadIssueKey, IssueComment, IssueEvent,
-    IssueLinkedPullRequest, IssueReaction, IssueResolveInput, IssueResolveResult,
+    IssueCandidates, IssueCapabilities, IssueComment, IssueCommentInput, IssueCommentsPage,
+    IssueCommentsPageInput, IssueCreateInput, IssueCreateResult, IssueDetail, IssueEvent,
+    IssueInvolvement, IssueLinkedPullRequest, IssueLinkedThread, IssueLinkedThreadsResult,
+    IssueListEntry, IssueListInput, IssueListProjectError, IssueListResult, IssueListSort,
+    IssueListState, IssueReaction, IssueReactionInput, IssueRef, IssueResolveInput,
+    IssueResolveResult, IssueScopeRef, IssueSetStateInput, IssueState, IssueSummary,
+    IssueTemplateList, IssueTrackerProjectBinding, IssueTrackerSummary, IssueUpdateInput,
+    IssueViewerPermissions, RepositoryIdentity, SettledOverride, ThreadIssueKey,
 };
 use domovoi_rpc::Router;
 use futures::StreamExt;
@@ -77,11 +80,15 @@ impl std::fmt::Display for IssueFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             IssueFailure::Unavailable { reason, .. } => f.write_str(match *reason {
-                "tool-missing" => "The tool this tracker is read through is not installed or set up.",
+                "tool-missing" => {
+                    "The tool this tracker is read through is not installed or set up."
+                }
                 "unauthenticated" => "This tracker has no working credentials.",
                 _ => "Issues cannot be browsed for this project yet.",
             }),
-            IssueFailure::Operation { operation, detail, .. } => write!(f, "Issue operation {operation} failed: {detail}"),
+            IssueFailure::Operation {
+                operation, detail, ..
+            } => write!(f, "Issue operation {operation} failed: {detail}"),
         }
     }
 }
@@ -98,19 +105,36 @@ impl IssueFailure {
     }
 
     pub(crate) fn unsupported() -> Self {
-        IssueFailure::Unavailable { reason: "tracker-unsupported", tracker: None }
+        IssueFailure::Unavailable {
+            reason: "tracker-unsupported",
+            tracker: None,
+        }
     }
 
     pub(crate) fn operation(operation: &str, detail: impl Into<String>) -> Self {
-        IssueFailure::Operation { operation: operation.to_owned(), detail: detail.into(), reason: None, retry_at: None }
+        IssueFailure::Operation {
+            operation: operation.to_owned(),
+            detail: detail.into(),
+            reason: None,
+            retry_at: None,
+        }
     }
 
     fn with_reason(operation: &str, reason: &'static str, detail: impl Into<String>) -> Self {
-        IssueFailure::Operation { operation: operation.to_owned(), detail: detail.into(), reason: Some(reason), retry_at: None }
+        IssueFailure::Operation {
+            operation: operation.to_owned(),
+            detail: detail.into(),
+            reason: Some(reason),
+            retry_at: None,
+        }
     }
 
     fn read_only(operation: &str) -> Self {
-        Self::with_reason(operation, "read-only", "This issue belongs to a repository outside the selected project and cannot be changed from here.")
+        Self::with_reason(
+            operation,
+            "read-only",
+            "This issue belongs to a repository outside the selected project and cannot be changed from here.",
+        )
     }
 
     fn not_supported(operation: &str, what: &str) -> Self {
@@ -141,27 +165,51 @@ pub(crate) struct TrackerError {
 }
 
 impl TrackerError {
-    pub fn new(tracker: &'static str, operation: &str, reason: TrackerReason, detail: impl Into<String>) -> Self {
-        TrackerError { tracker, operation: operation.to_owned(), reason, detail: detail.into(), retry_at: None }
+    pub fn new(
+        tracker: &'static str,
+        operation: &str,
+        reason: TrackerReason,
+        detail: impl Into<String>,
+    ) -> Self {
+        TrackerError {
+            tracker,
+            operation: operation.to_owned(),
+            reason,
+            detail: detail.into(),
+            retry_at: None,
+        }
     }
 
     /// A missing or signed-out tool disables the tracker for the whole workspace.
     fn unusable(&self) -> bool {
-        matches!(self.reason, TrackerReason::MissingTool | TrackerReason::Unauthenticated)
+        matches!(
+            self.reason,
+            TrackerReason::MissingTool | TrackerReason::Unauthenticated
+        )
     }
 
     /// `trackerDetail`: the wire errors carry a non-empty one.
     pub fn detail(&self) -> String {
         let detail = self.detail.trim();
-        if detail.is_empty() { "The issue tracker request failed.".into() } else { detail.to_owned() }
+        if detail.is_empty() {
+            "The issue tracker request failed.".into()
+        } else {
+            detail.to_owned()
+        }
     }
 
     /// `toIssueError`.
     fn into_failure(self, operation: &str) -> IssueFailure {
         tracing::debug!(tracker = self.tracker, operation = %self.operation, detail = %self.detail, "issue tracker request failed");
         match self.reason {
-            TrackerReason::MissingTool => IssueFailure::Unavailable { reason: "tool-missing", tracker: Some(self.tracker.into()) },
-            TrackerReason::Unauthenticated => IssueFailure::Unavailable { reason: "unauthenticated", tracker: Some(self.tracker.into()) },
+            TrackerReason::MissingTool => IssueFailure::Unavailable {
+                reason: "tool-missing",
+                tracker: Some(self.tracker.into()),
+            },
+            TrackerReason::Unauthenticated => IssueFailure::Unavailable {
+                reason: "unauthenticated",
+                tracker: Some(self.tracker.into()),
+            },
             reason => IssueFailure::Operation {
                 operation: operation.to_owned(),
                 detail: self.detail(),
@@ -268,7 +316,11 @@ impl Served {
         }
     }
 
-    async fn list_issues(&self, q: &ListQuery, viewer: Option<&str>) -> Result<IssuePage, TrackerError> {
+    async fn list_issues(
+        &self,
+        q: &ListQuery,
+        viewer: Option<&str>,
+    ) -> Result<IssuePage, TrackerError> {
         match self.kind {
             Kind::GitHub => github::list_issues(self, q, viewer).await,
             Kind::GitLab => gitlab::list_issues(self, q, viewer).await,
@@ -328,25 +380,53 @@ fn repository_path(identity: &RepositoryIdentity) -> Option<String> {
     if let (Some(owner), Some(name)) = (identity.owner.as_deref(), identity.name.as_deref()) {
         return Some(format!("{owner}/{name}"));
     }
-    identity.canonical_key.split_once('/').map(|(_, path)| path.to_owned()).filter(|p| !p.is_empty())
+    identity
+        .canonical_key
+        .split_once('/')
+        .map(|(_, path)| path.to_owned())
+        .filter(|p| !p.is_empty())
 }
 
 /// The host of a canonical key (`projectChangeRequestHost`), lower case.
 fn key_host(canonical_key: &str) -> Option<String> {
-    canonical_key.split('/').next().map(str::trim).filter(|h| !h.is_empty()).map(str::to_lowercase)
+    canonical_key
+        .split('/')
+        .next()
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .map(str::to_lowercase)
 }
 
 /// Every repository whose issues are the project's own (`issueBindings`): its
 /// primary one, then the fork its `origin` names when that is on the same host.
 fn git_host_bindings(identity: Option<&RepositoryIdentity>) -> Vec<Binding> {
-    let Some(identity) = identity else { return vec![] };
-    let Some(host) = key_host(&identity.canonical_key) else { return vec![] };
+    let Some(identity) = identity else {
+        return vec![];
+    };
+    let Some(host) = key_host(&identity.canonical_key) else {
+        return vec![];
+    };
     // A host whose name says GitLab is GitLab's (t3code's `recognizeRemote`: GitLab Self-Hosted).
     let recognized = crate::glab::recognizes_host(&host).then_some(gitlab::KIND);
-    let Some(tracker) = identity.provider.as_deref().filter(|p| *p != "unknown").or(recognized) else { return vec![] };
-    let Some(scope) = repository_path(identity) else { return vec![] };
-    let primary = Binding { tracker: tracker.to_owned(), host: host.clone(), scope: scope.clone() };
-    let Some(origin) = &identity.origin else { return vec![primary] };
+    let Some(tracker) = identity
+        .provider
+        .as_deref()
+        .filter(|p| *p != "unknown")
+        .or(recognized)
+    else {
+        return vec![];
+    };
+    let Some(scope) = repository_path(identity) else {
+        return vec![];
+    };
+    let primary = Binding {
+        tracker: tracker.to_owned(),
+        host: host.clone(),
+        scope: scope.clone(),
+    };
+    let Some(origin) = &identity.origin else {
+        return vec![primary];
+    };
     if key_host(&origin.canonical_key).as_deref() != Some(host.as_str()) {
         return vec![primary];
     }
@@ -354,16 +434,30 @@ fn git_host_bindings(identity: Option<&RepositoryIdentity>) -> Vec<Binding> {
         .display_name
         .clone()
         .filter(|n| n.contains('/'))
-        .or_else(|| origin.canonical_key.split_once('/').map(|(_, path)| path.to_owned()))
+        .or_else(|| {
+            origin
+                .canonical_key
+                .split_once('/')
+                .map(|(_, path)| path.to_owned())
+        })
         .filter(|s| !s.is_empty());
     match origin_scope {
-        Some(other) if !other.eq_ignore_ascii_case(&scope) => vec![primary, Binding { tracker: tracker.to_owned(), host, scope: other }],
+        Some(other) if !other.eq_ignore_ascii_case(&scope) => vec![
+            primary,
+            Binding {
+                tracker: tracker.to_owned(),
+                host,
+                scope: other,
+            },
+        ],
         _ => vec![primary],
     }
 }
 
 /// The repository a project is of: as its row says, or as its folder says now.
-async fn project_identity(project: &crate::wire::shell::ProjectShell) -> Option<RepositoryIdentity> {
+async fn project_identity(
+    project: &crate::wire::shell::ProjectShell,
+) -> Option<RepositoryIdentity> {
     match &project.repository_identity {
         Some(identity) => Some(identity.clone()),
         None => crate::vcs::repository_identity(&project.workspace_root).await,
@@ -387,12 +481,21 @@ struct Workspace {
 }
 
 /// `listProjects`: every project's trackers, the bound standalone one first.
-async fn list_projects(state: &AppState, filter: ProjectFilter<'_>) -> Result<Workspace, IssueFailure> {
-    let projects = state.store.list_projects().map_err(|_| IssueFailure::operation("listProjects", "The project list could not be read."))?;
+async fn list_projects(
+    state: &AppState,
+    filter: ProjectFilter<'_>,
+) -> Result<Workspace, IssueFailure> {
+    let projects = state.store.list_projects().map_err(|_| {
+        IssueFailure::operation("listProjects", "The project list could not be read.")
+    })?;
     let projects: Vec<_> = projects
         .into_iter()
         .filter(|p| filter.project_id.is_none_or(|id| id == p.id))
-        .filter(|p| !filter.exclude.is_some_and(|ex| ex.iter().any(|id| id.as_str() == p.id)))
+        .filter(|p| {
+            !filter
+                .exclude
+                .is_some_and(|ex| ex.iter().any(|id| id.as_str() == p.id))
+        })
         .collect();
     let mut ws = Workspace::default();
     if projects.is_empty() {
@@ -400,8 +503,17 @@ async fn list_projects(state: &AppState, filter: ProjectFilter<'_>) -> Result<Wo
     }
     // One read per listing, never cached, so Settings changes apply; a failed
     // read is not an unbound project.
-    let bound = trackers::bindings(state).map_err(|_| IssueFailure::operation("listProjects", "The project's issue tracker binding could not be read."))?;
-    let identities: Vec<Option<RepositoryIdentity>> = futures::stream::iter(projects.iter().map(project_identity)).buffered(SCOPE_CONCURRENCY).collect().await;
+    let bound = trackers::bindings(state).map_err(|_| {
+        IssueFailure::operation(
+            "listProjects",
+            "The project's issue tracker binding could not be read.",
+        )
+    })?;
+    let identities: Vec<Option<RepositoryIdentity>> =
+        futures::stream::iter(projects.iter().map(project_identity))
+            .buffered(SCOPE_CONCURRENCY)
+            .collect()
+            .await;
     let host = filter.host.as_deref().map(|h| h.trim().to_lowercase());
     for (project, identity) in projects.iter().zip(identities) {
         let mut candidates = vec![];
@@ -410,15 +522,25 @@ async fn list_projects(state: &AppState, filter: ProjectFilter<'_>) -> Result<Wo
         }
         candidates.extend(git_host_bindings(identity.as_ref()));
         for candidate in candidates {
-            if host.as_deref().is_some_and(|h| candidate.host != h && Some(candidate.host.as_str()) != filter.authority.as_deref()) {
+            if host.as_deref().is_some_and(|h| {
+                candidate.host != h && Some(candidate.host.as_str()) != filter.authority.as_deref()
+            }) {
                 continue;
             }
             let Some(kind) = Kind::of(&candidate.tracker) else {
-                match ws.unimplemented.iter_mut().find(|(h, _, _)| *h == candidate.host) {
+                match ws
+                    .unimplemented
+                    .iter_mut()
+                    .find(|(h, _, _)| *h == candidate.host)
+                {
                     Some(slot) => {
                         slot.2.insert(project.id.clone());
                     }
-                    None => ws.unimplemented.push((candidate.host, candidate.tracker, HashSet::from([project.id.clone()]))),
+                    None => ws.unimplemented.push((
+                        candidate.host,
+                        candidate.tracker,
+                        HashSet::from([project.id.clone()]),
+                    )),
                 }
                 continue;
             };
@@ -439,24 +561,51 @@ async fn list_projects(state: &AppState, filter: ProjectFilter<'_>) -> Result<Wo
 
 /// A binding to a standalone tracker this server ships (`resolveStandaloneBinding`).
 fn standalone_binding(binding: &IssueTrackerProjectBinding) -> Option<Binding> {
-    trackers::standalone_host(&binding.tracker).map(|host| Binding { tracker: binding.tracker.clone(), host: host.to_owned(), scope: binding.scope.clone() })
+    trackers::standalone_host(&binding.tracker).map(|host| Binding {
+        tracker: binding.tracker.clone(),
+        host: host.to_owned(),
+        scope: binding.scope.clone(),
+    })
 }
 
 /// `requireProject`: the project whose checkout and credentials serve a
 /// reference, and whether the reference is one of its own scopes.
-async fn require_project(state: &AppState, r: &IssueScopeRef) -> Result<(Served, bool), IssueFailure> {
-    let ws = list_projects(state, ProjectFilter { project_id: Some(r.project_id.as_str()), ..Default::default() }).await?;
+async fn require_project(
+    state: &AppState,
+    r: &IssueScopeRef,
+) -> Result<(Served, bool), IssueFailure> {
+    let ws = list_projects(
+        state,
+        ProjectFilter {
+            project_id: Some(r.project_id.as_str()),
+            ..Default::default()
+        },
+    )
+    .await?;
     let host = r.host.as_deref().map(|h| h.trim().to_lowercase());
-    let on_host: Vec<&Served> = ws.supported.iter().filter(|c| c.tracker == r.tracker && host.as_deref().is_none_or(|h| c.host == h)).collect();
+    let on_host: Vec<&Served> = ws
+        .supported
+        .iter()
+        .filter(|c| c.tracker == r.tracker && host.as_deref().is_none_or(|h| c.host == h))
+        .collect();
     let scope = r.scope.trim();
-    let own = on_host.iter().find(|c| c.scope.eq_ignore_ascii_case(scope)).copied();
-    let served = own.or(on_host.first().copied()).ok_or_else(IssueFailure::unsupported)?;
+    let own = on_host
+        .iter()
+        .find(|c| c.scope.eq_ignore_ascii_case(scope))
+        .copied();
+    let served = own
+        .or(on_host.first().copied())
+        .ok_or_else(IssueFailure::unsupported)?;
     let mut served = served.clone();
     served.scope = scope.to_owned();
     Ok((served, own.is_some()))
 }
 
-async fn require_writable(state: &AppState, r: &IssueScopeRef, operation: &str) -> Result<Served, IssueFailure> {
+async fn require_writable(
+    state: &AppState,
+    r: &IssueScopeRef,
+    operation: &str,
+) -> Result<Served, IssueFailure> {
     match require_project(state, r).await? {
         (served, true) => Ok(served),
         (_, false) => Err(IssueFailure::read_only(operation)),
@@ -489,9 +638,20 @@ impl Summaries {
 }
 
 /// `issues.list`.
-pub(crate) async fn list(state: &AppState, input: IssueListInput) -> Result<IssueListResult, IssueFailure> {
+pub(crate) async fn list(
+    state: &AppState,
+    input: IssueListInput,
+) -> Result<IssueListResult, IssueFailure> {
     // Trackers name every host so a client narrowed to one can switch; only the narrowed host is read.
-    let ws = list_projects(state, ProjectFilter { project_id: input.project_id.as_ref().map(|p| p.as_str()), exclude: input.exclude_project_ids.as_deref(), ..Default::default() }).await?;
+    let ws = list_projects(
+        state,
+        ProjectFilter {
+            project_id: input.project_id.as_ref().map(|p| p.as_str()),
+            exclude: input.exclude_project_ids.as_deref(),
+            ..Default::default()
+        },
+    )
+    .await?;
     let host = input.host.as_deref().map(|h| h.trim().to_lowercase());
     let limit = input.limit.unwrap_or(DEFAULT_LIST_LIMIT);
     // Worktrees of one repository are separate projects: read each scope once.
@@ -508,7 +668,10 @@ pub(crate) async fn list(state: &AppState, input: IssueListInput) -> Result<Issu
     let involvement = input.involvement.clone().unwrap_or(IssueInvolvement::All);
     // A continuation names the scopes it wants; one not named has nothing to add.
     let continuing = input.cursors.as_ref();
-    let reading: Vec<&(String, Served)> = scopes.iter().filter(|(key, _)| continuing.is_none_or(|c| c.contains_key(key))).collect();
+    let reading: Vec<&(String, Served)> = scopes
+        .iter()
+        .filter(|(key, _)| continuing.is_none_or(|c| c.contains_key(key)))
+        .collect();
     // Only a narrowed listing compares against the signed-in account, once per host.
     let mut viewer_of: HashMap<String, Result<String, TrackerError>> = HashMap::new();
     if involvement != IssueInvolvement::All {
@@ -550,7 +713,7 @@ pub(crate) async fn list(state: &AppState, input: IssueListInput) -> Result<Issu
         state: input.state.clone(),
         involvement: involvement.clone(),
         limit,
-        query: input.query.clone(),
+        query: input.query.as_deref().map(crate::util::composed),
         labels: input.labels.clone().unwrap_or_default(),
         assignee: input.assignee.clone(),
         sort: input.sort.clone().unwrap_or(IssueListSort::Updated),
@@ -559,10 +722,22 @@ pub(crate) async fn list(state: &AppState, input: IssueListInput) -> Result<Issu
     let mut reads = vec![];
     for (key, project) in reading {
         let cursor = continuing.and_then(|c| c.get(key)).cloned();
-        let q = ListQuery { cursor: cursor.clone(), ..base.clone() };
-        reads.push(read_scope(key.clone(), cursor, project, q, viewer_of.get(&project.host).cloned()));
+        let q = ListQuery {
+            cursor: cursor.clone(),
+            ..base.clone()
+        };
+        reads.push(read_scope(
+            key.clone(),
+            cursor,
+            project,
+            q,
+            viewer_of.get(&project.host).cloned(),
+        ));
     }
-    let pages: Vec<_> = futures::stream::iter(reads).buffered(SCOPE_CONCURRENCY).collect().await;
+    let pages: Vec<_> = futures::stream::iter(reads)
+        .buffered(SCOPE_CONCURRENCY)
+        .collect()
+        .await;
 
     let mut entries = vec![];
     let mut errors = vec![];
@@ -580,10 +755,17 @@ pub(crate) async fn list(state: &AppState, input: IssueListInput) -> Result<Issu
                     }
                 }
                 // A fork reads two repositories, so its failure names the one that failed.
-                let forked = ws.supported.iter().any(|o| o.project_id == project.project_id && o.scope != project.scope);
+                let forked = ws
+                    .supported
+                    .iter()
+                    .any(|o| o.project_id == project.project_id && o.scope != project.scope);
                 errors.push(IssueListProjectError {
                     project_id: project.project_id.as_str().into(),
-                    project_title: if forked { format!("{} ({})", project.project_title, project.scope) } else { project.project_title.clone() },
+                    project_title: if forked {
+                        format!("{} ({})", project.project_title, project.scope)
+                    } else {
+                        project.project_title.clone()
+                    },
                     message: failure.detail(),
                 });
             }
@@ -592,7 +774,11 @@ pub(crate) async fn list(state: &AppState, input: IssueListInput) -> Result<Issu
                     item.tracker = project.tracker.clone();
                     item.host = project.host.clone();
                     item.scope = project.scope.clone();
-                    entries.push(IssueListEntry { summary: item, project_id: project.project_id.as_str().into(), project_title: project.project_title.clone() });
+                    entries.push(IssueListEntry {
+                        summary: item,
+                        project_id: project.project_id.as_str().into(),
+                        project_title: project.project_title.clone(),
+                    });
                 }
                 if let Some(next) = page.next_cursor {
                     next_cursors.insert(key, next);
@@ -610,7 +796,12 @@ pub(crate) async fn list(state: &AppState, input: IssueListInput) -> Result<Issu
             detail: Some("Issues cannot be browsed for this host yet.".into()),
         });
     }
-    entries.sort_by(|a, b| b.summary.updated_at.as_str().cmp(a.summary.updated_at.as_str()));
+    entries.sort_by(|a, b| {
+        b.summary
+            .updated_at
+            .as_str()
+            .cmp(a.summary.updated_at.as_str())
+    });
     Ok(IssueListResult {
         viewers,
         trackers: trackers.0,
@@ -620,7 +811,12 @@ pub(crate) async fn list(state: &AppState, input: IssueListInput) -> Result<Issu
         scopes: Some(
             scopes
                 .into_iter()
-                .map(|(_, p)| IssueScopeRef { project_id: p.project_id.as_str().into(), tracker: p.tracker, host: Some(p.host), scope: p.scope })
+                .map(|(_, p)| IssueScopeRef {
+                    project_id: p.project_id.as_str().into(),
+                    tracker: p.tracker,
+                    host: Some(p.host),
+                    scope: p.scope,
+                })
                 .collect(),
         ),
     })
@@ -633,7 +829,12 @@ async fn read_scope(
     project: &Served,
     q: ListQuery,
     viewer: Option<Result<String, TrackerError>>,
-) -> (String, Option<String>, &Served, Result<IssuePage, TrackerError>) {
+) -> (
+    String,
+    Option<String>,
+    &Served,
+    Result<IssuePage, TrackerError>,
+) {
     let page = match viewer {
         Some(Err(e)) => Err(e),
         Some(Ok(login)) => project.list_issues(&q, Some(&login)).await,
@@ -645,11 +846,17 @@ async fn read_scope(
 /// `issues.detail`.
 pub(crate) async fn detail(state: &AppState, r: &IssueRef) -> Result<IssueDetail, IssueFailure> {
     let (served, writable) = require_project(state, &IssueScopeRef::from(r)).await?;
-    let issue = served.get_issue(&r.key).await.map_err(to_issue_error("detail"))?;
+    let issue = served
+        .get_issue(&r.key)
+        .await
+        .map_err(to_issue_error("detail"))?;
     Ok(served.into_detail(issue, writable))
 }
 
-async fn comments(state: &AppState, input: &IssueCommentsPageInput) -> Result<IssueCommentsPage, IssueFailure> {
+async fn comments(
+    state: &AppState,
+    input: &IssueCommentsPageInput,
+) -> Result<IssueCommentsPage, IssueFailure> {
     let (served, _) = require_project(state, &IssueScopeRef::from(&input.issue)).await?;
     let key = &input.issue.key;
     match served.kind {
@@ -660,7 +867,10 @@ async fn comments(state: &AppState, input: &IssueCommentsPageInput) -> Result<Is
     .map_err(to_issue_error("comments"))
 }
 
-async fn templates(state: &AppState, input: &IssueScopeRef) -> Result<IssueTemplateList, IssueFailure> {
+async fn templates(
+    state: &AppState,
+    input: &IssueScopeRef,
+) -> Result<IssueTemplateList, IssueFailure> {
     let (served, _) = require_project(state, input).await?;
     if !served.kind.capabilities().templates {
         return Err(IssueFailure::not_supported("templates", "issue templates"));
@@ -673,11 +883,17 @@ async fn templates(state: &AppState, input: &IssueScopeRef) -> Result<IssueTempl
     .map_err(to_issue_error("templates"))
 }
 
-async fn candidates(state: &AppState, input: &IssueScopeRef) -> Result<IssueCandidates, IssueFailure> {
+async fn candidates(
+    state: &AppState,
+    input: &IssueScopeRef,
+) -> Result<IssueCandidates, IssueFailure> {
     let (served, _) = require_project(state, input).await?;
     let caps = served.kind.capabilities();
     if !(caps.labels || caps.assignees) {
-        return Err(IssueFailure::not_supported("candidates", "labels or assignees"));
+        return Err(IssueFailure::not_supported(
+            "candidates",
+            "labels or assignees",
+        ));
     }
     match served.kind {
         Kind::GitHub => github::list_candidates(&served).await,
@@ -688,24 +904,61 @@ async fn candidates(state: &AppState, input: &IssueScopeRef) -> Result<IssueCand
 }
 
 /// `issues.create`.
-pub(crate) async fn create(state: &AppState, input: &IssueCreateInput) -> Result<IssueCreateResult, IssueFailure> {
+pub(crate) async fn create(
+    state: &AppState,
+    input: &IssueCreateInput,
+) -> Result<IssueCreateResult, IssueFailure> {
     let served = require_writable(state, &input.scope, "create").await?;
     if !served.kind.capabilities().create {
         return Err(IssueFailure::not_supported("create", "filing issues"));
     }
     match served.kind {
-        Kind::GitHub => github::create(&served, &input.title, &input.body, &input.labels, &input.assignees).await,
-        Kind::GitLab => gitlab::create(&served, &input.title, &input.body, &input.labels, &input.assignees).await,
-        Kind::Linear => linear::create(&served.userdata, &served.scope, &input.title, &input.body, &input.labels, &input.assignees).await,
+        Kind::GitHub => {
+            github::create(
+                &served,
+                &input.title,
+                &input.body,
+                &input.labels,
+                &input.assignees,
+            )
+            .await
+        }
+        Kind::GitLab => {
+            gitlab::create(
+                &served,
+                &input.title,
+                &input.body,
+                &input.labels,
+                &input.assignees,
+            )
+            .await
+        }
+        Kind::Linear => {
+            linear::create(
+                &served.userdata,
+                &served.scope,
+                &input.title,
+                &input.body,
+                &input.labels,
+                &input.assignees,
+            )
+            .await
+        }
     }
     .map_err(to_issue_error("create"))
 }
 
 /// `issues.comment`.
-pub(crate) async fn comment(state: &AppState, input: &IssueCommentInput) -> Result<(), IssueFailure> {
+pub(crate) async fn comment(
+    state: &AppState,
+    input: &IssueCommentInput,
+) -> Result<(), IssueFailure> {
     let served = require_writable(state, &IssueScopeRef::from(&input.issue), "comment").await?;
     if input.body.trim().is_empty() {
-        return Err(IssueFailure::operation("comment", "A comment needs some text."));
+        return Err(IssueFailure::operation(
+            "comment",
+            "A comment needs some text.",
+        ));
     }
     if !served.kind.capabilities().comment {
         return Err(IssueFailure::not_supported("comment", "comments"));
@@ -727,7 +980,10 @@ async fn update(state: &AppState, input: &IssueUpdateInput) -> Result<(), IssueF
         return Err(IssueFailure::operation("update", "Nothing to change."));
     }
     if wants_words && !caps.edit {
-        return Err(IssueFailure::not_supported("update", "editing the title or body"));
+        return Err(IssueFailure::not_supported(
+            "update",
+            "editing the title or body",
+        ));
     }
     if input.labels.is_some() && !caps.labels {
         return Err(IssueFailure::not_supported("update", "labels"));
@@ -735,17 +991,37 @@ async fn update(state: &AppState, input: &IssueUpdateInput) -> Result<(), IssueF
     if input.assignees.is_some() && !caps.assignees {
         return Err(IssueFailure::not_supported("update", "assignees"));
     }
-    let (key, title, body, labels, assignees) = (&input.issue.key, input.title.as_deref(), input.body.as_deref(), input.labels.as_deref(), input.assignees.as_deref());
+    let (key, title, body, labels, assignees) = (
+        &input.issue.key,
+        input.title.as_deref(),
+        input.body.as_deref(),
+        input.labels.as_deref(),
+        input.assignees.as_deref(),
+    );
     match served.kind {
         Kind::GitHub => github::update(&served, key, title, body, labels, assignees).await,
         Kind::GitLab => gitlab::update(&served, key, title, body, labels, assignees).await,
-        Kind::Linear => linear::update(&served.userdata, &served.scope, key, title, body, labels, assignees).await,
+        Kind::Linear => {
+            linear::update(
+                &served.userdata,
+                &served.scope,
+                key,
+                title,
+                body,
+                labels,
+                assignees,
+            )
+            .await
+        }
     }
     .map_err(to_issue_error("update"))
 }
 
 /// `issues.setState`.
-pub(crate) async fn set_state(state: &AppState, input: &IssueSetStateInput) -> Result<(), IssueFailure> {
+pub(crate) async fn set_state(
+    state: &AppState,
+    input: &IssueSetStateInput,
+) -> Result<(), IssueFailure> {
     let served = require_writable(state, &IssueScopeRef::from(&input.issue), "setState").await?;
     let key = &input.issue.key;
     match served.kind {
@@ -763,33 +1039,82 @@ async fn react(state: &AppState, input: &IssueReactionInput) -> Result<(), Issue
     }
     let (key, subject) = (&input.issue.key, input.subject_id.as_deref());
     match served.kind {
-        Kind::GitHub => github::set_reaction(&served, key, subject, &input.content, input.reacted).await,
-        Kind::GitLab => gitlab::set_reaction(&served, key, subject, &input.content, input.reacted).await,
-        Kind::Linear => linear::set_reaction(&served.userdata, &served.scope, key, subject, &input.content, input.reacted).await,
+        Kind::GitHub => {
+            github::set_reaction(&served, key, subject, &input.content, input.reacted).await
+        }
+        Kind::GitLab => {
+            gitlab::set_reaction(&served, key, subject, &input.content, input.reacted).await
+        }
+        Kind::Linear => {
+            linear::set_reaction(
+                &served.userdata,
+                &served.scope,
+                key,
+                subject,
+                &input.content,
+                input.reacted,
+            )
+            .await
+        }
     }
     .map_err(to_issue_error("react"))
 }
 
 /// `projectScope`: the tracker and container a project's own issues live in.
-pub(crate) async fn project_scope(state: &AppState, project_id: &str) -> Result<IssueScopeRef, IssueFailure> {
-    let ws = list_projects(state, ProjectFilter { project_id: Some(project_id), ..Default::default() }).await?;
-    let own = ws.supported.into_iter().next().ok_or_else(IssueFailure::unsupported)?;
-    Ok(IssueScopeRef { project_id: project_id.into(), tracker: own.tracker, host: Some(own.host), scope: own.scope })
+pub(crate) async fn project_scope(
+    state: &AppState,
+    project_id: &str,
+) -> Result<IssueScopeRef, IssueFailure> {
+    let ws = list_projects(
+        state,
+        ProjectFilter {
+            project_id: Some(project_id),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let own = ws
+        .supported
+        .into_iter()
+        .next()
+        .ok_or_else(IssueFailure::unsupported)?;
+    Ok(IssueScopeRef {
+        project_id: project_id.into(),
+        tracker: own.tracker,
+        host: Some(own.host),
+        scope: own.scope,
+    })
 }
 
 /// An issue URL resolved through a project (`resolveUrl`).
 pub(crate) struct Resolved {
     /// With its host always written.
     pub r: IssueRef,
+    /// Whether the issue is in the tracker of `r.project_id`: otherwise that
+    /// project only lends its access to read it.
+    pub own: bool,
     /// Present when resolving read the issue already (a standalone tracker's).
     pub issue: Option<IssueDetail>,
 }
 
 /// `resolveUrl`: an issue URL read through a matching project, preferring
 /// `preferred`; another scope on the same host is read-only.
-pub(crate) async fn resolve_url(state: &AppState, value: &str, preferred: Option<&str>) -> Result<Resolved, IssueFailure> {
-    let not_recognised = || IssueFailure::with_reason("resolveUrl", "not-found", "This is not a recognised issue URL.");
-    let url = url::Url::parse(value.trim()).ok().filter(|u| matches!(u.scheme(), "https" | "http")).ok_or_else(not_recognised)?;
+pub(crate) async fn resolve_url(
+    state: &AppState,
+    value: &str,
+    preferred: Option<&str>,
+) -> Result<Resolved, IssueFailure> {
+    let not_recognised = || {
+        IssueFailure::with_reason(
+            "resolveUrl",
+            "not-found",
+            "This is not a recognised issue URL.",
+        )
+    };
+    let url = url::Url::parse(value.trim())
+        .ok()
+        .filter(|u| matches!(u.scheme(), "https" | "http"))
+        .ok_or_else(not_recognised)?;
     let authority = match (url.host_str(), url.port()) {
         (Some(h), Some(p)) => format!("{}:{p}", h.to_lowercase()),
         (Some(h), None) => h.to_lowercase(),
@@ -797,56 +1122,137 @@ pub(crate) async fn resolve_url(state: &AppState, value: &str, preferred: Option
     };
     // (tracker, host, scope, key, the Linear workspace)
     let mut parsed: Option<(&str, String, String, String, Option<String>)> =
-        github::parse_issue_url(&url, false).map(|(host, scope, key)| (github::KIND, host, scope, key, None));
+        github::parse_issue_url(&url, false)
+            .map(|(host, scope, key)| (github::KIND, host, scope, key, None));
     if parsed.is_none() {
-        parsed = gitlab::parse_issue_url(&url, false).map(|(host, scope, key)| (gitlab::KIND, host, scope, key, None));
+        parsed = gitlab::parse_issue_url(&url, false)
+            .map(|(host, scope, key)| (gitlab::KIND, host, scope, key, None));
     }
     if parsed.is_none() {
-        parsed = linear::parse_issue_url(&url).map(|(workspace, scope, key)| (linear::KIND, linear::HOST.to_owned(), scope, key, Some(workspace)));
+        parsed = linear::parse_issue_url(&url).map(|(workspace, scope, key)| {
+            (
+                linear::KIND,
+                linear::HOST.to_owned(),
+                scope,
+                key,
+                Some(workspace),
+            )
+        });
     }
     if parsed.is_none() {
         // A host whose name does not say it (GitHub Enterprise Server, a self-managed GitLab) is vouched for by a project on it.
         let hostname = url.host_str().map(str::to_lowercase);
-        let ws = list_projects(state, ProjectFilter { host: hostname, authority: Some(authority.clone()), ..Default::default() }).await?;
+        let ws = list_projects(
+            state,
+            ProjectFilter {
+                host: hostname,
+                authority: Some(authority.clone()),
+                ..Default::default()
+            },
+        )
+        .await?;
         if ws.supported.iter().any(|p| p.kind == Kind::GitHub) {
-            parsed = github::parse_issue_url(&url, true).map(|(host, scope, key)| (github::KIND, host, scope, key, None));
+            parsed = github::parse_issue_url(&url, true)
+                .map(|(host, scope, key)| (github::KIND, host, scope, key, None));
         }
         if parsed.is_none() && ws.supported.iter().any(|p| p.kind == Kind::GitLab) {
-            parsed = gitlab::parse_issue_url(&url, true).map(|(host, scope, key)| (gitlab::KIND, host, scope, key, None));
+            parsed = gitlab::parse_issue_url(&url, true)
+                .map(|(host, scope, key)| (gitlab::KIND, host, scope, key, None));
         }
     }
     let (tracker, host, scope, key, workspace) = parsed.ok_or_else(not_recognised)?;
-    let ws = list_projects(state, ProjectFilter { host: Some(host.clone()), authority: Some(authority.clone()), ..Default::default() }).await?;
-    let on_host: Vec<&Served> = ws.supported.iter().filter(|p| p.tracker == tracker).collect();
-    let on_authority: Vec<&Served> = on_host.iter().copied().filter(|p| p.host == authority).collect();
-    let on_tracker = if on_authority.is_empty() { on_host } else { on_authority };
-    let prefer_first = |projects: Vec<&Served>| -> Option<Served> {
-        projects.iter().find(|p| Some(p.project_id.as_str()) == preferred).or(projects.first()).map(|p| (*p).clone())
+    let ws = list_projects(
+        state,
+        ProjectFilter {
+            host: Some(host.clone()),
+            authority: Some(authority.clone()),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let on_host: Vec<&Served> = ws
+        .supported
+        .iter()
+        .filter(|p| p.tracker == tracker)
+        .collect();
+    let on_authority: Vec<&Served> = on_host
+        .iter()
+        .copied()
+        .filter(|p| p.host == authority)
+        .collect();
+    let on_tracker = if on_authority.is_empty() {
+        on_host
+    } else {
+        on_authority
     };
-    let own = prefer_first(on_tracker.iter().copied().filter(|p| p.scope.eq_ignore_ascii_case(&scope)).collect());
+    let prefer_first = |projects: Vec<&Served>| -> Option<Served> {
+        projects
+            .iter()
+            .find(|p| Some(p.project_id.as_str()) == preferred)
+            .or(projects.first())
+            .map(|p| (*p).clone())
+    };
+    let own = prefer_first(
+        on_tracker
+            .iter()
+            .copied()
+            .filter(|p| p.scope.eq_ignore_ascii_case(&scope))
+            .collect(),
+    );
     let writable = own.is_some();
-    let lender = own.or_else(|| prefer_first(on_tracker.clone())).ok_or_else(IssueFailure::unsupported)?;
+    let lender = own
+        .or_else(|| prefer_first(on_tracker.clone()))
+        .ok_or_else(IssueFailure::unsupported)?;
     let mut served = lender.clone();
     if !writable {
         served.scope = scope.clone();
     }
-    let r = IssueRef { project_id: served.project_id.as_str().into(), tracker: served.tracker.clone(), host: Some(served.host.clone()), scope: served.scope.clone(), key: key.clone() };
-    let Some(workspace) = workspace else { return Ok(Resolved { r, issue: None }) };
+    let r = IssueRef {
+        project_id: served.project_id.as_str().into(),
+        tracker: served.tracker.clone(),
+        host: Some(served.host.clone()),
+        scope: served.scope.clone(),
+        key: key.clone(),
+    };
+    let Some(workspace) = workspace else {
+        return Ok(Resolved {
+            r,
+            own: writable,
+            issue: None,
+        });
+    };
     // Team keys repeat across workspaces; only the credential's canonical issue URL identifies one.
     let mut reader = lender;
     reader.scope = scope;
-    let issue = reader.get_issue(&key).await.map_err(to_issue_error("resolveUrl"))?;
-    let canonical = url::Url::parse(&issue.summary.url).ok().and_then(|u| linear::parse_issue_url(&u)).map(|(w, _, _)| w);
+    let issue = reader
+        .get_issue(&key)
+        .await
+        .map_err(to_issue_error("resolveUrl"))?;
+    let canonical = url::Url::parse(&issue.summary.url)
+        .ok()
+        .and_then(|u| linear::parse_issue_url(&u))
+        .map(|(w, _, _)| w);
     if canonical.as_deref() != Some(workspace.as_str()) {
-        return Err(IssueFailure::with_reason("resolveUrl", "not-found", "This issue URL does not belong to the connected workspace."));
+        return Err(IssueFailure::with_reason(
+            "resolveUrl",
+            "not-found",
+            "This issue URL does not belong to the connected workspace.",
+        ));
     }
-    Ok(Resolved { r, issue: Some(served.into_detail(issue, writable)) })
+    Ok(Resolved {
+        r,
+        own: writable,
+        issue: Some(served.into_detail(issue, writable)),
+    })
 }
 
 /// `issues.resolve`: an issue as a person names it (its URL, `#123`, `123`,
 /// `ENG-123`), read through `project_id`. A bare number is the git host's
 /// issue; a key with letters is the bound standalone tracker's.
-pub(crate) async fn resolve(state: &AppState, input: &IssueResolveInput) -> Result<IssueResolveResult, IssueFailure> {
+pub(crate) async fn resolve(
+    state: &AppState,
+    input: &IssueResolveInput,
+) -> Result<IssueResolveResult, IssueFailure> {
     let reference = input.reference.trim();
     let project_id = input.project_id.as_str();
     let (r, read) = if reference.contains("://") {
@@ -854,55 +1260,133 @@ pub(crate) async fn resolve(state: &AppState, input: &IssueResolveInput) -> Resu
         (resolved.r, resolved.issue)
     } else {
         let key = reference.strip_prefix('#').unwrap_or(reference);
-        if key.is_empty() || key.chars().count() > 64 || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
-            return Err(IssueFailure::with_reason("resolve", "not-found", "This is not an issue number, key or URL."));
+        if key.is_empty()
+            || key.chars().count() > 64
+            || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        {
+            return Err(IssueFailure::with_reason(
+                "resolve",
+                "not-found",
+                "This is not an issue number, key or URL.",
+            ));
         }
-        let ws = list_projects(state, ProjectFilter { project_id: Some(project_id), ..Default::default() }).await?;
+        let ws = list_projects(
+            state,
+            ProjectFilter {
+                project_id: Some(project_id),
+                ..Default::default()
+            },
+        )
+        .await?;
         let numbered = key.chars().all(|c| c.is_ascii_digit());
         let fits = |served: &&Served| (served.kind == Kind::Linear) != numbered;
-        let own = ws.supported.iter().find(fits).or(ws.supported.first()).ok_or_else(IssueFailure::unsupported)?;
-        (IssueRef { project_id: project_id.into(), tracker: own.tracker.clone(), host: Some(own.host.clone()), scope: own.scope.clone(), key: key.to_owned() }, None)
+        let own = ws
+            .supported
+            .iter()
+            .find(fits)
+            .or(ws.supported.first())
+            .ok_or_else(IssueFailure::unsupported)?;
+        (
+            IssueRef {
+                project_id: project_id.into(),
+                tracker: own.tracker.clone(),
+                host: Some(own.host.clone()),
+                scope: own.scope.clone(),
+                key: key.to_owned(),
+            },
+            None,
+        )
     };
     let read = match read {
         Some(read) => read,
         None => detail(state, &r).await?,
     };
-    Ok(IssueResolveResult { issue: r, summary: read.summary, writable: read.writable })
+    Ok(IssueResolveResult {
+        issue: r,
+        summary: read.summary,
+        writable: read.writable,
+    })
 }
 
 /// Assigns an issue to the signed-in account, beside whoever has it. On a
 /// tracker where an issue has one assignee (Linear), only when nobody has it.
-pub(crate) async fn assign_to_viewer(state: &AppState, r: &IssueRef, read: &IssueDetail) -> Result<(), IssueFailure> {
+pub(crate) async fn assign_to_viewer(
+    state: &AppState,
+    r: &IssueRef,
+    read: &IssueDetail,
+) -> Result<(), IssueFailure> {
     let Some(viewer) = read.viewer.clone() else {
-        return Err(IssueFailure::operation("assign", "The signed-in account is not known."));
+        return Err(IssueFailure::operation(
+            "assign",
+            "The signed-in account is not known.",
+        ));
     };
-    let mut assignees: Vec<String> = read.summary.assignees.iter().map(|a| a.login.clone()).collect();
-    if assignees.iter().any(|login| login.eq_ignore_ascii_case(&viewer)) || (read.summary.tracker == linear::KIND && !assignees.is_empty()) {
+    let mut assignees: Vec<String> = read
+        .summary
+        .assignees
+        .iter()
+        .map(|a| a.login.clone())
+        .collect();
+    if assignees
+        .iter()
+        .any(|login| login.eq_ignore_ascii_case(&viewer))
+        || (read.summary.tracker == linear::KIND && !assignees.is_empty())
+    {
         return Ok(());
     }
     assignees.push(viewer);
-    update(state, &IssueUpdateInput { issue: r.clone(), title: None, body: None, labels: None, assignees: Some(assignees) }).await
+    update(
+        state,
+        &IssueUpdateInput {
+            issue: r.clone(),
+            title: None,
+            body: None,
+            labels: None,
+            assignees: Some(assignees),
+        },
+    )
+    .await
 }
 
 /// `issues.linkedThreads` (`listLinkedIssueThreads`): the threads whose links
 /// name the issue, most recently active first.
-pub(crate) fn linked_threads(state: &AppState, key: &ThreadIssueKey) -> Result<IssueLinkedThreadsResult, IssueFailure> {
-    let threads = state.store.app_threads().map_err(|_| IssueFailure::operation("linkedThreads", "Could not load linked threads."))?;
+pub(crate) fn linked_threads(
+    state: &AppState,
+    key: &ThreadIssueKey,
+) -> Result<IssueLinkedThreadsResult, IssueFailure> {
+    let threads = state
+        .store
+        .app_threads()
+        .map_err(|_| IssueFailure::operation("linkedThreads", "Could not load linked threads."))?;
     Ok(linked_threads_of(threads, key))
 }
 
-fn linked_threads_of(threads: Vec<domovoi_model::typed::AppThread>, key: &ThreadIssueKey) -> IssueLinkedThreadsResult {
+fn linked_threads_of(
+    threads: Vec<domovoi_model::typed::AppThread>,
+    key: &ThreadIssueKey,
+) -> IssueLinkedThreadsResult {
     let mut rows: Vec<_> = threads
         .into_iter()
         .filter(|t| t.deleted_at.is_none() && t.lineage.side_chat != Some(true))
-        .filter(|t| t.issues.iter().flatten().any(|link| link.key.same_issue(key)))
+        .filter(|t| {
+            t.issues
+                .iter()
+                .flatten()
+                .any(|link| link.key.same_issue(key))
+        })
         .collect();
-    rows.sort_by(|a, b| b.updated_at.as_str().cmp(a.updated_at.as_str()).then_with(|| a.id.as_str().cmp(b.id.as_str())));
+    rows.sort_by(|a, b| {
+        b.updated_at
+            .as_str()
+            .cmp(a.updated_at.as_str())
+            .then_with(|| a.id.as_str().cmp(b.id.as_str()))
+    });
     IssueLinkedThreadsResult {
         threads: rows
             .into_iter()
             .map(|t| IssueLinkedThread {
-                settled: t.settled_at.as_ref().and_then(Option::as_ref).is_some() || t.settled_override == Some(Some(SettledOverride::Settled)),
+                settled: t.settled_at.as_ref().and_then(Option::as_ref).is_some()
+                    || t.settled_override == Some(Some(SettledOverride::Settled)),
                 id: t.id,
                 project_id: t.project_id,
                 title: t.title,
@@ -925,16 +1409,32 @@ impl TryFrom<IssueListInput> for CheckedListInput {
         if input.limit.is_some_and(|l| !(1..=200).contains(&l)) {
             return Err("limit must be between 1 and 200".into());
         }
-        if input.query.as_deref().is_some_and(|q| blank(q) || q.chars().count() > 200) {
+        if input
+            .query
+            .as_deref()
+            .is_some_and(|q| blank(q) || q.chars().count() > 200)
+        {
             return Err("query must be 1 to 200 characters".into());
         }
-        if input.labels.as_ref().is_some_and(|l| l.len() > 20 || l.iter().any(|n| blank(n) || n.chars().count() > 200)) {
+        if input
+            .labels
+            .as_ref()
+            .is_some_and(|l| l.len() > 20 || l.iter().any(|n| blank(n) || n.chars().count() > 200))
+        {
             return Err("labels must be at most 20 names of 1 to 200 characters".into());
         }
-        if input.assignee.as_deref().is_some_and(|a| blank(a) || a.chars().count() > 320) {
+        if input
+            .assignee
+            .as_deref()
+            .is_some_and(|a| blank(a) || a.chars().count() > 320)
+        {
             return Err("assignee must be 1 to 320 characters".into());
         }
-        if input.exclude_project_ids.as_ref().is_some_and(|ids| ids.len() > 1_000) {
+        if input
+            .exclude_project_ids
+            .as_ref()
+            .is_some_and(|ids| ids.len() > 1_000)
+        {
             return Err("excludeProjectIds must name at most 1000 projects".into());
         }
         Ok(CheckedListInput(input))
@@ -967,7 +1467,11 @@ mod tests {
     fn identity(key: &str, display: &str, provider: &str) -> RepositoryIdentity {
         RepositoryIdentity {
             canonical_key: key.into(),
-            locator: RepositoryIdentityLocator { source: "git-remote".into(), remote_name: "origin".into(), remote_url: format!("https://{key}.git") },
+            locator: RepositoryIdentityLocator {
+                source: "git-remote".into(),
+                remote_name: "origin".into(),
+                remote_url: format!("https://{key}.git"),
+            },
             web_url: None,
             root_path: None,
             display_name: Some(display.into()),
@@ -981,43 +1485,108 @@ mod tests {
     #[test]
     fn a_project_reads_its_repository_and_the_fork_it_came_from() {
         let own = identity("github.com/me/calc", "Me/Calc", "github");
-        assert_eq!(git_host_bindings(Some(&own)), vec![Binding { tracker: "github".into(), host: "github.com".into(), scope: "Me/Calc".into() }]);
+        assert_eq!(
+            git_host_bindings(Some(&own)),
+            vec![Binding {
+                tracker: "github".into(),
+                host: "github.com".into(),
+                scope: "Me/Calc".into()
+            }]
+        );
         let mut forked = own.clone();
-        forked.origin = Some(RepositoryOrigin { canonical_key: "github.com/acme/calc".into(), remote_url: None, display_name: Some("acme/calc".into()) });
-        assert_eq!(git_host_bindings(Some(&forked)).iter().map(|b| b.scope.as_str()).collect::<Vec<_>>(), ["Me/Calc", "acme/calc"]);
+        forked.origin = Some(RepositoryOrigin {
+            canonical_key: "github.com/acme/calc".into(),
+            remote_url: None,
+            display_name: Some("acme/calc".into()),
+        });
+        assert_eq!(
+            git_host_bindings(Some(&forked))
+                .iter()
+                .map(|b| b.scope.as_str())
+                .collect::<Vec<_>>(),
+            ["Me/Calc", "acme/calc"]
+        );
         // An origin on another host, or the same repository, adds nothing.
-        forked.origin = Some(RepositoryOrigin { canonical_key: "gitlab.com/acme/calc".into(), remote_url: None, display_name: None });
+        forked.origin = Some(RepositoryOrigin {
+            canonical_key: "gitlab.com/acme/calc".into(),
+            remote_url: None,
+            display_name: None,
+        });
         assert_eq!(git_host_bindings(Some(&forked)).len(), 1);
-        forked.origin = Some(RepositoryOrigin { canonical_key: "github.com/me/calc".into(), remote_url: None, display_name: Some("me/calc".into()) });
+        forked.origin = Some(RepositoryOrigin {
+            canonical_key: "github.com/me/calc".into(),
+            remote_url: None,
+            display_name: Some("me/calc".into()),
+        });
         assert_eq!(git_host_bindings(Some(&forked)).len(), 1);
         assert!(git_host_bindings(Some(&identity("example.com/a/b", "a/b", "unknown"))).is_empty());
-        let self_hosted = git_host_bindings(Some(&identity("gitlab.example.com/g/sub/p", "g/sub/p", "unknown")));
-        assert_eq!(self_hosted, vec![Binding { tracker: "gitlab".into(), host: "gitlab.example.com".into(), scope: "g/sub/p".into() }]);
+        let self_hosted = git_host_bindings(Some(&identity(
+            "gitlab.example.com/g/sub/p",
+            "g/sub/p",
+            "unknown",
+        )));
+        assert_eq!(
+            self_hosted,
+            vec![Binding {
+                tracker: "gitlab".into(),
+                host: "gitlab.example.com".into(),
+                scope: "g/sub/p".into()
+            }]
+        );
         assert!(git_host_bindings(None).is_empty());
-        assert_eq!(list_cursor_key("github.com", "Acme/Calc"), "github.com acme/calc");
+        assert_eq!(
+            list_cursor_key("github.com", "Acme/Calc"),
+            "github.com acme/calc"
+        );
     }
 
     #[test]
     fn tracker_failures_become_the_wire_errors() {
-        let failure = |reason| serde_json::to_value(TrackerError::new("github", "x", reason, "  ").into_failure("detail")).unwrap();
-        assert_eq!(failure(TrackerReason::MissingTool), json!({ "_tag": "IssueUnavailableError", "reason": "tool-missing", "tracker": "github" }));
-        assert_eq!(failure(TrackerReason::Unauthenticated)["reason"], "unauthenticated");
+        let failure = |reason| {
+            serde_json::to_value(
+                TrackerError::new("github", "x", reason, "  ").into_failure("detail"),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            failure(TrackerReason::MissingTool),
+            json!({ "_tag": "IssueUnavailableError", "reason": "tool-missing", "tracker": "github" })
+        );
+        assert_eq!(
+            failure(TrackerReason::Unauthenticated)["reason"],
+            "unauthenticated"
+        );
         assert_eq!(
             failure(TrackerReason::NotFound),
             json!({ "_tag": "IssueOperationError", "operation": "detail", "detail": "The issue tracker request failed.", "reason": "not-found" })
         );
         let mut limited = TrackerError::new("linear", "x", TrackerReason::RateLimited, "slow");
         limited.retry_at = Some(9);
-        assert_eq!(serde_json::to_value(limited.into_failure("list")).unwrap()["retryAt"], 9);
-        assert_eq!(serde_json::to_value(IssueFailure::read_only("create")).unwrap()["reason"], "read-only");
+        assert_eq!(
+            serde_json::to_value(limited.into_failure("list")).unwrap()["retryAt"],
+            9
+        );
+        assert_eq!(
+            serde_json::to_value(IssueFailure::read_only("create")).unwrap()["reason"],
+            "read-only"
+        );
     }
 
     #[test]
     fn linked_threads_are_most_recently_active_first() {
-        let link = |key: &str| json!({ "tracker": "github", "host": "github.com", "scope": "acme/calc", "key": key, "projectId": "p",
-            "url": "u", "source": "manual", "linkedAt": "2026-01-01T00:00:00Z", "displayKey": "#1", "title": "t" });
-        let thread = |id: &str, updated: &str, links: serde_json::Value, extra: serde_json::Value| -> AppThread {
-            let mut t = crate::test_records::with(crate::test_records::thread(id, "p"), json!({ "title": id, "updatedAt": updated, "issues": links }));
+        let link = |key: &str| {
+            json!({ "tracker": "github", "host": "github.com", "scope": "acme/calc", "key": key, "projectId": "p",
+            "url": "u", "source": "manual", "linkedAt": "2026-01-01T00:00:00Z", "displayKey": "#1", "title": "t" })
+        };
+        let thread = |id: &str,
+                      updated: &str,
+                      links: serde_json::Value,
+                      extra: serde_json::Value|
+         -> AppThread {
+            let mut t = crate::test_records::with(
+                crate::test_records::thread(id, "p"),
+                json!({ "title": id, "updatedAt": updated, "issues": links }),
+            );
             if let (Some(t), Some(extra)) = (t.as_object_mut(), extra.as_object()) {
                 t.extend(extra.clone());
             }
@@ -1025,14 +1594,44 @@ mod tests {
         };
         let threads = vec![
             thread("a", "2026-01-01T00:00:00Z", json!([link("1")]), json!({})),
-            thread("b", "2026-03-01T00:00:00Z", json!([link("1")]), json!({ "settledOverride": "settled" })),
-            thread("c", "2026-03-01T00:00:00Z", json!([link("1")]), json!({ "archivedAt": "2026-03-02T00:00:00Z" })),
+            thread(
+                "b",
+                "2026-03-01T00:00:00Z",
+                json!([link("1")]),
+                json!({ "settledOverride": "settled" }),
+            ),
+            thread(
+                "c",
+                "2026-03-01T00:00:00Z",
+                json!([link("1")]),
+                json!({ "archivedAt": "2026-03-02T00:00:00Z" }),
+            ),
             thread("d", "2026-04-01T00:00:00Z", json!([link("2")]), json!({})),
-            thread("e", "2026-05-01T00:00:00Z", json!([link("1")]), json!({ "deletedAt": "2026-05-02T00:00:00Z" })),
+            thread(
+                "e",
+                "2026-05-01T00:00:00Z",
+                json!([link("1")]),
+                json!({ "deletedAt": "2026-05-02T00:00:00Z" }),
+            ),
         ];
-        let key = ThreadIssueKey { tracker: "github".into(), host: "GitHub.com".into(), scope: "Acme/Calc".into(), key: " 1".into() };
+        let key = ThreadIssueKey {
+            tracker: "github".into(),
+            host: "GitHub.com".into(),
+            scope: "Acme/Calc".into(),
+            key: " 1".into(),
+        };
         let got = linked_threads_of(threads, &key);
-        assert_eq!(got.threads.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["b", "c", "a"]);
-        assert!(got.threads[0].settled && !got.threads[1].settled && got.threads[1].archived_at.is_some());
+        assert_eq!(
+            got.threads
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            ["b", "c", "a"]
+        );
+        assert!(
+            got.threads[0].settled
+                && !got.threads[1].settled
+                && got.threads[1].archived_at.is_some()
+        );
     }
 }

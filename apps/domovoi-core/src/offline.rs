@@ -5,19 +5,17 @@
 //! This is the edge where the core's state is written to the shell's store
 //! and read back from it. The open thread is saved as its projection, the
 //! form the server sends it in, and read back the way a snapshot from the
-//! server is (`replies::thread_from_projection`).
-
-#![expect(clippy::disallowed_types, reason = "the offline copy: the saved thread's projection is read back the way a snapshot from the server is")]
+//! server is.
 
 use crate::environments::store;
 use crate::model::Model;
 use crate::store::StoreOperation;
 use crate::update::Cmd;
 use crux_core::{Command, render::render};
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
 use domovoi_model::typed::{ProjectShell, ThreadProjection, ThreadShell};
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
+use std::collections::{BTreeMap, HashMap};
 
 pub fn drafts_key(environment_id: &str) -> String {
     format!("drafts:{environment_id}")
@@ -26,13 +24,32 @@ pub fn drafts_key(environment_id: &str) -> String {
 /// Saves the active server's drafts and open thread, so they outlive the
 /// app (iOS ends it in the background).
 pub fn save_drafts(model: &mut Model) -> Cmd {
-    let Some(id) = model.active_env.clone() else { return Command::done() };
+    let Some(id) = model.active_env.clone() else {
+        return Command::done();
+    };
     model.drafts_dirty = false;
-    let drafts: BTreeMap<&str, &str> = model.composer.drafts.iter().filter(|(_, v)| !v.trim().is_empty()).map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    let thread = if model.route == "thread" { model.selected_thread.as_deref() } else { None };
+    let drafts: BTreeMap<&str, &str> = model
+        .composer
+        .drafts
+        .iter()
+        .filter(|(_, v)| !v.trim().is_empty())
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let thread = if model.route == "thread" {
+        model.selected_thread.as_deref()
+    } else {
+        None
+    };
     let stash = model.composer.stash.iter().map(String::as_str).collect();
-    let kept = KeptDrafts { drafts, thread, stash };
-    store(StoreOperation::Save { key: drafts_key(&id), value: serde_json::to_string(&kept).expect("plain data serializes") })
+    let kept = KeptDrafts {
+        drafts,
+        thread,
+        stash,
+    };
+    store(StoreOperation::Save {
+        key: drafts_key(&id),
+        value: serde_json::to_string(&kept).expect("plain data serializes"),
+    })
 }
 
 /// What `save_drafts` saves: the drafts by where they were typed, and the
@@ -50,7 +67,9 @@ pub fn drafts_loaded(model: &mut Model, environment_id: String, value: Option<St
     if model.active_env.as_deref() != Some(environment_id.as_str()) {
         return Command::done();
     }
-    let Some(saved) = value.and_then(|v| serde_json::from_str::<SavedDrafts>(&v).ok()) else { return Command::done() };
+    let Some(saved) = value.and_then(|v| serde_json::from_str::<SavedDrafts>(&v).ok()) else {
+        return Command::done();
+    };
     for (key, text) in saved.drafts {
         let current = model.composer.drafts.entry(key).or_default();
         if current.trim().is_empty() {
@@ -61,7 +80,8 @@ pub fn drafts_loaded(model: &mut Model, environment_id: String, value: Option<St
         model.composer.stash = saved.stash;
     }
     model.composer.draft_revision += 1;
-    if model.selected_thread.is_none() && (model.route.is_empty() || model.route == "new-thread")
+    if model.selected_thread.is_none()
+        && (model.route == crate::client::ScreenRoute::Empty || model.route == "new-thread")
         && let Some(thread) = saved.thread
     {
         model.open_thread(Some(thread));
@@ -111,21 +131,22 @@ struct OfflineCopy<'a> {
 /// left alone until the next save replaces it.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct SavedCopy {
+struct SavedCopy<'a> {
     version: u32,
     projects: Vec<ProjectShell>,
     threads: Vec<ThreadShell>,
-    /// The open thread's projection, still as JSON: `thread_from_projection`
-    /// takes it apart into the thread's records.
-    #[serde(default)]
-    thread: Option<Value>,
+    /// An unreadable projection must not prevent recovery of the saved sidebar.
+    #[serde(borrow)]
+    thread: Option<&'a RawValue>,
     #[serde(default)]
     history_before: Option<String>,
 }
 
 /// Saves the thread list and the open thread for a launch without the server.
 pub fn save_cache(model: &mut Model) -> Cmd {
-    let Some(id) = model.active_env.clone() else { return Command::done() };
+    let Some(id) = model.active_env.clone() else {
+        return Command::done();
+    };
     if model.threads.is_empty() || model.from_cache {
         return Command::done();
     }
@@ -143,7 +164,11 @@ pub fn save_cache(model: &mut Model) -> Cmd {
     let history_before = thread.as_ref().and(model.history_before.as_deref());
     let copy = OfflineCopy {
         version: if history_before.is_some() { 2 } else { 1 },
-        saved_at: model.now_ms, projects: &model.projects, threads: &model.threads, thread: None, history_before,
+        saved_at: model.now_ms,
+        projects: &model.projects,
+        threads: &model.threads,
+        thread: None,
+        history_before,
     };
     let mut value = serde_json::to_string(&copy).expect("records and JSON serialize");
     if let Some(thread) = thread
@@ -154,7 +179,10 @@ pub fn save_cache(model: &mut Model) -> Cmd {
         value.push_str(&thread);
         value.push('}');
     }
-    store(StoreOperation::Save { key: cache_key(&id), value })
+    store(StoreOperation::Save {
+        key: cache_key(&id),
+        value,
+    })
 }
 
 /// The offline copy is back: shown until the server's own list arrives.
@@ -162,7 +190,13 @@ pub fn cache_loaded(model: &mut Model, environment_id: String, value: Option<Str
     if model.active_env.as_deref() != Some(environment_id.as_str()) || !model.threads.is_empty() {
         return Command::done();
     }
-    let Some(saved) = value.and_then(|v| serde_json::from_str::<SavedCopy>(&v).ok()).filter(|saved| matches!(saved.version, 1 | 2)) else { return Command::done() };
+    let Some(saved) = value
+        .as_deref()
+        .and_then(|v| serde_json::from_str::<SavedCopy<'_>>(v).ok())
+        .filter(|saved| matches!(saved.version, 1 | 2))
+    else {
+        return Command::done();
+    };
     model.projects = saved.projects;
     model.threads = saved.threads;
     model.from_cache = !model.threads.is_empty();
@@ -172,10 +206,11 @@ pub fn cache_loaded(model: &mut Model, environment_id: String, value: Option<Str
     // A saved thread this app cannot read (saved by another version of it) is left out.
     if model.thread.is_none()
         && let Some(projection) = saved.thread
-        && let Some(thread) = crate::replies::thread_from_projection(projection)
-        && model.selected_thread.as_deref() == Some(thread.record.id.as_str())
+        && let Ok(mut projection) = serde_json::from_str::<ThreadProjection>(projection.get())
+        && model.selected_thread.as_deref() == Some(projection.thread.id.as_str())
     {
-        model.thread = Some(thread);
+        projection.strip_inline_images();
+        model.thread = Some(domovoi_model::typed::Thread::from_projection(projection));
         model.history_before = saved.history_before;
     }
     render()

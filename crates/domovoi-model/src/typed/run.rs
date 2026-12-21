@@ -2,8 +2,9 @@
 
 use super::common::{Actor, ModelSelection, ProviderRef, SubagentOrigin, Timestamp, double_option};
 use super::ids::{
-    CheckpointId, CheckpointScopeId, ContextHandoffId, EnvironmentId, MessageId, NodeId, PlanId, ProviderDriverKind,
-    ProviderInstanceId, ProviderThreadId, ProviderTurnId, RunAttemptId, RunId, RuntimeRequestId, ThreadId,
+    CheckpointId, CheckpointScopeId, ContextHandoffId, EnvironmentId, MessageId, NodeId, PlanId,
+    ProviderDriverKind, ProviderInstanceId, ProviderThreadId, ProviderTurnId, RunAttemptId, RunId,
+    RuntimeRequestId, ThreadId,
 };
 use super::macros::string_enum;
 use serde::{Deserialize, Serialize};
@@ -22,7 +23,11 @@ pub struct Run {
     pub root_node_id: Option<NodeId>,
     pub active_attempt_id: Option<RunAttemptId>,
     pub status: RunStatus,
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub queue_position: Option<Option<u64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue_held: Option<bool>,
@@ -56,6 +61,24 @@ pub struct Run {
     /// itself (a scheduled task, a wake-up, a retry), which no one attends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attended: Option<bool>,
+    /// The agent began this turn by itself (a command it left in the
+    /// background reported, a wake-up it had set): no prompt was sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_by_agent: Option<bool>,
+    /// The JSON Schema of the result the run was asked to return as data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<serde_json::Map<String, serde_json::Value>>,
+    /// What it returned: only a value that fits the schema is kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<RunOutput>,
+}
+
+/// What a run returned as data (`OrchestrationV2RunOutput`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunOutput {
+    pub value: serde_json::Value,
+    pub submitted_at: Timestamp,
 }
 
 string_enum! {
@@ -133,7 +156,11 @@ pub struct DelegatedCompletionDelivery {
 
 /// Where a new thread's run works: the project root or a git worktree.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub enum WorkspaceStrategy {
     Root {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -285,6 +312,20 @@ pub struct Subagent {
     pub started_at: Option<Timestamp>,
     pub completed_at: Option<Timestamp>,
     pub updated_at: Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executed_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_tool_label: Option<String>,
     /// Wire-only: `prompt` was blanked because an earlier record on the stream holds it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_omitted: Option<bool>,

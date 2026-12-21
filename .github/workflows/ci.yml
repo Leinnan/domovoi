@@ -46,6 +46,8 @@ jobs:
         run: |
           cargo test --no-fail-fast \
             -p domovoi-server -p domovoi-remote -p domovoi-model -p domovoi-rpc
+      - name: Raven desktop client tests
+        run: bash tools/raven/build.sh test
 
   macos:
     name: Workspace on macOS (just check)
@@ -63,9 +65,16 @@ jobs:
         run: just check
       - name: Tests
         run: cargo test --workspace --no-fail-fast
+      - name: Raven desktop client tests
+        run: just raven-test
+      - name: Swift transcript delta conformance
+        run: |
+          brew install xcodegen
+          cargo install boltffi_cli --version 0.32.1 --locked
+          just mac-transcript-test
 
   windows:
-    name: Workspace on Windows (WinUI app, server, host)
+    name: Workspace on Windows (Raven app, server, host)
     runs-on: windows-latest
     defaults:
       run:
@@ -88,12 +97,11 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - uses: extractions/setup-just@v3
-      # windows-reactor-setup downloads the Windows App SDK runtime on the first build.
       - name: Build with no warning, and the lint gate
         run: just windows-check
       - name: Client parity
         run: just parity
-      - name: Unit tests (WinUI app, host, launcher, Iced app, server)
+      - name: Unit tests (Raven app, host, launcher, server)
         run: just windows-test
       - name: Server integration tests that run on Windows
         run: just windows-test-server
