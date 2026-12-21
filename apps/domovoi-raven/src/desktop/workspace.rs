@@ -275,6 +275,13 @@ impl Workspace {
                 thread.artifact_presence == domovoi_core::client::ArtifactPresence::Present
             });
         for (pane, widget) in self.tabs {
+            if pane == Pane::Git {
+                visible(
+                    widget,
+                    (view.panel.git_tab != domovoi_core::client::TabAvailability::Absent)
+                        || self.active == Pane::Git,
+                );
+            }
             if pane == Pane::Artifacts {
                 visible(widget, has_artifacts || self.active == Pane::Artifacts);
                 let tip = match view

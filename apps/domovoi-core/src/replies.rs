@@ -236,11 +236,13 @@ fn shell_chunk(model: &mut Model, item: Value) -> Vec<Cmd> {
         } => {
             model.from_cache = false;
             model.cache_dirty = true;
+            model.cache_flush_at_ms = model.now_ms + crate::offline::CACHE_DEBOUNCE_MS;
             model.projects = snapshot.projects;
             for project in &mut model.projects {
                 crate::project_icons::shell_project(&mut model.project_icons, project);
             }
             crate::project_icons::prune(model);
+            cmds.push(crate::project_icons::load_batch(model));
             model.threads = snapshot.threads;
             cmds.push(crate::issues::load_trackers(model));
             // Where each thread stands now, so only a change from here notifies.
@@ -806,11 +808,17 @@ fn chunk(model: &mut Model, route: &Route, v: Value) -> Vec<Cmd> {
                     Some(VcsStatusStreamEvent::Snapshot(status)) => {
                         model.panel.git.local = Some(status.local);
                         model.panel.git.remote = status.remote;
-                        return vec![update::git_working_tree_changed(model)];
+                        return vec![
+                            update::git_working_tree_changed(model),
+                            update::settle_panel_tab(model),
+                        ];
                     }
                     Some(VcsStatusStreamEvent::LocalUpdated(status)) => {
                         model.panel.git.local = Some(status.local);
-                        return vec![update::git_working_tree_changed(model)];
+                        return vec![
+                            update::git_working_tree_changed(model),
+                            update::settle_panel_tab(model),
+                        ];
                     }
                     Some(VcsStatusStreamEvent::RemoteUpdated(status)) => {
                         model.panel.git.remote = status.remote
@@ -1245,6 +1253,10 @@ fn exit_ok(model: &mut Model, route: Route, value: Value) -> Vec<Cmd> {
                 &route,
                 AssetCreateUrlResult::deserialize(value).ok(),
             );
+            vec![]
+        }
+        Route::ProjectIconsBatch(request) => {
+            crate::project_icons::batch_reply(model, &request, Some(value));
             vec![]
         }
         Route::ProjectIconFiles(request) => {
@@ -2870,6 +2882,10 @@ fn exit_failed(model: &mut Model, route: Route, cause: &Value) -> Vec<Cmd> {
         Route::ProjectIconChanged(id) => crate::project_icons::finish_save(model, id, Err(())),
         Route::ProjectIconAsset { .. } | Route::ProjectIconThumbnail { .. } => {
             crate::project_icons::image_reply(model, &route, None);
+            return vec![];
+        }
+        Route::ProjectIconsBatch(request) => {
+            crate::project_icons::batch_reply(model, &request, None);
             return vec![];
         }
         Route::ProjectIconFiles(request) => {

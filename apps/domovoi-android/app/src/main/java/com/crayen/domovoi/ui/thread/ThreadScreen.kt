@@ -40,6 +40,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import com.crayen.domovoi.app.ArtifactPresence
 import com.crayen.domovoi.app.PlanProgressView
+import com.crayen.domovoi.app.TabAvailability
 import com.crayen.domovoi.app.TaskProgressView
 import com.crayen.domovoi.ui.common.MarkdownBlocks
 import androidx.compose.ui.semantics.heading
@@ -180,6 +181,10 @@ fun ThreadScreen(core: Core, threadId: String, nav: Navigator, snackbars: Snackb
     // Slices of the panel and the settings: neither redraws the thread for what it doesn't show.
     val scripts by remember(core) { core.view.panel.map { it.git.scripts }.distinctUntilChanged() }
         .collectAsState(remember(core) { core.view.panel.value.git.scripts })
+    val gitTab by remember(core) { core.view.panel.map { it.gitTab }.distinctUntilChanged() }
+        .collectAsState(remember(core) { core.view.panel.value.gitTab })
+    val pullRequestTab by remember(core) { core.view.panel.map { it.pullRequestTab }.distinctUntilChanged() }
+        .collectAsState(remember(core) { core.view.panel.value.pullRequestTab })
     val scheduledTasks by remember(core) { core.view.settings.map { it.scheduledTasks }.distinctUntilChanged() }
         .collectAsState(remember(core) { core.view.settings.value.scheduledTasks })
     val thread = page?.takeIf { it.id == threadId }
@@ -325,7 +330,9 @@ fun ThreadScreen(core: Core, threadId: String, nav: Navigator, snackbars: Snackb
                         IconButton(onClick = { menu = true }) { Icon(Icons.Outlined.MoreVert, "Thread actions") }
                         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                             DropdownMenuItem(text = { Text("Files") }, leadingIcon = { Icon(Icons.Outlined.Folder, null) }, onClick = { menu = false; nav.open(Screen.Files) })
-                            DropdownMenuItem(text = { Text("Git") }, leadingIcon = { Icon(Icons.AutoMirrored.Outlined.CallSplit, null) }, onClick = { menu = false; nav.open(Screen.Git) })
+                            if (gitTab != TabAvailability.ABSENT) {
+                                DropdownMenuItem(text = { Text("Git") }, leadingIcon = { Icon(Icons.AutoMirrored.Outlined.CallSplit, null) }, onClick = { menu = false; nav.open(Screen.Git) })
+                            }
                             // The project's scripts: one runs in the terminal, which opens.
                             scripts.forEach { script ->
                                 DropdownMenuItem(
@@ -337,29 +344,31 @@ fun ThreadScreen(core: Core, threadId: String, nav: Navigator, snackbars: Snackb
                             if (thread != null) {
                                 // The thread's pull request; with none linked yet, the project's.
                                 val pr = thread.pullRequestStatus?.prStatusKey.orEmpty()
-                                if (pr.isNotEmpty() || thread.projectId.isNotEmpty()) {
-                                    DropdownMenuItem(
-                                        text = { Text(if (pr.isNotEmpty()) "Pull Request" else "Pull Requests") },
-                                        leadingIcon = { Icon(Icons.Outlined.Merge, null) },
-                                        onClick = {
-                                            menu = false
-                                            if (pr.isNotEmpty()) { core.update(Event.InspectPullRequest(pr)); nav.open(Screen.RelatedPullRequest(pr)) } else nav.open(Screen.PullRequests)
-                                        },
-                                    )
-                                }
-                                if (thread.canCreatePullRequest) {
-                                    DropdownMenuItem(
-                                        text = { Text("Create Pull Request…") },
-                                        leadingIcon = { Icon(Icons.Outlined.MergeType, null) },
-                                        onClick = { menu = false; core.update(Event.PreparePullRequest) },
-                                    )
-                                }
-                                if (thread.projectId.isNotEmpty()) {
-                                    DropdownMenuItem(
-                                        text = { Text("Link Pull Request…") },
-                                        leadingIcon = { Icon(Icons.Outlined.Link, null) },
-                                        onClick = { menu = false; linkingPr = true },
-                                    )
+                                if (pullRequestTab != TabAvailability.ABSENT) {
+                                    if (pr.isNotEmpty() || thread.projectId.isNotEmpty()) {
+                                        DropdownMenuItem(
+                                            text = { Text(if (pr.isNotEmpty()) "Pull Request" else "Pull Requests") },
+                                            leadingIcon = { Icon(Icons.Outlined.Merge, null) },
+                                            onClick = {
+                                                menu = false
+                                                if (pr.isNotEmpty()) { core.update(Event.InspectPullRequest(pr)); nav.open(Screen.RelatedPullRequest(pr)) } else nav.open(Screen.PullRequests)
+                                            },
+                                        )
+                                    }
+                                    if (thread.canCreatePullRequest) {
+                                        DropdownMenuItem(
+                                            text = { Text("Create Pull Request…") },
+                                            leadingIcon = { Icon(Icons.Outlined.MergeType, null) },
+                                            onClick = { menu = false; core.update(Event.PreparePullRequest) },
+                                        )
+                                    }
+                                    if (thread.projectId.isNotEmpty()) {
+                                        DropdownMenuItem(
+                                            text = { Text("Link Pull Request…") },
+                                            leadingIcon = { Icon(Icons.Outlined.Link, null) },
+                                            onClick = { menu = false; linkingPr = true },
+                                        )
+                                    }
                                 }
                                 HorizontalDivider()
                                 if (thread.artifactPresence == ArtifactPresence.PRESENT) {

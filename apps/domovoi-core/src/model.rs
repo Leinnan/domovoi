@@ -4,7 +4,7 @@
 //! and the pages as the records their RPCs answer with. Everything the UI
 //! needs is derived from them in `present.rs`.
 
-use crate::client::{ClientSurface, PanelTab, ScreenRoute};
+use crate::client::{ClientSurface, PanelTab, ScreenRoute, TabAvailability};
 use crate::rpc::RpcClient;
 use crate::terminal::Session;
 use crate::view::ModelOption;
@@ -237,8 +237,16 @@ pub struct Model {
     /// The thread list or open thread changed since the offline copy was saved.
     pub cache_dirty: bool,
     pub cache_saved_ms: i64,
+    /// When a debounced offline cache save should run (0 = none scheduled).
+    pub cache_flush_at_ms: i64,
     /// What's shown came from the offline copy (the server hasn't answered yet).
     pub from_cache: bool,
+    /// Launch loads `environments` and `activeEnvironment` in parallel.
+    pub launch_envs_ready: bool,
+    pub launch_active_ready: bool,
+    pub launch_pending_active: Option<String>,
+    /// LRU index of cached thread projections `(thread_id, byte_len)` for the active server.
+    pub offline_thread_lru: Vec<(String, usize)>,
 
     // Server state
     /// The server's settings, once its config has come.
@@ -1388,6 +1396,61 @@ impl Model {
         t.worktree_path
             .clone()
             .or_else(|| Some(self.project(t.project_id.as_str())?.workspace_root.clone()))
+    }
+
+    /// The git status for the selected session's own directory, when it has
+    /// arrived. Status is per directory, so a result for another one (or for
+    /// the project picker while no session is open) never counts here.
+    fn selected_vcs_local(&self) -> Option<&VcsStatusLocal> {
+        let thread = self.selected_thread.as_deref()?;
+        let cwd = self.thread_cwd(thread)?;
+        if self.panel.git.cwd != cwd {
+            return None;
+        }
+        self.panel.git.local.as_ref()
+    }
+
+    /// Whether the Git tab can be offered for the selected session.
+    pub fn git_tab_availability(&self) -> TabAvailability {
+        if self.selected_thread.is_none() {
+            return TabAvailability::Absent;
+        }
+        match self.selected_vcs_local() {
+            Some(local) if local.is_repo => TabAvailability::Present,
+            Some(_) => TabAvailability::Absent,
+            None => TabAvailability::Unknown,
+        }
+    }
+
+    /// Whether the PR tab can be offered: the selected session is in a
+    /// repository whose primary remote is on GitHub or GitLab.
+    pub fn pull_request_tab_availability(&self) -> TabAvailability {
+        if self.selected_thread.is_none() {
+            return TabAvailability::Absent;
+        }
+        let Some(local) = self.selected_vcs_local() else {
+            return TabAvailability::Unknown;
+        };
+        let code_host = local.source_control_provider.as_ref().is_some_and(|provider| {
+            provider.kind.eq_ignore_ascii_case("github")
+                || provider.kind.eq_ignore_ascii_case("gitlab")
+        });
+        let supported = local.is_repo && local.has_primary_remote && code_host;
+        if supported {
+            TabAvailability::Present
+        } else {
+            TabAvailability::Absent
+        }
+    }
+
+    /// Whether a panel tab can be opened or shown for the selected session.
+    /// Other tabs do not depend on the session's git state.
+    pub fn panel_tab_availability(&self, tab: PanelTab) -> TabAvailability {
+        match tab {
+            PanelTab::Git => self.git_tab_availability(),
+            PanelTab::PullRequest => self.pull_request_tab_availability(),
+            _ => TabAvailability::Present,
+        }
     }
 
     /// The directory the panel tools (files, git, terminals) act on.

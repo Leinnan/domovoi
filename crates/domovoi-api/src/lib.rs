@@ -212,6 +212,7 @@ methods! {
     "projects.mutate" => Unary, ORCHESTRATION_OPERATE, Client;
     "projects.readFile" => Unary, FILESYSTEM_READ, Client;
     "projects.reindex" => Unary, ORCHESTRATION_OPERATE, Client;
+    "projects.resolveIcons" => Unary, FILESYSTEM_READ, Client;
     "projects.searchContents" => Unary, FILESYSTEM_READ, Client;
     "projects.searchEntries" => Unary, FILESYSTEM_READ, Client;
     "projects.writeFile" => Unary, FILESYSTEM_WRITE, Client;

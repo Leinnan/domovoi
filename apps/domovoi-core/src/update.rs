@@ -808,6 +808,26 @@ pub fn load_files_mode(model: &mut Model) -> Cmd {
     }
 }
 
+/// Moves the panel off a tab the selected session cannot offer. Runs when
+/// the session's git state arrives or the session goes away, so the hidden
+/// tab is never left as the active one.
+pub(crate) fn settle_panel_tab(model: &mut Model) -> Cmd {
+    let tab = model.panel.tab;
+    if !matches!(
+        tab,
+        crate::client::PanelTab::Git | crate::client::PanelTab::PullRequest
+    ) || model.panel_tab_availability(tab) != crate::client::TabAvailability::Absent
+    {
+        return Command::done();
+    }
+    model.panel.tab = crate::client::PanelTab::Files;
+    if model.panel.open {
+        load_panel_tab(model)
+    } else {
+        Command::done()
+    }
+}
+
 pub fn load_panel_tab(model: &mut Model) -> Cmd {
     match model.panel.tab.as_str() {
         "diff" => load_diff(model),
@@ -3254,6 +3274,9 @@ fn open_selected_thread(model: &mut Model, thread_id: String, defer_inspector: b
         defer_inspector && model.panel.open && model.panel.tab == "artifacts";
     model.composer.mention = None;
     model.composer.attachments.clear();
+    if model.thread.is_none() && (model.from_cache || model.connection != Connection::Connected) {
+        cmds.push(crate::offline::load_thread_cache(model, &thread_id));
+    }
     cmds.push(subscribe_thread(model, &thread_id));
     cmds.push(request_asset_urls(model));
     let visit = ThreadVisit {
@@ -3575,6 +3598,7 @@ pub fn start_new_thread(model: &mut Model, project_id: Option<String>) -> Cmd {
     model.composer.attachments.clear();
     model.composer.draft_revision += 1;
     cmds.push(refresh_context(model));
+    cmds.push(settle_panel_tab(model));
     cmds.push(crate::prompt_suggestions::ensure(model));
     Command::all(cmds).and(render())
 }
@@ -3828,6 +3852,12 @@ pub fn update(event: Event, model: &mut Model) -> Cmd {
             environment_id,
             value,
         } => crate::offline::cache_loaded(model, environment_id, value),
+        Event::ThreadCacheLoaded {
+            environment_id,
+            thread_id,
+            value,
+        } => crate::offline::thread_cache_loaded(model, environment_id, thread_id, value),
+        Event::FlushOfflineCache => crate::offline::flush_now(model),
         Event::TokenLoaded {
             environment_id,
             value,
@@ -4285,7 +4315,9 @@ pub fn update(event: Event, model: &mut Model) -> Cmd {
             } else {
                 Command::done()
             };
-            if model.cache_dirty && now_ms - model.cache_saved_ms >= crate::offline::CACHE_EVERY_MS
+            let cache_due = model.cache_flush_at_ms > 0 && now_ms >= model.cache_flush_at_ms;
+            if model.cache_dirty
+                && (cache_due || now_ms - model.cache_saved_ms >= crate::offline::CACHE_EVERY_MS)
             {
                 save = save.and(crate::offline::save_cache(model));
             }
@@ -5954,6 +5986,11 @@ pub fn update(event: Event, model: &mut Model) -> Cmd {
         // ---- panel ----
         Event::TogglePanel => {
             model.defer_artifact_history = false;
+            let tab_gone = model.panel_tab_availability(model.panel.tab)
+                == crate::client::TabAvailability::Absent;
+            if tab_gone {
+                model.panel.tab = crate::client::PanelTab::Files;
+            }
             model.panel.open = !model.panel.open;
             // No side chat to show: the panel's first tab.
             if model.panel.tab == crate::client::PanelTab::Empty
@@ -5976,6 +6013,11 @@ pub fn update(event: Event, model: &mut Model) -> Cmd {
         }
         Event::ShowPanel { tab } => {
             let (tab, mode) = panel_destination(&tab);
+            if model.panel_tab_availability(tab.as_str().into())
+                == crate::client::TabAvailability::Absent
+            {
+                return render();
+            }
             let mode_changed = mode.is_some_and(|mode| model.panel.files_mode != mode);
             let reload = !model.panel.open || model.panel.tab.as_str() != tab || mode_changed;
             model.panel.open = true;
@@ -7442,8 +7484,18 @@ pub fn update(event: Event, model: &mut Model) -> Cmd {
             call(model, request, route).and(sub).and(render())
         }
         Event::InspectPullRequest { key } => {
-            model.panel.open = true;
-            model.panel.tab = "pr".into();
+            // A specific PR can be inspected from a link or a phone's own
+            // screen even where the session has no PR tab. Only opening the
+            // tab itself requires it to be offered.
+            let opens_tab =
+                model.pull_request_tab_availability() != crate::client::TabAvailability::Absent;
+            if key.is_empty() && !opens_tab {
+                return render();
+            }
+            if opens_tab {
+                model.panel.open = true;
+                model.panel.tab = "pr".into();
+            }
             if key.is_empty() {
                 ensure_active_pr_loaded(model).and(render())
             } else {
@@ -8321,5 +8373,160 @@ mod git_file_diff_tests {
         set_files(&mut model, &[]);
         let _ = git_working_tree_changed(&mut model);
         assert!(model.panel.git.file_diffs.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod panel_tab_availability_tests {
+    use super::*;
+    use crate::client::TabAvailability;
+    use domovoi_model::typed::{
+        ProjectShell, SourceControlProviderInfo, ThreadShell, VcsStatusLocal, VcsWorkingTree,
+    };
+
+    fn vcs(repo: bool, provider: Option<&str>) -> VcsStatusLocal {
+        VcsStatusLocal {
+            is_repo: repo,
+            source_control_provider: provider.map(|kind| SourceControlProviderInfo {
+                kind: kind.into(),
+                name: kind.into(),
+                base_url: String::new(),
+            }),
+            has_primary_remote: provider.is_some(),
+            is_default_ref: false,
+            ref_name: None,
+            has_working_tree_changes: false,
+            working_tree: VcsWorkingTree {
+                root_path: None,
+                files: vec![],
+                insertions: 0,
+                deletions: 0,
+            },
+            branch_changes: None,
+        }
+    }
+
+    fn shell_sample() -> (serde_json::Value, serde_json::Value) {
+        let sample: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../crates/domovoi-model/tests/samples/orchestration.getArchivedShellSnapshot.json"
+        ))
+        .expect("the sample");
+        (sample["projects"][0].clone(), sample["threads"][0].clone())
+    }
+
+    /// A model with one session whose directory is `cwd`, after its git
+    /// status has arrived (or while it has not: `local` is `None`).
+    fn model_in(cwd: &str, local: Option<VcsStatusLocal>) -> Model {
+        let (mut project, mut thread) = shell_sample();
+        project["workspaceRoot"] = cwd.into();
+        thread["projectId"] = project["id"].clone();
+        thread["worktreePath"] = serde_json::Value::Null;
+        let project: ProjectShell = serde_json::from_value(project).expect("project");
+        let thread: ThreadShell = serde_json::from_value(thread).expect("thread");
+        let mut model = Model::default();
+        model.projects.push(project);
+        model.selected_thread = Some(thread.id.as_str().to_owned());
+        model.threads.push(thread);
+        model.panel.git.cwd = cwd.into();
+        model.panel.git.local = local;
+        model
+    }
+
+    fn model_with_git(cwd: &str, provider: Option<&str>) -> Model {
+        model_in(cwd, Some(vcs(true, provider)))
+    }
+
+    #[test]
+    fn tabs_follow_the_selected_sessions_directory() {
+        let model = Model::default();
+        assert_eq!(model.git_tab_availability(), TabAvailability::Absent);
+        assert_eq!(model.pull_request_tab_availability(), TabAvailability::Absent);
+
+        let plain = model_in("/plain", Some(vcs(false, None)));
+        assert_eq!(plain.git_tab_availability(), TabAvailability::Absent);
+        assert_eq!(plain.pull_request_tab_availability(), TabAvailability::Absent);
+
+        let repo = model_with_git("/repo", None);
+        assert_eq!(repo.git_tab_availability(), TabAvailability::Present);
+        assert_eq!(repo.pull_request_tab_availability(), TabAvailability::Absent);
+
+        let github = model_with_git("/repo", Some("github"));
+        assert_eq!(github.git_tab_availability(), TabAvailability::Present);
+        assert_eq!(github.pull_request_tab_availability(), TabAvailability::Present);
+
+        let gitlab = model_with_git("/repo", Some("gitlab"));
+        assert_eq!(gitlab.pull_request_tab_availability(), TabAvailability::Present);
+
+        let other = model_with_git("/repo", Some("bitbucket"));
+        assert_eq!(other.git_tab_availability(), TabAvailability::Present);
+        assert_eq!(other.pull_request_tab_availability(), TabAvailability::Absent);
+    }
+
+    #[test]
+    fn status_for_another_directory_is_not_used() {
+        let mut model = model_with_git("/repo", Some("github"));
+        model.panel.git.cwd = "/somewhere-else".into();
+        assert_eq!(model.git_tab_availability(), TabAvailability::Unknown);
+        assert_eq!(model.pull_request_tab_availability(), TabAvailability::Unknown);
+    }
+
+    #[test]
+    fn a_loading_session_does_not_hide_tabs_yet() {
+        let mut model = model_in("/repo", None);
+        model.panel.open = true;
+        let _ = update(Event::ShowPanel { tab: "git".into() }, &mut model);
+        assert_eq!(model.panel.tab.as_str(), "git");
+        model.panel.tab = "pr".into();
+        model.panel.open = false;
+        let _ = update(Event::ShowPanel { tab: "pr".into() }, &mut model);
+        assert_eq!(model.panel.tab.as_str(), "pr");
+    }
+
+    #[test]
+    fn hidden_tabs_cannot_be_opened() {
+        let mut model = model_in("/plain", Some(vcs(false, None)));
+        model.panel.open = true;
+        model.panel.tab = "files".into();
+        let _ = update(Event::ShowPanel { tab: "git".into() }, &mut model);
+        assert_eq!(model.panel.tab.as_str(), "files");
+        let _ = update(Event::ShowPanel { tab: "pr".into() }, &mut model);
+        assert_eq!(model.panel.tab.as_str(), "files");
+        let _ = update(Event::InspectPullRequest { key: "p#r#1".into() }, &mut model);
+        assert_eq!(model.panel.tab.as_str(), "files");
+
+        let mut repo = model_with_git("/repo", None);
+        repo.panel.tab = "files".into();
+        let _ = update(Event::ShowPanel { tab: "git".into() }, &mut repo);
+        assert_eq!(repo.panel.tab.as_str(), "git");
+        let _ = update(Event::ShowPanel { tab: "pr".into() }, &mut repo);
+        assert_eq!(repo.panel.tab.as_str(), "git");
+    }
+
+    #[test]
+    fn an_active_tab_gives_way_when_the_session_no_longer_offers_it() {
+        let mut model = model_with_git("/repo", Some("github"));
+        model.panel.open = true;
+        model.panel.tab = "pr".into();
+        model.panel.git.local = Some(vcs(false, None));
+        let _ = settle_panel_tab(&mut model);
+        assert!(model.panel.open);
+        assert_eq!(model.panel.tab.as_str(), "files");
+
+        let mut model = model_with_git("/repo", Some("github"));
+        model.panel.open = true;
+        model.panel.tab = "git".into();
+        model.panel.git.local = Some(vcs(false, None));
+        let _ = settle_panel_tab(&mut model);
+        assert_eq!(model.panel.tab.as_str(), "files");
+    }
+
+    #[test]
+    fn a_new_thread_leaves_the_hidden_tab_behind() {
+        let mut model = model_with_git("/repo", Some("github"));
+        model.panel.open = true;
+        model.panel.tab = "pr".into();
+        let _ = start_new_thread(&mut model, None);
+        assert_eq!(model.panel.tab.as_str(), "files");
+        assert!(model.panel.open);
     }
 }

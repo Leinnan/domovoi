@@ -106,12 +106,18 @@ impl Turn {
         }
     }
 
-    pub fn update(&mut self, thread: Option<&ThreadPageView>, switched: bool, actions: &Actions) {
+    pub fn update(
+        &mut self,
+        thread: Option<&ThreadPageView>,
+        inspect_pr: bool,
+        switched: bool,
+        actions: &Actions,
+    ) {
         let Some(thread) = thread else {
             visible(self.scroll, false);
             return;
         };
-        self.work.update(thread, actions);
+        self.work.update(thread, inspect_pr, actions);
         if switched
             || self.queue_state.0 != thread.pending_sends
             || self.queue_state.1 != thread.queued

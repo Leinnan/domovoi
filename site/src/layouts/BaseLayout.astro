@@ -1,9 +1,7 @@
 ---
-import '@fontsource-variable/fraunces/full.css';
-import '@fontsource-variable/fraunces/full-italic.css';
 import '@fontsource-variable/inter/opsz.css';
 import '@fontsource-variable/jetbrains-mono';
-import '../styles/hearth.css';
+import '../styles/site.css';
 import Navbar from '../components/Navbar.astro';
 import Footer from '../components/Footer.astro';
 import SearchModal from '../components/SearchModal.astro';
@@ -30,7 +28,7 @@ const faviconUrl = withBase('/favicon.svg');
       content="default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; font-src 'self'; connect-src 'self'; base-uri 'self'; form-action 'self'"
     />
     <meta name="referrer" content="no-referrer" />
-    <meta name="theme-color" content="#131317" data-theme-color />
+    <meta name="theme-color" content="#0b0c0e" data-theme-color />
     <title>{title}</title>
     <meta name="description" content={description} />
     <link rel="canonical" href={canonicalUrl} />
@@ -54,9 +52,9 @@ const faviconUrl = withBase('/favicon.svg');
           }
           document.documentElement.setAttribute('data-theme', theme);
           const meta = document.querySelector('meta[data-theme-color]');
-          if (meta) meta.setAttribute('content', theme === 'light' ? '#faf8f4' : '#131317');
+          if (meta) meta.setAttribute('content', theme === 'light' ? '#ffffff' : '#0b0c0e');
         } catch {
-          // Storage blocked: keep Hearth Dark default.
+          // Storage blocked: keep dark default.
         }
       })();
     </script>
@@ -69,35 +67,5 @@ const faviconUrl = withBase('/favicon.svg');
     </main>
     <Footer />
     <SearchModal />
-    <script is:inline>
-      (() => {
-        // WAI-ARIA keyboard navigation (Left/Right/Home/End) for all segmented tablists.
-        document.querySelectorAll('[role="tablist"]').forEach((tablist) => {
-          const tabs = Array.from(tablist.querySelectorAll('[role="tab"]'));
-          if (tabs.length < 2) return;
-          const syncTabStops = () => {
-            tabs.forEach((tab) => {
-              tab.tabIndex = tab.getAttribute('aria-selected') === 'true' ? 0 : -1;
-            });
-          };
-          syncTabStops();
-          tablist.addEventListener('click', syncTabStops);
-          tablist.addEventListener('keydown', (e) => {
-            const idx = tabs.indexOf(document.activeElement);
-            if (idx === -1) return;
-            let nextIdx = -1;
-            if (e.key === 'ArrowRight') nextIdx = (idx + 1) % tabs.length;
-            else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + tabs.length) % tabs.length;
-            else if (e.key === 'Home') nextIdx = 0;
-            else if (e.key === 'End') nextIdx = tabs.length - 1;
-            if (nextIdx !== -1) {
-              e.preventDefault();
-              tabs[nextIdx].click();
-              tabs[nextIdx].focus();
-            }
-          });
-        });
-      })();
-    </script>
   </body>
 </html>

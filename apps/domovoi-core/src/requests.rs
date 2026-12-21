@@ -830,6 +830,13 @@ pub fn project_favicon(cwd: &str) -> Request {
     )
 }
 
+pub fn project_resolve_icons(project_ids: &[String]) -> Request {
+    built(
+        "projects.resolveIcons",
+        json!({ "projectIds": project_ids }),
+    )
+}
+
 pub fn project_icon_thumbnail(cwd: &str, path: &str) -> Request {
     built(
         "assets.createUrl",

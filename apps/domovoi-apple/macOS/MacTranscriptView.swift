@@ -231,6 +231,9 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
         let epoch: UInt64
     }
     private var heightCache: [HeightKey: CGFloat] = [:]
+    private var warmHeightCaches: [String: [HeightKey: CGFloat]] = [:]
+    private var warmHeightOrder: [String] = []
+    private static let maxWarmThreads = 8
     private var dynamicHeights: [String: (width: Int, epoch: UInt64, height: CGFloat)] = [:]
     private var pendingHeightRowIds: Set<String> = []
     private var pendingInvalidatedIds: Set<String> = []
@@ -328,6 +331,8 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
             self.colorScheme = colorScheme
             styleEpoch &+= 1
             heightCache.removeAll(keepingCapacity: true)
+            warmHeightCaches.removeAll(keepingCapacity: true)
+            warmHeightOrder.removeAll(keepingCapacity: true)
             dynamicHeights.removeAll(keepingCapacity: true)
         }
 
@@ -339,6 +344,15 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
 
         if isThreadSwitch, !currentThreadId.isEmpty {
             saveCurrentScrollPosition(for: currentThreadId)
+            warmHeightCaches[currentThreadId] = heightCache
+            warmHeightOrder.removeAll { $0 == currentThreadId }
+            warmHeightOrder.append(currentThreadId)
+            while warmHeightOrder.count > Self.maxWarmThreads {
+                let evicted = warmHeightOrder.removeFirst()
+                warmHeightCaches.removeValue(forKey: evicted)
+            }
+            heightCache = warmHeightCaches.removeValue(forKey: thread.id) ?? [:]
+            warmHeightOrder.removeAll { $0 == thread.id }
         }
 
         self.currentChrome = thread
@@ -1107,6 +1121,19 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
         }
 
         let scale = MacTranscriptTypography.scaleFactor(for: textScale)
+        if entry.isNativeProseEligible || entry.isNativeUserEligible {
+            let vis = tableView.rows(in: scrollView.contentView.bounds)
+            let nearBottom = row >= max(0, entries.count - 30)
+            let nearVisible = vis.length > 0 && row >= max(0, vis.location - 15) && row < vis.location + vis.length + 15
+            if !nearBottom && !nearVisible {
+                if case .line(.item(let prepared)) = entry {
+                    let charsPerLine = max(24, Int((CGFloat(width) / max(6, 7.2 * scale))))
+                    let lines = max(1, (prepared.item.text.count + charsPerLine - 1) / charsPerLine)
+                    let basePad: CGFloat = entry.isNativeUserEligible ? 38 : 26
+                    return max(28, basePad + CGFloat(lines) * 18.5 * scale)
+                }
+            }
+        }
         let measured: CGFloat
         if entry.isNativeProseEligible, case .line(.item(let prepared)) = entry {
             measured = NativeProseCellView.measureHeight(prepared: prepared, contentWidth: CGFloat(width), scale: scale)
@@ -1124,6 +1151,14 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
         let entry = entries[row]
 
         if entry.isNativeProseEligible, case .line(.item(let prepared)) = entry {
+            let key = HeightKey(id: entry.id, token: entry.cacheToken, width: currentWidthBucket, epoch: styleEpoch)
+            if heightCache[key] == nil {
+                let scale = MacTranscriptTypography.scaleFactor(for: textScale)
+                let exact = NativeProseCellView.measureHeight(prepared: prepared, contentWidth: CGFloat(currentWidthBucket), scale: scale)
+                heightCache[key] = exact
+                pendingHeightRowIds.insert(entry.id)
+                scheduleHeightFlush()
+            }
             let cell = (tableView.makeView(withIdentifier: NativeProseCellView.reuseId, owner: self) as? NativeProseCellView)
                 ?? {
                     let v = NativeProseCellView()
@@ -1135,6 +1170,14 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
         }
 
         if entry.isNativeUserEligible, case .line(.item(let prepared)) = entry {
+            let key = HeightKey(id: entry.id, token: entry.cacheToken, width: currentWidthBucket, epoch: styleEpoch)
+            if heightCache[key] == nil {
+                let scale = MacTranscriptTypography.scaleFactor(for: textScale)
+                let exact = NativeUserBubbleCellView.measureHeight(prepared: prepared, contentWidth: CGFloat(currentWidthBucket), scale: scale)
+                heightCache[key] = exact
+                pendingHeightRowIds.insert(entry.id)
+                scheduleHeightFlush()
+            }
             let cell = (tableView.makeView(withIdentifier: NativeUserBubbleCellView.reuseId, owner: self) as? NativeUserBubbleCellView)
                 ?? {
                     let v = NativeUserBubbleCellView()

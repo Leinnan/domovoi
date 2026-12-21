@@ -1,11 +1,13 @@
-//! The status bar icon: Domovoi's keeper's lantern with a hearth flame inside
-//! (optically tuned for 16–22pt from the geometry in `tools/icons.py`), with a
-//! bottom-right badge for the state, drawn at start (no image assets). The
-//! lantern stays centred in all states, and badges carve a transparent knockout
-//! halo so they remain crisp over the plinth corner. The glyph is black or
-//! white to match the bar, with a green dot when a device is connected and a
-//! red exclamation badge on an error. macOS gets a template image (which the
-//! system tints) while there is no mark to colour.
+//! The status bar icon: Domovoi's fluffy cat head silhouette (from the
+//! canonical 1024-grid geometry in `tools/icons.py`), drawn at start (no image
+//! assets). The glyph is black or white to match the bar:
+//! - `Off`: faded glyph with hollow eyes and nose.
+//! - `On`: solid glyph with hollow eyes and nose.
+//! - `Connected`: solid glyph whose two eyes glow green (no corner dot).
+//! - `Error`: solid glyph with a red exclamation badge and transparent
+//!   knockout halo at bottom-right.
+//! macOS gets a template image (which the system tints) while there is no
+//! colour to show (`Off`, `On`).
 
 use super::model::IconKind;
 use tiny_skia::{
@@ -43,13 +45,11 @@ pub fn render(kind: IconKind, style: Style, size: u32) -> Vec<u8> {
     glyph.set_color_rgba8(r, g, b, glyph_alpha);
     glyph.anti_alias = true;
 
-    // Optically tuned 16–22pt keeper's lantern derived from tools/icons.py:
-    // wider silhouette, sturdier walls, enlarged bail ring and clearer flame
-    // separation so it carries the same visual weight as neighbouring menu bar
-    // glyphs. Mapped from the 1024 grid (midpoint 512, 478; height 728) to the
-    // optical centre of the 44-unit grid (22.0, 21.6) at scale 0.0475.
-    const S: f32 = 0.0475;
-    let map = |(x, y): (f32, f32)| (22.0 + (x - 512.0) * S, 21.6 + (y - 478.0) * S);
+    // Canonical 1024-grid fluffy cat silhouette from tools/icons.py:
+    // bounds x=138..886 (w=748, cx=512), y=148..846 (h=698, cy=497).
+    // Scaled to 0.0485 on the 44-unit grid (~36.3 x 33.9 units, crisp margins).
+    const S: f32 = 0.0485;
+    let map = |(x, y): (f32, f32)| (22.0 + (x - 512.0) * S, 22.0 + (y - 497.0) * S);
     let trace = |builder: &mut PathBuilder, start: (f32, f32), ops: &[Op]| {
         let (x, y) = map(start);
         builder.move_to(x, y);
@@ -68,84 +68,56 @@ pub fn render(kind: IconKind, style: Style, size: u32) -> Vec<u8> {
         builder.close();
     };
 
-    // 1. Top bail ring (filled even-odd separately so the ring/cap overlap never cancels out).
-    let mut ring = PathBuilder::new();
-    for radius in [68.0_f32, 30.0] {
-        let (cx, cy) = map((512.0, 182.0));
-        if let Some(oval) = tiny_skia::Rect::from_xywh(
-            cx - radius * S,
-            cy - radius * S,
-            2.0 * radius * S,
-            2.0 * radius * S,
-        ) {
-            ring.push_oval(oval);
-        }
-    }
-    if let Some(path) = ring.finish() {
-        pixmap.fill_path(&path, &glyph, FillRule::EvenOdd, scale, None);
-    }
+    let left_eye_ops = [
+        Op::Cubic((366.0, 476.0), (424.0, 482.0), (452.0, 520.0)),
+        Op::Cubic((424.0, 556.0), (366.0, 558.0), (332.0, 512.0)),
+    ];
+    let right_eye_ops = [
+        Op::Cubic((658.0, 476.0), (600.0, 482.0), (572.0, 520.0)),
+        Op::Cubic((600.0, 556.0), (658.0, 558.0), (692.0, 512.0)),
+    ];
 
-    // 2. Tapered lantern body with arched window cut out by the even-odd rule.
-    let mut frame = PathBuilder::new();
+    // 1. Fluffy cat head silhouette with eyes and nose punched out even-odd.
+    let mut cat = PathBuilder::new();
     trace(
-        &mut frame,
-        (452.79, 252.29),
+        &mut cat,
+        (512.0, 246.0),
         &[
-            Op::Cubic((485.49, 238.88), (538.51, 238.88), (571.21, 252.29)),
-            Op::Line((801.80, 346.89)),
-            Op::Cubic((814.06, 351.92), (814.62, 361.25), (803.06, 367.73)),
-            Op::Line((786.22, 377.16)),
-            Op::Cubic((779.47, 380.94), (773.36, 390.24), (772.57, 397.93)),
-            Op::Line((737.43, 740.07)),
-            Op::Cubic((736.64, 747.76), (741.44, 757.11), (748.16, 760.95)),
-            Op::Line((760.64, 768.08)),
-            Op::Cubic((770.23, 773.56), (778.00, 786.95), (778.00, 798.00)),
-            Op::Line((778.00, 812.00)),
-            Op::Cubic((778.00, 828.57), (764.57, 842.00), (748.00, 842.00)),
-            Op::Line((276.00, 842.00)),
-            Op::Cubic((259.43, 842.00), (246.00, 828.57), (246.00, 812.00)),
-            Op::Line((246.00, 798.00)),
-            Op::Cubic((246.00, 786.95), (253.77, 773.56), (263.36, 768.08)),
-            Op::Line((275.84, 760.95)),
-            Op::Cubic((282.56, 757.11), (287.36, 747.76), (286.57, 740.07)),
-            Op::Line((251.43, 397.93)),
-            Op::Cubic((250.64, 390.24), (244.53, 380.94), (237.78, 377.16)),
-            Op::Line((220.94, 367.73)),
-            Op::Cubic((209.38, 361.25), (209.94, 351.92), (222.20, 346.89)),
+            Op::Cubic((456.0, 246.0), (404.0, 258.0), (362.0, 280.0)),
+            Op::Line((250.0, 156.0)),
+            Op::Cubic((234.0, 138.0), (208.0, 150.0), (212.0, 178.0)),
+            Op::Line((234.0, 374.0)),
+            Op::Cubic((194.0, 424.0), (174.0, 486.0), (174.0, 542.0)),
+            Op::Cubic((150.0, 562.0), (134.0, 588.0), (138.0, 614.0)),
+            Op::Cubic((162.0, 630.0), (186.0, 638.0), (212.0, 642.0)),
+            Op::Cubic((188.0, 672.0), (182.0, 704.0), (198.0, 726.0)),
+            Op::Cubic((226.0, 734.0), (256.0, 734.0), (286.0, 728.0)),
+            Op::Cubic((334.0, 794.0), (418.0, 846.0), (512.0, 846.0)),
+            Op::Cubic((606.0, 846.0), (690.0, 794.0), (738.0, 728.0)),
+            Op::Cubic((768.0, 734.0), (798.0, 734.0), (826.0, 726.0)),
+            Op::Cubic((842.0, 704.0), (836.0, 672.0), (812.0, 642.0)),
+            Op::Cubic((838.0, 638.0), (862.0, 630.0), (886.0, 614.0)),
+            Op::Cubic((890.0, 588.0), (874.0, 562.0), (850.0, 542.0)),
+            Op::Cubic((850.0, 486.0), (830.0, 424.0), (790.0, 374.0)),
+            Op::Line((812.0, 178.0)),
+            Op::Cubic((816.0, 150.0), (790.0, 138.0), (774.0, 156.0)),
+            Op::Line((662.0, 280.0)),
+            Op::Cubic((620.0, 258.0), (568.0, 246.0), (512.0, 246.0)),
         ],
     );
-    // Arched window cutout.
+    trace(&mut cat, (332.0, 512.0), &left_eye_ops);
+    trace(&mut cat, (692.0, 512.0), &right_eye_ops);
     trace(
-        &mut frame,
-        (512.0, 404.0),
+        &mut cat,
+        (476.0, 626.0),
         &[
-            Op::Cubic((601.47, 404.0), (698.0, 476.53), (698.0, 566.0)),
-            Op::Line((672.0, 716.0)),
-            Op::Cubic((672.0, 730.36), (660.36, 742.0), (646.0, 742.0)),
-            Op::Line((378.0, 742.0)),
-            Op::Cubic((363.64, 742.0), (352.0, 730.36), (352.0, 716.0)),
-            Op::Line((326.0, 566.0)),
-            Op::Cubic((326.0, 476.53), (422.53, 404.0), (512.0, 404.0)),
+            Op::Cubic((496.0, 616.0), (528.0, 616.0), (548.0, 626.0)),
+            Op::Cubic((542.0, 648.0), (526.0, 668.0), (512.0, 674.0)),
+            Op::Cubic((498.0, 668.0), (482.0, 648.0), (476.0, 626.0)),
         ],
     );
-    if let Some(path) = frame.finish() {
+    if let Some(path) = cat.finish() {
         pixmap.fill_path(&path, &glyph, FillRule::EvenOdd, scale, None);
-    }
-
-    // 3. Solid hearth flame inside the lantern window.
-    let mut flame = PathBuilder::new();
-    trace(
-        &mut flame,
-        (512.0, 480.0),
-        &[
-            Op::Cubic((531.68, 526.0), (594.0, 572.0), (594.0, 624.9)),
-            Op::Cubic((594.0, 698.5), (556.28, 710.0), (512.0, 710.0)),
-            Op::Cubic((467.72, 710.0), (430.0, 698.5), (430.0, 624.9)),
-            Op::Cubic((430.0, 572.0), (492.32, 526.0), (512.0, 480.0)),
-        ],
-    );
-    if let Some(path) = flame.finish() {
-        pixmap.fill_path(&path, &glyph, FillRule::Winding, scale, None);
     }
 
     let mut clear = Paint::default();
@@ -156,18 +128,18 @@ pub fn render(kind: IconKind, style: Style, size: u32) -> Vec<u8> {
     mark.anti_alias = true;
     match kind {
         IconKind::Connected => {
-            // Transparent knockout halo around the bottom-right status dot.
-            if let Some(halo) = PathBuilder::from_circle(35.0, 35.0, 7.8) {
-                pixmap.fill_path(&halo, &clear, FillRule::Winding, scale, None);
-            }
-            // A filled dot: green where colour is allowed.
+            // Light up both almond eyes green where colour is allowed (solid
+            // black in template mode) instead of adding a bottom-right dot.
             mark.set_color(if style == Style::Template {
                 Color::BLACK
             } else {
                 Color::from_rgba8(52, 199, 89, 255)
             });
-            if let Some(dot) = PathBuilder::from_circle(35.0, 35.0, 5.5) {
-                pixmap.fill_path(&dot, &mark, FillRule::Winding, scale, None);
+            let mut eyes = PathBuilder::new();
+            trace(&mut eyes, (332.0, 512.0), &left_eye_ops);
+            trace(&mut eyes, (692.0, 512.0), &right_eye_ops);
+            if let Some(path) = eyes.finish() {
+                pixmap.fill_path(&path, &mark, FillRule::Winding, scale, None);
             }
         }
         IconKind::Error => {
@@ -293,13 +265,17 @@ mod tests {
     }
 
     #[test]
-    fn lantern_is_centered_and_stable_across_states() {
+    fn cat_is_centered_and_stable_across_states() {
         const SIZE: u32 = 44;
         let on = render(IconKind::On, Style::Template, SIZE);
         let connected = render(IconKind::Connected, Style::Template, SIZE);
         let error = render(IconKind::Error, Style::Template, SIZE);
 
-        let alpha = |buf: &[u8], x: u32, y: u32| buf[((y * SIZE + x) * 4 + 3) as usize];
+        let pixel = |buf: &[u8], x: u32, y: u32| {
+            let i = ((y * SIZE + x) * 4) as usize;
+            (buf[i], buf[i + 1], buf[i + 2], buf[i + 3])
+        };
+        let alpha = |buf: &[u8], x: u32, y: u32| pixel(buf, x, y).3;
 
         let (mut min_x, mut max_x, mut min_y, mut max_y) = (SIZE, 0, SIZE, 0);
         for y in 0..SIZE {
@@ -317,38 +293,54 @@ mod tests {
         let cy = (min_y + max_y) as f32 / 2.0;
         assert!(
             (cx - canvas_mid).abs() <= 0.5,
-            "lantern horizontal centre {cx} drifted from {canvas_mid} (x={min_x}..={max_x})"
+            "cat horizontal centre {cx} drifted from {canvas_mid} (x={min_x}..={max_x})"
         );
         assert!(
             (cy - canvas_mid).abs() <= 1.0,
-            "lantern vertical centre {cy} drifted from {canvas_mid} (y={min_y}..={max_y})"
+            "cat vertical centre {cy} drifted from {canvas_mid} (y={min_y}..={max_y})"
         );
         assert!(
             min_y >= 3 && max_y <= SIZE - 4,
-            "lantern needs breathing room (y={min_y}..={max_y})"
+            "cat needs breathing room (y={min_y}..={max_y})"
         );
 
-        // Top half stays byte-for-byte identical when badges appear at bottom-right.
-        let half = (SIZE * (SIZE / 2) * 4) as usize;
+        // Top rows (ears & forehead, above the eyes at y=21) stay identical across states.
+        let top_rows = (SIZE * 20 * 4) as usize;
         assert_eq!(
-            &on[..half],
-            &connected[..half],
-            "connected badge must not shift the lantern"
+            &on[..top_rows],
+            &connected[..top_rows],
+            "connected eyes must not shift the cat"
         );
         assert_eq!(
-            &on[..half],
-            &error[..half],
-            "error badge must not shift the lantern"
+            &on[..top_rows],
+            &error[..top_rows],
+            "error badge must not shift the cat"
         );
 
-        // The knockout halo clears the plinth corner between the badge and lantern.
+        // Connected has no bottom-right corner dot (corner stays identical to On).
+        assert_eq!(
+            pixel(&on, 35, 35),
+            pixel(&connected, 35, 35),
+            "connected state should not draw a bottom-right dot"
+        );
+
+        // Eyes are transparent in On and lit green in Connected (OnDark / OnLight).
+        let on_dark = render(IconKind::On, Style::OnDark, SIZE);
+        let conn_dark = render(IconKind::Connected, Style::OnDark, SIZE);
+        let left_eye = pixel(&on_dark, 16, 22);
+        let right_eye = pixel(&on_dark, 27, 22);
+        assert!(left_eye.3 < 30, "expected hollow left eye in On, got {left_eye:?}");
+        assert!(right_eye.3 < 30, "expected hollow right eye in On, got {right_eye:?}");
+
+        let left_eye_c = pixel(&conn_dark, 16, 22);
+        let right_eye_c = pixel(&conn_dark, 27, 22);
         assert!(
-            alpha(&on, 28, 37) > 200,
-            "expected solid plinth at (28, 37)"
+            left_eye_c.3 > 200 && left_eye_c.1 > 150 && left_eye_c.0 < 120,
+            "expected green left eye in Connected, got {left_eye_c:?}"
         );
         assert!(
-            alpha(&connected, 28, 37) < 30,
-            "expected transparent halo cutout at (28, 37)"
+            right_eye_c.3 > 200 && right_eye_c.1 > 150 && right_eye_c.0 < 120,
+            "expected green right eye in Connected, got {right_eye_c:?}"
         );
     }
 

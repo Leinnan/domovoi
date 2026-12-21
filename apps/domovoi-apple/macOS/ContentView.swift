@@ -29,8 +29,10 @@ struct ContentView: View {
                 } actions: {
                     Button("Retry") { core.launch() }
                 }
-            } else if core.keychainState != .ready {
+            } else if core.keychainState != .ready && !core.hasLaunchSnapshot {
                 ProgressView("Checking Keychain access…")
+            } else if core.keychainState != .ready && core.hasLaunchSnapshot {
+                MainView(core: core, addServer: { addingServer = true })
             } else if connection.serverChanged && !addingServer {
                 ServerChangedView(core: core) { addingServer = true }
             } else if showMain && !addingServer {

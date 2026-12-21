@@ -304,7 +304,7 @@ struct ComposerPane: View {
                 if composer.showsInteractionMode || planning {
                     ComposerChip(selected: planning, tint: Tint.plan, help: "Plan first, then act (⇧⇥)", action: { commands.togglePlan(core: core) }) {
                         Image(systemName: "list.bullet.clipboard")
-                        Text("Plan")
+                        Text("Plan").lineLimit(1).fixedSize()
                     }
                     .accessibilityLabel("Plan first")
                     .accessibilityValue(planning ? "On" : "Off")
@@ -320,10 +320,10 @@ struct ComposerPane: View {
                     ComposerChip(help: hasEffort ? "Reasoning effort and model options (⌘[ and ⌘])" : "Model options", action: { toggle(.effort) }) {
                         if hasEffort {
                             EffortMeter(levels: levels, selected: index)
-                            Text(label ?? "Effort")
+                            Text(label ?? "Effort").lineLimit(1).fixedSize()
                         } else {
                             Image(systemName: "slider.horizontal.3")
-                            Text("Options")
+                            Text("Options").lineLimit(1).fixedSize()
                         }
                     }
                     .popover(isPresented: shown(.effort), arrowEdge: .top) { OptionPopover(core: core, option: .effort) }
@@ -335,7 +335,7 @@ struct ComposerPane: View {
                 let label = composer.runtimeModes.first { $0.value == mode }?.label ?? mode
                 ComposerChip(selected: mode == "full-access", tint: Tint.caution, help: "Permissions: \(label)", action: { toggle(.permissions) }) {
                     Image(systemName: ModeInfo.permissionIcon(mode))
-                    Text(ModeInfo.permissionShort(mode, label: label))
+                    Text(ModeInfo.permissionShort(mode, label: label)).lineLimit(1).fixedSize()
                 }
                 .popover(isPresented: shown(.permissions), arrowEdge: .top) { OptionPopover(core: core, option: .permissions) }
                 .accessibilityLabel("Permissions")
@@ -779,6 +779,7 @@ struct ComposerChip<Content: View>: View {
         Button(action: action) {
             HStack(spacing: Space.tight) { content() }
                 .font(.callout.weight(.medium))
+                .lineLimit(1)
                 .foregroundStyle(selected ? AnyShapeStyle(.white) : AnyShapeStyle(.primary))
                 .padding(.horizontal, Space.s + Space.xxs)
                 .frame(minHeight: 28)

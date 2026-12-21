@@ -200,12 +200,19 @@ async fn refresh_providers(
         let force = input.fresh.unwrap_or(true);
         for id in targets {
             if crate::antigravity::instances().contains(&id) {
-                let wait = if force {
-                    std::time::Duration::ZERO
+                if force {
+                    let _ = crate::antigravity::limits::refresh_now(
+                        &id,
+                        std::time::Duration::ZERO,
+                        std::time::Duration::from_secs(10),
+                    )
+                    .await;
                 } else {
-                    crate::antigravity::limits::AFTER_TURN
-                };
-                crate::antigravity::limits::refresh(&id, wait);
+                    crate::antigravity::limits::refresh(
+                        &id,
+                        crate::antigravity::limits::AFTER_TURN,
+                    );
+                }
             }
         }
         let all = ctx.state.providers.snapshot().await;

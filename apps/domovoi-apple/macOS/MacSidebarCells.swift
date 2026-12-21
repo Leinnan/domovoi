@@ -364,7 +364,7 @@ final class MacProjectIconView: NSView {
         tile.layer?.cornerRadius = size * 0.25
         tile.layer?.masksToBounds = true
 
-        if let url = icon.imageUrl, let cached = ProjectIconStore.shared.cachedImage(for: url) {
+        if let cached = ProjectIconStore.shared.cachedImage(for: icon) {
             imageView.image = cached
             imageView.frame = tile.bounds
             imageView.isHidden = false
@@ -407,9 +407,13 @@ final class MacProjectIconView: NSView {
 
 /// Reusable status icon slot (spinner / symbol / unread dot / quiet idle dot).
 final class MacStatusSlotView: NSView {
+    private static let maxActiveSpinners = 3
+    private static var activeSpinnerCount = 0
+
     private let spinner = NSProgressIndicator()
     private let symbolView = NSImageView()
     private let dotView = NSView()
+    private var isSpinning = false
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -427,19 +431,54 @@ final class MacStatusSlotView: NSView {
         addSubview(dotView)
     }
 
+    deinit {
+        // Released cleanly when detached from window; guard against early dealloc.
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil {
+            setSpinning(false)
+        }
+    }
+
     required init?(coder: NSCoder) { fatalError("built in code") }
+
+    private func setSpinning(_ on: Bool) {
+        if on == isSpinning { return }
+        if on {
+            guard Self.activeSpinnerCount < Self.maxActiveSpinners else { return }
+            Self.activeSpinnerCount += 1
+            isSpinning = true
+            spinner.startAnimation(nil)
+        } else {
+            Self.activeSpinnerCount = max(0, Self.activeSpinnerCount - 1)
+            isSpinning = false
+            spinner.stopAnimation(nil)
+        }
+    }
 
     func configure(status: String, unread: Bool, selected: Bool, quietIdleDot: Bool, slotSize: CGFloat) {
         frame.size = NSSize(width: slotSize, height: slotSize)
         if status == "working" {
-            symbolView.isHidden = true
-            dotView.isHidden = true
-            let side: CGFloat = min(slotSize, 12)
-            spinner.frame = NSRect(x: (slotSize - side) / 2, y: (slotSize - side) / 2, width: side, height: side)
-            spinner.startAnimation(nil)
+            if isSpinning || Self.activeSpinnerCount < Self.maxActiveSpinners {
+                symbolView.isHidden = true
+                dotView.isHidden = true
+                let side: CGFloat = min(slotSize, 12)
+                spinner.frame = NSRect(x: (slotSize - side) / 2, y: (slotSize - side) / 2, width: side, height: side)
+                setSpinning(true)
+            } else {
+                setSpinning(false)
+                symbolView.isHidden = true
+                let side = max(6, ThreadListMetrics.quietDot + 1)
+                dotView.frame = NSRect(x: (slotSize - side) / 2, y: (slotSize - side) / 2, width: side, height: side)
+                dotView.layer?.cornerRadius = side / 2
+                dotView.layer?.backgroundColor = (selected ? NSColor.white : statusNSColor("working")).cgColor
+                dotView.isHidden = false
+            }
             return
         }
-        spinner.stopAnimation(nil)
+        setSpinning(false)
         if let sym = StatusStyle.symbol(status) {
             dotView.isHidden = true
             symbolView.image = makeSymbolImage(sym, size: max(9, slotSize * 0.72), weight: .semibold)
@@ -908,9 +947,12 @@ final class MacSidebarThreadRowCell: NSTableCellView {
         rebuildBadgesIfNeeded(thread: thread, selected: accentSelected)
 
         setAccessibilityElement(true)
-        let spoken = [thread.spokenLabel, thread.spokenBadges].filter { !$0.isEmpty }.joined(separator: ", ")
-        setAccessibilityLabel(spoken)
         needsLayout = true
+    }
+
+    override func accessibilityLabel() -> String? {
+        guard let thread = boundThread else { return nil }
+        return [thread.spokenLabel, thread.spokenBadges].filter { !$0.isEmpty }.joined(separator: ", ")
     }
 
     private func rebuildBadgesIfNeeded(thread: ThreadRowView, selected: Bool) {

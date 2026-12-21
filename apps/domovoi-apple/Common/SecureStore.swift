@@ -37,12 +37,36 @@ final class SecureStore: @unchecked Sendable {
         return nil
     }
 
+    private static let lzfseMagic = Data([0x44, 0x56, 0x4C, 0x5A]) // "DVLZ"
+
+    private static func readCacheFile(_ file: URL) -> String? {
+        guard let raw = try? Data(contentsOf: file) else { return nil }
+        if raw.count > 4, raw.prefix(4) == lzfseMagic {
+            let compressed = raw.dropFirst(4) as NSData
+            guard let decompressed = try? compressed.decompressed(using: .lzfse) else { return nil }
+            return String(data: decompressed as Data, encoding: .utf8)
+        }
+        return String(data: raw, encoding: .utf8)
+    }
+
+    private static func writeCacheFile(_ file: URL, _ value: String) -> Bool {
+        try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let raw = Data(value.utf8)
+        if raw.count >= 4096, let compressed = try? (raw as NSData).compressed(using: .lzfse) {
+            var out = Data(capacity: 4 + compressed.length)
+            out.append(lzfseMagic)
+            out.append(compressed as Data)
+            return (try? out.write(to: file, options: .atomic)) != nil
+        }
+        return (try? raw.write(to: file, options: .atomic)) != nil
+    }
+
     func lookup(_ key: String) -> Lookup {
         lock.lock()
         defer { lock.unlock() }
         if memoryOnly { return memory[key].map(Lookup.found) ?? .missing }
         if let file = Self.cacheFile(key) {
-            return (try? String(contentsOf: file, encoding: .utf8)).map(Lookup.found) ?? .missing
+            return Self.readCacheFile(file).map(Lookup.found) ?? .missing
         }
         if useFile {
             switch readFile() {
@@ -62,8 +86,7 @@ final class SecureStore: @unchecked Sendable {
             return true
         }
         if let file = Self.cacheFile(key) {
-            try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-            return (try? value.write(to: file, atomically: true, encoding: .utf8)) != nil
+            return Self.writeCacheFile(file, value)
         }
         if useFile { return updateFile { $0[key] = value } }
         return keychainWrite(key, value) == errSecSuccess

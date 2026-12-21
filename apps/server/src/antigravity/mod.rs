@@ -807,7 +807,7 @@ pub fn browser_url_line(url: &str) -> String {
 
 /// A certificate bundle for the agent's bundled Python on Linux, which may
 /// look where this distribution has none.
-fn ca_bundle() -> Option<String> {
+pub(crate) fn ca_bundle() -> Option<String> {
     if !cfg!(target_os = "linux")
         || std::env::var_os("SSL_CERT_FILE").is_some()
         || std::env::var_os("SSL_CERT_DIR").is_some()

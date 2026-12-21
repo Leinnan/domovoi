@@ -90,8 +90,10 @@ struct DomovoiApp: App {
                 Button("Show All Files") { core.update(.showPanel(tab: "files")) }
                     .keyboardShortcut("e", modifiers: [.command, .shift])
                 // ⇧⌘G is Find Previous, as everywhere on the Mac.
-                Button("Show Git") { core.update(.showPanel(tab: "git")) }
-                    .keyboardShortcut("g", modifiers: [.command, .option])
+                if core.view.panel.gitTab != .absent {
+                    Button("Show Git") { core.update(.showPanel(tab: "git")) }
+                        .keyboardShortcut("g", modifiers: [.command, .option])
+                }
             }
             // Nothing here prints: ⌘P is Go to File, as in editors.
             CommandGroup(replacing: .printItem) {}

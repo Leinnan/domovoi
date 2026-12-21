@@ -125,10 +125,14 @@ pub fn available(model: &Model) -> bool {
             let Some(cwd) = model.thread_cwd(id) else {
                 return false;
             };
-            // When git status for this folder is known, require a git repo with a remote.
+            // When git status for this folder is known, require a git repo
+            // whose remote is on a host this flow supports (GitHub or GitLab).
             if model.panel.git.cwd == cwd
                 && let Some(local) = &model.panel.git.local
-                && (!local.is_repo || !local.has_primary_remote)
+                && (!local.is_repo
+                    || !local.has_primary_remote
+                    || model.pull_request_tab_availability()
+                        == crate::client::TabAvailability::Absent)
             {
                 return false;
             }

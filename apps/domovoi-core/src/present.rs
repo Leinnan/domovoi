@@ -45,6 +45,13 @@ pub const PROJECT_COLORS: [&str; 18] = [
 ];
 
 pub fn project_identity(title: &str) -> (String, &'static str) {
+    thread_local! {
+        static CACHE: std::cell::RefCell<FxHashMap<String, (String, &'static str)>> =
+            std::cell::RefCell::new(FxHashMap::default());
+    }
+    if let Some(hit) = CACHE.with(|cache| cache.borrow().get(title).cloned()) {
+        return hit;
+    }
     use unicode_normalization::UnicodeNormalization;
     let normalized: String = title.nfkc().collect();
     let name = normalized.trim();
@@ -87,7 +94,15 @@ pub fn project_identity(title: &str) -> (String, &'static str) {
     let index = seed.chars().fold(0, |index, c| {
         (index * 31 + c as usize) % PROJECT_COLORS.len()
     });
-    (text, PROJECT_COLORS[index])
+    let result = (text, PROJECT_COLORS[index]);
+    CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        if map.len() >= 1024 {
+            map.clear();
+        }
+        map.insert(title.to_owned(), result.clone());
+    });
+    result
 }
 
 pub fn monogram(title: &str) -> String {
@@ -3304,9 +3319,10 @@ fn limits_of(now_ms: i64, p: &domovoi_model::typed::ServerProvider) -> Option<Pr
 /// The windows that count for a thread's model. A provider signed in to
 /// several accounts (pi, OpenCode) names the account of a window in
 /// `provider_ids`, and a model is `<account>/<id>`: such a window counts only
-/// for that account's models. A model that names no account (pi's default)
-/// keeps them all.
+/// for that account's models. Antigravity meters `gemini-*` and `3p-*`
+/// (Claude & GPT) separately, so a thread header meter shows only its family.
 fn limits_for_model(
+    provider: &domovoi_model::typed::ServerProvider,
     limits: &domovoi_model::typed::ServerProviderUsageLimits,
     model: &str,
 ) -> domovoi_model::typed::ServerProviderUsageLimits {
@@ -3328,6 +3344,43 @@ fn limits_for_model(
             .cloned()
             .collect();
         limits.windows = kept.into();
+    } else if provider.driver.as_str() == "antigravity" {
+        let slug = provider
+            .models
+            .iter()
+            .find(|m| {
+                m.aliases
+                    .as_ref()
+                    .is_some_and(|a| a.iter().any(|x| x == model))
+            })
+            .map(|m| m.slug.as_str())
+            .unwrap_or(model);
+        let lower = slug.trim().to_ascii_lowercase();
+        let model_pool = if lower.starts_with("gemini-") {
+            Some("gemini")
+        } else if lower.starts_with("claude-") || lower.starts_with("gpt-") {
+            Some("3p")
+        } else {
+            None
+        };
+        if let Some(m_pool) = model_pool {
+            let kept: Vec<_> = limits
+                .windows
+                .iter()
+                .filter(|w| {
+                    let w_pool = if w.id.starts_with("gemini-") {
+                        Some("gemini")
+                    } else if w.id.starts_with("3p-") {
+                        Some("3p")
+                    } else {
+                        None
+                    };
+                    w_pool.is_none_or(|p| p == m_pool)
+                })
+                .cloned()
+                .collect();
+            limits.windows = kept.into();
+        }
     }
     limits
 }
@@ -3399,8 +3452,8 @@ fn session_usage(model: &Model, page: &ThreadPageView) -> Option<SessionUsageVie
                 && p.instance_id.as_str() == page.provider_instance_id
         });
         let reported = provider
-            .and_then(|p| p.usage_limits.as_ref())
-            .map(|l| limits_for_model(l, &page.model));
+            .and_then(|p| Some((p, p.usage_limits.as_ref()?)))
+            .map(|(p, l)| limits_for_model(p, l, &page.model));
         let reported = reported.as_ref();
         let mut limits = provider
             .zip(reported)
@@ -4422,6 +4475,17 @@ fn file_tree(model: &Model, dir: &str, depth: u32, out: &mut Vec<FileEntryView>)
 
 fn panel(model: &Model, collected_artifacts: &[crate::artifacts::CollectedArtifact]) -> PanelView {
     let p = &model.panel;
+    let git_tab = model.git_tab_availability();
+    let pull_request_tab = model.pull_request_tab_availability();
+    let tab = if (p.tab == crate::client::PanelTab::Git
+        && git_tab == crate::client::TabAvailability::Absent)
+        || (p.tab == crate::client::PanelTab::PullRequest
+            && pull_request_tab == crate::client::TabAvailability::Absent)
+    {
+        crate::client::PanelTab::Files
+    } else {
+        p.tab
+    };
     let files = match &p.diff.files_override {
         Some(f) => f.clone(),
         None => p.diff.files().to_vec(),
@@ -4480,13 +4544,15 @@ fn panel(model: &Model, collected_artifacts: &[crate::artifacts::CollectedArtifa
     PanelView {
         open: p.open,
         tab: if matches!(
-            p.tab,
+            tab,
             crate::client::PanelTab::Empty | crate::client::PanelTab::Diff
         ) {
             crate::client::PanelTab::Files
         } else {
-            p.tab
+            tab
         },
+        git_tab,
+        pull_request_tab,
         files_mode: if p.tab == crate::client::PanelTab::Diff {
             crate::client::FilesMode::Changes
         } else {
@@ -5012,7 +5078,12 @@ pub fn palette_items(model: &Model) -> Vec<PaletteItemView> {
         ("artifacts", "Show artifacts", "⌘⇧A", thread_selected),
         ("terminal", "Show terminal", "", thread_selected),
         ("files", "Show files", "", true),
-        ("git", "Show git", "", true),
+        (
+            "git",
+            "Show git",
+            "",
+            model.git_tab_availability() != crate::client::TabAvailability::Absent,
+        ),
         ("find", "Find in thread", "⌘F", thread_selected),
         (
             "go-to-file",
@@ -7599,6 +7670,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn panel_view_carries_session_tab_availability() {
+        let view = view(&Model::default());
+        assert_eq!(view.panel.git_tab, crate::client::TabAvailability::Absent);
+        assert_eq!(
+            view.panel.pull_request_tab,
+            crate::client::TabAvailability::Absent
+        );
+
+        let mut model = Model::default();
+        model.palette = Some(Default::default());
+        assert!(
+            palette_items(&model)
+                .iter()
+                .all(|item| item.id != "action:git")
+        );
+    }
+
+    #[test]
     fn system_notices_keep_their_words_and_name_their_author() {
         let message = "**Warning:** We're changing auto mode to no longer charge for classifier requests. This session uses api.deepseek.com. https://code.claude.com/docs/en/auto-mode-classifier-billing";
         let mut row = ItemView::default();
@@ -7764,5 +7853,56 @@ mod tests {
             Some(2),
             "case doesn't matter"
         );
+    }
+
+    #[test]
+    fn limits_for_model_filters_antigravity_pools() {
+        let provider: domovoi_model::typed::ServerProvider = serde_json::from_value(
+            serde_json::json!({
+                "instanceId": "antigravity",
+                "driver": "antigravity",
+                "displayName": "Antigravity",
+                "enabled": true,
+                "installed": true,
+                "status": "ready",
+                "auth": { "status": "authenticated" },
+                "checkedAt": "2026-12-01T00:00:00.000Z",
+                "models": [
+                    { "slug": "gemini-3.8-flash-high", "name": "Gemini Flash", "aliases": ["antigravity-default"], "isCustom": false, "isDefault": true },
+                    { "slug": "claude-sonnet-4-6", "name": "Claude Sonnet", "isCustom": false, "isDefault": false }
+                ],
+                "slashCommands": [],
+                "skills": []
+            }),
+        )
+        .unwrap();
+        let limits: domovoi_model::typed::ServerProviderUsageLimits = serde_json::from_value(
+            serde_json::json!({
+                "checkedAt": "2026-12-01T00:00:00.000Z",
+                "windows": [
+                    { "id": "gemini-5h", "kind": "session", "label": "Gemini · 5-hour", "usedPercent": 20 },
+                    { "id": "3p-5h", "kind": "session", "label": "Claude & GPT · 5-hour", "usedPercent": 80 }
+                ]
+            }),
+        )
+        .unwrap();
+        let gem: Vec<_> = limits_for_model(&provider, &limits, "gemini-3.8-flash-high")
+            .windows
+            .into_iter()
+            .map(|w| w.id.clone())
+            .collect();
+        assert_eq!(gem, vec!["gemini-5h"]);
+        let alias: Vec<_> = limits_for_model(&provider, &limits, "antigravity-default")
+            .windows
+            .into_iter()
+            .map(|w| w.id.clone())
+            .collect();
+        assert_eq!(alias, vec!["gemini-5h"]);
+        let claude: Vec<_> = limits_for_model(&provider, &limits, "claude-sonnet-4-6")
+            .windows
+            .into_iter()
+            .map(|w| w.id.clone())
+            .collect();
+        assert_eq!(claude, vec!["3p-5h"]);
     }
 }

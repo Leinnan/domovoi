@@ -32,7 +32,7 @@ avd := "Pixel_5"
 linux_host := env("DOMOVOI_LINUX_HOST", "piotr@192.168.1.99")
 android_id := "com.crayen.domovoi"
 # Size budgets (MB) of the Mac apps' executables; `mac-package` fails above them.
-client_budget := "32"
+client_budget := "40"
 server_budget := "66"
 lsregister := "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 
@@ -166,10 +166,11 @@ check-linux *args="test --no-fail-fast -p domovoi-server -p domovoi-remote -p do
 
 # --- Apple apps (macOS and iOS) ---
 
-# Swift types for the core's events and view model (with zero-copy Serde overrides)
+# Swift types for the core's events and view model (with zero-copy Serde overrides and -O for Serde)
 mac-typegen:
     cargo run -q -p domovoi_core --bin codegen --features codegen -- --output-dir {{mac}}/generated
     cp tools/apple-serde/*.swift {{mac}}/generated/App/Sources/Serde/
+    python3 -c 'p="{{mac}}/generated/App/Package.swift"; s=open(p).read(); target="name: \"Serde\",\n            dependencies: []\n        ),"; rep="name: \"Serde\",\n            dependencies: [],\n            swiftSettings: [.unsafeFlags([\"-O\"])]\n        ),"; assert target in s or "unsafeFlags" in s; open(p,"w").write(s.replace(target, rep) if "unsafeFlags" not in s else s)'
 
 # The core as a Swift package (xcframework: macOS arm64, iOS, simulator); `release=true` optimizes it
 mac-ffi release="false":

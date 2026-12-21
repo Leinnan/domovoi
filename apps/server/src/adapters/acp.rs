@@ -2442,9 +2442,10 @@ impl AcpSession {
         }
         let prompt = self.prompt(&input);
         // Where the agent's session log stands, to read what this prompt adds to it.
-        let log_mark = self.antigravity.as_ref().and_then(|a| {
-            crate::antigravity::protocol::log_mark(&a.profile_home, &self.session_id)
+        let log_snapshot = self.antigravity.as_ref().and_then(|a| {
+            crate::antigravity::protocol::log_snapshot(&a.profile_home, &self.session_id)
         });
+        let log_mark = log_snapshot.map(|m| m.idx);
         if !begun
             && let Some(ag) = &self.antigravity
             && !ag.mcp_waited.swap(true, Ordering::SeqCst)
@@ -2497,6 +2498,7 @@ impl AcpSession {
         let mut interrupted = false;
         let mut prompt_done = begun;
         let mut message_questions_ready = false;
+        let mut ag_usage_limit_hit = false;
         let mut awaiting_background = begun;
         // Claude is in a turn it began itself, which its result ends.
         let mut own_turn = begun;
@@ -2602,17 +2604,29 @@ impl AcpSession {
                     if let (Ok(Ok(r)), Some(a)) = (&answer, &self.antigravity)
                         && !interrupted
                         && r["stopReason"] != "cancelled"
-                        && let Some(failure) = crate::antigravity::protocol::outcome(&a.profile_home, &self.session_id, log_mark, r["stopReason"].as_str())
+                        && let Some(failure) = crate::antigravity::protocol::outcome_for_mark(
+                            &a.profile_home,
+                            &self.session_id,
+                            log_snapshot,
+                            r["stopReason"].as_str(),
+                            false,
+                        )
                     {
                         if failure.broken_session {
                             self.broken.store(true, Ordering::SeqCst);
                         }
                         if failure.usage_limit {
-                            turn.usage_limited(failure.reset_at.map(domovoi_model::typed::Timestamp::from));
-                            crate::antigravity::limits::refresh(
-                                &self.instance,
-                                std::time::Duration::ZERO,
-                            );
+                            let reset = failure
+                                .reset_at
+                                .map(domovoi_model::typed::Timestamp::from)
+                                .or_else(|| {
+                                    crate::usage_limits::exhausted_reset_at_for_model(
+                                        &self.instance,
+                                        Some(&input.model_selection.model),
+                                    )
+                                });
+                            turn.usage_limited(reset);
+                            ag_usage_limit_hit = true;
                         }
                         break (TurnEnd::Failed, Some(failure.message));
                     }
@@ -2648,7 +2662,22 @@ impl AcpSession {
                             self.signed_out();
                             (TurnEnd::Failed, Some(crate::antigravity::SIGN_IN_REQUIRED.to_owned()))
                         }
-                        Ok(Err(e)) if antigravity => (TurnEnd::Failed, Some(format!("Antigravity failed the turn: {}", crate::antigravity::launch::explain(&e)))),
+                        Ok(Err(e)) if antigravity => {
+                            let explained = crate::antigravity::launch::explain(&e);
+                            if let Some(parsed_reset) = crate::failover::classify_usage_limit_error(&explained) {
+                                let reset = parsed_reset
+                                    .map(domovoi_model::typed::Timestamp::from)
+                                    .or_else(|| {
+                                        crate::usage_limits::exhausted_reset_at_for_model(
+                                            &self.instance,
+                                            Some(&input.model_selection.model),
+                                        )
+                                    });
+                                turn.usage_limited(reset);
+                                ag_usage_limit_hit = true;
+                            }
+                            (TurnEnd::Failed, Some(format!("Antigravity failed the turn: {explained}")))
+                        }
                         Ok(Err(e)) if claude => {
                             use crate::claude_acp::Refusal;
                             let claude = self.claude.as_ref();
@@ -3174,10 +3203,12 @@ impl AcpSession {
         if antigravity {
             if usable {
                 // What the turn used of the account's quota (the agent is still running to say).
-                crate::antigravity::limits::refresh(
-                    &self.instance,
-                    crate::antigravity::limits::AFTER_TURN,
-                );
+                let wait = if ag_usage_limit_hit {
+                    std::time::Duration::ZERO
+                } else {
+                    crate::antigravity::limits::AFTER_TURN
+                };
+                crate::antigravity::limits::refresh(&self.instance, wait);
             } else {
                 // Read before killing the process so the final reading is not lost.
                 let _ = crate::antigravity::limits::refresh_now(

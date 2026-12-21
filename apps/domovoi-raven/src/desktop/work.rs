@@ -117,8 +117,9 @@ impl WorkCard {
         }
     }
 
-    pub fn update(&mut self, thread: &ThreadPageView, actions: &Actions) {
+    pub fn update(&mut self, thread: &ThreadPageView, inspect_pr: bool, actions: &Actions) {
         let next = (
+            inspect_pr,
             thread.can_create_pull_request,
             thread.pull_request_status.clone(),
             thread.links.clone(),
@@ -127,10 +128,10 @@ impl WorkCard {
             return;
         }
         unsafe { Rwidget_clear_children(self.body) };
-        if let Some(status) = &next.1 {
-            self.status(status, next.0, actions);
+        if let Some(status) = &next.2 {
+            self.status(status, next.1, inspect_pr, actions);
         }
-        for link in &next.2 {
+        for link in &next.3 {
             let line = row(self.body, 8.0);
             let glyph = icon(
                 line,
@@ -148,7 +149,7 @@ impl WorkCard {
                     &link.label,
                     R_BUTTON_FLAT,
                     actions,
-                    if link.pr_key.is_empty() {
+                    if link.pr_key.is_empty() || !inspect_pr {
                         Action::OpenUrl(link.url.clone())
                     } else {
                         Action::core(Event::InspectPullRequest {
@@ -169,15 +170,21 @@ impl WorkCard {
                 );
             }
         }
-        visible(self.root, next.1.is_some() || !next.2.is_empty());
+        visible(self.root, next.2.is_some() || !next.3.is_empty());
         self.last = Some(next);
     }
 
-    fn status(&self, pr: &PullRequestStatusView, can_create: bool, actions: &Actions) {
+    fn status(
+        &self,
+        pr: &PullRequestStatusView,
+        can_create: bool,
+        inspect_pr: bool,
+        actions: &Actions,
+    ) {
         let open = matches!(pr.pr_status_state.as_str(), "open" | "draft");
         let key = || pr.pr_status_key.clone();
         let line = row(self.body, 8.0);
-        let inspect = if pr.pr_status_key.is_empty() {
+        let inspect = if pr.pr_status_key.is_empty() || !inspect_pr {
             Action::OpenUrl(pr.pr_status_url.clone())
         } else {
             Action::core(Event::InspectPullRequest { key: key() })

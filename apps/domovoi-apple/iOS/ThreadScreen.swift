@@ -77,17 +77,21 @@ struct ThreadScreen: View {
                 }
                 Section {
                     Button { open(.diff) } label: { Label("Changes", systemImage: "plus.forwardslash.minus") }
-                    Button {
-                        let key = thread?.pullRequestStatus?.prStatusKey ?? ""
-                        core.update(.inspectPullRequest(key: key))
-                        inspectingPr = true
-                    } label: { Label("Pull Request", systemImage: "arrow.triangle.pull") }
-                    if thread?.canCreatePullRequest == true {
-                        Button { core.update(.preparePullRequest) } label: { Label("Create Pull Request…", systemImage: "plus.circle") }
+                    if core.view.panel.pullRequestTab != .absent {
+                        Button {
+                            let key = thread?.pullRequestStatus?.prStatusKey ?? ""
+                            core.update(.inspectPullRequest(key: key))
+                            inspectingPr = true
+                        } label: { Label("Pull Request", systemImage: "arrow.triangle.pull") }
+                        if thread?.canCreatePullRequest == true {
+                            Button { core.update(.preparePullRequest) } label: { Label("Create Pull Request…", systemImage: "plus.circle") }
+                        }
                     }
                     Button { open(.terminal) } label: { Label("Terminal", systemImage: "terminal") }
                     Button { open(.files) } label: { Label("Files", systemImage: "folder") }
-                    Button { open(.git) } label: { Label("Git", systemImage: "arrow.triangle.branch") }
+                    if core.view.panel.gitTab != .absent {
+                        Button { open(.git) } label: { Label("Git", systemImage: "arrow.triangle.branch") }
+                    }
                 }
                 if let thread {
                     Section {

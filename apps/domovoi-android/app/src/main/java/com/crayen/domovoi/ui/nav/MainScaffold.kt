@@ -310,7 +310,7 @@ fun MainScaffold(core: Core) {
                 "action:diff" -> threadsNav.open(Screen.Diff)
                 "action:artifacts" -> if (core.view.thread.value?.artifactPresence == com.crayen.domovoi.app.ArtifactPresence.PRESENT) threadsNav.open(Screen.Artifacts)
                 "action:files" -> threadsNav.open(Screen.Files)
-                "action:git" -> threadsNav.open(Screen.Git)
+                "action:git" -> if (core.view.panel.value.gitTab != com.crayen.domovoi.app.TabAvailability.ABSENT) threadsNav.open(Screen.Git)
                 "action:terminal" -> threadsNav.open(Screen.Terminal)
                 "action:toggle-panel" -> if (tab == Tab.Threads && threads.lastOrNull() in toolScreens) threadsNav.back() else threadsNav.open(Screen.Diff)
                 "action:find" -> sidebar.selectedThreadId?.let { open ->

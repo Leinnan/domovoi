@@ -52,6 +52,59 @@ CLIENT_BG_DARK = ("#171C2C", "#080A12")
 SERVER_BG = ("#1D2235", "#0C0F19")
 SERVER_BG_DARK = ("#121622", "#06080E")
 
+# --- Cat 4 (Matte Ceramic) palette & raster-source paths ---
+# Drop 1024x1024 full-bleed likeness renders at these paths, then run:
+#   python3 tools/icons.py cat-export
+CAT_CLIENT_BG = ("#364E57", "#1C2B32")
+CAT_CLIENT_BG_DARK = ("#23333A", "#10191E")
+CAT_SERVER_BG = ("#342930", "#191317")
+CAT_SERVER_BG_DARK = ("#221A1F", "#0D0A0C")
+CAT_CLIENT_SRC = CLIENT / "Assets/cat-client.png"
+CAT_SERVER_SRC = SERVER / "Assets/cat-server.png"
+
+# Canonical 1024-grid fluffy cat head silhouette (tufted pointed ears, lush
+# cheek ruffs, calm almond eyes, delicate nose cutout) — all filled closed
+# outlines so Icon Composer, Android vectors, tiny-skia, and SVG agree.
+CAT_OUTER_PATH = (
+    "M 512 246 "
+    "C 456 246, 404 258, 362 280 "
+    "L 250 156 "
+    "C 234 138, 208 150, 212 178 "
+    "L 234 374 "
+    "C 194 424, 174 486, 174 542 "
+    "C 150 562, 134 588, 138 614 "
+    "C 162 630, 186 638, 212 642 "
+    "C 188 672, 182 704, 198 726 "
+    "C 226 734, 256 734, 286 728 "
+    "C 334 794, 418 846, 512 846 "
+    "C 606 846, 690 794, 738 728 "
+    "C 768 734, 798 734, 826 726 "
+    "C 842 704, 836 672, 812 642 "
+    "C 838 638, 862 630, 886 614 "
+    "C 890 588, 874 562, 850 542 "
+    "C 850 486, 830 424, 790 374 "
+    "L 812 178 "
+    "C 816 150, 790 138, 774 156 "
+    "L 662 280 "
+    "C 620 258, 568 246, 512 246 Z"
+)
+CAT_LEFT_EYE_PATH = (
+    "M 332 512 "
+    "C 366 476, 424 482, 452 520 "
+    "C 424 556, 366 558, 332 512 Z"
+)
+CAT_RIGHT_EYE_PATH = (
+    "M 692 512 "
+    "C 658 476, 600 482, 572 520 "
+    "C 600 556, 658 558, 692 512 Z"
+)
+CAT_NOSE_PATH = (
+    "M 476 626 "
+    "C 496 616, 528 616, 548 626 "
+    "C 542 648, 526 668, 512 674 "
+    "C 498 668, 482 648, 476 626 Z"
+)
+
 BRASS_STOPS = [(0.0, "#F3DFB4"), (0.45, "#D6B070"), (1.0, "#9A7038")]
 BRASS_RING_STOPS = [(0.0, "#F7E7C4"), (1.0, "#BA9152")]
 CHAMBER_STOPS = [(0.0, "#FFE08A"), (0.50, "#EC8C22"), (1.0, "#9C3F10")]
@@ -286,6 +339,165 @@ def mono_glyph_svg():
     eo_paths, solids = mono_glyph_paths()
     body = "".join(f'<path fill-rule="evenodd" d="{d}"/>' for d in eo_paths) + "".join(f'<path d="{d}"/>' for d in solids)
     return svg_wrap(f'<g fill="#000">{body}</g>')
+
+
+def cat_mono_glyph_path():
+    """Single even-odd filled outline for the fluffy cat monochrome glyph."""
+    return " ".join([CAT_OUTER_PATH, CAT_LEFT_EYE_PATH, CAT_RIGHT_EYE_PATH, CAT_NOSE_PATH])
+
+
+def cat_mono_glyph_svg(color="#000"):
+    """The single-colour fluffy cat glyph as an SVG."""
+    return svg_wrap(f'<path fill="{color}" fill-rule="evenodd" d="{cat_mono_glyph_path()}"/>')
+
+
+def build_raster_icon_document(image_name, bg, bg_dark):
+    """Apple Icon Composer 26 document wrapping a full-bleed 1024x1024 raster artwork layer."""
+    return {
+        "fill-specializations": [
+            {"value": {"linear-gradient": [srgb(bg[0]), srgb(bg[1])]}},
+            {"appearance": "dark", "value": {"linear-gradient": [srgb(bg_dark[0]), srgb(bg_dark[1])]}},
+        ],
+        "groups": [
+            {
+                "layers": [{"image-name": image_name, "name": "artwork"}],
+                "shadow": {"kind": "none", "opacity": 0.0},
+                "specular": False,
+            }
+        ],
+        "supported-platforms": {"squares": ["iOS", "macOS"]},
+    }
+
+
+def write_cat_glyph():
+    """Writes the canonical fluffy-cat monochrome brand mark for web/docs."""
+    brand_dir = ROOT / "site/src/assets/brand"
+    brand_dir.mkdir(parents=True, exist_ok=True)
+    out = brand_dir / "cat-mono.svg"
+    out.write_text(cat_mono_glyph_svg(color="currentColor"))
+    print(out.relative_to(ROOT))
+
+
+def _rounded_square_from_png(src_png, n=1024, inset_frac=0.03):
+    from PIL import Image, ImageDraw
+
+    art = Image.open(src_png).convert("RGBA")
+    if art.size != (n, n):
+        art = art.resize((n, n), Image.LANCZOS)
+    inset = round(n * inset_frac)
+    art = art.resize((n - 2 * inset, n - 2 * inset), Image.LANCZOS)
+    mask = Image.new("L", art.size, 0)
+    ImageDraw.Draw(mask).rounded_rectangle(
+        [0, 0, art.width - 1, art.height - 1],
+        radius=round(art.width * 0.22),
+        fill=255,
+    )
+    rounded = Image.new("RGBA", (n, n), (0, 0, 0, 0))
+    rounded.paste(art, (inset, inset), mask)
+    return rounded
+
+
+def write_cat_android_drawables():
+    """Updates Android background gradient, monochrome adaptive layer, and 24dp stat glyph for Cat 4."""
+    drawable = ANDROID_RES / "drawable"
+    mipmap = ANDROID_RES / "mipmap-anydpi"
+    bg_stops = [(0.0, CAT_CLIENT_BG[0]), (1.0, CAT_CLIENT_BG[1])]
+    bg_xml = f"""<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <!-- Generated by tools/icons.py cat-export -->
+    <path android:pathData="M0,0H108V108H0Z">
+{android_gradient("linear", bg_stops, startX=54.0, startY=0.0, endX=54.0, endY=108.0)}
+    </path>
+</vector>
+"""
+    (drawable / "ic_launcher_background.xml").write_text(bg_xml)
+
+    # Cat spans x=138..886 (w=748, cx=512), y=148..846 (h=698, cy=497).
+    s = 0.068
+    mono_d = transform_path(cat_mono_glyph_path(), s, 54.0 - 512.0 * s, 54.0 - 497.0 * s)
+    mono_xml = f"""<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <!-- Monochrome fluffy-cat adaptive layer (generated by tools/icons.py cat-export). -->
+    <path android:fillColor="#FFFFFFFF" android:fillType="evenOdd" android:pathData="{mono_d}" />
+</vector>
+"""
+    (drawable / "ic_launcher_monochrome.xml").write_text(mono_xml)
+
+    ns = 0.028
+    stat_d = transform_path(cat_mono_glyph_path(), ns, 12.0 - 512.0 * ns, 12.0 - 497.0 * ns)
+    stat_xml = f"""<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp" android:height="24dp"
+    android:viewportWidth="24" android:viewportHeight="24">
+    <!-- Notification glyph: fluffy cat silhouette (generated by tools/icons.py cat-export). -->
+    <path android:fillColor="#FFFFFFFF" android:fillType="evenOdd" android:pathData="{stat_d}" />
+</vector>
+"""
+    (drawable / "ic_stat_domovoi.xml").write_text(stat_xml)
+
+    launcher_xml = """<?xml version="1.0" encoding="utf-8"?>
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@drawable/ic_launcher_background" />
+    <foreground android:drawable="@drawable/ic_launcher_foreground" />
+    <monochrome android:drawable="@drawable/ic_launcher_monochrome" />
+</adaptive-icon>
+"""
+    (mipmap / "ic_launcher.xml").write_text(launcher_xml)
+    print(ANDROID_RES.relative_to(ROOT))
+
+
+def export_cat():
+    """Packages Cat 4 raster artwork across Apple .icon, Windows .ico, Raven PNG/ICO, Android, and web."""
+    from PIL import Image
+
+    missing = [p for p in (CAT_CLIENT_SRC, CAT_SERVER_SRC) if not p.exists()]
+    if missing:
+        names = "\n  - ".join(str(p.relative_to(ROOT)) for p in missing)
+        sys.exit(
+            "Missing Cat 4 source artwork (1024x1024 full-bleed PNG):\n"
+            f"  - {names}\n"
+            "Generate them (after image-gen quota reset or externally) and re-run `python3 tools/icons.py cat-export`."
+        )
+
+    # Update Icon Composer icon.json documents while preserving the raster assets inside Assets/.
+    (CLIENT / "icon.json").write_text(
+        json.dumps(build_raster_icon_document(CAT_CLIENT_SRC.name, CAT_CLIENT_BG, CAT_CLIENT_BG_DARK), indent=2) + "\n"
+    )
+    (SERVER / "icon.json").write_text(
+        json.dumps(build_raster_icon_document(CAT_SERVER_SRC.name, CAT_SERVER_BG, CAT_SERVER_BG_DARK), indent=2) + "\n"
+    )
+
+    out = ROOT / "target/icons"
+    out.mkdir(parents=True, exist_ok=True)
+    sizes = [16, 20, 24, 32, 40, 48, 64, 128, 256]
+
+    server_rounded = _rounded_square_from_png(CAT_SERVER_SRC)
+    server_rounded.resize((256, 256), Image.LANCZOS).save(EXPORTS / "domovoi-server.ico", sizes=[(s, s) for s in sizes])
+
+    RAVEN_ASSETS.mkdir(parents=True, exist_ok=True)
+    client_rounded = _rounded_square_from_png(CAT_CLIENT_SRC)
+    client_rounded.resize((256, 256), Image.LANCZOS).save(RAVEN_ASSETS / "app-icon-256.png")
+    client_rounded.resize((256, 256), Image.LANCZOS).save(RAVEN_ASSETS / "app-icon.ico", sizes=[(s, s) for s in sizes])
+
+    if ICTOOL.exists():
+        for name, document in [("domovoi", CLIENT), ("domovoi-server", SERVER)]:
+            for rendition in ["Default", "Dark", "TintedDark", "ClearLight"]:
+                render(document, out / f"{name}-{rendition.lower()}.png", rendition)
+        Image.open(out / "domovoi-default.png").convert("RGBA").resize((512, 512), Image.LANCZOS).save(
+            RAVEN_ASSETS / "app-icon-macos.png"
+        )
+    else:
+        client_rounded.resize((512, 512), Image.LANCZOS).save(RAVEN_ASSETS / "app-icon-macos.png")
+
+    write_cat_android_drawables()
+    write_cat_glyph()
+    (ROOT / "site/public/favicon.svg").write_text(cat_mono_glyph_svg(color="currentColor"))
+    print(
+        f"Exported Cat 4 assets to {(EXPORTS / 'domovoi-server.ico').relative_to(ROOT)}, "
+        f"{RAVEN_ASSETS.relative_to(ROOT)}, {ANDROID_RES.relative_to(ROOT)}, and site/."
+    )
 
 
 # --- Icon Composer documents ---
@@ -635,6 +847,12 @@ def main():
         return
     if sys.argv[1:] == ["web"]:
         web()
+        return
+    if sys.argv[1:] == ["cat-glyph"]:
+        write_cat_glyph()
+        return
+    if sys.argv[1:] == ["cat-export"]:
+        export_cat()
         return
     write_document(CLIENT, build_icon_document(CLIENT_BG, CLIENT_BG_DARK, frame_shadow=0.50), client_layers())
     write_document(SERVER, build_icon_document(SERVER_BG, SERVER_BG_DARK, frame_shadow=0.52), server_layers())

@@ -475,6 +475,10 @@ pub struct ProjectIconView {
     pub project_id: String,
     pub load_key: Option<String>,
     pub saving: bool,
+    /// Stable content revision (`file_revision`) for persistent disk caching
+    /// across expiring asset URLs and offline launches.
+    #[serde(default)]
+    pub cache_key: Option<String>,
 }
 
 #[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
@@ -1659,6 +1663,10 @@ pub struct TextSegmentView {
 pub struct PanelView {
     pub open: bool,
     pub tab: PanelTab,
+    /// Whether the Git tab applies to the selected session's directory.
+    pub git_tab: crate::client::TabAvailability,
+    /// Whether the PR tab applies: a GitHub or GitLab remote.
+    pub pull_request_tab: crate::client::TabAvailability,
     /// Which view the Files tab shows.
     pub files_mode: crate::client::FilesMode,
     pub diff: DiffPanelView,

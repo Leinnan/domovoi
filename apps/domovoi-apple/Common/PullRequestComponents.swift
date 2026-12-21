@@ -225,7 +225,7 @@ struct ThreadWorkBar: View {
         return HStack(spacing: Space.s) {
             Button {
                 if !pr.prStatusKey.isEmpty {
-                    onInspectPr(pr.prStatusKey)
+                    inspectOrOpen(key: pr.prStatusKey, url: pr.prStatusUrl)
                 } else if let url = URL(string: pr.prStatusUrl) {
                     openExternal(url)
                 }
@@ -350,7 +350,7 @@ struct ThreadWorkBar: View {
                 ForEach(links, id: \.url) { link in
                     if link.kind == "pull_request", !link.prKey.isEmpty {
                         Button {
-                            onInspectPr(link.prKey)
+                            inspectOrOpen(key: link.prKey, url: link.url)
                         } label: {
                             secondaryChip(link)
                         }
@@ -393,6 +393,16 @@ struct ThreadWorkBar: View {
         .background(.fill.quaternary, in: Capsule())
         .overlay(Capsule().strokeBorder(Color.primary.opacity(0.07), lineWidth: 0.5))
         .accessibilityElement(children: .combine)
+    }
+
+    /// Inspect in Domovoi where the session offers its PR tab; elsewhere
+    /// the host page is still one click away.
+    private func inspectOrOpen(key: String, url: String) {
+        if core.view.panel.pullRequestTab != .absent {
+            onInspectPr(key)
+        } else if let url = URL(string: url) {
+            openExternal(url)
+        }
     }
 
     private func openExternal(_ url: URL) {

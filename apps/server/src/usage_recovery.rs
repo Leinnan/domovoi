@@ -25,8 +25,8 @@ const LOOK_EVERY: Duration = Duration::from_secs(30);
 const STALE_MS: i64 = 24 * 60 * 60 * 1000;
 pub const CONTINUE: &str = "Continue where you left off.";
 
-/// When the limit that failed `run` resets, if a usage limit failed it.
-pub fn usage_limit_reset(store: &Store, thread_id: &str, run: &Run) -> Option<Timestamp> {
+/// Whether a usage limit failed `run`, and when it resets if known.
+pub fn usage_limit_failure(store: &Store, thread_id: &str, run: &Run) -> Option<Option<Timestamp>> {
     if run.status != RunStatus::Failed {
         return None;
     }
@@ -39,12 +39,17 @@ pub fn usage_limit_reset(store: &Store, thread_id: &str, run: &Run) -> Option<Ti
                 && i["runId"] == json!(run.id)
                 && i["failure"]["class"] == "usage_limit"
         })
-        .filter_map(|i| {
+        .map(|i| {
             i["failure"]["resetAt"]
                 .as_str()
                 .map(|r| Timestamp::from(r.to_owned()))
         })
         .last()
+}
+
+/// When the limit that failed `run` resets, if a usage limit failed it.
+pub fn usage_limit_reset(store: &Store, thread_id: &str, run: &Run) -> Option<Timestamp> {
+    usage_limit_failure(store, thread_id, run).flatten()
 }
 
 fn millis(t: &str) -> Option<i64> {
@@ -106,22 +111,28 @@ pub async fn look(state: &SharedState) {
         let Some(latest) = runs.iter().max_by_key(|r| r.ordinal) else {
             continue;
         };
-        let Some(reset) = usage_limit_reset(&state.store, &tid, latest) else {
+        let Some(reset_opt) = usage_limit_failure(&state.store, &tid, latest) else {
             continue;
         };
-        let reset_ms = millis(reset.as_str()).unwrap_or(now);
-        // Feed the rate-limit window into the global failover coordinator.
+        let reset_ms = reset_opt
+            .as_ref()
+            .and_then(|r| millis(r.as_str()));
+        // Feed the rate-limit window into the global failover coordinator
+        // (even when the provider omitted a reset time, using default backoff).
         let primary_instance = t.model_selection.instance_id.as_str().to_owned();
-        if reset_ms > now {
-            crate::failover::global().mark_limited(
+        let primary_model = t.model_selection.model.clone();
+        let still_limited = reset_ms.is_none_or(|ms| ms > now);
+        if still_limited {
+            crate::failover::global().mark_limited_for_model(
                 &primary_instance,
-                Some(reset.as_str()),
+                Some(&primary_model),
+                reset_opt.as_ref().map(|r| r.as_str()),
                 "Thread run hit usage limit.",
             );
         }
         let recovery = t.limit_recovery.clone().flatten();
         // Opt-in interactive thread failover: switch to a healthy fallback instance instead of waiting.
-        if failover_threads && recovery.is_none() && reset_ms > now {
+        if failover_threads && recovery.is_none() && still_limited {
             let candidates = crate::failover::global().candidates(
                 &primary_instance,
                 &t.model_selection.model,
@@ -191,6 +202,10 @@ pub async fn look(state: &SharedState) {
                 continue;
             }
         }
+        let (Some(reset), Some(reset_ms)) = (reset_opt, reset_ms) else {
+            // Without a known reset timestamp, auto-resume/snooze cannot be armed.
+            continue;
+        };
         match recovery {
             None if (auto_resume || auto_snooze) && now - reset_ms < STALE_MS => {
                 dispatch(state, json!({ "type": "thread.metadata.update", "commandId": format!("usage-limit-arm:{}", latest.id), "threadId": tid,

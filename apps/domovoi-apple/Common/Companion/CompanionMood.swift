@@ -5,9 +5,9 @@ enum CompanionMood: Hashable {
 
     var frameInterval: Double {
         switch self {
-        case .asleep: 1 / 15
-        case .idle, .drowsy, .searching: 1 / 30
-        default: 1 / 60
+        case .asleep: 1 / 6
+        case .idle, .drowsy, .searching: 1 / 10
+        default: 1 / 30
         }
     }
 

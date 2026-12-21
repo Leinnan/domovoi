@@ -155,8 +155,66 @@ enum MacTranscriptMeasure {
     }
 }
 
-/// Scales AppKit typography to match the user's `TranscriptTextScale` preference.
+/// Scales AppKit typography to match the user's `TranscriptTextScale` preference,
+/// caching fonts and paragraph styles so prose layout avoids per-block/per-run allocations.
+@MainActor
 enum MacTranscriptTypography {
+    private static var fontCache: [FontKey: NSFont] = [:]
+    private static var paragraphCache: [ParagraphKey: NSParagraphStyle] = [:]
+
+    private struct FontKey: Hashable {
+        let kind: UInt8 // 0=body, 1=mono, 2=heading, 3=meta
+        let sizeMilli: Int
+        let bold: Bool
+        let italic: Bool
+    }
+
+    private struct ParagraphKey: Hashable {
+        let lineSpacingMilli: Int
+        let spacingAfterMilli: Int
+        let spacingBeforeMilli: Int
+        let firstIndentMilli: Int
+        let headIndentMilli: Int
+    }
+
+    private static func cachedParagraph(
+        lineSpacing: CGFloat,
+        spacingAfter: CGFloat,
+        spacingBefore: CGFloat = 0,
+        firstIndent: CGFloat = 0,
+        headIndent: CGFloat = 0
+    ) -> NSParagraphStyle {
+        let key = ParagraphKey(
+            lineSpacingMilli: Int((lineSpacing * 1000).rounded()),
+            spacingAfterMilli: Int((spacingAfter * 1000).rounded()),
+            spacingBeforeMilli: Int((spacingBefore * 1000).rounded()),
+            firstIndentMilli: Int((firstIndent * 1000).rounded()),
+            headIndentMilli: Int((headIndent * 1000).rounded())
+        )
+        if let hit = paragraphCache[key] { return hit }
+        let p = NSMutableParagraphStyle()
+        p.lineBreakMode = .byWordWrapping
+        p.lineSpacing = lineSpacing
+        p.paragraphSpacing = spacingAfter
+        p.paragraphSpacingBefore = spacingBefore
+        p.firstLineHeadIndent = firstIndent
+        p.headIndent = headIndent
+        paragraphCache[key] = p
+        return p
+    }
+
+    private static func cachedVariant(of base: NSFont, kind: UInt8, bold: Bool, italic: Bool) -> NSFont {
+        if !bold && !italic { return base }
+        let key = FontKey(kind: kind, sizeMilli: Int((base.pointSize * 1000).rounded()), bold: bold, italic: italic)
+        if let hit = fontCache[key] { return hit }
+        var traits: NSFontTraitMask = []
+        if bold { traits.insert(.boldFontMask) }
+        if italic { traits.insert(.italicFontMask) }
+        let converted = NSFontManager.shared.convert(base, toHaveTrait: traits)
+        fontCache[key] = converted
+        return converted
+    }
+
     static func scaleFactor(for scale: TranscriptTextScale) -> CGFloat {
         switch scale {
         case .small: return 0.90
@@ -167,20 +225,40 @@ enum MacTranscriptTypography {
     }
 
     static func bodyFont(scale: CGFloat) -> NSFont {
-        NSFont.systemFont(ofSize: round(NSFont.systemFontSize * scale))
+        let size = round(NSFont.systemFontSize * scale)
+        let key = FontKey(kind: 0, sizeMilli: Int((size * 1000).rounded()), bold: false, italic: false)
+        if let hit = fontCache[key] { return hit }
+        let f = NSFont.systemFont(ofSize: size)
+        fontCache[key] = f
+        return f
     }
 
     static func headingFont(level: UInt32, scale: CGFloat) -> NSFont {
         let base: CGFloat = level <= 1 ? 18 : level == 2 ? 15.5 : 14
-        return NSFont.systemFont(ofSize: round(base * scale), weight: .bold)
+        let size = round(base * scale)
+        let key = FontKey(kind: 2, sizeMilli: Int((size * 1000).rounded()), bold: true, italic: false)
+        if let hit = fontCache[key] { return hit }
+        let f = NSFont.systemFont(ofSize: size, weight: .bold)
+        fontCache[key] = f
+        return f
     }
 
     static func monoFont(scale: CGFloat) -> NSFont {
-        NSFont.monospacedSystemFont(ofSize: round(NSFont.systemFontSize * 0.92 * scale), weight: .regular)
+        let size = round(NSFont.systemFontSize * 0.92 * scale)
+        let key = FontKey(kind: 1, sizeMilli: Int((size * 1000).rounded()), bold: false, italic: false)
+        if let hit = fontCache[key] { return hit }
+        let f = NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
+        fontCache[key] = f
+        return f
     }
 
     static func metaSmallFont(scale: CGFloat) -> NSFont {
-        NSFont.systemFont(ofSize: round(NSFont.smallSystemFontSize * 0.92 * scale))
+        let size = round(NSFont.smallSystemFontSize * 0.92 * scale)
+        let key = FontKey(kind: 3, sizeMilli: Int((size * 1000).rounded()), bold: false, italic: false)
+        if let hit = fontCache[key] { return hit }
+        let f = NSFont.systemFont(ofSize: size)
+        fontCache[key] = f
+        return f
     }
 
     /// Converts a pure-prose `PreparedItem` into a single `NSAttributedString` for fast
@@ -199,22 +277,28 @@ enum MacTranscriptTypography {
 
         for (index, block) in blocks.enumerated() {
             let isLast = index == blocks.count - 1
-            let paragraph = NSMutableParagraphStyle()
-            paragraph.lineBreakMode = .byWordWrapping
-            paragraph.lineSpacing = 2.5
-            paragraph.paragraphSpacing = isLast ? 0 : Space.m
-
             let baseFont: NSFont
+            let baseKind: UInt8
+            let paragraph: NSParagraphStyle
             switch block.kind {
             case "heading":
                 baseFont = headingFont(level: block.level, scale: scale)
-                paragraph.paragraphSpacingBefore = index == 0 ? 0 : Space.xs
+                baseKind = 2
+                paragraph = cachedParagraph(
+                    lineSpacing: 2.5,
+                    spacingAfter: isLast ? 0 : Space.m,
+                    spacingBefore: index == 0 ? 0 : Space.xs
+                )
             case "list_item":
                 baseFont = body
+                baseKind = 0
                 let indent = CGFloat(min(Int(block.level), 6)) * Space.l
-                paragraph.firstLineHeadIndent = indent
-                paragraph.headIndent = indent + 20
-                paragraph.paragraphSpacing = isLast ? 0 : Space.s
+                paragraph = cachedParagraph(
+                    lineSpacing: 2.5,
+                    spacingAfter: isLast ? 0 : Space.s,
+                    firstIndent: indent,
+                    headIndent: indent + 20
+                )
                 let bullet = block.continuation ? "    " : block.ordered ? "\(block.number). " : "•  "
                 result.append(NSAttributedString(string: bullet, attributes: [
                     .font: baseFont,
@@ -223,6 +307,8 @@ enum MacTranscriptTypography {
                 ]))
             default:
                 baseFont = body
+                baseKind = 0
+                paragraph = cachedParagraph(lineSpacing: 2.5, spacingAfter: isLast ? 0 : Space.m)
             }
 
             if block.runs.isEmpty {
@@ -233,15 +319,9 @@ enum MacTranscriptTypography {
                 ]))
             } else {
                 for run in block.runs {
-                    var font = run.code ? mono : baseFont
-                    if !run.code {
-                        var traits: NSFontTraitMask = []
-                        if run.bold { traits.insert(.boldFontMask) }
-                        if run.italic { traits.insert(.italicFontMask) }
-                        if !traits.isEmpty {
-                            font = NSFontManager.shared.convert(font, toHaveTrait: traits)
-                        }
-                    }
+                    let font = run.code
+                        ? mono
+                        : cachedVariant(of: baseFont, kind: baseKind, bold: run.bold, italic: run.italic)
                     var attrs: [NSAttributedString.Key: Any] = [
                         .font: font,
                         .foregroundColor: NSColor.labelColor,
@@ -278,13 +358,10 @@ enum MacTranscriptTypography {
     }
 
     static func userAttributedString(for text: String, scale: CGFloat) -> NSAttributedString {
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.lineBreakMode = .byWordWrapping
-        paragraph.lineSpacing = 2
-        return NSAttributedString(string: text, attributes: [
+        NSAttributedString(string: text, attributes: [
             .font: bodyFont(scale: scale),
             .foregroundColor: NSColor.labelColor,
-            .paragraphStyle: paragraph,
+            .paragraphStyle: cachedParagraph(lineSpacing: 2, spacingAfter: 0),
         ])
     }
 }

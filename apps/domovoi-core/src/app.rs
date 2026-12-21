@@ -1609,6 +1609,16 @@ pub enum Event {
         environment_id: String,
         value: Option<String>,
     },
+    /// A cached thread projection loaded from disk (`cache:thread:<env>:<id>`).
+    #[serde(skip)]
+    #[facet(skip)]
+    ThreadCacheLoaded {
+        environment_id: String,
+        thread_id: String,
+        value: Option<String>,
+    },
+    /// Flushes drafts and offline shell/thread caches immediately (app terminate / background).
+    FlushOfflineCache,
     #[serde(skip)]
     #[facet(skip)]
     Stored,

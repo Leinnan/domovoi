@@ -249,11 +249,16 @@ fn authorized(model: &Model, req: Request) -> Request {
 // ---- launch and switching ----
 
 /// Restores the saved environments and reconnects to the last one.
+/// Loads `KEY_ACTIVE` in parallel with `KEY_ENVIRONMENTS` to eliminate one
+/// serial round trip on cold launch.
 pub fn launch(model: &mut Model, surface: String, device_label: String, device_os: String) -> Cmd {
     model.surface = surface.as_str().into();
     model.device_label = device_label;
     model.device_os = device_os;
     model.launching = true;
+    model.launch_envs_ready = false;
+    model.launch_active_ready = false;
+    model.launch_pending_active = None;
     let layout = Command::request_from_shell(StoreOperation::Load {
         key: crate::sidebar::KEY_SIDEBAR_LAYOUT.into(),
     })
@@ -266,12 +271,19 @@ pub fn launch(model: &mut Model, surface: String, device_label: String, device_o
     .then_send(|out| Event::SideThreadOpenTargetLoaded {
         value: value_of(out),
     });
+    let active = Command::request_from_shell(StoreOperation::Load {
+        key: KEY_ACTIVE.into(),
+    })
+    .then_send(|out| Event::ActiveEnvironmentLoaded {
+        value: value_of(out),
+    });
     Command::request_from_shell(StoreOperation::Load {
         key: KEY_ENVIRONMENTS.into(),
     })
     .then_send(|out| Event::EnvironmentsLoaded {
         value: value_of(out),
     })
+    .and(active)
     .and(layout)
     .and(open_target)
     .and(
@@ -304,19 +316,32 @@ pub fn environments_loaded(model: &mut Model, value: Option<String>) -> Cmd {
     model.environments = value
         .and_then(|v| serde_json::from_str(&v).ok())
         .unwrap_or_default();
-    Command::request_from_shell(StoreOperation::Load {
-        key: KEY_ACTIVE.into(),
-    })
-    .then_send(|out| Event::ActiveEnvironmentLoaded {
-        value: value_of(out),
-    })
-    .and(render())
+    model.launch_envs_ready = true;
+    if model.launch_active_ready {
+        finish_launch(model)
+    } else {
+        render()
+    }
 }
 
 /// Saved servers are in: reconnect to the last one, then handle the links
 /// and notification taps that arrived meanwhile (a cold start from a tap).
 pub fn active_loaded(model: &mut Model, value: Option<String>) -> Cmd {
+    model.launch_pending_active = value;
+    model.launch_active_ready = true;
+    if model.launch_envs_ready {
+        finish_launch(model)
+    } else {
+        Command::done()
+    }
+}
+
+fn finish_launch(model: &mut Model) -> Cmd {
+    if !model.launching {
+        return Command::done();
+    }
     model.launching = false;
+    let value = model.launch_pending_active.take();
     let mut cmds = vec![
         match value.filter(|id| model.environments.iter().any(|e| &e.id == id)) {
             Some(id) => select(model, id, None),
@@ -785,6 +810,13 @@ fn remove_environment(model: &mut Model, id: &str, token: bool) -> Cmd {
         }
     }
     if model.active_env.as_deref() == Some(id) {
+        if was_saved {
+            for (thread_id, _) in std::mem::take(&mut model.offline_thread_lru) {
+                cmds.push(store(StoreOperation::Delete {
+                    key: crate::offline::thread_cache_key(id, &thread_id),
+                }));
+            }
+        }
         cmds.push(teardown(model));
         model.clear_server_state();
         model.parked.remove(id);

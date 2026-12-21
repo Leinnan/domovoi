@@ -7,7 +7,8 @@
 //! form the server sends it in, and read back the way a snapshot from the
 //! server is.
 
-use crate::environments::store;
+use crate::app::Event;
+use crate::environments::{store, value_of};
 use crate::model::Model;
 use crate::store::StoreOperation;
 use crate::update::Cmd;
@@ -103,15 +104,29 @@ struct SavedDrafts {
 
 /// How often a changed thread list is saved for offline use (and on suspend).
 pub const CACHE_EVERY_MS: i64 = 120_000;
-/// An open thread bigger than this isn't kept offline.
-const CACHED_THREAD_MAX: usize = 2 * 1024 * 1024;
+/// Short debounce after initial shell snapshot arrives so the cache is saved promptly.
+pub const CACHE_DEBOUNCE_MS: i64 = 2_000;
+/// Maximum number of archived thread shells stored offline for the Archived section.
+const CACHED_ARCHIVED_MAX: usize = 100;
+/// Per-thread projection limits for offline reading.
+const CACHED_THREAD_MAX_DESKTOP: usize = 4 * 1024 * 1024;
+const CACHED_THREAD_MAX_MOBILE: usize = 2 * 1024 * 1024;
+const CACHED_THREADS_DESKTOP: usize = 24;
+const CACHED_THREADS_BYTES_DESKTOP: usize = 24 * 1024 * 1024;
+const CACHED_THREADS_MOBILE: usize = 6;
+const CACHED_THREADS_BYTES_MOBILE: usize = 8 * 1024 * 1024;
 
 /// The offline copy's key (the shell keeps `cache:` keys in a file, not the Keychain).
 pub fn cache_key(environment_id: &str) -> String {
     format!("cache:shell:{environment_id}")
 }
 
-/// What is saved for a launch without the server.
+/// Key for an individual cached thread projection (`cache:thread:<env>:<threadId>`).
+pub fn thread_cache_key(environment_id: &str, thread_id: &str) -> String {
+    format!("cache:thread:{environment_id}:{thread_id}")
+}
+
+/// What is saved for a launch without the server (sidebar shells only, plus newest archived).
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct OfflineCopy<'a> {
@@ -119,10 +134,32 @@ struct OfflineCopy<'a> {
     saved_at: i64,
     projects: &'a [ProjectShell],
     threads: &'a [ThreadShell],
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    archived: Vec<&'a ThreadShell>,
     #[serde(skip_serializing_if = "Option::is_none")]
     thread: Option<&'a ThreadProjection>,
     #[serde(skip_serializing_if = "Option::is_none")]
     history_before: Option<&'a str>,
+}
+
+/// Per-thread offline projection stored independently of the shell cache.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OfflineThread<'a> {
+    version: u32,
+    saved_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    history_before: Option<&'a str>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SavedThread<'a> {
+    version: u32,
+    #[serde(borrow)]
+    thread: Option<&'a RawValue>,
+    #[serde(default)]
+    history_before: Option<String>,
 }
 
 /// An offline copy as it is read back: the thread list as the records the
@@ -135,14 +172,17 @@ struct SavedCopy<'a> {
     version: u32,
     projects: Vec<ProjectShell>,
     threads: Vec<ThreadShell>,
-    /// An unreadable projection must not prevent recovery of the saved sidebar.
+    #[serde(default)]
+    archived: Vec<ThreadShell>,
+    /// Legacy embedded thread projection (version 1/2); newer caches store threads separately.
     #[serde(borrow)]
     thread: Option<&'a RawValue>,
     #[serde(default)]
     history_before: Option<String>,
 }
 
-/// Saves the thread list and the open thread for a launch without the server.
+/// Saves the thread list (projects, threads, newest 100 archived) separately from
+/// per-thread projections so cold launch never parses a multi-MB thread blob to show the sidebar.
 pub fn save_cache(model: &mut Model) -> Cmd {
     let Some(id) = model.active_env.clone() else {
         return Command::done();
@@ -151,38 +191,176 @@ pub fn save_cache(model: &mut Model) -> Cmd {
         return Command::done();
     }
     model.cache_dirty = false;
+    model.cache_flush_at_ms = 0;
     model.cache_saved_ms = model.now_ms;
-    // The open thread goes in as its projection, the form the server sends it
-    // in, encoded once: its size decides whether it goes in at all. Only the
-    // selected thread's own records go in, as the thread they are.
-    let thread = model
-        .selected_thread
-        .as_deref()
-        .and_then(|id| model.held_thread(id))
-        .and_then(|thread| serde_json::to_string(&thread.projection()).ok())
-        .filter(|text| text.len() <= CACHED_THREAD_MAX);
-    let history_before = thread.as_ref().and(model.history_before.as_deref());
+
+    let mut archived: Vec<&ThreadShell> = model
+        .archived
+        .iter()
+        .filter(|t| t.deleted_at.is_none())
+        .collect();
+    archived.sort_by(|a, b| {
+        b.archived_at
+            .as_ref()
+            .map_or("", domovoi_model::typed::Timestamp::as_str)
+            .cmp(
+                a.archived_at
+                    .as_ref()
+                    .map_or("", domovoi_model::typed::Timestamp::as_str),
+            )
+    });
+    archived.truncate(CACHED_ARCHIVED_MAX);
+
     let copy = OfflineCopy {
-        version: if history_before.is_some() { 2 } else { 1 },
+        version: 3,
         saved_at: model.now_ms,
         projects: &model.projects,
         threads: &model.threads,
+        archived,
         thread: None,
-        history_before,
+        history_before: None,
     };
-    let mut value = serde_json::to_string(&copy).expect("records and JSON serialize");
-    if let Some(thread) = thread
-        && value.ends_with('}')
-    {
-        value.pop();
-        value.push_str(",\"thread\":");
-        value.push_str(&thread);
-        value.push('}');
-    }
-    store(StoreOperation::Save {
+    let value = serde_json::to_string(&copy).expect("records and JSON serialize");
+    let shell_cmd = store(StoreOperation::Save {
         key: cache_key(&id),
         value,
+    });
+    let thread_cmd = save_open_thread_cache(model);
+    shell_cmd.and(thread_cmd)
+}
+
+/// Persists the currently open thread's projection into `cache:thread:<env>:<id>`
+/// and enforces the platform LRU count/byte budget (desktop 24/24 MB, mobile 6/8 MB).
+pub fn save_open_thread_cache(model: &mut Model) -> Cmd {
+    let (Some(env_id), Some(thread_id)) = (model.active_env.clone(), model.selected_thread.clone())
+    else {
+        return Command::done();
+    };
+    if model.from_cache {
+        return Command::done();
+    }
+    let is_mobile = model.surface == "mobile";
+    let per_thread_max = if is_mobile {
+        CACHED_THREAD_MAX_MOBILE
+    } else {
+        CACHED_THREAD_MAX_DESKTOP
+    };
+    let max_threads = if is_mobile {
+        CACHED_THREADS_MOBILE
+    } else {
+        CACHED_THREADS_DESKTOP
+    };
+    let max_bytes = if is_mobile {
+        CACHED_THREADS_BYTES_MOBILE
+    } else {
+        CACHED_THREADS_BYTES_DESKTOP
+    };
+    let Some(thread) = model.held_thread(&thread_id) else {
+        return Command::done();
+    };
+    let Ok(thread_json) = serde_json::to_string(&thread.projection()) else {
+        return Command::done();
+    };
+    if thread_json.len() > per_thread_max {
+        return Command::done();
+    }
+    let history_before = model.history_before.as_deref();
+    let header = OfflineThread {
+        version: 1,
+        saved_at: model.now_ms,
+        history_before,
+    };
+    let mut value = serde_json::to_string(&header).expect("plain metadata serializes");
+    if value.ends_with('}') {
+        value.pop();
+        value.push_str(",\"thread\":");
+        value.push_str(&thread_json);
+        value.push('}');
+    }
+    let bytes_len = value.len();
+    let mut cmds = vec![store(StoreOperation::Save {
+        key: thread_cache_key(&env_id, &thread_id),
+        value,
+    })];
+    model
+        .offline_thread_lru
+        .retain(|(id, _)| id != &thread_id);
+    model.offline_thread_lru.push((thread_id, bytes_len));
+    let mut total_bytes: usize = model.offline_thread_lru.iter().map(|(_, n)| *n).sum();
+    while model.offline_thread_lru.len() > max_threads || total_bytes > max_bytes {
+        let (evicted, len) = model.offline_thread_lru.remove(0);
+        total_bytes = total_bytes.saturating_sub(len);
+        cmds.push(store(StoreOperation::Delete {
+            key: thread_cache_key(&env_id, &evicted),
+        }));
+    }
+    Command::all(cmds)
+}
+
+/// Asks the shell to load a cached thread projection for offline display.
+pub fn load_thread_cache(model: &Model, thread_id: &str) -> Cmd {
+    let Some(env_id) = model.active_env.clone() else {
+        return Command::done();
+    };
+    let tid = thread_id.to_owned();
+    Command::request_from_shell(StoreOperation::Load {
+        key: thread_cache_key(&env_id, thread_id),
     })
+    .then_send(move |out| Event::ThreadCacheLoaded {
+        environment_id: env_id,
+        thread_id: tid,
+        value: value_of(out),
+    })
+}
+
+/// Flushes drafts and offline shell/thread caches immediately.
+pub fn flush_now(model: &mut Model) -> Cmd {
+    let drafts = if model.drafts_dirty {
+        save_drafts(model)
+    } else {
+        Command::done()
+    };
+    let cache = if !model.from_cache && !model.threads.is_empty() {
+        save_cache(model)
+    } else {
+        Command::done()
+    };
+    drafts.and(cache)
+}
+
+/// Applies a loaded per-thread offline projection if that thread is still selected and empty.
+pub fn thread_cache_loaded(
+    model: &mut Model,
+    environment_id: String,
+    thread_id: String,
+    value: Option<String>,
+) -> Cmd {
+    if model.active_env.as_deref() != Some(environment_id.as_str())
+        || model.selected_thread.as_deref() != Some(thread_id.as_str())
+        || model.thread.is_some()
+    {
+        return Command::done();
+    }
+    let Some(saved) = value
+        .as_deref()
+        .and_then(|v| serde_json::from_str::<SavedThread<'_>>(v).ok())
+        .filter(|s| s.version == 1)
+    else {
+        return Command::done();
+    };
+    let Some(raw) = saved.thread else {
+        return Command::done();
+    };
+    let Ok(mut projection) = serde_json::from_str::<ThreadProjection>(raw.get()) else {
+        return Command::done();
+    };
+    if projection.thread.id.as_str() != thread_id {
+        return Command::done();
+    }
+    projection.strip_inline_images();
+    model.thread = Some(domovoi_model::typed::Thread::from_projection(projection));
+    model.history_before = saved.history_before;
+    render()
 }
 
 /// The offline copy is back: shown until the server's own list arrives.
@@ -193,17 +371,20 @@ pub fn cache_loaded(model: &mut Model, environment_id: String, value: Option<Str
     let Some(saved) = value
         .as_deref()
         .and_then(|v| serde_json::from_str::<SavedCopy<'_>>(v).ok())
-        .filter(|saved| matches!(saved.version, 1 | 2))
+        .filter(|saved| matches!(saved.version, 1 | 2 | 3))
     else {
         return Command::done();
     };
     model.projects = saved.projects;
     model.threads = saved.threads;
+    if !saved.archived.is_empty() {
+        model.archived = saved.archived;
+    }
     model.from_cache = !model.threads.is_empty();
     if model.selected_project.is_none() {
         model.selected_project = model.projects.first().map(|p| p.id.as_str().to_owned());
     }
-    // A saved thread this app cannot read (saved by another version of it) is left out.
+    // Legacy v1/v2 embedded projection support; v3 loads per-thread cache separately.
     if model.thread.is_none()
         && let Some(projection) = saved.thread
         && let Ok(mut projection) = serde_json::from_str::<ThreadProjection>(projection.get())
@@ -212,6 +393,12 @@ pub fn cache_loaded(model: &mut Model, environment_id: String, value: Option<Str
         projection.strip_inline_images();
         model.thread = Some(domovoi_model::typed::Thread::from_projection(projection));
         model.history_before = saved.history_before;
+        return render();
+    }
+    if model.thread.is_none()
+        && let Some(selected) = model.selected_thread.clone()
+    {
+        return render().and(load_thread_cache(model, &selected));
     }
     render()
 }

@@ -108,6 +108,7 @@ pub enum Route {
         project_id: String,
         request: String,
     },
+    ProjectIconsBatch(String),
     ProjectIconFiles(String),
     ProjectIconThumbnail {
         path: String,

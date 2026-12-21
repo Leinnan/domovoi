@@ -178,6 +178,17 @@ client_enum! {
 }
 
 client_enum! {
+    /// Whether a session-scoped panel tab applies to the selected session.
+    /// `Unknown` is shown like `Present`: the session's git state is still
+    /// loading, and an older server may not report it.
+    TabAvailability {
+        Unknown = "unknown",
+        Absent = "absent",
+        Present = "present",
+    } default Unknown
+}
+
+client_enum! {
     /// The kind of a transcript row (`ItemView.kind`). The shells see the
     /// spelling through the view as they always have.
     TranscriptRowKind {

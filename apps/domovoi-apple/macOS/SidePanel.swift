@@ -8,9 +8,20 @@ struct SidePanel: View {
     private var panel: PanelView { core.view.panel }
     /// A session known to have no artifacts does not offer their gallery.
     private var showsArtifacts: Bool { core.view.thread?.artifactPresence == .present }
+    /// The session's directory decides whether Git and PR apply to it. Until
+    /// the server says, they stay as they were rather than disappearing.
+    private var showsGit: Bool { panel.gitTab != .absent }
+    private var showsPullRequest: Bool { panel.pullRequestTab != .absent }
     /// The side chat's tab shows while one is open.
     private var tabs: [SidePanelTab] {
-        let offered = SidePanelTab.all.filter { $0.id != "artifacts" || showsArtifacts }
+        let offered = SidePanelTab.all.filter { tab in
+            switch tab.id {
+            case "artifacts": showsArtifacts
+            case "git": showsGit
+            case "pr": showsPullRequest
+            default: true
+            }
+        }
         return core.view.sideChat == nil ? offered : offered + [SidePanelTab.sideChat]
     }
 
@@ -494,7 +505,7 @@ struct GitPane: View {
                     }
                     if let pr = git.pullRequest {
                         Button {
-                            if !pr.key.isEmpty {
+                            if !pr.key.isEmpty, core.view.panel.pullRequestTab != .absent {
                                 core.update(.inspectPullRequest(key: pr.key))
                             } else if let url = URL(string: pr.url) {
                                 NSWorkspace.shared.open(url)

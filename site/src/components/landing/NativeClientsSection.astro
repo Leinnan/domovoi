@@ -1,459 +1,321 @@
 ---
 import { withBase } from '../../lib/url';
 
-const applePlatforms = [
+const platforms = [
   {
     os: 'macOS',
-    app: 'Domovoi.app',
-    stack: 'SwiftUI + AppKit · macOS 15+ (Apple Silicon)',
-    bridge: 'BoltFFI → Swift 6',
-    summary:
-      'SwiftUI and AppKit windowing with macOS 26 Liquid Glass materials (.glassEffect) and native materials on macOS 15—zero browser runtime overhead.',
-    highlights: [
-      'macOS Keychain credential store & on-device Speech dictation',
-      'Dock-less menu bar Domovoi Server.app registered as a native Login Item',
-      'Native sidebar, split diff inspector, and keyboard command palette',
-    ],
+    req: '15+ · Apple Silicon',
+    client: 'Domovoi.app (primary)',
+    secondary: 'Also: Domovoi Raven.app',
+    stack: 'SwiftUI + AppKit · Metal for Raven',
+    server: 'Domovoi Server.app (menu bar Login Item) or CLI',
+    notes: 'macOS 26 Liquid Glass materials, Keychain, on-device dictation, ⌘K command palette.',
   },
   {
     os: 'iPhone & iPad',
-    app: 'Domovoi for iOS',
-    stack: 'SwiftUI · iOS / iPadOS 26+',
-    bridge: 'BoltFFI → Swift 6',
-    summary:
-      'Approve tool calls and steer running agents away from your desk using Live Activities, Dynamic Island intents, and Home Screen widgets.',
-    highlights: [
-      'Live Activities & Dynamic Island with interactive App Intents',
-      'WidgetKit Home Screen widgets & Share Extension (text, URLs, 4 images)',
-      'Camera QR pairing, on-device dictation & zero-tracking PrivacyInfo',
-    ],
+    req: 'iOS / iPadOS 26+',
+    client: 'Domovoi',
+    secondary: '',
+    stack: 'Swift 6 + SwiftUI',
+    server: '—',
+    notes: 'Live Activities & Dynamic Island intents, WidgetKit, Share Extension, QR pairing, PrivacyInfo zero tracking.',
   },
-];
-
-const otherPlatforms = [
   {
     os: 'Windows',
-    app: 'Domovoi.exe',
-    stack: 'Pure-Rust WinUI 3 · Windows 10 1809+ (x64)',
-    bridge: 'Direct Rust Link (windows-reactor)',
-    summary:
-      'Drives the Windows App SDK directly from Rust—zero Electron, zero .NET runtime, and zero VC++ redistributable.',
-    highlights: [
-      'Per-user MSI installer (%LOCALAPPDATA%)—no admin rights required',
-      'Native Credential Manager, Windows Toasts & single-instance pipe',
-      'UI Automation accessibility + Windows Task Scheduler service',
-    ],
+    req: '10 1809+ · x64',
+    client: 'Domovoi Raven',
+    secondary: 'domovoi-raven.exe',
+    stack: 'Rust + Raven (Vulkan)',
+    server: 'Tray app, CLI, or Scheduled Task',
+    notes: 'Per-user MSI (no admin, .NET, or VC++ redistributable). Credential Manager & hidden launcher.',
+  },
+  {
+    os: 'Linux',
+    req: 'x64',
+    client: 'Domovoi Raven',
+    secondary: 'domovoi-raven',
+    stack: 'Rust + Raven (Vulkan)',
+    server: 'AppIndicator tray, CLI, or systemd unit',
+    notes: 'Native file dialogs (rfd), desktop portal theme detection, ./install.sh adds icon & domovoi:// handler.',
   },
   {
     os: 'Android',
-    app: 'Domovoi for Android',
-    stack: 'Kotlin + Jetpack Compose · Android 10+',
-    bridge: 'BoltFFI → Kotlin',
-    summary:
-      'Material 3 Adaptive UI across phones, foldables, and tablets—with encrypted background alerts requiring zero Google Play Services.',
-    highlights: [
-      'Jetpack Compose Material 3 Adaptive & Navigation 3 layouts',
-      'Jetpack Glance Home Screen widgets & CameraX QR pairing',
-      'UnifiedPush (ntfy, NextPush) RFC 8291 E2E Web Push + inline approvals',
-    ],
-  },
-  {
-    os: 'Linux & Cross-Platform',
-    app: 'domovoi-desktop',
-    stack: 'Pure-Rust Iced 0.14 · Linux / macOS / Windows',
-    bridge: 'Direct Rust Link (domovoi-desktop-host)',
-    summary:
-      'GPU-accelerated pure-Rust desktop client rendered with wgpu (with automatic tiny-skia fallback) for Wayland and X11.',
-    highlights: [
-      'Native Wayland & X11 support with automatic dark/light theme detection',
-      'XDG Desktop Portal file dialogs & bundled OFL typography',
-      'Pairs with headless systemd user service or AppIndicator tray',
-    ],
+    req: '10+ · API 29+',
+    client: 'Domovoi',
+    secondary: '',
+    stack: 'Kotlin + Jetpack Compose',
+    server: '—',
+    notes: 'Material 3 Adaptive & Navigation 3, Glance widgets, CameraX QR pairing, UnifiedPush (no Google Play Services).',
   },
 ];
 ---
 
-<section class="section" id="native-apps">
+<section class="band band-subtle" id="clients">
   <div class="container">
-    <div class="section-header" data-reveal>
-      <h2 class="section-title">True native clients on every operating system.</h2>
+    <div class="section-header">
+      <p class="section-kicker">Native Clients</p>
+      <h2 class="section-title">Four native shells across five operating systems.</h2>
       <p class="section-lead">
-        Domovoi never wraps a web page in Electron. Every platform ships a genuine native UI using
-        its own OS toolkit—all driven by one shared Rust client core with automated CI parity.
+        No Electron and no shared web view. Every OS runs a native client backed by one shared Rust
+        core (<code>apps/domovoi-core</code>) built on Crux, with CI parity enforced across
+        <strong>1,931 events and fields</strong> by <code>just parity</code>.
       </p>
     </div>
 
-    <!-- Unboxed Core-to-Shell Architectural Split with Animated SVG Fan-Out -->
-    <div class="core-band" data-reveal>
-      <div class="core-narrative">
-        <span class="core-crate">apps/domovoi-core · Rust + Crux</span>
-        <h3 class="editorial-subhead">One deterministic Rust client core</h3>
-        <p>
-          Connection lifecycle, iroh QUIC bridge, RPC framing, transcript rendering,
-          <code class="inline-code">vt100</code> terminal emulation, syntax highlighting, approvals,
-          usage meters, and Git/PR state live once in Rust.
-        </p>
-        <p class="core-parity-note">
-          <code class="inline-code">just parity</code> checks 1,000+ events and view fields across all
-          5 native shells in CI.
-        </p>
+    <div class="matrix-wrap">
+      <table class="platform-table">
+        <thead>
+          <tr>
+            <th scope="col">Platform</th>
+            <th scope="col">Client App</th>
+            <th scope="col">UI Stack</th>
+            <th scope="col">Server Options</th>
+            <th scope="col">OS Integrations</th>
+          </tr>
+        </thead>
+        <tbody>
+          {platforms.map((p) => (
+            <tr>
+              <td class="col-os">
+                <strong>{p.os}</strong>
+                <span>{p.req}</span>
+              </td>
+              <td class="col-client">
+                <code>{p.client}</code>
+                {p.secondary && <span class="sub-note">{p.secondary}</span>}
+              </td>
+              <td>{p.stack}</td>
+              <td class="col-muted">{p.server}</td>
+              <td class="col-muted">{p.notes}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+
+    <div class="core-diagram" aria-label="Shared Rust core architecture">
+      <div class="core-box">
+        <span class="core-box-label">Shared client core</span>
+        <code>apps/domovoi-core</code>
+        <p>Rust + Crux · connection, iroh QUIC bridge, RPC framing, transcripts, vt100 terminal, syntax highlighting, approvals, Git/PR/issue state</p>
       </div>
 
-      <div class="core-fanout" aria-label="Binding paths from Rust core to native UI toolkits">
-        <div class="fanout-origin">
-          <strong>domovoi-core</strong>
-          <span>Shared Rust + Crux</span>
+      <div class="core-arrow" aria-hidden="true">→</div>
+
+      <div class="core-shells">
+        <div class="shell-row">
+          <strong>macOS &amp; iOS / iPadOS</strong>
+          <span class="shell-bridge">BoltFFI → Swift 6</span>
         </div>
-
-        <svg class="fanout-wires" viewBox="0 0 120 190" fill="none" aria-hidden="true">
-          <path class="wire-base" d="M0 95 C52 95, 58 26, 120 26" />
-          <path class="wire-base" d="M0 95 C56 95, 64 95, 120 95" />
-          <path class="wire-base" d="M0 95 C52 95, 58 164, 120 164" />
-          <path class="wire-pulse wire-p1" d="M0 95 C52 95, 58 26, 120 26" />
-          <path class="wire-pulse wire-p2" d="M0 95 C56 95, 64 95, 120 95" />
-          <path class="wire-pulse wire-p3" d="M0 95 C52 95, 58 164, 120 164" />
-        </svg>
-
-        <ul class="fanout-targets">
-          <li>
-            <strong>Swift 6 → SwiftUI + AppKit</strong>
-            <span>BoltFFI · macOS, iOS, iPadOS</span>
-          </li>
-          <li>
-            <strong>Kotlin → Jetpack Compose</strong>
-            <span>BoltFFI · Android (Material 3 + Glance)</span>
-          </li>
-          <li>
-            <strong>WinUI 3 &amp; Iced 0.14</strong>
-            <span>Direct Rust Link · Windows &amp; Linux</span>
-          </li>
-        </ul>
+        <div class="shell-row">
+          <strong>Android</strong>
+          <span class="shell-bridge">BoltFFI → Kotlin</span>
+        </div>
+        <div class="shell-row">
+          <strong>Windows, Linux &amp; macOS (Raven)</strong>
+          <span class="shell-bridge">Direct Rust link · crates/domovoi-desktop-host</span>
+        </div>
       </div>
     </div>
 
-    <!-- Asymmetric Native Platform Matrix: 2 Featured Apple Panels + 3 Open Hairline Columns -->
-    <div class="apple-showcase" data-reveal-group>
-      {applePlatforms.map((p) => (
-        <article class="apple-panel" data-spotlight data-reveal>
-          <div class="platform-head">
-            <div>
-              <h3 class="editorial-subhead">{p.os}</h3>
-              <span class="platform-stack">{p.stack}</span>
-            </div>
-            <code class="platform-bin">{p.app}</code>
-          </div>
-          <p class="platform-summary">{p.summary}</p>
-          <ul class="platform-list">
-            {p.highlights.map((h) => (
-              <li>{h}</li>
-            ))}
-          </ul>
-          <span class="platform-bridge">{p.bridge}</span>
-        </article>
-      ))}
+    <div class="clients-links">
+      <a href={withBase('/docs/platforms/')} class="link-arrow">Platform guides →</a>
+      <a href={withBase('/docs/windows/')} class="link-arrow">Windows &amp; MSI guide →</a>
+      <a href="https://github.com/oscar-soirey/Raven" class="link-arrow" target="_blank" rel="noopener noreferrer">Raven UI library ↗</a>
     </div>
 
-    <div class="platform-index" data-reveal-group>
-      {otherPlatforms.map((p) => (
-        <article class="platform-col" data-reveal>
-          <div class="platform-head">
-            <div>
-              <h3 class="editorial-subhead">{p.os}</h3>
-              <span class="platform-stack">{p.stack}</span>
-            </div>
-            <code class="platform-bin">{p.app}</code>
-          </div>
-          <p class="platform-summary">{p.summary}</p>
-          <ul class="platform-list">
-            {p.highlights.map((h) => (
-              <li>{h}</li>
-            ))}
-          </ul>
-          <span class="platform-bridge">{p.bridge}</span>
-        </article>
-      ))}
-    </div>
-
-    <div class="native-cta-row" data-reveal>
-      <a href={withBase('/docs/platforms/')} class="btn btn-secondary btn-sm">
-        Explore Platform Guides →
-      </a>
-      <a href={withBase('/docs/windows/')} class="link-chevron">
-        <span>Windows WinUI 3 &amp; MSI Guide</span>
-        <span aria-hidden="true">›</span>
-      </a>
+    <div class="footnotes">
+      <p>
+        <strong>Vulkan required on Windows &amp; Linux:</strong> <code>Domovoi Raven</code> renders
+        with Vulkan (<code>libvulkan1</code> / <code>vulkan-loader</code>). Virtual machines
+        without a Vulkan graphics driver will not start it.
+      </p>
+      <p>
+        <strong>Windows build status:</strong> Per <code>docs/windows.md</code>, the MSI installers
+        and Windows app were last updated on 2026-12-20 from macOS and have not yet been re-run on
+        Windows.
+      </p>
+      <p>
+        <strong>Known client limits:</strong> Raven omits the drawn companion character found in
+        the Apple and Android apps. Android does not yet have lock-screen widgets or support for
+        UnifiedPush distributors requiring a pre-registered VAPID key.
+      </p>
     </div>
   </div>
 </section>
 
 <style>
-  /* Open architectural split band */
-  .core-band {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
-    gap: var(--space-10);
-    align-items: center;
-    padding-block: var(--space-8);
-    border-top: 1px solid var(--border);
-    border-bottom: 1px solid var(--border);
-    margin-bottom: var(--space-10);
-  }
-
-  .core-crate {
-    display: inline-block;
-    font-family: var(--font-mono);
-    font-size: var(--text-xs);
-    color: var(--brass-light);
-    margin-bottom: var(--space-3);
-  }
-
-  .core-narrative h3 {
-    margin: 0 0 var(--space-3);
-  }
-
-  .core-narrative p {
-    margin: 0 0 var(--space-4);
-    font-size: var(--text-body);
-    color: var(--text-muted);
-    line-height: var(--lh-body);
-  }
-
-  .core-parity-note {
-    margin-bottom: 0 !important;
-    color: var(--text) !important;
-  }
-
-  /* Animated SVG Core-to-Shell Fan-Out */
-  .core-fanout {
-    display: grid;
-    grid-template-columns: auto 108px minmax(0, 1fr);
-    align-items: center;
-  }
-
-  .fanout-origin {
-    padding: var(--space-4) var(--space-5);
+  .matrix-wrap {
+    overflow-x: auto;
+    border: 1px solid var(--border);
     border-radius: var(--radius-md);
-    background: var(--bg-raised);
-    border: 1px solid var(--brass-border);
-    box-shadow: var(--specular-top);
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
+    background: var(--surface);
   }
 
-  .fanout-origin strong {
-    font-family: var(--font-mono);
+  .platform-table {
+    width: 100%;
+    border-collapse: collapse;
     font-size: var(--text-sm);
-    color: var(--text);
+    min-width: 760px;
   }
 
-  .fanout-origin span {
-    font-size: var(--text-xs);
-    color: var(--brass-light);
+  .platform-table th,
+  .platform-table td {
+    padding: var(--space-4) var(--space-4);
+    text-align: left;
+    vertical-align: top;
+    border-bottom: 1px solid var(--border);
+    line-height: 1.48;
   }
 
-  .fanout-wires {
-    width: 108px;
-    height: 190px;
-    overflow: visible;
+  .platform-table tbody tr:last-child td {
+    border-bottom: none;
   }
 
-  .wire-base {
-    stroke: var(--border-strong);
-    stroke-width: 1.4;
-  }
-
-  .wire-pulse {
-    stroke: var(--accent);
-    stroke-width: 2;
-    stroke-linecap: round;
-    stroke-dasharray: 24 160;
-    animation: fanout-flow 3.4s cubic-bezier(0.4, 0, 0.2, 1) infinite;
-  }
-
-  .wire-p2 {
-    stroke: var(--brass-light);
-    animation-delay: 0.7s;
-  }
-
-  .wire-p3 {
-    stroke: var(--success);
-    animation-delay: 1.4s;
-  }
-
-  @keyframes fanout-flow {
-    0% {
-      stroke-dashoffset: 184;
-      opacity: 0;
-    }
-    20%,
-    75% {
-      opacity: 0.95;
-    }
-    100% {
-      stroke-dashoffset: 0;
-      opacity: 0;
-    }
-  }
-
-  .fanout-targets {
-    list-style: none;
-    margin: 0;
-    padding: 0;
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-4);
-  }
-
-  .fanout-targets li {
-    padding-left: var(--space-4);
-    border-left: 2px solid var(--brass-border);
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
-
-  .fanout-targets strong {
-    font-size: var(--text-sm);
-    color: var(--text);
-  }
-
-  .fanout-targets span {
+  .platform-table th {
     font-family: var(--font-mono);
     font-size: var(--text-micro);
-    color: var(--text-muted);
+    font-weight: 500;
+    text-transform: uppercase;
+    letter-spacing: var(--ls-label);
+    color: var(--text-faint);
+    background: var(--bg-subtle);
   }
 
-  /* Featured Apple pair (asymmetric 1.15 : 1) */
-  .apple-showcase {
-    display: grid;
-    grid-template-columns: minmax(0, 1.14fr) minmax(0, 1fr);
-    gap: var(--space-6);
-    margin-bottom: var(--space-10);
+  .col-os strong {
+    display: block;
+    color: var(--text);
+    font-weight: 600;
   }
 
-  .apple-panel {
-    background: color-mix(in srgb, var(--bg-surface) 92%, transparent);
-    border: 1px solid var(--brass-border);
-    border-radius: var(--radius-lg);
-    padding: var(--card-padding);
-    box-shadow: var(--specular-top), var(--shadow-card);
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-4);
-    transition: border-color var(--dur-base) var(--ease-apple);
-  }
-
-  /* Open hairline-divided 3-column platform index (zero card boxes) */
-  .platform-index {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: var(--space-8);
-    padding-top: var(--space-8);
-    border-top: 1px solid var(--border);
-  }
-
-  .platform-col {
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-4);
-    padding-right: var(--space-6);
-    border-right: 1px solid var(--border);
-  }
-
-  .platform-col:last-child {
-    padding-right: 0;
-    border-right: none;
-  }
-
-  .platform-head {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: var(--space-2);
-  }
-
-  .platform-head h3 {
-    margin: 0 0 var(--space-1);
-  }
-
-  .platform-stack {
+  .col-os span {
     display: block;
     font-size: var(--text-xs);
-    font-weight: 500;
-    color: var(--brass-light);
+    color: var(--text-faint);
+    margin-top: 2px;
   }
 
-  .platform-bin {
-    font-size: var(--text-micro);
-    color: var(--text-faint);
+  .col-client code {
+    font-size: var(--text-xs);
+    color: var(--code-accent);
     white-space: nowrap;
   }
 
-  .platform-summary {
-    margin: 0;
-    font-size: var(--text-body);
-    color: var(--text);
-    line-height: var(--lh-body);
+  .sub-note {
+    display: block;
+    font-size: var(--text-xs);
+    color: var(--text-faint);
+    margin-top: 2px;
+    white-space: nowrap;
   }
 
-  .platform-list {
-    margin: 0;
-    padding-left: var(--space-5);
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-2);
-    font-size: var(--text-body);
+  .col-muted {
     color: var(--text-muted);
-    line-height: var(--lh-body);
-    flex: 1;
   }
 
-  .platform-bridge {
-    padding-top: var(--space-3);
-    border-top: 1px solid var(--border);
+  /* Static, crisp architecture row */
+  .core-diagram {
+    margin-top: var(--space-6);
+    display: grid;
+    grid-template-columns: minmax(0, 1.05fr) auto minmax(0, 1.15fr);
+    gap: var(--space-5);
+    align-items: center;
+    padding: var(--space-5) var(--space-6);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    background: var(--surface);
+  }
+
+  .core-box-label {
+    display: block;
     font-family: var(--font-mono);
     font-size: var(--text-micro);
+    text-transform: uppercase;
+    letter-spacing: var(--ls-label);
     color: var(--text-faint);
+    margin-bottom: var(--space-1);
   }
 
-  .native-cta-row {
-    margin-top: var(--space-10);
+  .core-box code {
+    font-size: var(--text-sm);
+    font-weight: 600;
+    color: var(--text);
+  }
+
+  .core-box p {
+    margin: var(--space-2) 0 0;
+    font-size: var(--text-xs);
+    color: var(--text-muted);
+    line-height: 1.55;
+  }
+
+  .core-arrow {
+    font-family: var(--font-mono);
+    font-size: 1.25rem;
+    color: var(--text-faint);
+    user-select: none;
+  }
+
+  .core-shells {
+    display: flex;
+    flex-direction: column;
+    border-left: 1px solid var(--border);
+    padding-left: var(--space-5);
+  }
+
+  .shell-row {
     display: flex;
     flex-wrap: wrap;
-    align-items: center;
-    gap: var(--space-6);
+    align-items: baseline;
+    justify-content: space-between;
+    gap: var(--space-2);
+    padding-block: var(--space-2);
+    border-bottom: 1px solid var(--border-subtle);
   }
 
-  @media (max-width: 1080px) {
-    .core-band,
-    .apple-showcase,
-    .platform-index {
-      grid-template-columns: 1fr;
-    }
-
-    .platform-col {
-      padding-right: 0;
-      padding-bottom: var(--space-6);
-      border-right: none;
-      border-bottom: 1px solid var(--border);
-    }
-
-    .platform-col:last-child {
-      padding-bottom: 0;
-      border-bottom: none;
-    }
+  .shell-row:first-child {
+    padding-top: 0;
   }
 
-  @media (max-width: 640px) {
-    .core-fanout {
+  .shell-row:last-child {
+    border-bottom: none;
+    padding-bottom: 0;
+  }
+
+  .shell-row strong {
+    font-size: var(--text-sm);
+    color: var(--text);
+    font-weight: 600;
+  }
+
+  .shell-bridge {
+    font-family: var(--font-mono);
+    font-size: var(--text-micro);
+    color: var(--text-muted);
+  }
+
+  .clients-links {
+    margin-top: var(--space-6);
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-3) var(--space-6);
+  }
+
+  @media (max-width: 860px) {
+    .core-diagram {
       grid-template-columns: 1fr;
-      gap: var(--space-5);
+      gap: var(--space-4);
     }
 
-    .fanout-wires {
+    .core-arrow {
       display: none;
+    }
+
+    .core-shells {
+      border-left: none;
+      border-top: 1px solid var(--border);
+      padding-left: 0;
+      padding-top: var(--space-4);
     }
   }
 </style>

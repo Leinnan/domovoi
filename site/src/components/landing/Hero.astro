@@ -1,233 +1,122 @@
 ---
 import { Image } from 'astro:assets';
-import AnimatedLantern from './AnimatedLantern.astro';
-import macosDiff from '../../assets/screenshots/macos-diff.png';
-import { RELEASES_URL, withBase } from '../../lib/url';
+import macosThreadDark from '../../assets/screenshots/macos-thread.png';
+import macosThreadLight from '../../assets/screenshots/macos-thread-light.png';
+import iosThreadDark from '../../assets/screenshots/ios-thread-dark.png';
+import iosThreadLight from '../../assets/screenshots/ios-thread-light.png';
+import { RELEASES_URL, REPO_URL, withBase } from '../../lib/url';
 
 const agents = [
-  { name: 'Claude Code', color: 'var(--claude)' },
-  { name: 'Codex', color: 'var(--codex)' },
-  { name: 'OpenCode', color: 'var(--opencode)' },
-  { name: 'pi', color: 'var(--pi)' },
-  { name: 'Antigravity', color: 'var(--antigravity)' },
-  { name: 'Any ACP Agent', color: 'var(--brass)' },
+  'Claude Code',
+  'Codex',
+  'OpenCode',
+  'pi',
+  'Google Antigravity',
+  'Any ACP agent',
 ];
 ---
 
 <section class="hero">
-  <div class="hero-glow" aria-hidden="true"></div>
-  <div class="container hero-inner">
+  <div class="container">
     <div class="hero-copy">
-      <div class="hero-beacon hero-stagger" style="--stagger: 0ms">
-        <span class="beacon-ring" aria-hidden="true"></span>
-        <AnimatedLantern idPrefix="hero-lantern" size={56} class="hero-lantern-mark" />
-      </div>
-
-      <h1 class="hero-title hero-stagger" style="--stagger: 70ms">
-        Your coding agents. Your hardware.
-        <em class="hero-accent">Zero cloud in between.</em>
-      </h1>
-
-      <p class="hero-sub hero-stagger" style="--stagger: 140ms">
-        Run Claude Code, Codex, OpenCode, pi, Antigravity, or any ACP agent directly on your own
-        machine and steer them from native apps on macOS, iOS, Windows, Android, and Linux—end-to-end
-        encrypted over iroh with zero data collected.
+      <h1 class="hero-title">Native apps for your coding agents.</h1>
+      <p class="hero-sub">
+        Run Claude Code, Codex, OpenCode, pi, Google Antigravity, or any ACP agent on your own
+        computer. Control them from native apps on macOS, iOS, iPadOS, Windows, Linux, and Android
+        over end-to-end encrypted peer-to-peer QUIC—no account, no Domovoi cloud, no telemetry.
       </p>
 
-      <div class="hero-actions hero-stagger" style="--stagger: 200ms">
+      <div class="hero-actions">
         <a href={withBase('/#download')} class="btn btn-primary" data-hero-os-cta>
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
-            <polyline points="7 10 12 15 17 10"></polyline>
-            <line x1="12" x2="12" y1="15" y2="3"></line>
-          </svg>
           <span data-hero-os-label>Download Latest Release</span>
         </a>
         <a href={withBase('/docs/getting-started/')} class="btn btn-secondary">
-          Read the Docs
+          Documentation
+        </a>
+        <a href={REPO_URL} class="hero-repo-link" target="_blank" rel="noopener noreferrer">
+          Source on GitHub ↗
         </a>
       </div>
+
+      <p class="hero-agents">
+        <span>Supports:</span> {agents.join(' · ')}
+      </p>
     </div>
 
-    <div class="hero-stage hero-stagger" style="--stagger: 260ms">
-      <div class="stage-glow" aria-hidden="true"></div>
-      <figure class="desktop-figure">
-        <div class="desktop-frame">
-          <Image
-            src={macosDiff}
-            alt="Domovoi native macOS app showing a live coding agent thread beside an inline uncommitted diff panel"
-            widths={[760, 1280]}
-            sizes="(max-width: 500px) calc(100vw - 40px), (max-width: 1000px) 92vw, (max-width: 1140px) calc(100vw - 80px), 1060px"
-            loading="eager"
-            decoding="async"
-            class="desktop-shot"
-          />
-        </div>
-        <figcaption class="stage-caption">
-          <span>Native SwiftUI + AppKit client on macOS showing a live thread beside uncommitted diffs.</span>
-          <a href={RELEASES_URL} class="stage-version" target="_blank" rel="noopener noreferrer">
-            v0.1.0 ↗
-          </a>
-        </figcaption>
+    <div class="hero-stage">
+      <figure class="hero-desktop">
+        <Image
+          src={macosThreadDark}
+          alt="Domovoi native macOS app showing a coding agent thread with a checklist, status table, Mermaid diagram, and HTML preview"
+          widths={[800, 1440]}
+          sizes="(max-width: 860px) 100vw, 960px"
+          loading="eager"
+          decoding="async"
+          class="shot shot-dark"
+        />
+        <Image
+          src={macosThreadLight}
+          alt="Domovoi native macOS app in light appearance showing a coding agent thread with a checklist, status table, Mermaid diagram, and HTML preview"
+          widths={[800, 1440]}
+          sizes="(max-width: 860px) 100vw, 960px"
+          loading="eager"
+          decoding="async"
+          class="shot shot-light"
+        />
+      </figure>
+
+      <figure class="hero-phone" aria-label="Domovoi iOS app">
+        <Image
+          src={iosThreadDark}
+          alt="Domovoi native iOS app showing the same thread with an inline Mermaid diagram and HTML preview"
+          widths={[360, 640]}
+          sizes="220px"
+          loading="eager"
+          decoding="async"
+          class="shot shot-dark"
+        />
+        <Image
+          src={iosThreadLight}
+          alt="Domovoi native iOS app in light appearance showing the same thread with an inline Mermaid diagram and HTML preview"
+          widths={[360, 640]}
+          sizes="220px"
+          loading="eager"
+          decoding="async"
+          class="shot shot-light"
+        />
       </figure>
     </div>
 
-    <ul class="agent-roster hero-stagger" style="--stagger: 320ms" aria-label="Supported coding agents">
-      {agents.map((agent) => (
-        <li class="agent-item" style={`--agent-color:${agent.color}`}>
-          <span class="agent-dot" aria-hidden="true"></span>
-          <span>{agent.name}</span>
-        </li>
-      ))}
-    </ul>
+    <div class="hero-caption">
+      <span>Domovoi for macOS (SwiftUI) and iOS (SwiftUI) connected to a local Rust server.</span>
+      <a href={RELEASES_URL} target="_blank" rel="noopener noreferrer">v0.1.0 · MIT License ↗</a>
+    </div>
   </div>
 </section>
 
 <style>
   .hero {
-    position: relative;
-    padding-block-start: clamp(var(--space-12), 7.5vw, 5.5rem);
-    overflow: clip;
-  }
-
-  .hero-glow {
-    position: absolute;
-    inset: -120px 0 auto 0;
-    height: 700px;
-    background: var(--glow-hero);
-    pointer-events: none;
-    z-index: 0;
-  }
-
-  .hero-inner {
-    position: relative;
-    z-index: 1;
+    padding-block: clamp(2rem, 3.8vw, 3.25rem) clamp(2.5rem, 4.5vw, 4rem);
   }
 
   .hero-copy {
-    max-width: 800px;
-    margin-inline: auto;
-    text-align: center;
-  }
-
-  /* Living lantern beacon */
-  .hero-beacon {
-    position: relative;
-    width: 68px;
-    height: 68px;
-    margin: 0 auto var(--space-5);
-    display: grid;
-    place-items: center;
-  }
-
-  .beacon-ring {
-    position: absolute;
-    inset: -8px;
-    border-radius: 22px;
-    border: 1px solid var(--brass-border);
-    opacity: 0.45;
-    animation: beacon-pulse 5.2s ease-in-out infinite;
-  }
-
-  .hero-lantern-mark {
-    border-radius: 14px;
-    filter: drop-shadow(0 8px 22px rgba(242, 153, 50, 0.28));
-    transition: transform var(--dur-base) var(--ease-apple);
-  }
-
-  .hero-beacon:hover .hero-lantern-mark {
-    transform: translateY(-2px) scale(1.03);
-  }
-
-  @keyframes beacon-pulse {
-    0%,
-    100% {
-      transform: scale(0.96);
-      opacity: 0.26;
-    }
-    50% {
-      transform: scale(1.07);
-      opacity: 0.56;
-    }
-  }
-
-  /* Entrance cadence */
-  .hero-stagger {
-    animation: hero-enter 560ms var(--ease-apple) var(--stagger, 0ms) both;
-  }
-
-  @keyframes hero-enter {
-    from {
-      opacity: 0;
-      transform: translateY(12px);
-    }
-    to {
-      opacity: 1;
-      transform: none;
-    }
+    max-width: 720px;
+    margin-bottom: clamp(1.5rem, 3vw, 2.5rem);
   }
 
   .hero-title {
-    margin: 0 0 var(--space-6);
-    font-family: var(--font-display);
-    font-variation-settings: 'opsz' 144, 'SOFT' 35, 'WONK' 0;
+    margin: 0 0 var(--space-4);
     font-size: var(--text-hero);
+    font-variation-settings: 'opsz' 32;
+    font-weight: 660;
     line-height: var(--lh-display);
     letter-spacing: var(--ls-hero);
-    font-weight: 500;
     color: var(--text);
     text-wrap: balance;
   }
 
-  .hero-accent {
-    display: block;
-    font-style: italic;
-    font-weight: 400;
-    font-variation-settings: 'opsz' 144, 'SOFT' 50, 'WONK' 1;
-    margin-top: var(--space-1);
-    color: var(--brass-light);
-    background: linear-gradient(
-      110deg,
-      var(--brass) 0%,
-      var(--brass-light) 36%,
-      #fff4d6 50%,
-      var(--brass-light) 66%,
-      var(--accent) 100%
-    );
-    background-size: 220% 100%;
-    background-clip: text;
-    -webkit-background-clip: text;
-    -webkit-text-fill-color: transparent;
-    animation: brass-sweep 11s ease-in-out infinite alternate;
-  }
-
-  :global([data-theme='light']) .hero-accent {
-    color: var(--accent);
-    background: linear-gradient(
-      110deg,
-      var(--brass-dark) 0%,
-      var(--accent) 42%,
-      #c96b14 55%,
-      var(--accent) 70%,
-      var(--brass-dark) 100%
-    );
-    background-size: 220% 100%;
-    background-clip: text;
-    -webkit-background-clip: text;
-    -webkit-text-fill-color: transparent;
-  }
-
-  @keyframes brass-sweep {
-    0% {
-      background-position: 0% 50%;
-    }
-    100% {
-      background-position: 100% 50%;
-    }
-  }
-
   .hero-sub {
-    margin: 0 auto var(--space-8);
+    margin: 0 0 var(--space-6);
     max-width: 60ch;
     font-size: var(--text-lead);
     line-height: var(--lh-body);
@@ -239,157 +128,101 @@ const agents = [
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    justify-content: center;
     gap: var(--space-3);
-    margin-bottom: clamp(var(--space-8), 5vw, var(--space-16));
+    margin-bottom: var(--space-5);
   }
 
+  .hero-repo-link {
+    font-size: var(--text-sm);
+    font-weight: 500;
+    color: var(--text-muted);
+    text-decoration: none;
+    padding-inline: var(--space-2);
+    min-block-size: var(--target-min);
+    display: inline-flex;
+    align-items: center;
+  }
+
+  .hero-repo-link:hover {
+    color: var(--text);
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
+
+  .hero-agents {
+    margin: 0;
+    font-size: var(--text-xs);
+    color: var(--text-faint);
+    line-height: 1.6;
+  }
+
+  .hero-agents span {
+    color: var(--text-muted);
+    font-weight: 500;
+    margin-right: var(--space-1);
+  }
+
+  /* Overlapping desktop + phone real product showcase */
   .hero-stage {
     position: relative;
-    max-width: 1060px;
-    margin-inline: auto;
+    padding-right: clamp(0px, 6vw, 72px);
+    padding-bottom: clamp(0px, 2.5vw, 28px);
   }
 
-  .stage-glow {
-    position: absolute;
-    inset: -52px -44px auto -44px;
-    height: 100%;
-    background: var(--glow-stage);
-    pointer-events: none;
-    z-index: 0;
-    animation: stage-warmth 9s ease-in-out infinite alternate;
-  }
-
-  @keyframes stage-warmth {
-    0% {
-      opacity: 0.78;
-      transform: scale(0.985);
-    }
-    100% {
-      opacity: 1;
-      transform: scale(1.015);
-    }
-  }
-
-  .desktop-figure {
-    position: relative;
-    z-index: 1;
+  .hero-desktop {
     margin: 0;
-  }
-
-  .desktop-frame {
-    position: relative;
-    border-radius: var(--radius-xl);
+    border-radius: var(--radius-md);
     overflow: hidden;
-    background: #141416;
-    box-shadow: var(--shadow-frame);
+    box-shadow: var(--shadow-screenshot);
+    background: var(--surface);
   }
 
-  .desktop-frame::after {
-    content: '';
+  .hero-phone {
     position: absolute;
-    inset: 0;
-    border-radius: inherit;
-    pointer-events: none;
-    box-shadow: inset 0 1px 0 rgba(243, 223, 180, 0.2);
+    right: 0;
+    bottom: 0;
+    width: clamp(160px, 19vw, 224px);
+    margin: 0;
+    border-radius: 26px;
+    overflow: hidden;
+    box-shadow: var(--shadow-phone);
+    background: var(--surface);
   }
 
-  .desktop-shot {
+  .shot {
     width: 100%;
     height: auto;
     display: block;
   }
 
-  .stage-caption {
+  .hero-caption {
+    margin-top: var(--space-4);
     display: flex;
     flex-wrap: wrap;
-    align-items: center;
     justify-content: space-between;
-    gap: var(--space-3);
-    margin-top: var(--space-4);
-    padding-inline: var(--space-2);
-    font-size: var(--text-caption);
+    gap: var(--space-2) var(--space-4);
+    font-size: var(--text-xs);
     color: var(--text-faint);
   }
 
-  .stage-version {
+  .hero-caption a {
     font-family: var(--font-mono);
-    font-size: var(--text-micro);
-    color: var(--brass-light);
+    color: var(--text-muted);
     text-decoration: none;
-    transition: color var(--dur-fast) var(--ease-apple);
   }
 
-  .stage-version:hover {
+  .hero-caption a:hover {
     color: var(--accent);
   }
 
-  .agent-roster {
-    list-style: none;
-    margin: var(--space-6) auto 0;
-    padding: var(--space-5) 0 0;
-    border-top: 1px solid var(--border);
-    max-width: 720px;
-    display: flex;
-    flex-wrap: wrap;
-    justify-content: center;
-    align-items: center;
-    gap: var(--space-2) var(--space-5);
-  }
-
-  .agent-item {
-    display: inline-flex;
-    align-items: center;
-    gap: var(--space-2);
-    padding: var(--space-1) var(--space-2);
-    border-radius: var(--radius-pill);
-    font-size: var(--text-caption);
-    font-weight: 500;
-    color: var(--text-muted);
-    transition: color var(--dur-fast) var(--ease-apple);
-  }
-
-  .agent-item:hover {
-    color: var(--text);
-  }
-
-  .agent-dot {
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    flex-shrink: 0;
-    background: var(--agent-color);
-    transition: box-shadow var(--dur-base) var(--ease-apple), transform var(--dur-fast) var(--ease-apple);
-  }
-
-  .agent-item:hover .agent-dot {
-    transform: scale(1.25);
-    box-shadow: 0 0 10px var(--agent-color);
-  }
-
-  @media (max-width: 860px) {
-    .desktop-frame {
-      border-radius: var(--radius-md);
+  @media (max-width: 760px) {
+    .hero-stage {
+      padding-right: 0;
+      padding-bottom: 0;
     }
 
-    .stage-caption {
-      justify-content: center;
-      text-align: center;
+    .hero-phone {
+      display: none;
     }
   }
 </style>
-
-<script is:inline>
-  (() => {
-    const label = document.querySelector('[data-hero-os-label]');
-    if (!label) return;
-    const ua = navigator.userAgent || '';
-    let os = '';
-    if (/iPhone|iPad|iPod/i.test(ua)) os = 'iOS / iPadOS';
-    else if (/Android/i.test(ua)) os = 'Android';
-    else if (/Mac OS X|Macintosh/i.test(ua)) os = 'macOS';
-    else if (/Windows/i.test(ua)) os = 'Windows';
-    else if (/Linux/i.test(ua)) os = 'Linux';
-    if (os) label.textContent = `Download for ${os}`;
-  })();
-</script>

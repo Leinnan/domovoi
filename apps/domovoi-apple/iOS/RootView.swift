@@ -228,6 +228,10 @@ struct MainStack: View {
             "action:diff": .diff, "action:terminal": .terminal, "action:files": .files, "action:git": .git,
             "action:issues": .issues, "action:pull-requests": .pullRequests, "action:usage": .usage, "action:scheduled-tasks": .scheduledTasks,
         ]
+        if id == "action:git", core.view.panel.gitTab == .absent {
+            core.update(.closePalette)
+            return
+        }
         if id == "action:artifacts" {
             guard core.view.thread?.artifactPresence == .present else {
                 core.update(.closePalette)

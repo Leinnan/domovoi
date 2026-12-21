@@ -10,8 +10,24 @@ public class BincodeDeserializer: BinaryDeserializer {
         super.init(data: data, maxContainerDepth: Int.max)
     }
 
+    public init(unsafeBuffer: UnsafeBufferPointer<UInt8>) {
+        super.init(unsafeBuffer: unsafeBuffer, maxContainerDepth: Int.max)
+    }
+
     public init(input: [UInt8]) {
         super.init(data: Data(input), maxContainerDepth: Int.max)
+    }
+
+    /// Pins `data` once for the entire decode, eliminating per-field `withUnsafeBytes` closures.
+    public static func withData<R>(_ data: Data, _ body: (BincodeDeserializer) throws -> R) rethrows -> R {
+        try data.withUnsafeBytes { raw in
+            let buffer = UnsafeBufferPointer(
+                start: raw.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                count: raw.count
+            )
+            let deserializer = BincodeDeserializer(unsafeBuffer: buffer)
+            return try body(deserializer)
+        }
     }
 
     @inline(__always)

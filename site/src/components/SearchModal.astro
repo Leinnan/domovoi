@@ -7,7 +7,7 @@ const pagefindUrl = withBase('/pagefind/pagefind.js');
 <dialog class="search-dialog" id="domovoi-search" aria-label="Search Domovoi documentation">
   <div class="search-box">
     <div class="search-header">
-      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <circle cx="11" cy="11" r="8"></circle>
         <path d="m21 21-4.3-4.3"></path>
       </svg>
@@ -25,9 +25,7 @@ const pagefindUrl = withBase('/pagefind/pagefind.js');
     </div>
 
     <div class="search-results" id="domovoi-search-results" role="region" aria-live="polite">
-      <p class="search-hint">
-        100% offline static index (Pagefind). Queries never leave your browser.
-      </p>
+      <p class="search-hint">Offline static index (Pagefind). Queries stay in your browser.</p>
     </div>
   </div>
 </dialog>
@@ -35,35 +33,31 @@ const pagefindUrl = withBase('/pagefind/pagefind.js');
 <style>
   .search-dialog {
     padding: 0;
-    border: 1px solid var(--glass-border);
-    border-radius: var(--radius-xl);
-    background: var(--glass-surface);
-    backdrop-filter: var(--glass-blur);
-    -webkit-backdrop-filter: var(--glass-blur);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-lg);
+    background: var(--modal-bg);
     color: var(--text);
-    width: min(640px, calc(100vw - var(--space-8)));
-    max-height: min(76vh, 580px);
-    box-shadow: var(--specular-top), var(--shadow-float);
+    width: min(620px, calc(100vw - var(--space-8)));
+    max-height: min(74vh, 560px);
+    box-shadow: var(--shadow-float);
     margin-top: 10vh;
   }
 
   .search-dialog::backdrop {
-    background: rgba(6, 8, 14, 0.64);
-    backdrop-filter: blur(8px);
-    -webkit-backdrop-filter: blur(8px);
+    background: rgba(0, 0, 0, 0.58);
   }
 
   .search-box {
     display: flex;
     flex-direction: column;
-    max-height: min(76vh, 580px);
+    max-height: min(74vh, 560px);
   }
 
   .search-header {
     display: flex;
     align-items: center;
     gap: var(--space-3);
-    padding: var(--space-3) var(--space-5);
+    padding: var(--space-2) var(--space-4);
     border-bottom: 1px solid var(--border);
     color: var(--text-muted);
   }
@@ -83,17 +77,15 @@ const pagefindUrl = withBase('/pagefind/pagefind.js');
   }
 
   .search-close {
-    min-block-size: var(--target-min);
-    min-inline-size: var(--target-min);
-    padding: var(--space-2) var(--space-3);
+    min-block-size: 32px;
+    padding: 0 var(--space-2);
     font-family: var(--font-mono);
-    font-size: var(--text-caption);
-    border-radius: var(--radius-pill);
+    font-size: var(--text-micro);
+    border-radius: var(--radius-xs);
     border: 1px solid var(--border);
-    background: var(--bg-sunken);
+    background: var(--bg-subtle);
     color: var(--text-muted);
     cursor: pointer;
-    transition: border-color var(--dur-fast) var(--ease-apple), color var(--dur-fast) var(--ease-apple);
   }
 
   .search-close:hover {
@@ -115,20 +107,19 @@ const pagefindUrl = withBase('/pagefind/pagefind.js');
     color: var(--text-faint);
   }
 
-  /* Concentric inner radius: 28px outer - 12px padding = 16px */
   .search-results :global(.search-item) {
     display: block;
     padding: var(--space-3) var(--space-4);
-    border-radius: var(--radius-md);
+    border-radius: var(--radius-sm);
     border: 1px solid var(--border);
-    background: color-mix(in srgb, var(--bg-surface) 88%, transparent);
+    background: var(--surface);
     text-decoration: none;
-    transition: border-color var(--dur-fast) var(--ease-apple), background-color var(--dur-fast) var(--ease-apple);
+    transition: border-color var(--dur-fast) var(--ease), background-color var(--dur-fast) var(--ease);
   }
 
   .search-results :global(.search-item:hover) {
-    border-color: var(--brass-border);
-    background: var(--bg-raised);
+    border-color: var(--border-strong);
+    background: var(--surface-raised);
   }
 
   .search-results :global(.search-item-title) {
@@ -149,8 +140,8 @@ const pagefindUrl = withBase('/pagefind/pagefind.js');
   .search-results :global(mark) {
     background: var(--accent-soft);
     color: var(--accent);
-    padding: 0 3px;
-    border-radius: 4px;
+    padding: 0 2px;
+    border-radius: 3px;
   }
 </style>
 
@@ -212,7 +203,7 @@ const pagefindUrl = withBase('/pagefind/pagefind.js');
       const id = ++seq;
       if (!q) {
         resultsEl.innerHTML =
-          '<p class="search-hint">100% offline static index (Pagefind). Queries never leave your browser.</p>';
+          '<p class="search-hint">Offline static index (Pagefind). Queries stay in your browser.</p>';
         return;
       }
       try {

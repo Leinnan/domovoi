@@ -1531,8 +1531,12 @@ impl Ui {
                 .map_or(&[] as &[_], |thread| &thread.secret_requests);
             self.requests
                 .update(requests, switched, secrets, &self.actions);
-            self.turn
-                .update(view.thread.as_ref(), switched, &self.actions);
+            self.turn.update(
+                view.thread.as_ref(),
+                view.panel.pull_request_tab != domovoi_core::client::TabAvailability::Absent,
+                switched,
+                &self.actions,
+            );
             self.pull_request.update(
                 self.window,
                 view.thread

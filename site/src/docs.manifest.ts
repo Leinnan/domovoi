@@ -72,7 +72,7 @@ export const USER_DOCS: DocEntryMeta[] = [
     title: 'Native Apps & Platform Guides',
     navTitle: 'Native Apps & Platforms',
     description:
-      'Platform-specific native clients (SwiftUI, WinUI 3, Jetpack Compose, Rust Iced) sharing one Rust Crux core with CI-enforced feature parity.',
+      'Native clients across macOS, iOS, iPadOS, Windows, Linux, and Android (SwiftUI, Jetpack Compose, and Domovoi Raven) sharing one Rust Crux core with CI-enforced parity.',
   },
   {
     slug: 'windows',
@@ -81,7 +81,7 @@ export const USER_DOCS: DocEntryMeta[] = [
     title: 'Windows Guide',
     navTitle: 'Windows Guide',
     description:
-      'Per-user MSI installers with no admin privileges, pure-Rust WinUI 3 vs Iced desktop apps, hidden launcher, Windows Scheduled Task service, and known limits.',
+      'Per-user MSI installers with no admin privileges, Domovoi Raven desktop app (Vulkan), hidden server launcher, Windows Scheduled Task service, and known limits.',
   },
   {
     slug: 'upgrading',

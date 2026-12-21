@@ -505,9 +505,87 @@ async fn create_asset_url(
     })
 }
 
+#[derive(serde::Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct ResolveIconsInput {
+    #[serde(default)]
+    project_ids: Vec<String>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ResolvedProjectIcon {
+    project_id: String,
+    relative_url: String,
+    expires_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file_revision: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ResolveIconsResult {
+    icons: Vec<ResolvedProjectIcon>,
+}
+
+async fn resolve_icons(
+    ctx: Arc<ConnCtx>,
+    input: ResolveIconsInput,
+) -> Result<ResolveIconsResult, crate::attachments::Failure> {
+    let projects = ctx
+        .state
+        .store
+        .list_projects()
+        .map_err(|e| crate::attachments::Failure::AssetUrl {
+            message: format!("failed to list projects: {e}"),
+        })?;
+    let filter: std::collections::HashSet<&str> =
+        input.project_ids.iter().map(String::as_str).collect();
+    let targets: Vec<_> = projects
+        .into_iter()
+        .filter(|p| filter.is_empty() || filter.contains(p.id.as_str()))
+        .collect();
+    let userdata = ctx.state.paths.userdata.clone();
+    let fallback_expires = crate::time_fmt::now_millis() + crate::file_images::TTL_MS;
+    let futs = targets.into_iter().map(|project| {
+        let userdata = userdata.clone();
+        async move {
+            let automatic = !crate::managed::is_scratch_root(&project.workspace_root);
+            let asset = crate::project_icons::asset(
+                &userdata,
+                &project.workspace_root,
+                project.favicon_path.as_deref(),
+                automatic,
+            )
+            .await;
+            match asset {
+                Some(asset) => ResolvedProjectIcon {
+                    project_id: project.id.as_str().to_owned(),
+                    relative_url: asset.relative_url,
+                    expires_at: asset.expires_at.as_i64().unwrap_or(fallback_expires),
+                    source_path: asset.source_path,
+                    file_revision: asset.file_revision,
+                },
+                None => ResolvedProjectIcon {
+                    project_id: project.id.as_str().to_owned(),
+                    relative_url: "/api/assets/none/project-favicon-missing".into(),
+                    expires_at: fallback_expires,
+                    source_path: None,
+                    file_revision: None,
+                },
+            }
+        }
+    });
+    let icons = futures::future::join_all(futs).await;
+    Ok(ResolveIconsResult { icons })
+}
+
 pub fn register(r: Router<ConnCtx>) -> Router<ConnCtx> {
     r.unary("filesystem.browse", browse)
         .unary("projects.readFile", read_file)
         .unary("projects.fetchLfsObject", fetch_lfs_object)
+        .unary("projects.resolveIcons", resolve_icons)
         .unary("assets.createUrl", create_asset_url)
 }

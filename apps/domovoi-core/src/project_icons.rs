@@ -46,6 +46,9 @@ pub struct State {
     assets: HashMap<String, Asset>,
     saves: HashMap<String, Save>,
     picker: Picker,
+    /// Set false if an older server rejects `projects.resolveIcons`.
+    batch_unsupported: bool,
+    batch_request: Option<String>,
 }
 
 #[derive(Default)]
@@ -64,6 +67,7 @@ struct Asset {
     request: String,
     expires_at: Option<i64>,
     url: Option<String>,
+    file_revision: Option<String>,
 }
 
 impl Asset {
@@ -73,6 +77,7 @@ impl Asset {
             request,
             expires_at: None,
             url: None,
+            file_revision: None,
         }
     }
 
@@ -83,6 +88,7 @@ impl Asset {
                 .and_then(|asset| asset.expires_at.as_i64())
                 .unwrap_or(now_ms + 60_000),
         );
+        self.file_revision = value.as_ref().and_then(|asset| asset.file_revision.clone());
         self.url = value
             .filter(|asset| {
                 asset.source_path.is_some() && asset.relative_url.starts_with("/api/assets/")
@@ -143,6 +149,7 @@ pub fn view(model: &Model, project: &ProjectShell, automatic: bool) -> ProjectIc
         .and_then(|save| save.preview.as_ref())
         .or_else(|| asset.and_then(|asset| asset.url.as_ref()))
         .map(|url| format!("{}{url}", model.server_url));
+    icon.cache_key = asset.and_then(|asset| asset.file_revision.clone());
     if pending.is_none()
         && model.connection == Connection::Connected
         && asset.is_none_or(|asset| asset.expires_at.is_some_and(|at| at <= model.shown_ms))
@@ -184,6 +191,105 @@ pub fn load(model: &mut Model, id: String) -> Cmd {
             request: revision,
         },
     )
+}
+
+/// Resolves all uncached automatic/favicon project icons in a single RPC round trip.
+/// Falls back cleanly to per-project `assets.createUrl` if an older server rejects it.
+pub fn load_batch(model: &mut Model) -> Cmd {
+    if model.connection != Connection::Connected
+        || model.project_icons.batch_unsupported
+        || model.project_icons.batch_request.is_some()
+    {
+        return Command::done();
+    }
+    let mut ids = Vec::new();
+    let revision = uuid();
+    let mut pending = Vec::new();
+    for project in &model.projects {
+        let id = project.id.as_str();
+        if model.project_icons.saves.contains_key(id)
+            || crate::sidebar::project_icon(project).custom
+        {
+            continue;
+        }
+        let key = asset_key(project);
+        let fresh = model.project_icons.assets.get(id).is_some_and(|asset| {
+            asset.key == key && asset.expires_at.is_none_or(|at| at > model.now_ms)
+        });
+        if !fresh {
+            ids.push(id.to_owned());
+            pending.push((id.to_owned(), key));
+        }
+    }
+    if ids.is_empty() {
+        return Command::done();
+    }
+    for (id, key) in pending {
+        model
+            .project_icons
+            .assets
+            .insert(id, Asset::pending(key, revision.clone()));
+    }
+    model.project_icons.batch_request = Some(revision.clone());
+    call(
+        model,
+        requests::project_resolve_icons(&ids),
+        Route::ProjectIconsBatch(revision),
+    )
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BatchIconEntry {
+    project_id: String,
+    relative_url: String,
+    expires_at: i64,
+    #[serde(default)]
+    source_path: Option<String>,
+    #[serde(default)]
+    file_revision: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BatchIconsPayload {
+    #[serde(default)]
+    icons: Vec<BatchIconEntry>,
+}
+
+pub fn batch_reply(model: &mut Model, request: &str, value: Option<serde_json::Value>) {
+    if model.project_icons.batch_request.as_deref() != Some(request) {
+        return;
+    }
+    model.project_icons.batch_request = None;
+    let Some(parsed) = value.and_then(|v| serde_json::from_value::<BatchIconsPayload>(v).ok())
+    else {
+        model.project_icons.batch_unsupported = true;
+        // Clear pending placeholders so per-project fallback can resolve them.
+        model
+            .project_icons
+            .assets
+            .retain(|_, asset| asset.request != request);
+        return;
+    };
+    for entry in parsed.icons {
+        if let Some(asset) = model.project_icons.assets.get_mut(&entry.project_id)
+            && asset.request == request
+        {
+            asset.expires_at = Some(entry.expires_at);
+            asset.file_revision = entry.file_revision;
+            asset.url = (entry.source_path.is_some()
+                && entry.relative_url.starts_with("/api/assets/"))
+            .then_some(entry.relative_url);
+        }
+    }
+    // Any project absent from the response gets a short negative cache entry.
+    let now = model.now_ms;
+    for asset in model.project_icons.assets.values_mut() {
+        if asset.request == request && asset.expires_at.is_none() {
+            asset.expires_at = Some(now + 60_000);
+        }
+    }
 }
 
 pub fn search(model: &mut Model, project_id: String, query: String) -> Cmd {

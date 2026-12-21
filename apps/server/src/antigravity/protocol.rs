@@ -1101,9 +1101,38 @@ fn open_log(path: &Path) -> Option<rusqlite::Connection> {
     has_steps.then_some(db)
 }
 
+/// Snapshot of where a session's log stood before a prompt, including file
+/// identity so a replaced file cannot inject foreign error steps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LogMark {
+    pub idx: i64,
+    pub file_id: Option<(u64, u64)>,
+}
+
+#[cfg(unix)]
+fn file_id(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::symlink_metadata(path).ok()?;
+    Some((m.dev(), m.ino()))
+}
+
+#[cfg(not(unix))]
+fn file_id(_path: &Path) -> Option<(u64, u64)> {
+    None
+}
+
+/// The agent's planner response step (`CORTEX_STEP_TYPE_PLANNER_RESPONSE`).
+const PLANNER_STEP: i64 = 15;
+
 /// Where the session's log stands before a prompt: its last step (-1: none
 /// yet, `None`: it can't be read, so only the answer counts).
+#[cfg(test)]
 pub fn log_mark(profile_home: &Path, session_id: &str) -> Option<i64> {
+    log_snapshot(profile_home, session_id).map(|m| m.idx)
+}
+
+/// Full log mark including file identity for safe post-turn outcome reading.
+pub fn log_snapshot(profile_home: &Path, session_id: &str) -> Option<LogMark> {
     let Some(path) = session_log(profile_home, session_id) else {
         // No log yet is a start; a log that is a link or not a file is not the session's.
         let root = std::fs::canonicalize(profile_home).ok()?;
@@ -1111,27 +1140,54 @@ pub fn log_mark(profile_home: &Path, session_id: &str) -> Option<i64> {
             .join("antigravity-acp")
             .join("conversations")
             .join(format!("{session_id}.db"));
-        return std::fs::symlink_metadata(at).is_err().then_some(-1);
+        return std::fs::symlink_metadata(at).is_err().then_some(LogMark {
+            idx: -1,
+            file_id: None,
+        });
     };
+    let id = file_id(&path);
     let db = open_log(&path)?;
-    db.query_row("SELECT max(idx) FROM steps", [], |r| {
-        r.get::<_, Option<i64>>(0)
-    })
-    .ok()
-    .map(|i| i.unwrap_or(-1))
+    let idx = db
+        .query_row("SELECT max(idx) FROM steps", [], |r| {
+            r.get::<_, Option<i64>>(0)
+        })
+        .ok()
+        .map(|i| i.unwrap_or(-1))?;
+    Some(LogMark { idx, file_id: id })
 }
 
-/// The newest step the prompt added: (type, the start of its payload).
-fn last_step_after(profile_home: &Path, session_id: &str, mark: i64) -> Option<(i64, Vec<u8>)> {
-    let db = open_log(&session_log(profile_home, session_id)?)?;
-    db.query_row("SELECT step_type, substr(step_payload, 1, ?1) FROM steps WHERE idx > ?2 ORDER BY idx DESC LIMIT 1", rusqlite::params![MAX_ERROR_PAYLOAD, mark], |r| {
-        let payload = match r.get_ref(1)? {
-            rusqlite::types::ValueRef::Blob(b) => b.to_vec(),
-            rusqlite::types::ValueRef::Text(t) => t.to_vec(),
-            _ => vec![],
-        };
-        Ok((r.get::<_, i64>(0)?, payload))
-    })
+/// The newest step the prompt added: (type, the start of its payload, reached_model).
+fn last_step_after(
+    profile_home: &Path,
+    session_id: &str,
+    mark: LogMark,
+) -> Option<(i64, Vec<u8>, bool)> {
+    let path = session_log(profile_home, session_id)?;
+    if let Some(expected) = mark.file_id
+        && file_id(&path) != Some(expected)
+    {
+        return None;
+    }
+    let db = open_log(&path)?;
+    let reached_model = db
+        .query_row(
+            "SELECT 1 FROM steps WHERE idx > ?1 AND step_type = ?2 LIMIT 1",
+            rusqlite::params![mark.idx, PLANNER_STEP],
+            |_| Ok(true),
+        )
+        .unwrap_or(false);
+    db.query_row(
+        "SELECT step_type, substr(step_payload, 1, ?1) FROM steps WHERE idx > ?2 ORDER BY idx DESC LIMIT 1",
+        rusqlite::params![MAX_ERROR_PAYLOAD, mark.idx],
+        |r| {
+            let payload = match r.get_ref(1)? {
+                rusqlite::types::ValueRef::Blob(b) => b.to_vec(),
+                rusqlite::types::ValueRef::Text(t) => t.to_vec(),
+                _ => vec![],
+            };
+            Ok((r.get::<_, i64>(0)?, payload, reached_model))
+        },
+    )
     .ok()
 }
 
@@ -1156,33 +1212,41 @@ fn go_duration_ms(text: &str) -> Option<f64> {
     (total > 0.0).then_some(total)
 }
 
-/// When a quota resets: its timestamp, else now plus its delay or "Resets in <dur>".
-fn reset_at(text: &str, now_ms: i64) -> Option<String> {
+/// When a quota resets: absolute `quotaResetTimeStamp` first (normalized UTC
+/// ISO-8601), then `quotaResetDelay`, then `retryDelay`, then `"Resets in <dur>"`.
+/// Relative delays are ignored when `now_ms` is `None` (retired/timed-out turns).
+fn reset_at(text: &str, now_ms: Option<i64>) -> Option<String> {
     static TS_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r#"(?:"quotaResetTimeStamp"\s*:\s*"([^"]+)"|\bquotaResetTimeStamp:([^\s\]]+))"#)
-            .expect("valid regex")
+        regex::Regex::new(r#"\bquotaResetTimeStamp"?\s*:\s*"?([^\s\]",}]+)"#).expect("valid regex")
     });
-    static DELAY_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    static QUOTA_DELAY_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
-            r#"(?:"(?:quotaResetDelay|retryDelay)"\s*:\s*"((?:\d+(?:\.\d+)?(?:ns|us|µs|μs|ms|h|m|s))+)"|\b(?:quotaResetDelay|retryDelay):((?:\d+(?:\.\d+)?(?:ns|us|µs|μs|ms|h|m|s))+)(?:[\s\]]|$))"#,
+            r#"\bquotaResetDelay"?\s*:\s*"?((?:\d+(?:\.\d+)?(?:ns|us|µs|μs|ms|h|m|s))+)(?:[\s\]",}]|$)"#,
+        )
+        .expect("valid regex")
+    });
+    static RETRY_DELAY_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r#"\bretryDelay"?\s*:\s*"?((?:\d+(?:\.\d+)?(?:ns|us|µs|μs|ms|h|m|s))+)(?:[\s\]",}]|$)"#,
         )
         .expect("valid regex")
     });
     static RESETS_IN_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?i)\bresets in\s+((?:\d+(?:\.\d+)?\s*(?:h|m|ms|s)\s*)+)")
+        regex::Regex::new(r"(?i)\bresets in\s+((?:\d+(?:\.\d+)?\s*(?:ns|us|µs|μs|ms|h|m|s)\s*)+)")
             .expect("valid regex")
     });
     if let Some(c) = TS_RE.captures(text)
-        && let Some(ts) = c.get(1).or_else(|| c.get(2)).map(|m| m.as_str())
-        && ts.parse::<jiff::Timestamp>().is_ok()
+        && let Ok(ts) = c[1].parse::<jiff::Timestamp>()
     {
-        return Some(ts.to_owned());
+        return Some(crate::time_fmt::iso_from_millis(ts.as_millisecond()));
     }
-    if let Some(c) = DELAY_RE.captures(text)
-        && let Some(delay) = c.get(1).or_else(|| c.get(2)).map(|m| m.as_str())
-        && let Some(ms) = go_duration_ms(delay)
-    {
-        return Some(crate::time_fmt::iso_from_millis(now_ms + ms as i64));
+    let now_ms = now_ms?;
+    for re in [&*QUOTA_DELAY_RE, &*RETRY_DELAY_RE] {
+        if let Some(c) = re.captures(text)
+            && let Some(ms) = go_duration_ms(&c[1])
+        {
+            return Some(crate::time_fmt::iso_from_millis(now_ms + ms as i64));
+        }
     }
     if let Some(c) = RESETS_IN_RE.captures(text) {
         let compact: String = c[1].chars().filter(|ch| !ch.is_whitespace()).collect();
@@ -1193,34 +1257,145 @@ fn reset_at(text: &str, now_ms: i64) -> Option<String> {
     None
 }
 
-/// Extracts a safe `validation_url` from a `VALIDATION_REQUIRED` JSON payload if present.
+fn balanced_json_object(text: &str, start: usize) -> Option<&str> {
+    let bytes = text.as_bytes();
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (offset, &b) in bytes[start..].iter().enumerate() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(&text[start..start + offset + 1]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn safe_google_validation_url(raw: &str) -> Option<String> {
+    if raw.chars().any(char::is_control) {
+        return None;
+    }
+    let parsed = url::Url::parse(raw).ok()?;
+    (parsed.scheme() == "https" && parsed.host_str() == Some("accounts.google.com"))
+        .then(|| raw.to_owned())
+}
+
+/// Extracts a verified `validation_url` from a `VALIDATION_REQUIRED` 403 payload.
 fn validation_url(text: &str) -> Option<String> {
-    static RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    static START_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"\{\s*"error"\s*:"#).expect("valid regex")
+    });
+    for m in START_RE.find_iter(text) {
+        let Some(obj) = balanced_json_object(text, m.start()) else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_str::<Value>(obj) else {
+            continue;
+        };
+        let err = &parsed["error"];
+        if err["code"] != 403 || err["status"] != "PERMISSION_DENIED" {
+            continue;
+        }
+        for detail in err["details"].as_array().into_iter().flatten() {
+            if detail["@type"] == "type.googleapis.com/google.rpc.ErrorInfo"
+                && detail["domain"] == "cloudcode-pa.googleapis.com"
+                && detail["reason"] == "VALIDATION_REQUIRED"
+                && let Some(url) = detail["metadata"]["validation_url"].as_str()
+                && let Some(safe) = safe_google_validation_url(url)
+            {
+                return Some(safe);
+            }
+        }
+    }
+    // Fallback for simplified payloads carrying reason + validation_url directly.
+    static SIMPLE_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r#""validation_url"\s*:\s*"(https://[^"\s]+)""#).expect("valid regex")
     });
-    let url = RE.captures(text)?[1].to_owned();
-    let parsed = url::Url::parse(&url).ok()?;
-    (parsed.scheme() == "https" && parsed.host_str().is_some()).then_some(url)
+    let raw = &SIMPLE_RE.captures(text)?[1];
+    safe_google_validation_url(raw)
+}
+
+/// Parses `Error <NNN>, Message: <msg>, Status: <status>` linearly without
+/// look-around, stopping `msg` before the next `Error <NNN>, Message:` block.
+fn parse_api_error(text: &str) -> Option<(String, String, String)> {
+    static START_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"Error (\d{3}), Message: ").expect("valid regex")
+    });
+    static STATUS_TAIL_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^([A-Z_]+|\d{3}[^,\n]*)").expect("valid regex")
+    });
+    for m in START_RE.captures_iter(text) {
+        let full = m.get(0)?;
+        let code = m[1].to_owned();
+        let rest = &text[full.end()..];
+        let next_start = START_RE.find(rest).map_or(rest.len(), |n| n.start());
+        let span = &rest[..next_start];
+        let Some(status_pos) = span.find(", Status: ") else {
+            continue;
+        };
+        let message = span[..status_pos].trim();
+        if message.is_empty() {
+            continue;
+        }
+        let status_rest = &span[status_pos + ", Status: ".len()..];
+        if let Some(sc) = STATUS_TAIL_RE.captures(status_rest) {
+            return Some((code, message.to_owned(), sc[1].trim().to_owned()));
+        }
+    }
+    None
 }
 
 /// The failure a turn's last step (and the answer's stop reason) shows.
+#[cfg(test)]
 pub fn failure(
     stop_reason: Option<&str>,
     step: Option<(i64, &[u8])>,
     now_ms: i64,
 ) -> Option<Failure> {
-    static API_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?s)Error (\d{3}), Message: (.+?), Status: ([A-Z_]+)")
-            .expect("valid regex")
-    });
+    failure_inner(stop_reason, step, false, Some(now_ms))
+}
+
+fn failure_inner(
+    stop_reason: Option<&str>,
+    step: Option<(i64, &[u8])>,
+    reached_model: bool,
+    now_ms: Option<i64>,
+) -> Option<Failure> {
     static STATUS_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"\b([A-Z][A-Z0-9_]+)\s*\(code\s+(\d{3})\):\s*([^\n]+)")
+        regex::Regex::new(r"\b([A-Z][A-Z0-9_]+)\s*\(code\s+(\d{3})\):\s*([^\p{Cc}]+)")
             .expect("valid regex")
     });
     static HTTP_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"\b(400|401|403|404|408|429|500|502|503|504)\s+([A-Za-z][A-Za-z ]{2,40})")
             .expect("valid regex")
     });
+    static QUOTA_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"\breason"?\s*:\s*"?QUOTA_EXHAUSTED\b"#).expect("valid regex")
+    });
+    static INVALID_THINKING_RE: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| {
+            regex::Regex::new(
+                r"\bmessages\.\d+\.content\.\d+(?:\.thinking\.signature: Field required|: Invalid `signature` in `thinking` block)",
+            )
+            .expect("valid regex")
+        });
     let error = step
         .filter(|(t, _)| *t == ERROR_STEP)
         .map(|(_, p)| String::from_utf8_lossy(p).into_owned());
@@ -1229,7 +1404,7 @@ pub fn failure(
         return None;
     }
     let text = error.unwrap_or_default();
-    if text.contains("INVALID_THINKING_SIGNATURE") {
+    if text.contains("INVALID_THINKING_SIGNATURE") || INVALID_THINKING_RE.is_match(&text) {
         return Some(Failure {
             message: "Antigravity's thinking signature became invalid for this session. Send your message again to continue in a fresh session.".into(),
             usage_limit: false,
@@ -1255,9 +1430,7 @@ pub fn failure(
             retryable: false,
         });
     }
-    let quota_exhausted =
-        text.contains("reason:QUOTA_EXHAUSTED") || text.contains("\"QUOTA_EXHAUSTED\"");
-    if refusal || quota_exhausted {
+    if refusal || QUOTA_RE.is_match(&text) {
         return Some(Failure {
             message: "You have reached your Antigravity quota for this period.".into(),
             usage_limit: true,
@@ -1266,9 +1439,7 @@ pub fn failure(
             retryable: false,
         });
     }
-    let parsed = API_RE
-        .captures(&text)
-        .map(|c| (c[1].to_owned(), c[2].trim().to_owned(), c[3].to_owned()))
+    let parsed = parse_api_error(&text)
         .or_else(|| {
             STATUS_RE
                 .captures(&text)
@@ -1291,7 +1462,11 @@ pub fn failure(
         });
     };
     let limited = http == "429" || status == "RESOURCE_EXHAUSTED";
-    let retryable = matches!(http.as_str(), "404" | "408" | "500" | "502" | "503" | "504");
+    let retryable = match http.as_str() {
+        "404" => reached_model,
+        "408" | "500" | "502" | "503" | "504" => true,
+        _ => false,
+    };
     Some(Failure {
         message,
         usage_limit: limited,
@@ -1306,17 +1481,38 @@ pub fn failure(
 }
 
 /// The real outcome of a turn: what its last step after `mark` shows.
+#[cfg(test)]
 pub fn outcome(
     profile_home: &Path,
     session_id: &str,
     mark: Option<i64>,
     stop_reason: Option<&str>,
 ) -> Option<Failure> {
-    let step = mark.and_then(|m| last_step_after(profile_home, session_id, m));
-    failure(
+    outcome_for_mark(
+        profile_home,
+        session_id,
+        mark.map(|idx| LogMark { idx, file_id: None }),
         stop_reason,
-        step.as_ref().map(|(t, p)| (*t, p.as_slice())),
-        crate::time_fmt::now_millis(),
+        false,
+    )
+}
+
+/// Safe outcome check verifying file identity and dropping relative delays when `retired`.
+pub fn outcome_for_mark(
+    profile_home: &Path,
+    session_id: &str,
+    mark: Option<LogMark>,
+    stop_reason: Option<&str>,
+    retired: bool,
+) -> Option<Failure> {
+    let step = mark.and_then(|m| last_step_after(profile_home, session_id, m));
+    let reached_model = step.as_ref().is_some_and(|(_, _, reached)| *reached);
+    let now_ms = (!retired).then(crate::time_fmt::now_millis);
+    failure_inner(
+        stop_reason,
+        step.as_ref().map(|(t, p, _)| (*t, p.as_slice())),
+        reached_model,
+        now_ms,
     )
 }
 
@@ -1683,6 +1879,54 @@ mod tests {
         let cut = bound_command_line(&cmd, 12);
         assert!(cut.starts_with("cargo test "));
         assert!(cut.contains(TRUNCATED));
+
+        // quotaResetDelay MUST outrank retryDelay even when retryDelay appears first.
+        let ordered = b"Error 429, Message: Quota exhausted, Status: RESOURCE_EXHAUSTED, Details: [map[@type:type.googleapis.com/google.rpc.RetryInfo retryDelay:42s] map[@type:type.googleapis.com/google.rpc.ErrorInfo metadata:map[quotaResetDelay:3600s quotaResetTimeStamp:soon] reason:QUOTA_EXHAUSTED]]";
+        let f = failure(Some("end_turn"), Some((17, ordered)), now).unwrap();
+        assert!(f.usage_limit);
+        assert_eq!(
+            f.reset_at.as_deref(),
+            Some(crate::time_fmt::iso_from_millis(now + 3_600_000).as_str())
+        );
+
+        // Unquoted delimiters (comma, closing brace) and normalized UTC timestamp.
+        assert_eq!(
+            reset_at("quotaResetTimeStamp:2026-11-09T01:05:00Z}", Some(now)).as_deref(),
+            Some("2026-11-09T01:05:00.000Z")
+        );
+        assert_eq!(
+            reset_at("quotaResetDelay:120s, retryDelay:5s", Some(now)).as_deref(),
+            Some(crate::time_fmt::iso_from_millis(now + 120_000).as_str())
+        );
+        // Retired turns keep absolute timestamps but drop relative delays.
+        assert_eq!(
+            reset_at("retryDelay:42s", None),
+            None
+        );
+        assert_eq!(
+            reset_at("quotaResetTimeStamp:2026-11-09T01:05:00Z", None).as_deref(),
+            Some("2026-11-09T01:05:00.000Z")
+        );
+        // HTTP status line inside Status: and protobuf control chars in STATUS_RE.
+        let gw = b"Error 502, Message: Bad Gateway, Status: 502 Bad Gateway, Details: []";
+        let f = failure(Some("end_turn"), Some((17, gw)), now).unwrap();
+        assert_eq!(f.message, "Bad Gateway");
+        assert!(f.retryable);
+        let ctrl = b"NOT_FOUND (code 404): Entity missing\x1aHTTP 404 Not Found";
+        let f = failure_inner(Some("end_turn"), Some((17, ctrl)), false, Some(now)).unwrap();
+        assert_eq!(f.message, "Entity missing");
+        assert!(!f.retryable, "404 before model replied is not retryable");
+        let f = failure_inner(Some("end_turn"), Some((17, ctrl)), true, Some(now)).unwrap();
+        assert!(f.retryable, "404 after model replied is retryable");
+        // Vertex/Claude thinking signature errors.
+        let sig1 = br#"Error 400, Message: {"error":{"message":"messages.1.content.0.thinking.signature: Field required"}}, Status: INVALID_ARGUMENT"#;
+        assert!(failure(Some("end_turn"), Some((17, sig1)), now).unwrap().broken_session);
+        let sig2 = br#"Error 400, Message: {"error":{"message":"messages.3.content.0: Invalid `signature` in `thinking` block"}}, Status: INVALID_ARGUMENT"#;
+        assert!(failure(Some("end_turn"), Some((17, sig2)), now).unwrap().broken_session);
+        // Spoofed validation_url host is rejected.
+        let spoof = br#"{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"cloudcode-pa.googleapis.com","reason":"VALIDATION_REQUIRED","metadata":{"validation_url":"https://accounts.google.com.evil.example/verify"}}]}}"#;
+        let f = failure(Some("end_turn"), Some((17, spoof)), now).unwrap();
+        assert!(!f.message.contains("evil.example"));
     }
 
     #[test]
@@ -1721,6 +1965,18 @@ mod tests {
                 log_mark(&home, "other"),
                 None,
                 "a link is not the session's own log"
+            );
+            // Replacing the session log invalidates the snapshot taken before the turn.
+            let snap = log_snapshot(&home, id).unwrap();
+            let swapped = conversations.join(format!("{id}.db.new"));
+            let db2 = rusqlite::Connection::open(&swapped).unwrap();
+            db2.execute_batch("CREATE TABLE steps (idx INTEGER, step_type INTEGER, step_payload BLOB); INSERT INTO steps VALUES (0, 5, x'00'); INSERT INTO steps VALUES (2, 17, 'Error 503, Message: Foreign, Status: UNAVAILABLE');").unwrap();
+            drop(db2);
+            std::fs::rename(&swapped, conversations.join(format!("{id}.db"))).unwrap();
+            assert_eq!(
+                outcome_for_mark(&home, id, Some(snap), Some("end_turn"), false),
+                None,
+                "replaced file must not inject foreign error steps"
             );
         }
         let _ = std::fs::remove_dir_all(&home);

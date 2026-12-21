@@ -6,15 +6,16 @@ import { GITHUB_BLOB_BASE, withBase } from '../../lib/url';
 
 <BaseLayout
   title="Documentation — Domovoi"
-  description="User documentation for Domovoi: getting started, zero-telemetry security & iroh protocol, native apps on every OS, remote access, and upgrading."
+  description="User documentation for Domovoi: getting started, security & iroh protocol, native apps on every OS, remote access, server configuration, and upgrading."
 >
   <section class="docs-hub">
     <div class="container">
       <div class="section-header">
+        <p class="section-kicker">Documentation</p>
         <h1 class="section-title docs-hub-title">Domovoi Documentation</h1>
         <p class="section-lead">
-          Everything you need to install Domovoi Server, connect native clients over iroh, harden
-          remote access, and run coding agents on your own hardware.
+          Install Domovoi Server, connect native clients over iroh, harden remote access, and run
+          coding agents on your own hardware.
         </p>
       </div>
 
@@ -23,10 +24,10 @@ import { GITHUB_BLOB_BASE, withBase } from '../../lib/url';
           <h2 class="hub-heading">{section}</h2>
           <div class="hub-grid">
             {USER_DOCS.filter((d) => d.section === section).map((doc) => (
-              <a href={withBase(`/docs/${doc.slug}/`)} class="bento-card hub-card">
+              <a href={withBase(`/docs/${doc.slug}/`)} class="flat-card hub-card">
                 <div class="hub-card-top">
-                  <h3 class="panel-title">{doc.title}</h3>
-                  <span class="hub-arrow" aria-hidden="true">›</span>
+                  <h3>{doc.title}</h3>
+                  <span class="hub-arrow" aria-hidden="true">→</span>
                 </div>
                 <p>{doc.description}</p>
                 <span class="mono-tag">docs/{doc.sourceFile}</span>
@@ -37,17 +38,17 @@ import { GITHUB_BLOB_BASE, withBase } from '../../lib/url';
       ))}
 
       <div class="hub-group">
-        <h2 class="hub-heading">Contributors & Engineering (GitHub)</h2>
+        <h2 class="hub-heading">Contributors &amp; Engineering (GitHub)</h2>
         <div class="hub-grid">
           {CONTRIBUTOR_DOCS.map((doc) => (
             <a
               href={`${GITHUB_BLOB_BASE}/docs/${doc.sourceFile}`}
-              class="bento-card hub-card"
+              class="flat-card hub-card"
               target="_blank"
               rel="noopener noreferrer"
             >
               <div class="hub-card-top">
-                <h3 class="panel-title">{doc.title}</h3>
+                <h3>{doc.title}</h3>
                 <span class="hub-arrow" aria-hidden="true">↗</span>
               </div>
               <p>{doc.description}</p>
@@ -62,7 +63,7 @@ import { GITHUB_BLOB_BASE, withBase } from '../../lib/url';
 
 <style>
   .docs-hub {
-    padding-block: var(--space-16) var(--space-24);
+    padding-block: var(--space-12) var(--space-24);
   }
 
   .docs-hub-title {
@@ -79,17 +80,16 @@ import { GITHUB_BLOB_BASE, withBase } from '../../lib/url';
 
   .hub-heading {
     margin: 0 0 var(--space-4);
-    font-family: var(--font-display);
-    font-size: var(--text-h2);
-    font-weight: 500;
-    line-height: var(--lh-heading);
-    letter-spacing: var(--ls-display);
+    font-size: 1.25rem;
+    font-weight: 620;
+    letter-spacing: var(--ls-heading);
+    color: var(--text);
   }
 
   .hub-grid {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: var(--space-6);
+    gap: var(--space-4);
   }
 
   .hub-card {
@@ -97,16 +97,12 @@ import { GITHUB_BLOB_BASE, withBase } from '../../lib/url';
     flex-direction: column;
     gap: var(--space-3);
     text-decoration: none;
-    transition:
-      border-color var(--dur-fast) var(--ease-apple),
-      background-color var(--dur-fast) var(--ease-apple),
-      transform var(--dur-fast) var(--ease-apple);
+    transition: border-color var(--dur-fast) var(--ease), background-color var(--dur-fast) var(--ease);
   }
 
   .hub-card:hover {
-    border-color: var(--brass-border);
-    background: var(--bg-raised);
-    transform: translateY(-2px);
+    border-color: var(--border-strong);
+    background: var(--bg-subtle);
   }
 
   .hub-card-top {
@@ -118,23 +114,23 @@ import { GITHUB_BLOB_BASE, withBase } from '../../lib/url';
 
   .hub-card h3 {
     margin: 0;
+    font-size: var(--text-h3);
+    font-weight: 600;
     color: var(--text);
   }
 
   .hub-arrow {
-    color: var(--accent);
-    font-size: var(--text-h3);
-    line-height: 1;
-    transition: transform var(--dur-fast) var(--ease-apple);
+    color: var(--text-faint);
+    font-size: var(--text-sm);
   }
 
   .hub-card:hover .hub-arrow {
-    transform: translateX(2px);
+    color: var(--accent);
   }
 
   .hub-card p {
     margin: 0;
-    font-size: var(--text-body);
+    font-size: var(--text-sm);
     color: var(--text-muted);
     line-height: var(--lh-body);
     flex: 1;

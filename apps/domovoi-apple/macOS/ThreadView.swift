@@ -431,9 +431,13 @@ private struct ThreadActionsMenu: View {
                 Button("Make This Folder a Project") { core.update(.promoteScratchThread(threadId: thread.id)) }
             }
             Divider()
-            if core.view.threadChrome?.pullRequestStatus != nil {
-                Button("Inspect Pull Request") {
-                    core.update(.inspectPullRequest(key: core.view.threadChrome?.pullRequestStatus?.prStatusKey ?? ""))
+            if let pr = core.view.threadChrome?.pullRequestStatus {
+                Button("Open Pull Request") {
+                    if core.view.panel.pullRequestTab != .absent {
+                        core.update(.inspectPullRequest(key: pr.prStatusKey))
+                    } else if let url = URL(string: pr.prStatusUrl) {
+                        NSWorkspace.shared.open(url)
+                    }
                 }
             } else if core.view.threadChrome?.canCreatePullRequest == true {
                 Button("Create Pull Request…") { core.update(.preparePullRequest) }

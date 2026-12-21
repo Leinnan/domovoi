@@ -469,14 +469,57 @@ pub fn codex_usage_error(info: &Value) -> bool {
     matches!(code, Some("usageLimitExceeded" | "rateLimitExceeded")) || exhausted_429
 }
 
+/// Threshold at which a usage window is considered exhausted for failover and
+/// fallback reset calculations.
+pub const EXHAUSTED_PERCENT: f64 = 99.5;
+
+/// The Antigravity quota pool (`"gemini"` or `"3p"`) a window id belongs to.
+pub fn antigravity_window_pool(window_id: &str) -> Option<&'static str> {
+    if window_id.starts_with("gemini-") {
+        Some("gemini")
+    } else if window_id.starts_with("3p-") {
+        Some("3p")
+    } else {
+        None
+    }
+}
+
+/// The Antigravity quota pool (`"gemini"` or `"3p"`) a model slug belongs to.
+pub fn antigravity_model_pool(model: &str) -> Option<&'static str> {
+    let lower = model.trim().to_ascii_lowercase();
+    if lower.starts_with("gemini-") {
+        Some("gemini")
+    } else if lower.starts_with("claude-") || lower.starts_with("gpt-") {
+        Some("3p")
+    } else {
+        None
+    }
+}
+
+/// Whether an Antigravity window applies to `model` (unknown pools or models
+/// conservatively match).
+pub fn antigravity_pool_matches(window_id: &str, model: &str) -> bool {
+    match (antigravity_window_pool(window_id), antigravity_model_pool(model)) {
+        (Some(w_pool), Some(m_pool)) => w_pool == m_pool,
+        _ => true,
+    }
+}
+
 /// When the instance's used-up windows reset: the latest of them (t3code
 /// `codexUsageLimitResetAt`), so resuming then finds every one open again.
 pub fn exhausted_reset_at(instance: &str) -> Option<Timestamp> {
+    exhausted_reset_at_for_model(instance, None)
+}
+
+/// Like [`exhausted_reset_at`], scoped to the given model's quota pool when
+/// the provider meters model families separately (Antigravity `gemini-*` vs `3p-*`).
+pub fn exhausted_reset_at_for_model(instance: &str, model: Option<&str>) -> Option<Timestamp> {
     let limits = get(instance)?;
     limits
         .windows
         .iter()
-        .filter(|w| w.used_percent.as_f64().is_some_and(|p| p >= 100.0))
+        .filter(|w| w.used_percent.as_f64().is_some_and(|p| p >= EXHAUSTED_PERCENT))
+        .filter(|w| model.is_none_or(|m| antigravity_pool_matches(&w.id, m)))
         .filter_map(|w| w.resets_at.clone())
         // A window already past its reset is open again.
         .filter(|r| {
@@ -747,6 +790,60 @@ mod tests {
             },
         );
         assert!(stale(id, std::time::Duration::from_secs(3600)));
+        clear(id);
+    }
+
+    #[test]
+    fn antigravity_exhausted_reset_scopes_by_model_pool() {
+        let id = "ag-test-pools";
+        let soon = crate::time_fmt::iso_from_millis(crate::time_fmt::now_millis() + 3_600_000);
+        set(
+            id,
+            ServerProviderUsageLimits {
+                checked_at: Timestamp::from(crate::time_fmt::iso_now()),
+                windows: vec![
+                    ServerProviderUsageWindow {
+                        id: "3p-5h".into(),
+                        kind: ServerProviderUsageWindowKind::Session,
+                        label: "Claude & GPT (shared) · 5-hour".into(),
+                        model_ids: None,
+                        provider_ids: None,
+                        used_percent: serde_json::Number::from(100),
+                        resets_at: Some(Timestamp::from(soon.clone())),
+                        window_duration_mins: Some(300),
+                    },
+                    ServerProviderUsageWindow {
+                        id: "gemini-5h".into(),
+                        kind: ServerProviderUsageWindowKind::Session,
+                        label: "Gemini · 5-hour".into(),
+                        model_ids: None,
+                        provider_ids: None,
+                        used_percent: serde_json::Number::from(15),
+                        resets_at: Some(Timestamp::from(soon.clone())),
+                        window_duration_mins: Some(300),
+                    },
+                ]
+                .into(),
+                credential_fingerprint: None,
+                reset_credits: None,
+                external_usage: None,
+                unavailable: None,
+            },
+        );
+        assert_eq!(
+            exhausted_reset_at_for_model(id, Some("claude-sonnet-4-6"))
+                .as_ref()
+                .map(|t| t.as_str()),
+            Some(soon.as_str())
+        );
+        assert_eq!(
+            exhausted_reset_at_for_model(id, Some("gemini-3.8-flash-high")),
+            None
+        );
+        assert_eq!(
+            exhausted_reset_at(id).as_ref().map(|t| t.as_str()),
+            Some(soon.as_str())
+        );
         clear(id);
     }
 }

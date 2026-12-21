@@ -51,7 +51,7 @@ struct ProjectIconTile: View, @preconcurrency Equatable {
         // Observe `version` only when this tile actually displays a remote image URL.
         let image: PlatformImage? = icon.imageUrl.flatMap { url in
             _ = ProjectIconStore.shared.version
-            return ProjectIconStore.shared.cachedImage(for: url)
+            return ProjectIconStore.shared.cachedImage(for: icon)
         }
         Group {
             if let image {

@@ -18,6 +18,14 @@ const DEFAULT_LIMIT_BACKOFF_MS: i64 = 60 * 60 * 1000;
 #[derive(Clone, Debug, Default)]
 struct InstanceState {
     limited_until_ms: Option<i64>,
+    /// True when `limited_until_ms` came from a runtime failure (`mark_limited`)
+    /// rather than proactive quota window syncing.
+    runtime_limited: bool,
+    /// Pool-scoped proactive cooldowns for providers that meter families apart
+    /// (e.g. Antigravity `"gemini"` vs `"3p"`).
+    pool_limits: HashMap<String, i64>,
+    /// Pool-scoped runtime failure cooldowns.
+    pool_runtime_limits: HashMap<String, i64>,
     last_error: Option<String>,
     active_jobs: u32,
 }
@@ -82,6 +90,18 @@ impl FailoverCoordinator {
         reset_at_iso: Option<&str>,
         detail: impl Into<String>,
     ) {
+        self.mark_limited_for_model(instance_id, None, reset_at_iso, detail);
+    }
+
+    /// Marks `instance_id` (or just the matching model pool for Antigravity)
+    /// rate-limited until `reset_at_iso` (or `now + 60m` if absent/past).
+    pub fn mark_limited_for_model(
+        &self,
+        instance_id: &str,
+        model: Option<&str>,
+        reset_at_iso: Option<&str>,
+        detail: impl Into<String>,
+    ) {
         let now = crate::time_fmt::now_millis();
         let until = reset_at_iso
             .and_then(crate::time_fmt::millis_from_iso)
@@ -89,7 +109,18 @@ impl FailoverCoordinator {
             .unwrap_or(now + DEFAULT_LIMIT_BACKOFF_MS);
         let mut map = self.states.write().unwrap_or_else(|e| e.into_inner());
         let st = map.entry(instance_id.to_owned()).or_default();
-        st.limited_until_ms = Some(st.limited_until_ms.map_or(until, |prev| prev.max(until)));
+        if let Some(pool) = model.and_then(crate::usage_limits::antigravity_model_pool) {
+            let entry = st.pool_limits.entry(pool.to_owned()).or_insert(until);
+            *entry = (*entry).max(until);
+            let rt = st
+                .pool_runtime_limits
+                .entry(pool.to_owned())
+                .or_insert(until);
+            *rt = (*rt).max(until);
+        } else {
+            st.limited_until_ms = Some(st.limited_until_ms.map_or(until, |prev| prev.max(until)));
+            st.runtime_limited = true;
+        }
         st.last_error = Some(detail.into());
     }
 
@@ -98,16 +129,84 @@ impl FailoverCoordinator {
         let mut map = self.states.write().unwrap_or_else(|e| e.into_inner());
         if let Some(st) = map.get_mut(instance_id) {
             st.limited_until_ms = None;
+            st.runtime_limited = false;
+            st.pool_limits.clear();
+            st.pool_runtime_limits.clear();
             st.last_error = None;
         }
     }
 
     /// Syncs proactive cooldown state from live `usage_limits` windows.
+    /// Antigravity pools (`gemini-*` vs `3p-*`) are tracked independently so
+    /// exhausting one family does not block the other. Fresh readings below the
+    /// exhaustion threshold clear proactive cooldowns.
     pub fn sync_from_usage_limits(&self, instance_id: &str, windows: &[ServerProviderUsageWindow]) {
         let now = crate::time_fmt::now_millis();
+        let has_antigravity_pools = windows
+            .iter()
+            .any(|w| crate::usage_limits::antigravity_window_pool(&w.id).is_some());
+        let mut map = self.states.write().unwrap_or_else(|e| e.into_inner());
+        let st = map.entry(instance_id.to_owned()).or_default();
+
+        if has_antigravity_pools {
+            let mut seen_pools: HashSet<&'static str> = HashSet::new();
+            let mut exhausted_by_pool: HashMap<&'static str, i64> = HashMap::new();
+            for w in windows {
+                let Some(pool) = crate::usage_limits::antigravity_window_pool(&w.id) else {
+                    continue;
+                };
+                seen_pools.insert(pool);
+                let is_exhausted = w
+                    .used_percent
+                    .as_f64()
+                    .is_some_and(|p| p >= crate::usage_limits::EXHAUSTED_PERCENT);
+                if is_exhausted
+                    && let Some(ms) = w
+                        .resets_at
+                        .as_ref()
+                        .and_then(|t| crate::time_fmt::millis_from_iso(t.as_str()))
+                        .filter(|ms| *ms > now)
+                {
+                    let entry = exhausted_by_pool.entry(pool).or_insert(ms);
+                    *entry = (*entry).max(ms);
+                }
+            }
+            for pool in seen_pools {
+                if let Some(until) = exhausted_by_pool.get(pool).copied() {
+                    st.pool_limits.insert(pool.to_owned(), until);
+                    if st.last_error.is_none() {
+                        st.last_error = Some(format!("Provider {pool} usage window is at 100%."));
+                    }
+                } else {
+                    // Fresh non-exhausted reading clears proactive cooldown;
+                    // keep explicit runtime cooldown until it expires.
+                    match st.pool_runtime_limits.get(pool).copied().filter(|ms| *ms > now) {
+                        Some(rt_until) => {
+                            st.pool_limits.insert(pool.to_owned(), rt_until);
+                        }
+                        None => {
+                            st.pool_limits.remove(pool);
+                            st.pool_runtime_limits.remove(pool);
+                        }
+                    }
+                }
+            }
+            if !st.runtime_limited {
+                st.limited_until_ms = None;
+            }
+            if st.limited_until_ms.is_none() && st.pool_limits.is_empty() {
+                st.last_error = None;
+            }
+            return;
+        }
+
         let exhausted_until = windows
             .iter()
-            .filter(|w| w.used_percent.as_f64().is_some_and(|p| p >= 99.5))
+            .filter(|w| {
+                w.used_percent
+                    .as_f64()
+                    .is_some_and(|p| p >= crate::usage_limits::EXHAUSTED_PERCENT)
+            })
             .filter_map(|w| {
                 w.resets_at
                     .as_ref()
@@ -116,11 +215,14 @@ impl FailoverCoordinator {
             .filter(|ms| *ms > now)
             .max();
         if let Some(until) = exhausted_until {
-            let mut map = self.states.write().unwrap_or_else(|e| e.into_inner());
-            let st = map.entry(instance_id.to_owned()).or_default();
             st.limited_until_ms = Some(st.limited_until_ms.map_or(until, |prev| prev.max(until)));
             if st.last_error.is_none() {
                 st.last_error = Some("Provider usage window is at 100%.".into());
+            }
+        } else if !st.runtime_limited {
+            st.limited_until_ms = None;
+            if st.pool_limits.is_empty() {
+                st.last_error = None;
             }
         }
     }
@@ -132,17 +234,38 @@ impl FailoverCoordinator {
         for st in map.values_mut() {
             if st.limited_until_ms.is_some_and(|ms| ms <= now) {
                 st.limited_until_ms = None;
+                st.runtime_limited = false;
+            }
+            st.pool_limits.retain(|_, ms| *ms > now);
+            st.pool_runtime_limits.retain(|_, ms| *ms > now);
+            if st.limited_until_ms.is_none() && st.pool_limits.is_empty() {
                 st.last_error = None;
             }
         }
     }
 
+    #[cfg(test)]
     pub fn is_limited(&self, instance_id: &str) -> bool {
         let now = crate::time_fmt::now_millis();
         let map = self.states.read().unwrap_or_else(|e| e.into_inner());
         map.get(instance_id)
             .and_then(|s| s.limited_until_ms)
             .is_some_and(|ms| ms > now)
+    }
+
+    pub fn is_limited_for_model(&self, instance_id: &str, model: &str) -> bool {
+        let now = crate::time_fmt::now_millis();
+        let map = self.states.read().unwrap_or_else(|e| e.into_inner());
+        let Some(st) = map.get(instance_id) else {
+            return false;
+        };
+        if st.limited_until_ms.is_some_and(|ms| ms > now) {
+            return true;
+        }
+        if let Some(pool) = crate::usage_limits::antigravity_model_pool(model) {
+            return st.pool_limits.get(pool).is_some_and(|ms| *ms > now);
+        }
+        false
     }
 
     /// Orders healthy failover candidates for `(primary_instance, primary_model)`.
@@ -206,8 +329,8 @@ impl FailoverCoordinator {
                 _ => None,
             }
         };
-        let is_usable = |id: &str| -> bool {
-            if self.is_limited(id) {
+        let is_usable = |id: &str, model: &str| -> bool {
+            if self.is_limited_for_model(id, model) {
                 return false;
             }
             // If we have a provider snapshot, ensure the instance is enabled and installed.
@@ -215,6 +338,21 @@ impl FailoverCoordinator {
                 return p.enabled && p.installed;
             }
             true
+        };
+
+        let resolve_alias = |id: &str, model: &str| -> String {
+            providers
+                .iter()
+                .find(|p| p.instance_id.as_str() == id)
+                .and_then(|p| {
+                    p.models.iter().find(|m| {
+                        m.aliases
+                            .as_ref()
+                            .is_some_and(|a| a.iter().any(|x| x == model))
+                    })
+                })
+                .map(|m| m.slug.clone())
+                .unwrap_or_else(|| model.to_owned())
         };
 
         let primary_driver = driver_of(primary_instance);
@@ -228,7 +366,7 @@ impl FailoverCoordinator {
         sequence.extend(ordered_ids);
 
         for id in sequence {
-            if !seen.insert(id.clone()) || !is_usable(&id) {
+            if !seen.insert(id.clone()) {
                 continue;
             }
             let drv = driver_of(&id);
@@ -243,6 +381,10 @@ impl FailoverCoordinator {
             } else {
                 continue;
             };
+            let resolved = resolve_alias(&id, &model);
+            if !is_usable(&id, &resolved) {
+                continue;
+            }
             let cand = FailoverCandidate {
                 instance_id: id,
                 driver: drv,
@@ -314,6 +456,9 @@ pub fn classify_usage_limit_error(detail: &str) -> Option<Option<String>> {
         || lower.contains("status 429")
         || lower.contains("hit your limit")
         || lower.contains("quota exceeded")
+        || lower.contains("quota_exhausted")
+        || lower.contains("resource_exhausted")
+        || lower.contains("individual quota reached")
         || lower.contains("out of extra usage");
     if !is_limit {
         return None;
@@ -329,7 +474,36 @@ pub fn classify_usage_limit_error(detail: &str) -> Option<Option<String>> {
                 && tok.ends_with('Z')
                 && crate::time_fmt::millis_from_iso(tok).is_some()
         })
-        .map(str::to_owned);
+        .map(str::to_owned)
+        .or_else(|| {
+            static RESETS_IN_RE: std::sync::LazyLock<regex::Regex> =
+                std::sync::LazyLock::new(|| {
+                    regex::Regex::new(
+                        r"(?i)\bresets in\s+((?:\d+(?:\.\d+)?\s*(?:ns|us|µs|μs|ms|h|m|s)\s*)+)",
+                    )
+                    .expect("valid regex")
+                });
+            static PART_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+                regex::Regex::new(r"(\d+(?:\.\d+)?)(ns|us|µs|μs|ms|h|m|s)").expect("valid regex")
+            });
+            let cap = RESETS_IN_RE.captures(detail)?;
+            let compact: String = cap[1].chars().filter(|c| !c.is_whitespace()).collect();
+            let mut total = 0.0;
+            for part in PART_RE.captures_iter(&compact) {
+                let amount: f64 = part[1].parse().ok()?;
+                total += amount
+                    * match &part[2] {
+                        "ns" => 1e-6,
+                        "us" | "µs" | "μs" => 1e-3,
+                        "ms" => 1.0,
+                        "s" => 1_000.0,
+                        "m" => 60_000.0,
+                        _ => 3_600_000.0,
+                    };
+            }
+            (total > 0.0)
+                .then(|| crate::time_fmt::iso_from_millis(crate::time_fmt::now_millis() + total as i64))
+        });
     Some(reset)
 }
 
@@ -424,5 +598,37 @@ mod tests {
             classify_usage_limit_error("HTTP 429 Too Many Requests"),
             Some(None)
         );
+        assert!(classify_usage_limit_error("RESOURCE_EXHAUSTED: Individual quota reached.").is_some());
+        assert!(
+            matches!(
+                classify_usage_limit_error("QUOTA_EXHAUSTED: Resets in 4m42s."),
+                Some(Some(_))
+            )
+        );
+    }
+
+    #[test]
+    fn antigravity_pool_limits_are_scoped_and_clear_on_recovery() {
+        let coord = FailoverCoordinator::default();
+        let future = crate::time_fmt::iso_from_millis(crate::time_fmt::now_millis() + 60_000);
+        let mk = |id: &str, used: u64| ServerProviderUsageWindow {
+            id: id.into(),
+            kind: ServerProviderUsageWindowKind::Session,
+            label: id.into(),
+            model_ids: None,
+            provider_ids: None,
+            used_percent: serde_json::Number::from(used),
+            resets_at: Some(Timestamp::from(future.clone())),
+            window_duration_mins: Some(300),
+        };
+        coord.sync_from_usage_limits("antigravity", &[mk("3p-5h", 100), mk("gemini-5h", 20)]);
+        assert!(coord.is_limited_for_model("antigravity", "claude-sonnet-4-6"));
+        assert!(coord.is_limited_for_model("antigravity", "gpt-5.4"));
+        assert!(!coord.is_limited_for_model("antigravity", "gemini-3.8-flash-high"));
+        assert!(!coord.is_limited("antigravity"));
+
+        // Fresh reading drops below threshold -> proactive pool cooldown clears.
+        coord.sync_from_usage_limits("antigravity", &[mk("3p-5h", 10), mk("gemini-5h", 20)]);
+        assert!(!coord.is_limited_for_model("antigravity", "claude-sonnet-4-6"));
     }
 }

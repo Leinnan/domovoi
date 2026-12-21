@@ -20,10 +20,10 @@ struct CompanionView: View {
                         .transition(.opacity)
                 }
                 .animation(reduceMotion ? .easeInOut(duration: 0.25) : nil, value: expression.mood)
-            } else if scenePhase != .active {
+            } else if scenePhase != .active || lowPower {
                 frame(at: .now, expression: expression)
             } else {
-                TimelineView(.animation(minimumInterval: lowPower ? 1 / 15 : expression.mood.frameInterval)) {
+                TimelineView(.animation(minimumInterval: expression.mood.frameInterval)) {
                     frame(at: $0.date, expression: expression)
                 }
             }

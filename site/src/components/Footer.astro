@@ -13,13 +13,10 @@ import { GITHUB_BLOB_BASE, RELEASES_URL, REPO_URL, withBase } from '../lib/url';
           <strong class="footer-wordmark">Domovoi</strong>
         </div>
         <p class="footer-tagline">
-          Local-first control plane and native apps for coding agents — end-to-end encrypted over
-          iroh with zero data collection.
+          Local server and native apps for coding agents — end-to-end encrypted over iroh, zero
+          Domovoi telemetry.
         </p>
-        <div class="privacy-stamp">
-          <span class="stamp-dot" aria-hidden="true"></span>
-          <span>0 cookies · 0 trackers · 0 external requests</span>
-        </div>
+        <p class="footer-meta">0 cookies · 0 trackers · 0 external requests on this site</p>
       </div>
 
       <div>
@@ -78,7 +75,7 @@ import { GITHUB_BLOB_BASE, RELEASES_URL, REPO_URL, withBase } from '../lib/url';
     </div>
 
     <div class="footer-bottom">
-      <span>MIT License · Built with Rust, SwiftUI, WinUI 3, Jetpack Compose, and Iced.</span>
+      <span>MIT License · Built with Rust, SwiftUI, Jetpack Compose, and Raven.</span>
       <span>Default settings and keybindings derived from t3code (MIT License).</span>
     </div>
   </div>
@@ -86,9 +83,7 @@ import { GITHUB_BLOB_BASE, RELEASES_URL, REPO_URL, withBase } from '../lib/url';
 
 <style>
   .site-footer {
-    position: relative;
-    z-index: 1;
-    background: var(--bg-sunken);
+    background: var(--bg-subtle);
     border-top: 1px solid var(--border);
     padding-block: var(--space-16) var(--space-10);
     font-size: var(--text-sm);
@@ -97,7 +92,7 @@ import { GITHUB_BLOB_BASE, RELEASES_URL, REPO_URL, withBase } from '../lib/url';
 
   .footer-grid {
     display: grid;
-    grid-template-columns: 1.6fr repeat(3, minmax(0, 1fr));
+    grid-template-columns: 1.5fr repeat(3, minmax(0, 1fr));
     gap: var(--space-10);
     margin-bottom: var(--space-12);
   }
@@ -111,17 +106,15 @@ import { GITHUB_BLOB_BASE, RELEASES_URL, REPO_URL, withBase } from '../lib/url';
   }
 
   .footer-wordmark {
-    font-family: var(--font-display);
-    font-variation-settings: 'opsz' 24, 'SOFT' 25, 'WONK' 0;
-    font-size: 1.125rem;
-    font-weight: 600;
+    font-size: 1rem;
+    font-weight: 650;
     letter-spacing: -0.02em;
   }
 
   .footer-mark {
-    width: 24px;
-    height: 24px;
-    color: var(--brass);
+    width: 20px;
+    height: 20px;
+    color: var(--text-muted);
     display: inline-flex;
   }
 
@@ -131,40 +124,26 @@ import { GITHUB_BLOB_BASE, RELEASES_URL, REPO_URL, withBase } from '../lib/url';
   }
 
   .footer-tagline {
-    margin: 0 0 var(--space-5);
+    margin: 0 0 var(--space-4);
     max-width: 34ch;
-    font-size: var(--text-body);
+    font-size: var(--text-sm);
     line-height: var(--lh-body);
     color: var(--text-muted);
   }
 
-  .privacy-stamp {
-    display: inline-flex;
-    align-items: center;
-    gap: var(--space-2);
+  .footer-meta {
+    margin: 0;
     font-family: var(--font-mono);
     font-size: var(--text-micro);
-    color: var(--success);
-    background: var(--success-soft);
-    border: 1px solid var(--success-border);
-    padding: var(--space-1) var(--space-3);
-    border-radius: var(--radius-pill);
-  }
-
-  .stamp-dot {
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: var(--success);
-    flex-shrink: 0;
+    color: var(--text-faint);
   }
 
   .footer-heading {
-    margin: 0 0 var(--space-4);
+    margin: 0 0 var(--space-3);
     font-size: var(--text-micro);
     font-weight: 600;
     text-transform: uppercase;
-    letter-spacing: var(--ls-kicker);
+    letter-spacing: var(--ls-label);
     color: var(--text-faint);
   }
 
@@ -178,11 +157,9 @@ import { GITHUB_BLOB_BASE, RELEASES_URL, REPO_URL, withBase } from '../lib/url';
   }
 
   .footer-list a {
-    display: inline-block;
-    padding-block: 2px;
     color: var(--text-muted);
     text-decoration: none;
-    transition: color var(--dur-fast) var(--ease-apple);
+    transition: color var(--dur-fast) var(--ease);
   }
 
   .footer-list a:hover {
