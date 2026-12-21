@@ -246,7 +246,7 @@ impl WorkCard {
         entries.push((
             "Unlink from conversation…".into(),
             Action::Confirm {
-                title: "Unlink this pull request?",
+                title: "Unlink this pull request?".into(),
                 detail: format!("#{} {}", pr.pr_status_number, pr.pr_status_title),
                 event: Box::new(Event::UnlinkPullRequest { key: key() }),
             },

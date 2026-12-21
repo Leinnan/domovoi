@@ -505,7 +505,7 @@ impl SettingsPane {
                 &format!("Remove {} for {}", binding.shortcut, binding.command),
                 actions,
                 Action::Confirm {
-                    title: "Remove this shortcut?",
+                    title: "Remove this shortcut?".into(),
                     detail: format!(
                         "{} for “{}” comes off the server's keybindings.",
                         binding.shortcut, binding.command
@@ -567,7 +567,7 @@ impl SettingsPane {
                 "Disconnect Linear…",
                 actions,
                 Action::Confirm {
-                    title: "Disconnect Linear?",
+                    title: "Disconnect Linear?".into(),
                     detail:
                         "The server forgets the API key. Issues already linked keep their links."
                             .into(),
@@ -880,7 +880,7 @@ impl SettingsPane {
                     R_BUTTON_FLAT,
                     actions,
                     Action::Confirm {
-                        title: "Remove project?",
+                        title: "Remove project?".into(),
                         detail: format!(
                             "Remove {} from this server? Its folder and files stay where they are.",
                             project.title
@@ -1001,7 +1001,7 @@ impl SettingsPane {
                     R_BUTTON_FLAT,
                     actions,
                     Action::Confirm {
-                        title: "Delete archived thread?",
+                        title: "Delete archived thread?".into(),
                         detail: format!(
                             "Delete {} and its messages for good? This cannot be undone.",
                             thread.title

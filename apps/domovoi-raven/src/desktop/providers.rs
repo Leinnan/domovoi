@@ -22,7 +22,7 @@ pub struct Providers {
     /// Where the service editor is shown, in place of the list.
     service_root: Rid,
     pub services: super::services::Services,
-    availability: Option<(bool, bool, Vec<FailoverPoolView>, Vec<FailoverInstanceView>)>,
+    availability: Option<(bool, (bool, bool), Vec<FailoverPoolView>, Vec<FailoverInstanceView>)>,
     redirects: HashMap<String, Rid>,
 }
 
@@ -827,7 +827,7 @@ fn provider_card(
                     R_BUTTON_DEFAULT,
                     actions,
                     Action::Confirm {
-                        title: "Remove provider runtime?",
+                        title: "Remove provider runtime?".into(),
                         detail: format!("Remove the managed runtime for {name} from this server?"),
                         event: Box::new(Event::RemoveProviderInstall { instance_id: id() }),
                     },
@@ -843,7 +843,7 @@ fn provider_card(
                     R_BUTTON_DEFAULT,
                     actions,
                     Action::Confirm {
-                        title: "Remove provider account?",
+                        title: "Remove provider account?".into(),
                         detail: format!("Remove {name} and its saved setup from this server?"),
                         event: Box::new(Event::RemoveProviderInstance { instance_id: id() }),
                     },

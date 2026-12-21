@@ -220,9 +220,9 @@ impl GitPane {
                 };
                 let remove = |force: bool| Action::Confirm {
                     title: if force {
-                        "Force remove this worktree?"
+                        "Force remove this worktree?".into()
                     } else {
-                        "Remove this worktree?"
+                        "Remove this worktree?".into()
                     },
                     detail: format!(
                         "{branch}: {}{there}",
@@ -446,7 +446,7 @@ impl Commit {
             "Commit & push…",
             actions,
             Action::Confirm {
-                title: "Commit and push?",
+                title: "Commit and push?".into(),
                 detail: format!(
                     "Commits {} and pushes {} to the remote.",
                     count(view.changed_files.len(), "changed file"),

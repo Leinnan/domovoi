@@ -280,7 +280,7 @@ impl Terminal {
             };
             let action = if tab.running {
                 Action::Confirm {
-                    title: "Close terminal?",
+                    title: "Close terminal?".into(),
                     detail: "The running shell and its processes will stop.".into(),
                     event: Box::new(close),
                 }

@@ -111,7 +111,7 @@ impl SideChat {
                 R_BUTTON_FLAT,
                 actions,
                 Action::Confirm {
-                    title: "Delete side chat?",
+                    title: "Delete side chat?".into(),
                     detail: "This removes the side conversation.".into(),
                     event: Box::new(Event::DeleteSideChat),
                 },

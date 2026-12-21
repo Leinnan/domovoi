@@ -226,7 +226,7 @@ impl AccessPage {
                     "Sign out…",
                     actions,
                     Action::Confirm {
-                        title: "Sign out this device?",
+                        title: "Sign out this device?".into(),
                         detail: format!(
                             "{} loses access to this server until it's paired again.",
                             entry.label

@@ -224,7 +224,7 @@ impl ScheduledPage {
             more.push((
                 "Delete…".into(),
                 Action::Confirm {
-                    title: "Delete scheduled task?",
+                    title: "Delete scheduled task?".into(),
                     detail: format!(
                         "“{}” stops running. Threads it already started stay.",
                         task.name
@@ -396,7 +396,7 @@ fn webhook(parent: Rid, task: &ScheduledTaskView, shown: &Shown, actions: &Actio
         "New URL…",
         actions,
         Action::Confirm {
-            title: "Give this task a new URL?",
+            title: "Give this task a new URL?".into(),
             detail: "The current URL stops working.".into(),
             event: Box::new(Event::RotateWebhookToken {
                 id: task.id.clone(),

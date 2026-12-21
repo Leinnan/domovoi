@@ -187,7 +187,7 @@ fn ask(pr: &PullRequestDetailView, title: &'static str, detail: String, action: 
         return action;
     };
     Action::Confirm {
-        title,
+        title: title.into(),
         detail: format!("{} #{}: {detail}", pr.repository, pr.number),
         event,
     }

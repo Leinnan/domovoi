@@ -187,8 +187,8 @@ impl AgentsPane {
                 "cancelled" | "interrupted" => (0.55, 0.55, 0.55),
                 _ => (0.30, 0.78, 0.48),
             };
-            Rborder_set_bg_color(bar, r, g, b, 0.9);
-            Rborder_set_corner_radius(bar, 3.0);
+            Rborder_set_background(bar, r, g, b, 0.9);
+            Rborder_set_corner_radius(bar, 3.0, 3.0, 3.0, 3.0);
         }
         if trail > 0 {
             let s = add(lane, unsafe { Rwidget_create(R_WIDGET_SPACER) });

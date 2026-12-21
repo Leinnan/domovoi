@@ -275,7 +275,7 @@ pub enum Action {
     FetchImage(FetchImage),
     OpenUrl(String),
     Confirm {
-        title: &'static str,
+        title: String,
         detail: String,
         event: Box<Event>,
     },
@@ -2575,7 +2575,7 @@ fn server_menu(view: &ConnectionView) -> Vec<(String, Action)> {
     entries.push((
         format!("Forget {}…", server.label),
         Action::Confirm {
-            title: "Forget this server?",
+            title: "Forget this server?".into(),
             detail: format!(
                 "This device signs out of {} and removes it from the list. Pair again to come back.",
                 server.label

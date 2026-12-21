@@ -34,7 +34,7 @@ struct Mark {
 
 fn marks(row: &ThreadRowView) -> Vec<Mark> {
     let mut marks = Vec::new();
-    let mut glyph = |glyph, tip: String| {
+    let glyph = |marks: &mut Vec<Mark>, glyph: &'static str, tip: String| {
         marks.push(Mark {
             glyph: Some(glyph),
             text: String::new(),
@@ -43,10 +43,10 @@ fn marks(row: &ThreadRowView) -> Vec<Mark> {
         })
     };
     if row.secret_pending {
-        glyph("key", "Needs a secret".into());
+        glyph(&mut marks, "key", "Needs a secret".into());
     }
     if row.muted {
-        glyph("bell-off", "Notifications muted".into());
+        glyph(&mut marks, "bell-off", "Notifications muted".into());
     }
     match row.active_subagent_count {
         0 => {}
@@ -78,12 +78,12 @@ fn marks(row: &ThreadRowView) -> Vec<Mark> {
     }
     match (row.scheduled_task_count, row.scheduled_active) {
         (0, _) => {}
-        (1, true) => glyph("calendar-clock", "Scheduled task".into()),
-        (1, false) => glyph("calendar-clock", "Scheduled task, paused".into()),
-        (count, _) => glyph("calendar-clock", format!("{count} scheduled tasks")),
+        (1, true) => glyph(&mut marks, "calendar-clock", "Scheduled task".into()),
+        (1, false) => glyph(&mut marks, "calendar-clock", "Scheduled task, paused".into()),
+        (count, _) => glyph(&mut marks, "calendar-clock", format!("{count} scheduled tasks")),
     }
     if row.in_worktree {
-        glyph("list-tree", "In its own worktree".into());
+        glyph(&mut marks, "list-tree", "In its own worktree".into());
     }
     if let Some(issue) = &row.issue_badge {
         marks.push(Mark {

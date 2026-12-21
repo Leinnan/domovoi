@@ -318,7 +318,7 @@ fn server_row(parent: Rid, server: &ToolServerRowView, actions: &Actions) {
             "Remove",
             actions,
             Action::Confirm {
-                title: "Remove this MCP server?",
+                title: "Remove this MCP server?".into(),
                 detail: format!(
                     "{}: its saved values are deleted from the server.",
                     server.name

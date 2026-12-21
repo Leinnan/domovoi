@@ -2114,7 +2114,7 @@ impl Shell {
             entries.push((
                 "Remove project…".into(),
                 Action::Confirm {
-                    title: "Remove project?",
+                    title: "Remove project?".into(),
                     detail: project.title.clone(),
                     event: Box::new(Event::RemoveProject { project_id: id }),
                 },
@@ -2296,7 +2296,7 @@ impl Shell {
                 entries.push((
                     format!("Revert · {}", checkpoint.label),
                     Action::Confirm {
-                        title: "Revert to checkpoint?",
+                        title: "Revert to checkpoint?".into(),
                         detail: checkpoint.label.clone(),
                         event: Box::new(Event::Revert {
                             checkpoint_id: checkpoint.id.clone(),
@@ -2355,7 +2355,7 @@ impl Shell {
         entries.push((
             "Delete conversation…".into(),
             Action::Confirm {
-                title: "Delete conversation?",
+                title: "Delete conversation?".into(),
                 detail: title.into(),
                 event: Box::new(Event::DeleteThread { thread_id: id }),
             },
@@ -2746,7 +2746,7 @@ impl Shell {
                 detail,
                 event,
             } => {
-                if confirm(ui.window, title, &detail) {
+                if confirm(ui.window, &title, &detail) {
                     self.send(ui, *event);
                 }
             }

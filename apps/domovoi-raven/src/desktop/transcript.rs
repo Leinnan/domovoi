@@ -360,7 +360,7 @@ impl Row {
             .checkpoint
             .as_deref()
             .map(|checkpoint| Action::Confirm {
-                title: "Revert to here?",
+                title: "Revert to here?".into(),
                 detail: checkpoint.label.clone(),
                 event: Box::new(Event::Revert {
                     checkpoint_id: checkpoint.id.clone(),

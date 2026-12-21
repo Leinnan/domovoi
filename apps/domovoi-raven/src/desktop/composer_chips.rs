@@ -558,7 +558,7 @@ pub fn panel_rows(kind: ChipPanel, view: &ComposerView, sidebar: &SidebarView) -
                 };
                 let action = if mode.value == "full-access" && mode.value != view.runtime_mode {
                     Action::Confirm {
-                        title: "Allow full access?",
+                        title: "Allow full access?".into(),
                         detail:
                             "The agent can run commands and edit files without asking for approval."
                                 .into(),
