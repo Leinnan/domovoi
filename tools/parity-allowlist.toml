@@ -125,8 +125,8 @@ missing = ["ios"]
 reason = "iOS shows the new-thread composer from the route (`new-thread`) instead."
 
 [fields."EnvironmentView.server_id"]
-missing = ["macos", "desktop"]
-reason = "Matches pushes and notification actions to a saved server; only iOS and Android act on those outside the app."
+missing = ["desktop"]
+reason = "Matches pushes and notification actions to a saved server; the desktop app does not act on those outside the app."
 
 [fields."RemoteAccessView.push_configured"]
 missing = ["macos", "android", "desktop"]

@@ -2,6 +2,11 @@
 //! swimlane timeline math, approval bubbling, and on-demand loaders
 //! (`getThreadFamily`, `getNativeChildWork`).
 
+#![expect(
+    clippy::disallowed_types,
+    reason = "replies of the orchestration.getNativeChildWork route arrive as open JSON"
+)]
+
 use crate::app::millis_from_iso;
 use crate::client::TranscriptRowKind;
 use crate::model::{Connection, Model};

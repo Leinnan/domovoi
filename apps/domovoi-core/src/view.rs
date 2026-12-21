@@ -430,6 +430,15 @@ pub struct SidebarView {
     /// Every project; grouped by status, without their threads (for
     /// pickers), so `threads` and `earlier` are empty.
     pub projects: Vec<SidebarProjectView>,
+    /// Hidden project headers (without threads), populated when hidden
+    /// projects are filtered out of `projects`, so pickers can search/reveal
+    /// them and lookup helpers still know about scratch/existing projects.
+    #[serde(default)]
+    pub hidden_projects: Vec<SidebarProjectView>,
+    #[serde(default)]
+    pub show_hidden_projects: bool,
+    #[serde(default)]
+    pub hidden_project_count: u32,
     /// Settled threads of every project, newest first.
     pub settled: Vec<ThreadRowView>,
     /// Snoozed threads, the next to wake first.
@@ -491,6 +500,14 @@ pub struct SidebarProjectView {
     pub expanded: bool,
     pub is_scratch: bool,
     pub pinned: bool,
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default)]
+    pub thread_count: u32,
+    #[serde(default)]
+    pub last_active: String,
+    #[serde(default)]
+    pub last_active_ms: i64,
     pub threads: Vec<ThreadRowView>,
     /// Threads hidden by the "show more" limit.
     pub hidden_count: u32,
@@ -2660,6 +2677,14 @@ pub struct ProjectSettingsView {
     pub thread_count: u32,
     /// The "No project" folder, where threads without a project go.
     pub is_scratch: bool,
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub last_active: String,
+    #[serde(default)]
+    pub last_active_ms: i64,
     pub icon: ProjectIconView,
     pub automatic_icon: ProjectIconView,
     pub index: ProjectIndexView,

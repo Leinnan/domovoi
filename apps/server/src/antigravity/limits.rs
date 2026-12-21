@@ -515,7 +515,7 @@ fn classify_cli_output(
 }
 
 fn usage_cli_command(exe: &std::path::Path) -> tokio::process::Command {
-    let mut cmd = tokio::process::Command::new(exe);
+    let mut cmd = crate::process::command(exe);
     cmd.args(["usage", "--json"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())

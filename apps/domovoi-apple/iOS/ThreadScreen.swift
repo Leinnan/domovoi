@@ -38,7 +38,7 @@ struct ThreadScreen: View {
 
     /// A "No project" thread: only one with its own folder can become a project.
     private func isScratch(_ thread: ThreadPageView) -> Bool {
-        core.view.sidebar.projects.first { $0.id == thread.projectId }?.isScratch ?? false
+        core.view.sidebar.allProjects.first { $0.id == thread.projectId }?.isScratch ?? false
     }
 
     @ToolbarContentBuilder
@@ -477,10 +477,11 @@ struct ThreadScreen: View {
 struct NewThreadScreen: View {
     @ObservedObject var core: Core
     let launched: (String) -> Void
+    @State private var pickingProject = false
 
     private var composer: ComposerView { core.view.composer }
     private var project: SidebarProjectView? {
-        core.view.sidebar.projects.first { $0.id == core.view.sidebar.selectedProjectId }
+        core.view.sidebar.allProjects.first { $0.id == core.view.sidebar.selectedProjectId }
     }
 
     var body: some View {
@@ -541,6 +542,11 @@ struct NewThreadScreen: View {
         .onChange(of: core.view.thread?.id) { _, id in
             if let id, core.view.route == "thread" { launched(id) }
         }
+        .sheet(isPresented: $pickingProject) {
+            ProjectPickerSheet(core: core) { picked in
+                core.update(.newThread(projectId: picked.id))
+            }
+        }
     }
 
     private func chipLabel(_ text: String, _ icon: String) -> some View {
@@ -556,14 +562,24 @@ struct NewThreadScreen: View {
     }
 
     private var projectMenu: some View {
-        Menu {
-            Picker("Project", selection: Binding(
-                get: { core.view.sidebar.selectedProjectId ?? "" },
-                set: { if !$0.isEmpty { core.update(.newThread(projectId: $0)) } }
-            )) {
-                ForEach(core.view.sidebar.projects, id: \.id) { p in Text(p.title).tag(p.id) }
+        Button {
+            pickingProject = true
+        } label: {
+            HStack(spacing: Space.xs) {
+                if let project {
+                    ProjectIconTile(icon: project.icon, size: 16, core: core)
+                } else {
+                    Image(systemName: "folder")
+                }
+                Text(project?.title ?? "Project").lineLimit(1)
+                Image(systemName: "chevron.up.chevron.down").imageScale(.small).foregroundStyle(.secondary)
             }
-        } label: { chipLabel(project?.title ?? "Project", "folder") }
+            .font(.footnote.weight(.medium))
+            .padding(.horizontal, Space.m)
+            .frame(minHeight: Size.chip)
+            .glassChip()
+        }
+        .buttonStyle(.plain)
         .accessibilityLabel("Project")
         .accessibilityValue(project?.title ?? "None")
     }
@@ -594,6 +610,124 @@ struct NewThreadScreen: View {
             }
         } label: { chipLabel("from \(composer.baseBranch ?? "HEAD")", "arrow.triangle.branch") }
         .accessibilityLabel("Start from branch")
+    }
+}
+
+/// Touch-friendly searchable project picker sheet matching macOS capabilities.
+struct ProjectPickerSheet: View {
+    @ObservedObject var core: Core
+    let pick: (SidebarProjectView) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var query = ""
+    @State private var showHidden = false
+
+    private var sidebar: SidebarView { core.view.sidebar }
+    private var selectedId: String? { sidebar.selectedProjectId }
+    private var searching: Bool { !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
+    private var items: [SidebarProjectView] {
+        ProjectPickerFilter.items(
+            visible: sidebar.projects,
+            hidden: sidebar.hiddenProjects,
+            query: query,
+            showHidden: showHidden,
+            includeScratch: true
+        )
+    }
+
+    private var pinnedItems: [SidebarProjectView] {
+        searching ? [] : items.filter { !$0.isScratch && $0.pinned }
+    }
+
+    private var regularItems: [SidebarProjectView] {
+        searching ? items.filter { !$0.isScratch } : items.filter { !$0.isScratch && !$0.pinned }
+    }
+
+    private var scratchItems: [SidebarProjectView] {
+        items.filter(\.isScratch)
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if !pinnedItems.isEmpty {
+                    Section("Pinned") {
+                        ForEach(pinnedItems, id: \.id) { row($0) }
+                    }
+                }
+                if !regularItems.isEmpty {
+                    Section(searching ? "Matches" : "Projects") {
+                        ForEach(regularItems, id: \.id) { row($0) }
+                    }
+                }
+                if !scratchItems.isEmpty {
+                    Section {
+                        ForEach(scratchItems, id: \.id) { row($0) }
+                    }
+                }
+                if items.isEmpty {
+                    if searching {
+                        ContentUnavailableView.search(text: query)
+                    } else {
+                        ContentUnavailableView("No Visible Projects", systemImage: "folder", description: Text("Show hidden projects or add one in Settings."))
+                    }
+                }
+                if !searching && !sidebar.hiddenProjects.isEmpty {
+                    Section {
+                        Button {
+                            withAnimation(.snappy) { showHidden.toggle() }
+                        } label: {
+                            Label(
+                                showHidden
+                                    ? "Hide Hidden Projects"
+                                    : "Show \(sidebar.hiddenProjects.count) Hidden \(sidebar.hiddenProjects.count == 1 ? "Project" : "Projects")",
+                                systemImage: showHidden ? "eye.slash" : "eye"
+                            )
+                        }
+                    }
+                }
+                Section {
+                    NavigationLink {
+                        ServerProjectsScreen(core: core)
+                    } label: {
+                        Label("Manage Projects…", systemImage: "slider.horizontal.3")
+                    }
+                }
+            }
+            .listStyle(.insetGrouped)
+            .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search projects")
+            .onSubmit(of: .search) {
+                guard let first = items.first else { return }
+                choose(first)
+            }
+            .navigationTitle("Project")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+        .standardSheet()
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+    }
+
+    private func row(_ p: SidebarProjectView) -> some View {
+        Button {
+            choose(p)
+        } label: {
+            ProjectPickerRow(core: core, project: p, selected: p.id == selectedId, iconSize: 32, compact: false)
+                .frame(minHeight: Size.tap - Space.s)
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(p.id == selectedId ? .isSelected : [])
+    }
+
+    private func choose(_ p: SidebarProjectView) {
+        Platform.selectionChanged()
+        pick(p)
+        dismiss()
     }
 }
 

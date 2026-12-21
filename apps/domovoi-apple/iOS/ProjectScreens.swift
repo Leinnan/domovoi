@@ -17,7 +17,7 @@ struct AddProjectActions {
 
     func withoutProject() {
         // An existing "No project" project is used as is.
-        if let scratch = core.view.sidebar.projects.first(where: { $0.isScratch }) {
+        if let scratch = core.view.sidebar.allProjects.first(where: { $0.isScratch }) {
             core.update(.newThread(projectId: scratch.id))
             open(.newThread)
         } else {
@@ -201,7 +201,7 @@ struct FolderBrowserScreen: View {
 
     private var browser: FolderBrowserView { core.view.folderBrowser }
     private var existing: SidebarProjectView? {
-        core.view.sidebar.projects.first { $0.workspaceRoot.trimmingSuffix("/") == browser.path.trimmingSuffix("/") }
+        core.view.sidebar.allProjects.first { $0.workspaceRoot.trimmingSuffix("/") == browser.path.trimmingSuffix("/") }
     }
     /// The server has it as a project already, one this list doesn't show.
     private var unlistedProject: Bool { browser.isProject && existing == nil }

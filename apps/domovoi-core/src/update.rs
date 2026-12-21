@@ -3635,6 +3635,48 @@ pub(crate) fn settings_change(
     call(model, patch, Route::Settings).and(render())
 }
 
+fn set_projects_hidden(model: &mut Model, changes: Vec<(String, bool)>) -> Cmd {
+    let mut seen = std::collections::HashSet::new();
+    let deduped: Vec<(String, bool)> = changes
+        .into_iter()
+        .filter(|(id, _)| !id.is_empty() && seen.insert(id.clone()))
+        .collect();
+    if deduped.is_empty() {
+        return Command::done();
+    }
+    let current = model
+        .settings
+        .as_ref()
+        .and_then(|s| s.hidden_projects.as_deref())
+        .unwrap_or(&[]);
+    let effective: Vec<(String, bool)> = deduped
+        .into_iter()
+        .filter(|(id, hide)| {
+            let is_hidden = current.iter().any(|existing| existing.as_str() == id);
+            is_hidden != *hide
+        })
+        .collect();
+    if effective.is_empty() {
+        return Command::done();
+    }
+    let patch = requests::server_update_settings(SettingsPatch::ProjectsHidden {
+        changes: &effective,
+    });
+    settings_change(model, patch, |model| {
+        let settings = model.settings.get_or_insert_default();
+        let list = settings.hidden_projects.get_or_insert_with(Vec::new);
+        for (id, hide) in &effective {
+            if *hide {
+                if !list.iter().any(|existing| existing.as_str() == id) {
+                    list.push(id.clone().into());
+                }
+            } else {
+                list.retain(|existing| existing.as_str() != id);
+            }
+        }
+    })
+}
+
 /// Searches the open workspace for what the palette's files or content mode
 /// has typed.
 fn palette_search(model: &mut Model) -> Cmd {
@@ -4907,16 +4949,55 @@ pub fn update(event: Event, model: &mut Model) -> Cmd {
             if model.selected_project.as_deref() == Some(project_id.as_str()) {
                 model.selected_project = None;
             }
-            call(
+            let remove_cmd = call(
                 model,
                 requests::projects_mutate(
                     &uuid(),
                     ProjectChange::Delete {
-                        project: &project_id.into(),
+                        project: &project_id.clone().into(),
                     },
                 ),
                 Route::Command("Remove project".into()),
+            );
+            let is_hidden = model
+                .settings
+                .as_ref()
+                .and_then(|s| s.hidden_projects.as_deref())
+                .is_some_and(|ids| ids.iter().any(|id| id.as_str() == project_id));
+            if is_hidden {
+                let unhide_cmd = set_projects_hidden(model, vec![(project_id, false)]);
+                remove_cmd.and(unhide_cmd)
+            } else {
+                remove_cmd
+            }
+        }
+        Event::SetProjectHidden { project_id, hidden } => {
+            set_projects_hidden(model, vec![(project_id, hidden)])
+        }
+        Event::SetProjectsHidden {
+            project_ids,
+            hidden,
+        } => {
+            let changes = project_ids.into_iter().map(|id| (id, hidden)).collect();
+            set_projects_hidden(model, changes)
+        }
+        Event::SetProjectPinned { project_id, pinned } => {
+            let action = if pinned { "Pin project" } else { "Unpin project" };
+            call(
+                model,
+                requests::projects_mutate(
+                    &uuid(),
+                    ProjectChange::SetPinned {
+                        project: &project_id.into(),
+                        pinned,
+                    },
+                ),
+                Route::Command(action.into()),
             )
+        }
+        Event::SetShowHiddenProjects { show } => {
+            model.show_hidden_projects = show;
+            render()
         }
         Event::OpenScratch => call(
             model,

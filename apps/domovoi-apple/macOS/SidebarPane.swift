@@ -354,6 +354,8 @@ struct SidebarPane: View {
         if core.view.connection.isOnThisMac {
             menu.addItem(SidebarMenuItem("Reveal in Finder") { NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: project.workspaceRoot) })
         }
+        menu.addItem(SidebarMenuItem(project.pinned ? "Unpin Project" : "Pin Project") { core.update(.setProjectPinned(projectId: project.id, pinned: !project.pinned)) })
+        menu.addItem(SidebarMenuItem(project.hidden ? "Show Project" : "Hide Project") { core.update(.setProjectHidden(projectId: project.id, hidden: !project.hidden)) })
         menu.addItem(.separator())
         menu.addItem(SidebarMenuItem("Remove from Domovoi…") { removingProject = project })
         return menu
@@ -389,6 +391,12 @@ struct SidebarPane: View {
 
                 Menu {
                     Toggle("Unread Only", isOn: Binding(get: { sidebar.unreadOnly }, set: { core.update(.setUnreadOnly(on: $0)) }))
+                    if sidebar.hiddenProjectCount > 0 || sidebar.showHiddenProjects {
+                        Toggle(
+                            "Show Hidden Projects (\(sidebar.hiddenProjectCount))",
+                            isOn: Binding(get: { sidebar.showHiddenProjects }, set: { core.update(.setShowHiddenProjects(show: $0)) })
+                        )
+                    }
                     Divider()
                     Picker("Group By", selection: Binding(get: { sidebar.grouping }, set: { core.update(.setSidebarGrouping(grouping: $0)) })) {
                         Text("Status").tag("status")
@@ -396,11 +404,12 @@ struct SidebarPane: View {
                     }
                     .pickerStyle(.inline)
                 } label: {
+                    let filtered = sidebar.unreadOnly || sidebar.showHiddenProjects
                     let compact = footerWidth > 0 && footerWidth < (sidebar.threadsNeedingAttention > 0 ? 310 : 220)
                     Label(sidebar.unreadOnly ? "Unread" : (byStatus ? "Status" : "Project"),
-                          systemImage: sidebar.unreadOnly ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
+                          systemImage: filtered ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
                         .labelStyle(GroupByLabelStyle(compact: compact))
-                        .foregroundStyle(sidebar.unreadOnly ? AnyShapeStyle(.tint) : AnyShapeStyle(.primary))
+                        .foregroundStyle(filtered ? AnyShapeStyle(.tint) : AnyShapeStyle(.primary))
                 }
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)

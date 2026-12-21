@@ -155,6 +155,9 @@ pub struct ServerSettings {
     /// Defaults to `false`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_settings_folded: Option<bool>,
+    /// Projects hidden from the sidebar and pickers across all devices. Defaults to `[]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden_projects: Option<Vec<ProjectId>>,
 
     /// Defaults to `false`.
     #[serde(default, skip_serializing_if = "Option::is_none")]

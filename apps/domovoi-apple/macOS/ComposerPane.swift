@@ -810,14 +810,15 @@ private struct ChipSurface: ViewModifier {
 /// The project a new thread starts in, when there is more than one.
 private struct ProjectChip: View {
     @ObservedObject var core: Core
+    @Environment(\.openSettings) private var openSettings
     @State private var open = false
 
     private var sidebar: SidebarView { core.view.sidebar }
 
     var body: some View {
-        let projects = sidebar.projects.filter { !$0.isScratch }
-        if projects.count > 1 {
-            let current = projects.first { $0.id == sidebar.selectedProjectId }
+        let all = sidebar.allProjects.filter { !$0.isScratch }
+        if all.count > 1 {
+            let current = all.first { $0.id == sidebar.selectedProjectId }
             ComposerChip(help: "Project", action: { open.toggle() }) {
                 if let current { ProjectIconTile(icon: current.icon, size: 16, core: core) }
                 Text(current?.title ?? "Project").lineLimit(1)
@@ -825,7 +826,17 @@ private struct ProjectChip: View {
             .frame(maxWidth: 200)
             .popover(isPresented: $open, arrowEdge: .top) {
                 // Its own view: its search and focus start fresh on each open.
-                ProjectPicker(core: core, projects: projects, selectedId: sidebar.selectedProjectId) { project in
+                ProjectPicker(
+                    core: core,
+                    visible: sidebar.projects,
+                    hidden: sidebar.hiddenProjects,
+                    selectedId: sidebar.selectedProjectId,
+                    manage: {
+                        open = false
+                        SettingsTab.shared.selection = SettingsSectionKind.projects.rawValue
+                        openSettings()
+                    }
+                ) { project in
                     core.update(.newThread(projectId: project.id))
                     open = false
                 }
@@ -834,21 +845,31 @@ private struct ProjectChip: View {
     }
 }
 
-/// The project chip's popover: a search field over a short, scrolling list.
+/// The project chip's popover: a search field over a scrolling list with
+/// pinned ordering, hidden-project reveal on search/toggle, and keyboard navigation.
 private struct ProjectPicker: View {
     let core: Core
-    let projects: [SidebarProjectView]
+    let visible: [SidebarProjectView]
+    let hidden: [SidebarProjectView]
     let selectedId: String?
+    let manage: () -> Void
     let pick: (SidebarProjectView) -> Void
     @State private var query = ""
+    @State private var showHidden = false
+    @State private var highlighted = 0
     @FocusState private var searchFocused: Bool
 
-    /// Matches the title or the folder, ignoring case. A local filter: a
-    /// project list is short, unlike the model list.
+    private var searching: Bool { !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    private var hiddenCount: Int { hidden.filter { !$0.isScratch }.count }
+
     private var matches: [SidebarProjectView] {
-        let q = query.trimmingCharacters(in: .whitespaces)
-        guard !q.isEmpty else { return projects }
-        return projects.filter { $0.title.localizedCaseInsensitiveContains(q) || $0.workspaceRoot.localizedCaseInsensitiveContains(q) }
+        ProjectPickerFilter.items(
+            visible: visible,
+            hidden: hidden,
+            query: query,
+            showHidden: showHidden,
+            includeScratch: false
+        )
     }
 
     var body: some View {
@@ -858,46 +879,91 @@ private struct ProjectPicker: View {
             TextField("Search projects", text: $query)
                 .textFieldStyle(.roundedBorder)
                 .focused($searchFocused)
-                .onSubmit {
-                    guard let first = matches.first else { return }
-                    Platform.selectionChanged()
-                    pick(first)
+                .onKeyPress(.upArrow) {
+                    guard !matches.isEmpty else { return .ignored }
+                    highlighted = max(0, highlighted - 1)
+                    return .handled
                 }
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: Space.xxs) {
-                    ForEach(matches, id: \.id) { project in
-                        Button { pick(project) } label: {
-                            HStack(spacing: Space.s) {
-                                ProjectIconTile(icon: project.icon, size: 16, core: core)
-                                Text(project.title).lineLimit(1)
-                                Spacer()
-                                if project.id == selectedId { Image(systemName: "checkmark").foregroundStyle(.tint) }
+                .onKeyPress(.downArrow) {
+                    guard !matches.isEmpty else { return .ignored }
+                    highlighted = min(matches.count - 1, highlighted + 1)
+                    return .handled
+                }
+                .onSubmit {
+                    let index = min(max(0, highlighted), max(0, matches.count - 1))
+                    guard matches.indices.contains(index) else { return }
+                    Platform.selectionChanged()
+                    pick(matches[index])
+                }
+                .onChange(of: query) { _, _ in highlighted = 0 }
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: Space.xxs) {
+                        ForEach(Array(matches.enumerated()), id: \.element.id) { index, project in
+                            Button {
+                                Platform.selectionChanged()
+                                pick(project)
+                            } label: {
+                                ProjectPickerRow(
+                                    core: core,
+                                    project: project,
+                                    selected: project.id == selectedId,
+                                    iconSize: 18,
+                                    compact: true
+                                )
+                                .padding(.horizontal, Space.s)
+                                .padding(.vertical, Space.tight)
+                                .hoverHighlight(Radius.chip, active: index == highlighted)
                             }
-                            .padding(.horizontal, Space.s)
-                            .padding(.vertical, Space.tight)
-                            .contentShape(Rectangle())
-                            .hoverHighlight(Radius.chip)
+                            .buttonStyle(.plain)
+                            .id(project.id)
+                            .help(project.workspaceRoot)
                         }
-                        .buttonStyle(.plain)
-                        .help(project.workspaceRoot)
+                        if matches.isEmpty {
+                            Text(searching ? "No matching projects" : "No visible projects")
+                                .font(TypeRole.meta)
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, Space.s)
+                                .padding(.vertical, Space.tight)
+                        }
                     }
-                    if matches.isEmpty {
-                        Text("No matching projects")
-                            .font(TypeRole.meta)
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, Space.s)
-                            .padding(.vertical, Space.tight)
+                }
+                .onChange(of: highlighted) { _, idx in
+                    if matches.indices.contains(idx) {
+                        proxy.scrollTo(matches[idx].id)
                     }
                 }
             }
             .scrollBounceBehavior(.basedOnSize)
-            // About eight rows; a shorter list takes only its own height.
-            .frame(maxHeight: 280)
+            .frame(maxHeight: 300)
             .fixedSize(horizontal: false, vertical: true)
+            Divider()
+            HStack(spacing: Space.s) {
+                if !searching && hiddenCount > 0 {
+                    Button(showHidden ? "Hide Hidden" : "Show \(hiddenCount) Hidden") {
+                        showHidden.toggle()
+                        highlighted = 0
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Manage…", action: manage)
+                    .buttonStyle(.borderless)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, Space.xs)
         }
         .padding(Space.s)
-        .frame(width: 260)
-        .onAppear { searchFocused = true }
+        .frame(width: 290)
+        .onAppear {
+            if let idx = matches.firstIndex(where: { $0.id == selectedId }) {
+                highlighted = idx
+            }
+            searchFocused = true
+        }
     }
 }
 

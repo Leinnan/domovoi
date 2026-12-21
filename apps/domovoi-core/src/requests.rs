@@ -381,6 +381,8 @@ pub enum SettingsPatch<'a> {
         section: &'a Section,
         order: &'a [String],
     },
+    /// Projects hidden from or shown in the sidebar and pickers.
+    ProjectsHidden { changes: &'a [(String, bool)] },
 }
 
 /// `service` is left out for the provider's own models, as servers from
@@ -429,6 +431,14 @@ pub fn server_update_settings(patch: SettingsPatch) -> Request {
             let mut change = section_json(section);
             change["modelOrder"] = json!(order);
             json!({ "setProviderModelOrder": change })
+        }
+        SettingsPatch::ProjectsHidden { changes } => {
+            json!({
+                "setProjectsHidden": changes
+                    .iter()
+                    .map(|(project_id, hidden)| json!({ "projectId": project_id, "hidden": hidden }))
+                    .collect::<Vec<_>>()
+            })
         }
     };
     built("server.updateSettings", json!({ "patch": patch }))
@@ -743,6 +753,10 @@ pub enum ProjectChange<'a> {
         project: &'a ProjectId,
         title: &'a str,
     },
+    SetPinned {
+        project: &'a ProjectId,
+        pinned: bool,
+    },
     Delete {
         project: &'a ProjectId,
     },
@@ -768,6 +782,9 @@ pub fn projects_mutate(command_id: &str, change: ProjectChange) -> Request {
         }
         ProjectChange::Rename { project, title } => {
             json!({ "type": "project.update", "commandId": command_id, "projectId": project, "title": title })
+        }
+        ProjectChange::SetPinned { project, pinned } => {
+            json!({ "type": "project.update", "commandId": command_id, "projectId": project, "pinned": pinned })
         }
         ProjectChange::Delete { project } => {
             json!({ "type": "project.delete", "commandId": command_id, "projectId": project })

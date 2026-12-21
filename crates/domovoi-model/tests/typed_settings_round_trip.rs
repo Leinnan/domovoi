@@ -358,6 +358,20 @@ fn the_settings_a_client_reads_are_at_hand() {
     assert_eq!(settings.keep_awake_while_agents_work, Some(false));
     assert_eq!(settings.enable_agent_browser_access, Some(false));
     assert_eq!(settings.enable_provider_update_checks, Some(false));
+    assert_eq!(settings.hidden_projects, None);
+    let with_hidden: ServerSettings = serde_json::from_value(serde_json::json!({
+        "hiddenProjects": ["proj-a", "proj-b"]
+    }))
+    .unwrap();
+    assert_eq!(
+        with_hidden.hidden_projects.as_deref(),
+        Some(&["proj-a".into(), "proj-b".into()][..])
+    );
+    let serialized = serde_json::to_value(&with_hidden).unwrap();
+    assert_eq!(
+        serialized["hiddenProjects"],
+        serde_json::json!(["proj-a", "proj-b"])
+    );
     assert_eq!(settings.continue_threads_after_server_update, Some(false));
     assert_eq!(settings.remove_agent_credits_on_merge, Some(true));
     assert_eq!(settings.review_guides_enabled, Some(true));

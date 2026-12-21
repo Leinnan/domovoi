@@ -14,7 +14,7 @@ use domovoi_model::typed::{
 };
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 const THREADS_PER_PROJECT: usize = 8;
 const EARLIER_PER_PROJECT: usize = 5;
@@ -480,10 +480,67 @@ pub(crate) fn live_threads(model: &Model) -> impl Iterator<Item = &ThreadShell> 
     model.threads.iter().filter(|thread| is_live_thread(thread))
 }
 
+pub(crate) fn hidden_project_ids(model: &Model) -> HashSet<&str> {
+    model
+        .settings
+        .as_ref()
+        .and_then(|s| s.hidden_projects.as_deref())
+        .into_iter()
+        .flatten()
+        .map(|id| id.as_str())
+        .collect()
+}
+
+pub(crate) struct ProjectStats {
+    pub thread_count: u32,
+    pub last_active_ms: i64,
+    pub last_active: String,
+}
+
+/// Counts non-deleted, non-side-chat threads and tracks latest activity per project.
+pub(crate) fn project_stats(model: &Model) -> FxHashMap<&str, ProjectStats> {
+    let mut raw: FxHashMap<&str, (u32, i64, &str)> = FxHashMap::default();
+    for t in &model.threads {
+        if t.deleted_at.is_some() || matches!(relation(t), "side_chat") {
+            continue;
+        }
+        let entry = raw.entry(t.project_id.as_str()).or_insert((0, 0, ""));
+        entry.0 += 1;
+        let iso = t.updated_at.as_str();
+        let ms = millis_from_iso(iso);
+        if ms > entry.1 {
+            entry.1 = ms;
+            entry.2 = iso;
+        }
+    }
+    raw.into_iter()
+        .map(|(id, (thread_count, last_active_ms, iso))| {
+            let last_active = if last_active_ms > 0 {
+                age_label(model.now_ms, iso)
+            } else {
+                String::new()
+            };
+            (
+                id,
+                ProjectStats {
+                    thread_count,
+                    last_active_ms,
+                    last_active,
+                },
+            )
+        })
+        .collect()
+}
+
 pub fn sidebar(model: &Model) -> SidebarView {
     let labels = Labels::new(model);
     let q = model.search.query.trim().to_lowercase();
-    let all_live: Vec<&ThreadShell> = live_threads(model).collect();
+    let hidden_ids = hidden_project_ids(model);
+    let reveal_hidden = model.show_hidden_projects || !q.is_empty();
+    let stats = project_stats(model);
+    let all_live: Vec<&ThreadShell> = live_threads(model)
+        .filter(|t| reveal_hidden || !hidden_ids.contains(t.project_id.as_str()))
+        .collect();
     let wanted = |t: &ThreadShell| {
         !model.unread_only || shell_status(t) == ShellStatus::Approval || is_unread(model, t)
     };
@@ -557,20 +614,45 @@ pub fn sidebar(model: &Model) -> SidebarView {
             .collect(),
         searching: model.search.searching,
         threads_needing_attention: attention,
+        show_hidden_projects: model.show_hidden_projects,
+        hidden_project_count: model
+            .projects
+            .iter()
+            .filter(|p| hidden_ids.contains(p.id.as_str()))
+            .count() as u32,
         ..SidebarView::default()
     };
     match model.sidebar_layout.grouping {
         Grouping::Status => {
-            view.sections = sections(model, &labels, &all_live, &q, &matches);
+            view.sections = sections(model, &labels, &all_live, &q, &matches, &hidden_ids, reveal_hidden);
             // The projects still, without their threads: for pickers and headers.
-            view.projects = model
-                .projects
-                .iter()
-                .map(|p| project_header(model, p))
-                .collect();
-            sort_projects(&mut view.projects, &all_live);
+            let mut visible = Vec::new();
+            let mut hidden = Vec::new();
+            for p in &model.projects {
+                let is_hidden = hidden_ids.contains(p.id.as_str());
+                let header = project_header(model, p, stats.get(p.id.as_str()), is_hidden);
+                if is_hidden && !reveal_hidden {
+                    hidden.push(header);
+                } else {
+                    visible.push(header);
+                }
+            }
+            sort_projects(&mut visible, &all_live);
+            sort_projects(&mut hidden, &[]);
+            view.projects = visible;
+            view.hidden_projects = hidden;
         }
-        Grouping::Project => by_project(model, &labels, &all_live, &q, &matches, &mut view),
+        Grouping::Project => by_project(
+            model,
+            &labels,
+            &all_live,
+            &q,
+            &matches,
+            &hidden_ids,
+            reveal_hidden,
+            &stats,
+            &mut view,
+        ),
     }
     list_launching(model, &labels, &mut view);
     view
@@ -670,6 +752,8 @@ fn sections(
     live: &[&ThreadShell],
     q: &str,
     matches: &dyn Fn(&ThreadShell) -> bool,
+    hidden_ids: &HashSet<&str>,
+    reveal_hidden: bool,
 ) -> Vec<SidebarSectionView> {
     let mut by: FxHashMap<Section, Vec<&ThreadShell>> = FxHashMap::default();
     for t in live.iter().copied().filter(|t| matches(t)) {
@@ -677,7 +761,10 @@ fn sections(
     }
     if !model.unread_only {
         let archived = model.archived.iter().filter(|t| {
-            t.deleted_at.is_none() && !matches!(relation(t), "subagent" | "side_chat") && matches(t)
+            t.deleted_at.is_none()
+                && !matches!(relation(t), "subagent" | "side_chat")
+                && (reveal_hidden || !hidden_ids.contains(t.project_id.as_str()))
+                && matches(t)
         });
         by.entry(Section::Archived).or_default().extend(archived);
     }
@@ -754,7 +841,12 @@ fn sort_section(section: Section, threads: &mut [&ThreadShell]) {
 }
 
 /// A project as the list heads it, without its threads.
-fn project_header(model: &Model, p: &ProjectShell) -> SidebarProjectView {
+fn project_header(
+    model: &Model,
+    p: &ProjectShell,
+    stats: Option<&ProjectStats>,
+    hidden: bool,
+) -> SidebarProjectView {
     let id = p.id.as_str().to_owned();
     SidebarProjectView {
         icon: crate::project_icons::view(model, p, false),
@@ -762,6 +854,10 @@ fn project_header(model: &Model, p: &ProjectShell) -> SidebarProjectView {
         expanded: !model.sidebar_layout.collapsed_projects.contains(&id),
         is_scratch: p.workspace_root.ends_with("/scratch"),
         pinned: matches!(p.pinned_at, Some(Some(_))),
+        hidden,
+        thread_count: stats.map_or(0, |s| s.thread_count),
+        last_active_ms: stats.map_or(0, |s| s.last_active_ms),
+        last_active: stats.map(|s| s.last_active.clone()).unwrap_or_default(),
         title: p.title.clone(),
         workspace_root: p.workspace_root.clone(),
         id,
@@ -782,17 +878,22 @@ fn sort_projects(projects: &mut [SidebarProjectView], live: &[&ThreadShell]) {
         b.pinned
             .cmp(&a.pinned)
             .then(latest(b).cmp(latest(a)))
+            .then(b.last_active_ms.cmp(&a.last_active_ms))
             .then(a.title.cmp(&b.title))
     });
 }
 
 /// Threads under their projects (the layout before status groups).
+#[expect(clippy::too_many_arguments, reason = "internal sidebar projection helper")]
 fn by_project(
     model: &Model,
     labels: &Labels,
     all_live: &[&ThreadShell],
     q: &str,
     matches: &dyn Fn(&ThreadShell) -> bool,
+    hidden_ids: &HashSet<&str>,
+    reveal_hidden: bool,
+    stats: &FxHashMap<&str, ProjectStats>,
     view: &mut SidebarView,
 ) {
     let mut snoozed: Vec<&ThreadShell> = all_live
@@ -824,59 +925,66 @@ fn by_project(
             bucket.0.push(t);
         }
     }
-    let mut projects: Vec<SidebarProjectView> = model
-        .projects
-        .iter()
-        .map(|p| {
-            let id = p.id.as_str();
-            let (mut threads, mut earlier) = by_project.remove(id).unwrap_or_default();
-            threads.sort_by(|a, b| {
-                is_pinned(b)
-                    .cmp(&is_pinned(a))
-                    .then(activity(b).cmp(activity(a)))
-            });
-            let total = threads.len();
-            let limit = if model.show_all_projects.contains(id) || !q.is_empty() {
-                usize::MAX
-            } else {
-                THREADS_PER_PROJECT
-            };
-            let shown: Vec<ThreadRowView> = threads
-                .iter()
-                .take(limit)
-                .map(|t| row(model, labels, t))
-                .collect();
-            // By the time each row shows (its last message from you).
-            earlier.sort_by_key(|t| std::cmp::Reverse(shown_at(t)));
-            let earlier_count = earlier.len() as u32;
-            let earlier_limit = if model.show_all_projects.contains(id) || !q.is_empty() {
-                200
-            } else {
-                EARLIER_PER_PROJECT
-            };
-            let earlier: Vec<ThreadRowView> = earlier
-                .iter()
-                .take(earlier_limit)
-                .map(|t| row(model, labels, t))
-                .collect();
-            SidebarProjectView {
-                hidden_count: total.saturating_sub(shown.len()) as u32,
-                threads: shown,
-                earlier,
-                earlier_count,
-                ..project_header(model, p)
-            }
-        })
-        .filter(|p| {
-            (q.is_empty() && !model.unread_only)
-                || !p.threads.is_empty()
-                || !p.earlier.is_empty()
-                || (!q.is_empty() && p.title.to_lowercase().contains(q))
-        })
-        .collect();
+    let mut projects = Vec::new();
+    let mut hidden_projects = Vec::new();
+    for p in &model.projects {
+        let id = p.id.as_str();
+        let is_hidden = hidden_ids.contains(id);
+        let stat = stats.get(id);
+        if is_hidden && !reveal_hidden {
+            hidden_projects.push(project_header(model, p, stat, true));
+            continue;
+        }
+        let (mut threads, mut earlier) = by_project.remove(id).unwrap_or_default();
+        threads.sort_by(|a, b| {
+            is_pinned(b)
+                .cmp(&is_pinned(a))
+                .then(activity(b).cmp(activity(a)))
+        });
+        let total = threads.len();
+        let limit = if model.show_all_projects.contains(id) || !q.is_empty() {
+            usize::MAX
+        } else {
+            THREADS_PER_PROJECT
+        };
+        let shown: Vec<ThreadRowView> = threads
+            .iter()
+            .take(limit)
+            .map(|t| row(model, labels, t))
+            .collect();
+        // By the time each row shows (its last message from you).
+        earlier.sort_by_key(|t| std::cmp::Reverse(shown_at(t)));
+        let earlier_count = earlier.len() as u32;
+        let earlier_limit = if model.show_all_projects.contains(id) || !q.is_empty() {
+            200
+        } else {
+            EARLIER_PER_PROJECT
+        };
+        let earlier: Vec<ThreadRowView> = earlier
+            .iter()
+            .take(earlier_limit)
+            .map(|t| row(model, labels, t))
+            .collect();
+        let entry = SidebarProjectView {
+            hidden_count: total.saturating_sub(shown.len()) as u32,
+            threads: shown,
+            earlier,
+            earlier_count,
+            ..project_header(model, p, stat, is_hidden)
+        };
+        let keep = (q.is_empty() && !model.unread_only)
+            || !entry.threads.is_empty()
+            || !entry.earlier.is_empty()
+            || (!q.is_empty() && entry.title.to_lowercase().contains(q));
+        if keep {
+            projects.push(entry);
+        }
+    }
     sort_projects(&mut projects, &live);
+    sort_projects(&mut hidden_projects, &[]);
     settled.sort_by_key(|t| std::cmp::Reverse(activity(t)));
     view.projects = projects;
+    view.hidden_projects = hidden_projects;
     view.settled = settled
         .into_iter()
         .take(50)

@@ -101,7 +101,12 @@ pub fn link_prompt() -> Action {
 pub struct WorkCard {
     pub root: Rid,
     body: Rid,
-    last: Option<(bool, Option<PullRequestStatusView>, Vec<WorkLinkView>)>,
+    last: Option<(
+        bool,
+        bool,
+        Option<PullRequestStatusView>,
+        Vec<WorkLinkView>,
+    )>,
 }
 
 impl WorkCard {

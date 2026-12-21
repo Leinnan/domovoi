@@ -312,7 +312,7 @@ struct ThreadListView: View {
         }
         .onChange(of: core.view.sidebarRevision, initial: true) { _, _ in
             let s = core.view.sidebar
-            ProjectIconStore.shared.reconcile(projects: s.projects, rows: s.listedRows, core: core)
+            ProjectIconStore.shared.reconcile(projects: s.allProjects, rows: s.listedRows, core: core)
         }
         // Back on the list (or a new one, on iPad): the field shows the
         // search the core still filters by.
@@ -338,12 +338,19 @@ struct ThreadListView: View {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Menu {
                     Toggle("Unread Only", isOn: Binding(get: { sidebar.unreadOnly }, set: { core.update(.setUnreadOnly(on: $0)) }))
+                    if sidebar.hiddenProjectCount > 0 || sidebar.showHiddenProjects {
+                        Toggle(
+                            "Show Hidden Projects (\(sidebar.hiddenProjectCount))",
+                            isOn: Binding(get: { sidebar.showHiddenProjects }, set: { core.update(.setShowHiddenProjects(show: $0)) })
+                        )
+                    }
                     Picker("Group By", selection: Binding(get: { sidebar.grouping }, set: { core.update(.setSidebarGrouping(grouping: $0)) })) {
                         Label("Status", systemImage: "tray.2").tag("status")
                         Label("Project", systemImage: "folder").tag("project")
                     }
                 } label: {
-                    Image(systemName: sidebar.unreadOnly ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
+                    let filtered = sidebar.unreadOnly || sidebar.showHiddenProjects
+                    Image(systemName: filtered ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
                 }
                 .accessibilityLabel("Filter and group threads")
                 Menu { actions.menuItems } label: { Image(systemName: "plus") }
@@ -555,6 +562,11 @@ struct ThreadListView: View {
                             .font(.caption2)
                             .foregroundStyle(.tertiary)
                     }
+                    if project.hidden {
+                        Image(systemName: "eye.slash")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
                     Spacer(minLength: Space.xs)
                 }
                 .padding(.vertical, Space.xs)
@@ -593,12 +605,20 @@ struct ThreadListView: View {
             .buttonStyle(.plain)
             .accessibilityLabel("New thread in \(project.title)")
         }
+        .opacity(project.hidden ? 0.6 : 1)
         .textCase(nil)
         .modifier(ThreadListHeaderInsets(sidebar: isSidebar))
         .contextMenu {
             Button("New Thread", systemImage: "square.and.pencil") { newThread(project.id) }
             Button("Start from Issue…", systemImage: "number") { core.update(.openIssuePicker(projectId: project.id, fromDraft: false)) }
             Button("Change Icon…", systemImage: "paintbrush") { iconProject = project }
+            Divider()
+            Button(project.pinned ? "Unpin Project" : "Pin Project", systemImage: project.pinned ? "pin.slash" : "pin") {
+                core.update(.setProjectPinned(projectId: project.id, pinned: !project.pinned))
+            }
+            Button(project.hidden ? "Show Project" : "Hide Project", systemImage: project.hidden ? "eye" : "eye.slash") {
+                core.update(.setProjectHidden(projectId: project.id, hidden: !project.hidden))
+            }
         }
     }
 

@@ -4520,14 +4520,25 @@ fn links_and_taps_at_a_cold_start_wait_for_the_saved_servers() {
         .is_empty(),
         "deferred"
     );
-    let Some(Effect::Store(load)) = effects.iter_mut().find(|e| matches!(e, Effect::Store(_)))
-    else {
-        panic!("loads environments")
-    };
-    load.resolve(StoreOutput::Value {
-        value: shell.store.get("environments").cloned(),
-    })
-    .unwrap();
+    for eff in effects.iter_mut() {
+        if let Effect::Store(op) = eff {
+            match &op.operation {
+                StoreOperation::Load { key } if key == "environments" => {
+                    op.resolve(StoreOutput::Value {
+                        value: shell.store.get("environments").cloned(),
+                    })
+                    .unwrap();
+                }
+                StoreOperation::Load { key } if key == "activeEnvironment" => {
+                    op.resolve(StoreOutput::Value {
+                        value: shell.store.get("activeEnvironment").cloned(),
+                    })
+                    .unwrap();
+                }
+                _ => {}
+            }
+        }
+    }
     let mut queue: VecDeque<Event> = cmd.events().collect();
     while let Some(event) = queue.pop_front() {
         let _ = shell.drive(&mut model, event);
@@ -7272,10 +7283,19 @@ fn the_open_thread_comes_back_from_the_offline_copy_if_it_can_be_read() {
         .cloned()
         .expect("the copy was saved");
     let copy: Value = serde_json::from_str(&saved).unwrap();
-    assert_eq!(copy["version"], 1);
-    let parts: Vec<&str> = copy["thread"]
+    assert_eq!(copy["version"], 3);
+    assert!(copy.get("thread").is_none(), "threads live in their own cache key");
+
+    let saved_thread = shell
+        .store
+        .get(&format!("cache:thread:{env}:t1"))
+        .cloned()
+        .expect("the open thread copy was saved");
+    let thread_copy: Value = serde_json::from_str(&saved_thread).unwrap();
+    assert_eq!(thread_copy["version"], 1);
+    let parts: Vec<&str> = thread_copy["thread"]
         .as_object()
-        .expect("the open thread is in the copy")
+        .expect("the open thread is in the thread copy")
         .keys()
         .map(String::as_str)
         .collect();
@@ -7303,7 +7323,7 @@ fn the_open_thread_comes_back_from_the_offline_copy_if_it_can_be_read() {
     );
 
     // A launch without the server, with the thread selected as the saved drafts say.
-    let restore = |saved: String| {
+    let restore = |saved_shell: String, saved_thread: String| {
         let mut fresh = Model::default();
         fresh.active_env = Some(env.clone());
         fresh.selected_thread = Some("t1".into());
@@ -7312,12 +7332,20 @@ fn the_open_thread_comes_back_from_the_offline_copy_if_it_can_be_read() {
             &mut fresh,
             Event::CacheLoaded {
                 environment_id: env.clone(),
-                value: Some(saved),
+                value: Some(saved_shell),
+            },
+        );
+        let _ = run(
+            &mut fresh,
+            Event::ThreadCacheLoaded {
+                environment_id: env.clone(),
+                thread_id: "t1".into(),
+                value: Some(saved_thread),
             },
         );
         fresh
     };
-    let fresh = restore(saved);
+    let fresh = restore(saved.clone(), saved_thread);
     let page = DomovoiApp.view(&fresh).thread.unwrap();
     assert_eq!(
         page.items
@@ -7329,17 +7357,17 @@ fn the_open_thread_comes_back_from_the_offline_copy_if_it_can_be_read() {
     assert!(!page.loading);
 
     // A thread that is not one this app can read, and one that is another thread's.
-    let mut unreadable = copy.clone();
+    let mut unreadable = thread_copy.clone();
     unreadable["thread"]["turnItems"][1]
         .as_object_mut()
         .unwrap()
         .remove("input");
-    let mut not_a_thread = copy.clone();
+    let mut not_a_thread = thread_copy.clone();
     not_a_thread["thread"] = json!("gone");
-    let mut another = copy.clone();
+    let mut another = thread_copy.clone();
     another["thread"]["thread"]["id"] = json!("t2");
-    for saved in [unreadable, not_a_thread, another] {
-        let fresh = restore(saved.to_string());
+    for bad_thread in [unreadable, not_a_thread, another] {
+        let fresh = restore(saved.clone(), bad_thread.to_string());
         assert!(fresh.thread.is_none());
         let view = DomovoiApp.view(&fresh);
         assert!(
@@ -18830,5 +18858,101 @@ fn refresh_usage_limits_refreshes_providers_and_model_service_reports() {
     assert!(
         tags.iter().any(|t| t.contains("usage.refresh")),
         "expected usage.refresh in {sent:?}"
+    );
+}
+
+#[test]
+fn hidden_projects_leave_sidebar_and_pickers_until_shown_or_searched() {
+    let (mut model, _) = connected();
+    model.projects = vec![
+        records::project(json!({ "id": "p1", "title": "Alpha", "workspaceRoot": "/tmp/alpha" })),
+        records::project(json!({ "id": "p2", "title": "Beta", "workspaceRoot": "/tmp/beta" })),
+    ];
+    model.threads = vec![
+        records::shell(json!({ "id": "t1", "projectId": "p1", "title": "Alpha task", "status": "waiting" })),
+        records::shell(json!({ "id": "t2", "projectId": "p2", "title": "Beta task", "status": "waiting" })),
+    ];
+
+    // Hide p2 optimistically and verify the RPC payload.
+    let effects = run(
+        &mut model,
+        Event::SetProjectHidden {
+            project_id: "p2".into(),
+            hidden: true,
+        },
+    );
+    let sent = sent_requests(&effects);
+    assert!(
+        sent.iter().any(|v| {
+            v["tag"] == "server.updateSettings"
+                && v["payload"]["patch"]["setProjectsHidden"]
+                    == json!([{ "projectId": "p2", "hidden": true }])
+        }),
+        "expected setProjectsHidden in {sent:?}"
+    );
+
+    // Project grouping hides p2 and moves its header to hidden_projects.
+    let _ = run(&mut model, Event::SetSidebarGrouping { grouping: "project".into() });
+    let view = DomovoiApp.view(&model);
+    assert_eq!(view.sidebar.hidden_project_count, 1);
+    assert!(!view.sidebar.show_hidden_projects);
+    assert_eq!(view.sidebar.projects.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["p1"]);
+    assert_eq!(view.sidebar.hidden_projects.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["p2"]);
+    assert!(view.sidebar.hidden_projects[0].hidden);
+    let settings_p2 = view.settings.projects.iter().find(|p| p.id == "p2").unwrap();
+    assert!(settings_p2.hidden);
+
+    // Status grouping hides p2's threads from sections and attention counts.
+    let _ = run(&mut model, Event::SetSidebarGrouping { grouping: "status".into() });
+    let status_view = DomovoiApp.view(&model);
+    assert_eq!(status_view.sidebar.projects.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["p1"]);
+    assert_eq!(status_view.sidebar.hidden_projects.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["p2"]);
+    let status_rows: Vec<&str> = status_view
+        .sidebar
+        .sections
+        .iter()
+        .flat_map(|s| s.rows.iter().map(|r| r.id.as_str()))
+        .collect();
+    assert_eq!(status_rows, ["t1"]);
+
+    // Toggling Show Hidden Projects reveals p2 and its threads.
+    let _ = run(&mut model, Event::SetShowHiddenProjects { show: true });
+    let shown = DomovoiApp.view(&model);
+    assert!(shown.sidebar.show_hidden_projects);
+    assert!(shown.sidebar.hidden_projects.is_empty());
+    assert_eq!(shown.sidebar.projects.len(), 2);
+    assert!(shown.sidebar.projects.iter().any(|p| p.id == "p2" && p.hidden));
+
+    // Searching reveals hidden projects even with the toggle off.
+    let _ = run(&mut model, Event::SetShowHiddenProjects { show: false });
+    let _ = run(&mut model, Event::SetSearch { query: "beta".into() });
+    let searched = DomovoiApp.view(&model);
+    assert!(searched.sidebar.projects.iter().any(|p| p.id == "p2" && p.hidden));
+
+    // Command palette hides p2 with empty query and labels it Hidden when searching.
+    let _ = run(&mut model, Event::OpenPalette);
+    let pal_empty = DomovoiApp.view(&model).palette.unwrap();
+    assert!(!pal_empty.items.iter().any(|i| i.id == "project:p2"));
+    let _ = run(&mut model, Event::SetPaletteQuery { query: "beta".into() });
+    let pal_search = DomovoiApp.view(&model).palette.unwrap();
+    let hit = pal_search.items.iter().find(|i| i.id == "project:p2").expect("palette finds hidden project");
+    assert!(hit.subtitle.starts_with("Hidden · "));
+
+    // Pinning sends project.update with pinned: true.
+    let pin_effects = run(
+        &mut model,
+        Event::SetProjectPinned {
+            project_id: "p1".into(),
+            pinned: true,
+        },
+    );
+    let pin_sent = sent_requests(&pin_effects);
+    assert!(
+        pin_sent.iter().any(|v| {
+            v["tag"] == "projects.mutate"
+                && v["payload"]["projectId"] == "p1"
+                && v["payload"]["pinned"] == true
+        }),
+        "expected project.update pinned in {pin_sent:?}"
     );
 }

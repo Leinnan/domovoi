@@ -328,6 +328,8 @@ pub struct Model {
     pub notification_prefs: crate::notification_prefs::NotificationPrefs,
     /// The thread list shows only unread threads (and ones waiting on you).
     pub unread_only: bool,
+    /// Lists hidden projects and their threads in the sidebar.
+    pub show_hidden_projects: bool,
     pub show_all_projects: HashSet<String>,
     /// Sections showing all their rows, past "show more".
     pub show_all_sections: HashSet<crate::sidebar::Section>,

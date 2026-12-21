@@ -5135,12 +5135,27 @@ pub fn palette_items(model: &Model) -> Vec<PaletteItemView> {
             shortcut: String::new(),
         });
     }
-    for pr in model.projects.iter().filter(|p| hit(&p.title)).take(10) {
+    let hidden_projects = crate::sidebar::hidden_project_ids(model);
+    let searching_palette = !q.is_empty();
+    for pr in model
+        .projects
+        .iter()
+        .filter(|p| {
+            hit(&p.title)
+                && (searching_palette || !hidden_projects.contains(p.id.as_str()))
+        })
+        .take(10)
+    {
+        let subtitle = if hidden_projects.contains(pr.id.as_str()) {
+            format!("Hidden · {}", pr.workspace_root)
+        } else {
+            pr.workspace_root.clone()
+        };
         items.push(PaletteItemView {
             id: format!("project:{}", pr.id),
             kind: "project".into(),
             title: format!("New thread in {}", pr.title),
-            subtitle: pr.workspace_root.clone(),
+            subtitle,
             shortcut: String::new(),
         });
     }
@@ -5899,50 +5914,53 @@ fn settings(model: &Model) -> SettingsView {
         access: access_rows,
         remote: remote_view,
         project_icon_files: crate::project_icons::files_view(model),
-        projects: model
-            .projects
-            .iter()
-            .map(|p| {
-                let idx = pages.project_indexes.get(p.id.as_str());
-                ProjectSettingsView {
-                    linear_scope: model
-                        .pages
-                        .issue_trackers
-                        .bindings
-                        .get(p.id.as_str())
-                        .filter(|binding| binding.tracker == "linear")
-                        .map(|binding| binding.scope.clone()),
-                    id: p.id.as_str().to_owned(),
-                    title: p.title.clone(),
-                    workspace_root: p.workspace_root.clone(),
-                    icon: crate::project_icons::view(model, p, false),
-                    automatic_icon: crate::project_icons::view(model, p, true),
-                    thread_count: model
-                        .threads
-                        .iter()
-                        .filter(|t| {
-                            t.project_id == p.id && t.deleted_at.is_none() && !is_side_chat(t)
-                        })
-                        .count() as u32,
-                    is_scratch: p.workspace_root.ends_with("/scratch"),
-                    index: ProjectIndexView {
-                        status: idx
-                            .map(|s| s.status.clone())
-                            .unwrap_or_else(|| "idle".into()),
-                        commit_sha: idx.and_then(|s| s.commit_sha.clone()).unwrap_or_default(),
-                        indexed_at: idx.and_then(|s| s.indexed_at.clone()).unwrap_or_default(),
-                        file_count: idx.map_or(0, |s| narrow(s.file_count)),
-                        package_count: idx.map_or(0, |s| narrow(s.package_count)),
-                        edge_count: idx.map_or(0, |s| narrow(s.edge_count)),
-                        symbol_count: idx.map_or(0, |s| narrow(s.symbol_count)),
-                        convention_paths: idx
-                            .map(|s| s.convention_paths.clone())
-                            .unwrap_or_default(),
-                        error: idx.and_then(|s| s.error.clone()),
-                    },
-                }
-            })
-            .collect(),
+        projects: {
+            let hidden_projects = crate::sidebar::hidden_project_ids(model);
+            let stats = crate::sidebar::project_stats(model);
+            model
+                .projects
+                .iter()
+                .map(|p| {
+                    let idx = pages.project_indexes.get(p.id.as_str());
+                    let stat = stats.get(p.id.as_str());
+                    ProjectSettingsView {
+                        linear_scope: model
+                            .pages
+                            .issue_trackers
+                            .bindings
+                            .get(p.id.as_str())
+                            .filter(|binding| binding.tracker == "linear")
+                            .map(|binding| binding.scope.clone()),
+                        id: p.id.as_str().to_owned(),
+                        title: p.title.clone(),
+                        workspace_root: p.workspace_root.clone(),
+                        icon: crate::project_icons::view(model, p, false),
+                        automatic_icon: crate::project_icons::view(model, p, true),
+                        thread_count: stat.map_or(0, |s| s.thread_count),
+                        is_scratch: p.workspace_root.ends_with("/scratch"),
+                        hidden: hidden_projects.contains(p.id.as_str()),
+                        pinned: matches!(p.pinned_at, Some(Some(_))),
+                        last_active: stat.map(|s| s.last_active.clone()).unwrap_or_default(),
+                        last_active_ms: stat.map_or(0, |s| s.last_active_ms),
+                        index: ProjectIndexView {
+                            status: idx
+                                .map(|s| s.status.clone())
+                                .unwrap_or_else(|| "idle".into()),
+                            commit_sha: idx.and_then(|s| s.commit_sha.clone()).unwrap_or_default(),
+                            indexed_at: idx.and_then(|s| s.indexed_at.clone()).unwrap_or_default(),
+                            file_count: idx.map_or(0, |s| narrow(s.file_count)),
+                            package_count: idx.map_or(0, |s| narrow(s.package_count)),
+                            edge_count: idx.map_or(0, |s| narrow(s.edge_count)),
+                            symbol_count: idx.map_or(0, |s| narrow(s.symbol_count)),
+                            convention_paths: idx
+                                .map(|s| s.convention_paths.clone())
+                                .unwrap_or_default(),
+                            error: idx.and_then(|s| s.error.clone()),
+                        },
+                    }
+                })
+                .collect()
+        },
         failover_pools: pages
             .failover_status
             .as_ref()

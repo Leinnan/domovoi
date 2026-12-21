@@ -91,6 +91,7 @@ enum MacSidebarEntry: Identifiable {
             h.combine(p.title)
             h.combine(p.expanded)
             h.combine(p.pinned)
+            h.combine(p.hidden)
             h.combine(p.displayCount)
             h.combine(p.activeCount)
             h.combine(p.hasApproval)
@@ -605,6 +606,7 @@ final class MacSidebarProjectHeaderCell: NSTableCellView {
     private let iconTile = MacProjectIconView()
     private let titleLabel = makeLabel(size: 12, weight: .semibold, color: .labelColor)
     private let pinIcon = NSImageView()
+    private let hiddenIcon = NSImageView()
     private let collapsedBadge = NSImageView()
     private let collapsedSpinner = NSProgressIndicator()
     private let collapsedDot = NSView()
@@ -632,6 +634,11 @@ final class MacSidebarProjectHeaderCell: NSTableCellView {
         pinIcon.contentTintColor = .tertiaryLabelColor
         pinIcon.isHidden = true
         addSubview(pinIcon)
+
+        hiddenIcon.image = makeSymbolImage("eye.slash", size: 9, weight: .regular)
+        hiddenIcon.contentTintColor = .tertiaryLabelColor
+        hiddenIcon.isHidden = true
+        addSubview(hiddenIcon)
 
         collapsedBadge.imageScaling = .scaleProportionallyDown
         collapsedBadge.isHidden = true
@@ -678,8 +685,11 @@ final class MacSidebarProjectHeaderCell: NSTableCellView {
         chevron.image = makeSymbolImage(project.expanded ? "chevron.down" : "chevron.right", size: 9, weight: .bold)
         iconTile.configure(icon: project.icon, size: ThreadListMetrics.projectHeaderIcon)
         titleLabel.stringValue = project.title
-        toolTip = project.workspaceRoot
+        titleLabel.alphaValue = project.hidden ? 0.55 : 1.0
+        iconTile.alphaValue = project.hidden ? 0.55 : 1.0
+        toolTip = project.hidden ? "\(project.workspaceRoot) (Hidden)" : project.workspaceRoot
         pinIcon.isHidden = !project.pinned
+        hiddenIcon.isHidden = !project.hidden
 
         collapsedBadge.isHidden = true
         collapsedSpinner.stopAnimation(nil)
@@ -776,12 +786,18 @@ final class MacSidebarProjectHeaderCell: NSTableCellView {
         let titleX = iconX + ThreadListMetrics.projectHeaderIcon + ThreadListMetrics.headerGap + Space.xxs
         let th = ceil(titleLabel.intrinsicContentSize.height)
         let pinW: CGFloat = pinIcon.isHidden ? 0 : 14
-        let avail = max(10, rightX - titleX - pinW)
+        let hiddenW: CGFloat = hiddenIcon.isHidden ? 0 : 14
+        let avail = max(10, rightX - titleX - pinW - hiddenW)
         let naturalTitleW = ceil(titleLabel.intrinsicContentSize.width)
         let titleW = min(avail, naturalTitleW)
         titleLabel.frame = NSRect(x: titleX, y: midY - th / 2, width: titleW, height: th)
+        var badgeX = titleX + titleW + Space.xs
         if !pinIcon.isHidden {
-            pinIcon.frame = NSRect(x: titleX + titleW + Space.xs, y: midY - 5, width: 10, height: 10)
+            pinIcon.frame = NSRect(x: badgeX, y: midY - 5, width: 10, height: 10)
+            badgeX += 14
+        }
+        if !hiddenIcon.isHidden {
+            hiddenIcon.frame = NSRect(x: badgeX, y: midY - 5, width: 11, height: 10)
         }
     }
 

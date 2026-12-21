@@ -1,5 +1,10 @@
 //! Project icon mutations and short-lived image URLs for native clients.
 
+#![expect(
+    clippy::disallowed_types,
+    reason = "replies of the projects.resolveIcons route arrive as JSON"
+)]
+
 use crate::{
     Model,
     model::Connection,

@@ -122,6 +122,15 @@
     "step": "orchestration.subscribeShell sent",
     "sent": [
       {
+        "payload": {
+          "projectIds": [
+            "p1",
+            "p-site"
+          ]
+        },
+        "rpc": "projects.resolveIcons"
+      },
+      {
         "payload": {},
         "rpc": "issueTrackers.list"
       }

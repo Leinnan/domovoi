@@ -132,7 +132,7 @@ jobs:
       - name: Android platform and NDK
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37" "ndk;$ANDROID_NDK_VERSION"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.0" "ndk;$ANDROID_NDK_VERSION"
       # The version the core's `boltffi` dependency is pinned to (apps/domovoi-core/Cargo.toml).
       - name: boltffi
         run: cargo install boltffi_cli --version 0.32.1 --locked

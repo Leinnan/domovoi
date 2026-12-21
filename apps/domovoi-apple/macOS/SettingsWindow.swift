@@ -1096,42 +1096,94 @@ struct ArchivedSettings: View {
 
 struct ProjectsSettings: View {
     @ObservedObject var core: Core
+    @State private var query = ""
+    @State private var filter: ProjectSettingsFilter = .all
+    @State private var sort: ProjectSettingsSort = .recent
+    @State private var expanded: Set<String> = []
+    @State private var linearExpanded = false
     @State private var removing: ProjectSettingsView?
     @State private var renaming: ProjectSettingsView?
     @State private var pickingIcon: ProjectSettingsView?
     @State private var title = ""
+    @State private var showImport = false
+    @State private var showBrowser = false
+    @State private var showNewProject = false
+    @State private var newProjectName = ""
+
+    private var allProjects: [ProjectSettingsView] { core.view.settings.projects }
+    private var summary: ProjectSettingsSummary { ProjectSettingsSummary(allProjects) }
+    private var filtered: [ProjectSettingsView] {
+        ProjectSettingsSummary.filter(allProjects, query: query, filter: filter, sort: sort)
+    }
+    private var connected: Bool { core.view.connection.state == "connected" }
+    private var hasActiveFilter: Bool {
+        !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || filter != .all
+    }
+    private var hideableShownIds: [String] { filtered.filter { !$0.hidden }.map(\.id) }
+    private var showableShownIds: [String] { filtered.filter(\.hidden).map(\.id) }
 
     var body: some View {
         Form {
-            LinearProjectSettings(core: core)
-            Section("Projects") {
-                ForEach(core.view.settings.projects, id: \.id) { p in
-                    VStack(alignment: .leading, spacing: Space.xs) {
+            controlsSection
+
+            Section {
+                if allProjects.isEmpty {
+                    ContentUnavailableView {
+                        Label("No Projects Yet", systemImage: "folder")
+                    } description: {
+                        Text("Import existing terminal sessions, add a folder on the server, or create a new project.")
+                    } actions: {
                         HStack(spacing: Space.s) {
-                            ProjectIconTile(icon: p.icon, size: 24, core: core)
-                            VStack(alignment: .leading) {
-                                Text(p.title)
-                                Text(p.workspaceRoot).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.head)
-                            }
-                            Spacer(minLength: Space.xs)
-                            Text("\(p.threadCount) threads").foregroundStyle(.secondary).fixedSize()
-                            if core.view.connection.isOnThisMac {
-                                Button { NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: p.workspaceRoot) } label: { Image(systemName: "folder") }
-                                    .buttonStyle(.icon)
-                                    .help("Reveal in Finder")
-                                    .accessibilityLabel("Reveal \(p.title) in Finder")
-                            }
-                            Button("Change Icon…") { pickingIcon = p }
-                                .disabled(p.icon.saving || core.view.connection.state != "connected")
-                                .accessibilityLabel("Change icon for \(p.title)")
-                            Button("Rename…") {
-                                title = p.title
-                                renaming = p
-                            }
-                            Button("Remove…", role: .destructive) { removing = p }
+                            Button("Import Sessions…") { showImport = true }
+                            Button("Add Folder…") { showBrowser = true }
                         }
-                        if !p.isScratch {
-                            ProjectIndexRow(core: core, project: p)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, Space.l)
+                } else if filtered.isEmpty {
+                    ContentUnavailableView {
+                        Label("No Matching Projects", systemImage: "magnifyingglass")
+                    } description: {
+                        Text("Try adjusting your search or filter.")
+                    } actions: {
+                        Button("Clear Filters") {
+                            query = ""
+                            filter = .all
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, Space.l)
+                } else {
+                    ForEach(filtered, id: \.id) { p in
+                        projectRow(p)
+                    }
+                }
+            } header: {
+                HStack(alignment: .firstTextBaseline) {
+                    Text(filter == .all && query.isEmpty ? "Projects" : "Showing \(filtered.count) of \(allProjects.count)")
+                    Spacer()
+                    Text(summary.text)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .textCase(nil)
+                }
+            } footer: {
+                Text("Hidden projects are removed from the sidebar and project pickers across all your devices until you search for them or turn on Show Hidden Projects. Threads and background tasks keep working.")
+            }
+
+            if core.view.settings.linearSettings != nil {
+                Section {
+                    DisclosureGroup(isExpanded: $linearExpanded) {
+                        LinearProjectSettings(core: core)
+                    } label: {
+                        HStack {
+                            Label("Linear Issue Tracker", systemImage: "link")
+                            Spacer()
+                            if let linear = core.view.settings.linearSettings {
+                                Text(linear.linearConnected ? "Connected" : "Not connected")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                     }
                 }
@@ -1142,6 +1194,8 @@ struct ProjectsSettings: View {
         .sheet(isPresented: Binding(get: { pickingIcon != nil }, set: { if !$0 { pickingIcon = nil } })) {
             if let project = pickingIcon { ProjectIconPicker(project: project, core: core) }
         }
+        .sheet(isPresented: $showImport) { ImportSessionsSheet(core: core) }
+        .sheet(isPresented: $showBrowser) { FolderBrowserSheet(core: core) }
         .confirmingDestructive($removing, title: { "Remove “\($0.title)” from Domovoi?" }, action: "Remove Project",
                                message: "Its threads leave Domovoi. The folder and its files on the server stay as they are.") {
             core.update(.removeProject(projectId: $0.id))
@@ -1154,6 +1208,228 @@ struct ProjectsSettings: View {
             }
             Button("Cancel", role: .cancel) { renaming = nil }
         }
+        .alert("New Project", isPresented: $showNewProject) {
+            TextField("Name", text: $newProjectName)
+            Button("Create") {
+                let trimmed = newProjectName.trimmingCharacters(in: .whitespacesAndNewlines)
+                newProjectName = ""
+                if !trimmed.isEmpty { core.update(.createProject(name: trimmed)) }
+            }
+            Button("Cancel", role: .cancel) { newProjectName = "" }
+        } message: {
+            Text("Creates a new folder with a Git repository in the server's projects folder.")
+        }
+    }
+
+    private var controlsSection: some View {
+        Section {
+            VStack(alignment: .leading, spacing: Space.s) {
+                HStack(spacing: Space.s) {
+                    HStack(spacing: Space.xs) {
+                        Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                        TextField("Search name or path…", text: $query)
+                            .textFieldStyle(.plain)
+                        if !query.isEmpty {
+                            Button { query = "" } label: {
+                                Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Clear search")
+                        }
+                    }
+                    .padding(.horizontal, Space.s)
+                    .padding(.vertical, 5)
+                    .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: Radius.chip))
+
+                    Menu {
+                        Picker("Sort By", selection: $sort) {
+                            ForEach(ProjectSettingsSort.allCases) { option in
+                                Label(option.label, systemImage: option.symbol).tag(option)
+                            }
+                        }
+                    } label: {
+                        Label(sort.label, systemImage: "arrow.up.arrow.down")
+                    }
+                    .menuStyle(.borderedButton)
+                    .fixedSize()
+                    .help("Sort projects")
+
+                    Menu {
+                        Section("Add Project") {
+                            Button("Import from Claude Code…", systemImage: "square.and.arrow.down") { showImport = true }
+                            Button("Add Folder on Server…", systemImage: "folder.badge.plus") { showBrowser = true }
+                            Button("New Project…", systemImage: "plus.rectangle.on.folder") { showNewProject = true }
+                        }
+                        if !hideableShownIds.isEmpty || !showableShownIds.isEmpty || summary.hidden > 0 {
+                            Divider()
+                            Section("Visibility") {
+                                if !hideableShownIds.isEmpty {
+                                    Button(hasActiveFilter ? "Hide Matching (\(hideableShownIds.count))" : "Hide All", systemImage: "eye.slash") {
+                                        core.update(.setProjectsHidden(projectIds: hideableShownIds, hidden: true))
+                                    }
+                                }
+                                if !showableShownIds.isEmpty {
+                                    Button(hasActiveFilter ? "Show Matching (\(showableShownIds.count))" : "Show All Hidden", systemImage: "eye") {
+                                        core.update(.setProjectsHidden(projectIds: showableShownIds, hidden: false))
+                                    }
+                                } else if summary.hidden > 0 {
+                                    Button("Show All Hidden (\(summary.hidden))", systemImage: "eye") {
+                                        let ids = allProjects.filter(\.hidden).map(\.id)
+                                        core.update(.setProjectsHidden(projectIds: ids, hidden: false))
+                                    }
+                                }
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle").iconGlyph()
+                    }
+                    .iconMenu()
+                    .disabled(!connected)
+                    .help("Bulk actions and add project")
+                }
+
+                Picker("Filter", selection: $filter) {
+                    Text("All (\(summary.total))").tag(ProjectSettingsFilter.all)
+                    Text("Visible (\(summary.visible))").tag(ProjectSettingsFilter.visible)
+                    Text("Hidden (\(summary.hidden))").tag(ProjectSettingsFilter.hidden)
+                    Text("Pinned (\(summary.pinned))").tag(ProjectSettingsFilter.pinned)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+            }
+            .padding(.vertical, 2)
+        }
+    }
+
+    private func projectRow(_ p: ProjectSettingsView) -> some View {
+        let isExpanded = expanded.contains(p.id)
+        return VStack(alignment: .leading, spacing: Space.s) {
+            HStack(spacing: Space.m) {
+                Button { pickingIcon = p } label: {
+                    ProjectIconTile(icon: p.icon, size: 32, core: core)
+                }
+                .buttonStyle(.plain)
+                .disabled(p.icon.saving || !connected)
+                .help("Change icon for \(p.title)")
+                .accessibilityLabel("Change icon for \(p.title)")
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: Space.xs) {
+                        Text(p.title)
+                            .font(.body.weight(.medium))
+                            .lineLimit(1)
+                        if p.pinned {
+                            ProjectStatusPill(text: "Pinned", symbol: "pin.fill", tint: Tint.caution)
+                        }
+                        if p.hidden {
+                            ProjectStatusPill(text: "Hidden", symbol: "eye.slash", tint: .secondary)
+                        }
+                        if p.isScratch {
+                            ProjectStatusPill(text: "No project", tint: .secondary)
+                        }
+                        if let scope = p.linearScope, !scope.isEmpty {
+                            ProjectStatusPill(text: scope, symbol: "link", tint: .accentColor)
+                        }
+                    }
+                    HStack(spacing: Space.s) {
+                        Text(p.workspaceRoot.shortProjectPath)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.head)
+                        Text("·").font(.caption).foregroundStyle(.tertiary)
+                        Text("\(p.threadCount) \(p.threadCount == 1 ? "thread" : "threads")")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .fixedSize()
+                        if !p.lastActive.isEmpty {
+                            Text("·").font(.caption).foregroundStyle(.tertiary)
+                            Text(p.lastActive)
+                                .font(.caption)
+                                .foregroundStyle(.tertiary)
+                                .fixedSize()
+                        }
+                        if !p.isScratch {
+                            Text("·").font(.caption).foregroundStyle(.tertiary)
+                            Button {
+                                withAnimation(.snappy(duration: 0.18)) {
+                                    if isExpanded { expanded.remove(p.id) } else { expanded.insert(p.id) }
+                                }
+                            } label: {
+                                ProjectIndexStatusBadge(status: p.index.status)
+                            }
+                            .buttonStyle(.plain)
+                            .help("Show or hide codebase index details")
+                        }
+                    }
+                }
+
+                Spacer(minLength: Space.s)
+
+                ProjectVisibilityButton(title: p.title, isHidden: p.hidden, enabled: connected) {
+                    core.update(.setProjectHidden(projectId: p.id, hidden: !p.hidden))
+                }
+
+                Button {
+                    core.update(.setProjectPinned(projectId: p.id, pinned: !p.pinned))
+                } label: {
+                    Image(systemName: p.pinned ? "pin.fill" : "pin")
+                        .foregroundStyle(p.pinned ? AnyShapeStyle(Tint.caution) : AnyShapeStyle(.secondary))
+                }
+                .buttonStyle(.icon)
+                .disabled(!connected)
+                .help(p.pinned ? "Unpin project" : "Pin project")
+                .accessibilityLabel(p.pinned ? "Unpin \(p.title)" : "Pin \(p.title)")
+
+                Menu {
+                    Button(p.hidden ? "Show Project" : "Hide Project", systemImage: p.hidden ? "eye" : "eye.slash") {
+                        core.update(.setProjectHidden(projectId: p.id, hidden: !p.hidden))
+                    }
+                    Button(p.pinned ? "Unpin Project" : "Pin Project", systemImage: p.pinned ? "pin.slash" : "pin") {
+                        core.update(.setProjectPinned(projectId: p.id, pinned: !p.pinned))
+                    }
+                    Divider()
+                    Button("Change Icon…", systemImage: "paintbrush") { pickingIcon = p }
+                        .disabled(p.icon.saving)
+                    Button("Rename…", systemImage: "pencil") {
+                        title = p.title
+                        renaming = p
+                    }
+                    Button("Copy Path", systemImage: "doc.on.doc") { Platform.copy(p.workspaceRoot) }
+                    if core.view.connection.isOnThisMac {
+                        Button("Reveal in Finder", systemImage: "folder") {
+                            NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: p.workspaceRoot)
+                        }
+                    }
+                    if !p.isScratch {
+                        Divider()
+                        Button(isExpanded ? "Hide Index Details" : "Show Index Details", systemImage: "info.circle") {
+                            withAnimation(.snappy(duration: 0.18)) {
+                                if isExpanded { expanded.remove(p.id) } else { expanded.insert(p.id) }
+                            }
+                        }
+                        Button(p.index.status == "indexing" ? "Indexing…" : "Reindex Codebase", systemImage: "arrow.clockwise") {
+                            core.update(.reindexProject(projectId: p.id))
+                        }
+                        .disabled(p.index.status == "indexing")
+                    }
+                    Divider()
+                    Button("Remove from Domovoi…", systemImage: "trash", role: .destructive) { removing = p }
+                } label: {
+                    Image(systemName: "ellipsis.circle").iconGlyph()
+                }
+                .iconMenu()
+                .help("More actions for \(p.title)")
+            }
+            .opacity(p.hidden ? 0.6 : 1)
+
+            if isExpanded && !p.isScratch {
+                ProjectIndexRow(core: core, project: p)
+                    .padding(.leading, 32 + Space.m)
+                    .padding(.bottom, 2)
+            }
+        }
+        .padding(.vertical, 2)
     }
 }
 

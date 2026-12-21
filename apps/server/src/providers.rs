@@ -39,6 +39,7 @@ const PI_TEXT_GENERATION_DISCOVERY_TIMEOUT: std::time::Duration = std::time::Dur
 #[derive(Clone, Default)]
 pub struct ProviderRegistry {
     statuses: Arc<RwLock<Vec<ServerProvider>>>,
+    refresh_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// A provider's command line tool.
@@ -1443,14 +1444,26 @@ impl ProviderRegistry {
         only: Option<&str>,
         force_limits: bool,
     ) -> Vec<ServerProvider> {
+        let _refreshing = self.refresh_lock.lock().await;
+        self.refresh_locked(only, force_limits).await
+    }
+
+    async fn refresh_locked(
+        &self,
+        only: Option<&str>,
+        force_limits: bool,
+    ) -> Vec<ServerProvider> {
         let mut current = self.statuses.read().await.clone();
         let wanted = |id: &str| only.is_none_or(|o| o == id);
         let mut fresh = Vec::new();
+        let claude = crate::claude_acp::instances();
+        let acp = instances_of("acpRegistry");
+        let antigravity = crate::antigravity::instances();
+        let cli = crate::acp_cli::instances();
         // An instance that is switched off is listed as such, and nothing of
         // its CLI is run (`crate::provider_switch`).
-        let switches = crate::provider_switch::current();
         if wanted(CODEX) {
-            let switch = switches.of(CODEX);
+            let switch = crate::provider_switch::of(CODEX);
             fresh.push(if switch.on() {
                 probe_codex().await
             } else {
@@ -1458,7 +1471,7 @@ impl ProviderRegistry {
             });
         }
         if wanted(CLAUDE) {
-            let switch = switches.of(CLAUDE);
+            let switch = crate::provider_switch::of(CLAUDE);
             fresh.push(if switch.on() {
                 crate::claude_acp::account::provider_entry(CLAUDE, only == Some(CLAUDE)).await
             } else {
@@ -1466,12 +1479,11 @@ impl ProviderRegistry {
             });
         }
         // The other Claude accounts settings add; one removed leaves the list.
-        let claude = crate::claude_acp::instances();
         current.retain(|p| {
             p.driver.as_str() != CLAUDE || claude.iter().any(|id| id == p.instance_id.as_str())
         });
         for id in claude.iter().filter(|id| *id != CLAUDE && wanted(id)) {
-            let switch = switches.of(id);
+            let switch = crate::provider_switch::of(id);
             fresh.push(if switch.on() {
                 crate::claude_acp::account::provider_entry(id, only == Some(id.as_str())).await
             } else {
@@ -1479,7 +1491,7 @@ impl ProviderRegistry {
             });
         }
         if wanted(OPENCODE) {
-            let switch = switches.of(OPENCODE);
+            let switch = crate::provider_switch::of(OPENCODE);
             if !switch.on() {
                 fresh.push(switched_off(entry(OPENCODE, OPENCODE, "OpenCode"), switch));
             } else if let Some(o) = probe_opencode().await {
@@ -1487,7 +1499,7 @@ impl ProviderRegistry {
             }
         }
         if wanted(PI) {
-            let switch = switches.of(PI);
+            let switch = crate::provider_switch::of(PI);
             if !switch.on() {
                 fresh.push(switched_off(entry(PI, PI, "Pi"), switch));
             } else if let Some(p) = probe_pi().await {
@@ -1495,7 +1507,6 @@ impl ProviderRegistry {
             }
         }
         // ACP instances settings add; one removed from settings leaves the list.
-        let acp = instances_of("acpRegistry");
         current.retain(|p| {
             p.driver.as_str() != "acpRegistry"
                 || acp.iter().any(|(id, _)| id == p.instance_id.as_str())
@@ -1506,7 +1517,6 @@ impl ProviderRegistry {
             }
         }
         // Antigravity: the built-in instance (when installed) and those settings add.
-        let antigravity = crate::antigravity::instances();
         current.retain(|p| {
             p.driver.as_str() != crate::antigravity::DRIVER
                 || antigravity.contains(&p.instance_id.as_str().to_owned())
@@ -1520,7 +1530,6 @@ impl ProviderRegistry {
             }
         }
         // Grok, Kiro and fx: the built-in instances whose CLI is found, and those settings add.
-        let cli = crate::acp_cli::instances();
         current.retain(|p| {
             crate::acp_cli::Kind::from_driver(p.driver.as_str()).is_none()
                 || cli.iter().any(|(id, _)| id == p.instance_id.as_str())
@@ -1554,7 +1563,13 @@ impl ProviderRegistry {
     pub async fn snapshot(&self) -> Vec<ServerProvider> {
         let mut current = self.statuses.read().await.clone();
         if current.is_empty() {
-            current = self.refresh(None).await;
+            let _refreshing = self.refresh_lock.lock().await;
+            current = self.statuses.read().await.clone();
+            if current.is_empty() {
+                let mut refreshed = self.refresh_locked(None, false).await;
+                crate::folder_access::apply(&mut refreshed);
+                return refreshed;
+            }
         }
         overlay(&mut current);
         attach_model_services(&mut current);

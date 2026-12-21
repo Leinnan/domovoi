@@ -56,10 +56,11 @@ const ENTRY_MAPS: [&str; 7] = [
     "projectSettingsOverrides",
 ];
 /// Operations and legacy spellings that are not settings themselves.
-const NOT_MERGED: [&str; 10] = [
+const NOT_MERGED: [&str; 11] = [
     "setModelFavorites",
     "setModelsHidden",
     "setProviderModelOrder",
+    "setProjectsHidden",
     "migrateModelPreferences",
     "projectAgentBrowserAccessOverrides",
     "projectAutoPullOverrides",
@@ -683,6 +684,39 @@ fn apply_patch(current: &Map<String, Value>, p: &Map<String, Value>) -> Map<Stri
         prefs = Some(updated);
     }
 
+    let mut hidden_projects: Option<Vec<Value>> = None;
+    if let Some(changes) = p
+        .get("setProjectsHidden")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+    {
+        let mut hidden: Vec<String> = p
+            .get("hiddenProjects")
+            .or(current.get("hiddenProjects"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
+        for c in changes {
+            let Some(project_id) = c
+                .get("projectId")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+            else {
+                continue;
+            };
+            if is_true(c, "hidden") {
+                if !hidden.iter().any(|id| id == project_id) {
+                    hidden.push(project_id.to_owned());
+                }
+            } else {
+                hidden.retain(|id| id != project_id);
+            }
+        }
+        hidden_projects = Some(hidden.into_iter().map(Value::String).collect());
+    }
+
     let mut n = current.clone();
     let mergeable: Map<String, Value> = p
         .iter()
@@ -703,6 +737,9 @@ fn apply_patch(current: &Map<String, Value>, p: &Map<String, Value>) -> Map<Stri
         "providerModelPreferences".into(),
         prefs.map(Value::Object).unwrap_or(Value::Null),
     );
+    if let Some(hidden) = hidden_projects {
+        n.insert("hiddenProjects".into(), Value::Array(hidden));
+    }
     if let Some(wc) = p.get("worktreeCleanup") {
         let merged = if wc.get("mode").and_then(Value::as_str) == Some("custom") {
             let mut rules = current
@@ -960,6 +997,39 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(patch.0, fields(json!({ "enablePreviewTunnel": false })));
+    }
+
+    #[test]
+    fn hidden_projects_patch_merges_atomically() {
+        let current = fields(json!({ "hiddenProjects": ["p1"] }));
+        let next = apply_patch(
+            &current,
+            &fields(json!({
+                "setProjectsHidden": [
+                    { "projectId": "p2", "hidden": true },
+                    { "projectId": "p1", "hidden": true },
+                    { "projectId": "", "hidden": true },
+                ]
+            })),
+        );
+        assert_eq!(next["hiddenProjects"], json!(["p1", "p2"]));
+        let unhidden = apply_patch(
+            &next,
+            &fields(json!({
+                "setProjectsHidden": [{ "projectId": "p1", "hidden": false }]
+            })),
+        );
+        assert_eq!(unhidden["hiddenProjects"], json!(["p2"]));
+        let read: ServerSettings = serde_json::from_value(Value::Object(unhidden)).unwrap();
+        assert_eq!(
+            read.hidden_projects
+                .as_deref()
+                .map(|ids| ids.iter().map(|id| id.as_str()).collect::<Vec<_>>()),
+            Some(vec!["p2"])
+        );
+        // Untouched settings keep hiddenProjects as-is.
+        let untouched = apply_patch(&next, &fields(json!({ "defaultAutoPull": true })));
+        assert_eq!(untouched["hiddenProjects"], json!(["p1", "p2"]));
     }
 
     #[test]

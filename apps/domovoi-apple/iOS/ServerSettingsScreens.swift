@@ -136,7 +136,8 @@ struct ServerHubScreen: View {
                     NavigationLink(value: Screen.serverProjects) {
                         LabeledContent {
                             if isConnected {
-                                Text("\(settings.projects.count)")
+                                let hiddenCount = settings.projects.filter(\.hidden).count
+                                Text(hiddenCount > 0 ? "\(settings.projects.count) · \(hiddenCount) hidden" : "\(settings.projects.count)")
                                     .foregroundStyle(.secondary)
                             }
                         } label: {
@@ -257,81 +258,170 @@ struct ServerHubScreen: View {
     }
 }
 
-/// Projects registered on the active server.
+/// Projects registered on the active server, with search, filtering,
+/// sorting, pinning, hiding, and a detail sheet for index and Linear settings.
 struct ServerProjectsScreen: View {
     @ObservedObject var core: Core
+    @State private var query = ""
+    @State private var filter: ProjectSettingsFilter = .all
+    @State private var sort: ProjectSettingsSort = .recent
+    @State private var linearExpanded = false
     @State private var pickingProjectIcon: ProjectSettingsView?
+    @State private var inspectingProject: ProjectSettingsView?
     @State private var renamingProject: ProjectSettingsView?
     @State private var projectName = ""
     @State private var removing: ProjectSettingsView?
+    @State private var askingNewProject = false
+
+    private var allProjects: [ProjectSettingsView] { core.view.settings.projects }
+    private var summary: ProjectSettingsSummary { ProjectSettingsSummary(allProjects) }
+    private var filtered: [ProjectSettingsView] {
+        ProjectSettingsSummary.filter(allProjects, query: query, filter: filter, sort: sort)
+    }
+    private var connected: Bool { core.view.connection.state == "connected" }
+    private var hasActiveFilter: Bool {
+        !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || filter != .all
+    }
+    private var hideableShownIds: [String] { filtered.filter { !$0.hidden }.map(\.id) }
+    private var showableShownIds: [String] { filtered.filter(\.hidden).map(\.id) }
 
     var body: some View {
-        Form {
-            LinearProjectSettings(core: core)
+        List {
             ServerContextSection(core: core)
+
             Section {
-                if core.view.settings.projects.isEmpty {
-                    Text("No projects on this server yet.")
-                        .foregroundStyle(.secondary)
+                Picker("Filter", selection: $filter) {
+                    Text("All").tag(ProjectSettingsFilter.all)
+                    Text("Visible").tag(ProjectSettingsFilter.visible)
+                    Text("Hidden").tag(ProjectSettingsFilter.hidden)
+                    Text("Pinned").tag(ProjectSettingsFilter.pinned)
                 }
-                ForEach(core.view.settings.projects, id: \.id) { project in
-                    VStack(alignment: .leading, spacing: Space.xs) {
-                        HStack(spacing: Space.m) {
-                            Button { pickingProjectIcon = project } label: {
-                                ProjectIconTile(icon: project.icon, size: Size.listIcon, core: core)
-                                    .tapTarget()
-                            }
-                            .buttonStyle(.borderless)
-                            .disabled(project.icon.saving)
-                            .accessibilityLabel("Change icon for \(project.title)")
-                            .iconColumn(Size.listIcon)
-                            VStack(alignment: .leading, spacing: Space.xxs) {
-                                Text(project.title)
-                                Text("\(project.workspaceRoot) · \(project.threadCount) threads")
-                                    .font(TypeRole.meta)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                                    .truncationMode(.head)
-                            }
-                        }
-                        if !project.isScratch {
-                            ProjectIndexRow(core: core, project: project)
+                .pickerStyle(.segmented)
+            } footer: {
+                Text(summary.text)
+            }
+
+            Section {
+                if allProjects.isEmpty {
+                    ContentUnavailableView(
+                        "No Projects Yet",
+                        systemImage: "folder",
+                        description: Text("Import sessions from Claude Code, add a folder on the server, or create a new project.")
+                    )
+                } else if filtered.isEmpty {
+                    ContentUnavailableView {
+                        Label("No Matching Projects", systemImage: "magnifyingglass")
+                    } description: {
+                        Text("Try adjusting your search or filter.")
+                    } actions: {
+                        Button("Clear Filters") {
+                            query = ""
+                            filter = .all
                         }
                     }
-                    .swipeActions {
-                        Button("Remove", role: .destructive) { removing = project }
-                        Button("Rename") {
-                            projectName = project.title
-                            renamingProject = project
-                        }
-                        .tint(.blue)
-                    }
-                    .contextMenu {
-                        Button("Change Icon…") { pickingProjectIcon = project }.disabled(project.icon.saving)
-                        Button("Rename…") {
-                            projectName = project.title
-                            renamingProject = project
-                        }
-                        Button("Remove", role: .destructive) { removing = project }
+                } else {
+                    ForEach(filtered, id: \.id) { project in
+                        projectRow(project)
                     }
                 }
             } header: {
-                Text("Projects")
+                Text(hasActiveFilter ? "Matches (\(filtered.count))" : "Projects")
             } footer: {
-                Text("Removing a project keeps its folder on the server. A removed project is not imported again on its own.")
+                Text("Hidden projects stay out of the thread list and pickers across all devices until searched for or shown. Removing a project keeps its folder on the server.")
+            }
+
+            if core.view.settings.linearSettings != nil {
+                Section {
+                    DisclosureGroup(isExpanded: $linearExpanded) {
+                        LinearProjectSettings(core: core)
+                    } label: {
+                        HStack {
+                            Label("Linear Issue Tracker", systemImage: "link")
+                            Spacer()
+                            if let linear = core.view.settings.linearSettings {
+                                Text(linear.linearConnected ? "Connected" : "Off")
+                                    .font(TypeRole.meta)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
             }
 
             Section("Add to Server") {
                 NavigationLink(value: Screen.importSessions) { Label("Import from Claude Code", systemImage: "square.and.arrow.down") }
                 NavigationLink(value: Screen.browseFolders) { Label("Add Folder on Server", systemImage: "folder.badge.plus") }
+                Button { askingNewProject = true } label: {
+                    Label("New Project", systemImage: "plus.rectangle.on.folder")
+                }
             }
         }
+        .listStyle(.insetGrouped)
+        .searchable(text: $query, prompt: "Search name or path")
         .navigationTitle("Projects")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Menu {
+                    Picker("Sort By", selection: $sort) {
+                        ForEach(ProjectSettingsSort.allCases) { option in
+                            Label(option.label, systemImage: option.symbol).tag(option)
+                        }
+                    }
+                    if !hideableShownIds.isEmpty || !showableShownIds.isEmpty || summary.hidden > 0 {
+                        Divider()
+                        if !hideableShownIds.isEmpty {
+                            Button(hasActiveFilter ? "Hide Matching (\(hideableShownIds.count))" : "Hide All", systemImage: "eye.slash") {
+                                core.update(.setProjectsHidden(projectIds: hideableShownIds, hidden: true))
+                            }
+                        }
+                        if !showableShownIds.isEmpty {
+                            Button(hasActiveFilter ? "Show Matching (\(showableShownIds.count))" : "Show All Hidden", systemImage: "eye") {
+                                core.update(.setProjectsHidden(projectIds: showableShownIds, hidden: false))
+                            }
+                        } else if summary.hidden > 0 {
+                            Button("Show All Hidden (\(summary.hidden))", systemImage: "eye") {
+                                let ids = allProjects.filter(\.hidden).map(\.id)
+                                core.update(.setProjectsHidden(projectIds: ids, hidden: false))
+                            }
+                        }
+                    }
+                } label: {
+                    Image(systemName: hasActiveFilter || sort != .recent ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
+                }
+                .accessibilityLabel("Sort and bulk project actions")
+                .disabled(!connected)
+            }
+        }
+        .refreshable { await core.refresh(.loadSettings(section: "projects")) }
         .onAppear { core.update(.loadSettings(section: "projects")) }
         .sheet(isPresented: Binding(get: { pickingProjectIcon != nil }, set: { if !$0 { pickingProjectIcon = nil } })) {
             if let project = pickingProjectIcon { ProjectIconPicker(project: project, core: core) }
         }
+        .sheet(isPresented: Binding(get: { inspectingProject != nil }, set: { if !$0 { inspectingProject = nil } })) {
+            if let project = inspectingProject {
+                ProjectDetailSheet(
+                    core: core,
+                    projectId: project.id,
+                    pickIcon: {
+                        inspectingProject = nil
+                        pickingProjectIcon = $0
+                    },
+                    rename: {
+                        inspectingProject = nil
+                        projectName = $0.title
+                        renamingProject = $0
+                    },
+                    remove: {
+                        inspectingProject = nil
+                        removing = $0
+                    }
+                )
+            }
+        }
+        .modifier(NewProjectPrompt(isPresented: $askingNewProject) { name in
+            core.update(.createProject(name: name))
+        })
         .confirmationDialog(
             "Remove \(removing?.title ?? "this project")?",
             isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
@@ -349,6 +439,203 @@ struct ServerProjectsScreen: View {
             }
             Button("Cancel", role: .cancel) {}
         }
+    }
+
+    private func projectRow(_ project: ProjectSettingsView) -> some View {
+        HStack(spacing: Space.s) {
+            Button { pickingProjectIcon = project } label: {
+                ProjectIconTile(icon: project.icon, size: 36, core: core)
+                    .tapTarget()
+            }
+            .buttonStyle(.borderless)
+            .disabled(project.icon.saving || !connected)
+            .accessibilityLabel("Change icon for \(project.title)")
+
+            Button { inspectingProject = project } label: {
+                VStack(alignment: .leading, spacing: Space.xxs) {
+                    HStack(spacing: Space.xs) {
+                        Text(project.title)
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        if project.pinned {
+                            Image(systemName: "pin.fill")
+                                .font(.caption2)
+                                .foregroundStyle(Tint.caution)
+                        }
+                        if project.hidden {
+                            ProjectStatusPill(text: "Hidden", symbol: "eye.slash", tint: .secondary)
+                        }
+                    }
+                    Text(project.workspaceRoot.shortProjectPath)
+                        .font(TypeRole.meta)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.head)
+                    HStack(spacing: Space.xs) {
+                        Text("\(project.threadCount) \(project.threadCount == 1 ? "thread" : "threads")")
+                            .font(TypeRole.metaSmall)
+                            .foregroundStyle(.tertiary)
+                        if !project.lastActive.isEmpty {
+                            Text("·").font(TypeRole.metaSmall).foregroundStyle(.tertiary)
+                            Text(project.lastActive).font(TypeRole.metaSmall).foregroundStyle(.tertiary)
+                        }
+                        if !project.isScratch {
+                            Text("·").font(TypeRole.metaSmall).foregroundStyle(.tertiary)
+                            ProjectIndexStatusBadge(status: project.index.status)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            ProjectVisibilityButton(title: project.title, isHidden: project.hidden, enabled: connected) {
+                core.update(.setProjectHidden(projectId: project.id, hidden: !project.hidden))
+            }
+        }
+        .opacity(project.hidden ? 0.6 : 1)
+        .swipeActions(edge: .leading) {
+            Button(project.pinned ? "Unpin" : "Pin", systemImage: project.pinned ? "pin.slash" : "pin") {
+                core.update(.setProjectPinned(projectId: project.id, pinned: !project.pinned))
+            }
+            .tint(Tint.caution)
+        }
+        .swipeActions(edge: .trailing) {
+            Button("Remove", role: .destructive) { removing = project }
+            Button("Rename") {
+                projectName = project.title
+                renamingProject = project
+            }
+            .tint(.blue)
+            Button(project.hidden ? "Show" : "Hide") {
+                core.update(.setProjectHidden(projectId: project.id, hidden: !project.hidden))
+            }
+            .tint(.secondary)
+        }
+        .contextMenu {
+            Button(project.hidden ? "Show Project" : "Hide Project", systemImage: project.hidden ? "eye" : "eye.slash") {
+                core.update(.setProjectHidden(projectId: project.id, hidden: !project.hidden))
+            }
+            Button(project.pinned ? "Unpin Project" : "Pin Project", systemImage: project.pinned ? "pin.slash" : "pin") {
+                core.update(.setProjectPinned(projectId: project.id, pinned: !project.pinned))
+            }
+            Divider()
+            Button("Change Icon…", systemImage: "paintbrush") { pickingProjectIcon = project }.disabled(project.icon.saving)
+            Button("Rename…", systemImage: "pencil") {
+                projectName = project.title
+                renamingProject = project
+            }
+            Button("Copy Path", systemImage: "doc.on.doc") { Platform.copy(project.workspaceRoot) }
+            Divider()
+            Button("Remove", role: .destructive) { removing = project }
+        }
+    }
+}
+
+/// Focused detail sheet for one project on iPhone: visibility/pin toggles,
+/// full path, codebase index stats/reindex, Linear binding, and actions.
+private struct ProjectDetailSheet: View {
+    @ObservedObject var core: Core
+    let projectId: String
+    let pickIcon: (ProjectSettingsView) -> Void
+    let rename: (ProjectSettingsView) -> Void
+    let remove: (ProjectSettingsView) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    private var project: ProjectSettingsView? {
+        core.view.settings.projects.first { $0.id == projectId }
+    }
+    private var connected: Bool { core.view.connection.state == "connected" }
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if let project {
+                    Form {
+                        Section {
+                            HStack(spacing: Space.m) {
+                                Button { pickIcon(project) } label: {
+                                    ProjectIconTile(icon: project.icon, size: 48, core: core)
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(project.icon.saving || !connected)
+                                VStack(alignment: .leading, spacing: Space.xxs) {
+                                    Text(project.title).font(.headline)
+                                    Text("\(project.threadCount) \(project.threadCount == 1 ? "thread" : "threads")\(project.lastActive.isEmpty ? "" : " · \(project.lastActive)")")
+                                        .font(TypeRole.meta)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .padding(.vertical, 2)
+
+                            Button {
+                                Platform.copy(project.workspaceRoot)
+                            } label: {
+                                LabeledContent("Folder") {
+                                    Text(project.workspaceRoot)
+                                        .font(TypeRole.meta)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(2)
+                                        .truncationMode(.head)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        Section("Visibility") {
+                            Toggle("Hide from Sidebar & Pickers", isOn: Binding(
+                                get: { project.hidden },
+                                set: { core.update(.setProjectHidden(projectId: project.id, hidden: $0)) }
+                            ))
+                            .disabled(!connected)
+                            Toggle("Pin to Top", isOn: Binding(
+                                get: { project.pinned },
+                                set: { core.update(.setProjectPinned(projectId: project.id, pinned: $0)) }
+                            ))
+                            .disabled(!connected)
+                        }
+
+                        if !project.isScratch {
+                            Section("Codebase Index") {
+                                ProjectIndexRow(core: core, project: project)
+                            }
+                        }
+
+                        if let linear = core.view.settings.linearSettings, !linear.linearTeams.isEmpty, !project.isScratch {
+                            Section("Linear") {
+                                Picker("Team", selection: Binding(
+                                    get: { project.linearScope ?? "" },
+                                    set: { value in core.update(.bindProjectIssueTracker(projectId: project.id, scope: value.isEmpty ? nil : value)) }
+                                )) {
+                                    Text("No Linear team").tag("")
+                                    ForEach(linear.linearTeams, id: \.linearTeamKey) { team in
+                                        Text(team.linearTeamName).tag(team.linearTeamKey)
+                                    }
+                                }
+                            }
+                        }
+
+                        Section {
+                            Button("Change Icon…") { pickIcon(project) }.disabled(project.icon.saving || !connected)
+                            Button("Rename…") { rename(project) }
+                            Button("Remove Project…", role: .destructive) { remove(project) }
+                        }
+                    }
+                    .navigationTitle(project.title)
+                } else {
+                    ContentUnavailableView("Project Removed", systemImage: "folder")
+                }
+            }
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+        .standardSheet()
+        .presentationDetents([.medium, .large])
     }
 }
 

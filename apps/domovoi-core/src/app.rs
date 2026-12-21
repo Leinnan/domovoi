@@ -452,6 +452,21 @@ pub enum Event {
     RemoveProject {
         project_id: String,
     },
+    SetProjectHidden {
+        project_id: String,
+        hidden: bool,
+    },
+    SetProjectsHidden {
+        project_ids: Vec<String>,
+        hidden: bool,
+    },
+    SetProjectPinned {
+        project_id: String,
+        pinned: bool,
+    },
+    SetShowHiddenProjects {
+        show: bool,
+    },
     OpenScratch,
     PromoteScratchThread {
         thread_id: String,
