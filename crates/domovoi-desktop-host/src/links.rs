@@ -385,10 +385,10 @@ mod tests {
             "protected, inheriting nothing: {sddl}"
         );
         assert_eq!(sddl.matches('(').count(), 1, "one entry: {sddl}");
-        assert!(
-            sddl.ends_with(&format!(";;;{sid})")),
-            "for this user: {sddl}"
-        );
+        // Windows SDDL abbreviates the built-in Administrator SID (RID -500) as `LA`.
+        let matches_user = sddl.ends_with(&format!(";;;{sid})"))
+            || (sid.ends_with("-500") && sddl.ends_with(";;;LA)"));
+        assert!(matches_user, "for this user ({sid}): {sddl}");
     }
 
     #[test]
