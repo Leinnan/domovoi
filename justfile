@@ -136,26 +136,7 @@ check: lfs-check parity
 # in their place, and every file a `.gitattributes` rule puts in LFS is stored
 # there. `check` and the packaging recipes run it first.
 lfs-check:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-      echo "lfs-check: not a git checkout; skipped"; exit 0
-    fi
-    if ! git lfs version >/dev/null 2>&1; then
-      echo "lfs-check: Git LFS is not installed (https://git-lfs.com). Install it, then run: git lfs install && git lfs pull" >&2
-      exit 1
-    fi
-    # `git lfs ls-files` marks a file whose working copy is still a pointer with `-`.
-    pointers=$(git lfs ls-files | awk '$2 == "-" { $1 = ""; $2 = ""; sub(/^  /, ""); print }')
-    if [ -n "$pointers" ]; then
-      echo "lfs-check: these Git LFS files are pointer files, not their contents:" >&2
-      sed 's/^/  /' <<<"$pointers" >&2
-      echo "Run: git lfs pull" >&2
-      exit 1
-    fi
-    # Files a rule puts in LFS but committed as plain blobs, and the reverse.
-    git lfs fsck --pointers >/dev/null || { git lfs fsck --pointers >&2; exit 1; }
-    echo "lfs-check: $(git lfs ls-files | wc -l | tr -d ' ') Git LFS files present"
+    @bash tools/lfs-check.sh
 
 # Run the server (debug) on `port` with state in `home`
 server port=port home=home:

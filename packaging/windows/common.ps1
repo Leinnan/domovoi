@@ -44,10 +44,13 @@ function Build-DomovoiRavenLibrary {
         $metadata = cargo metadata --format-version 1 --locked --features domovoi-raven/raven-ui
         if ($LASTEXITCODE -ne 0) { throw "cargo metadata failed with exit code $LASTEXITCODE" }
     } finally { Pop-Location }
-    $bindings = @(($metadata | ConvertFrom-Json).packages | Where-Object { $_.name -eq "raven-gui" })
+    # -AsHashtable: cargo metadata's JSON has keys differing only by case
+    # (objc2-io-kit's features include both `USB` and `usb`), which the
+    # default PSCustomObject conversion refuses.
+    $bindings = @(($metadata | ConvertFrom-Json -AsHashtable)['packages'] | Where-Object { $_['name'] -eq "raven-gui" })
     if ($bindings.Count -ne 1) { throw "Expected one raven-gui package, found $($bindings.Count)" }
     # <source>\bindings\rust\Cargo.toml
-    $source = Split-Path (Split-Path (Split-Path $bindings[0].manifest_path))
+    $source = Split-Path (Split-Path (Split-Path $bindings[0]['manifest_path']))
     $build = Join-Path $script:DomovoiWork "raven-build"
     $sdk = Join-Path $script:DomovoiWork "raven"
     Write-Host "==> Building Raven's library (static C runtime)"
