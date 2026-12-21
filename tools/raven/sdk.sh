@@ -39,8 +39,10 @@ if [[ ! -f "$sdk/$lib_file" ]]; then
     curl --fail --location --silent --show-error --retry 3 \
         "https://github.com/oscar-soirey/Raven/releases/download/v$version/$archive" \
         -o "$temp/$archive"
-    if command -v sha256sum >/dev/null 2>&1; then
-        (cd "$temp" && printf '%s  %s\n' "$checksum" "$archive" | sha256sum -c >&2)
+    # macOS 26 ships a sha256sum that requires an explicit file or `-` with -c;
+    # prefer `shasum -a 256 -c` on Darwin and fall back to `sha256sum -c -`.
+    if [[ "$(uname -s)" != Darwin ]] && command -v sha256sum >/dev/null 2>&1; then
+        (cd "$temp" && printf '%s  %s\n' "$checksum" "$archive" | sha256sum -c - >&2)
     else
         (cd "$temp" && printf '%s  %s\n' "$checksum" "$archive" | shasum -a 256 -c >&2)
     fi
